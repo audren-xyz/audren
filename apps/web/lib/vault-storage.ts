@@ -157,9 +157,15 @@ export function hydrateSeedFromVault(newSeedHex: () => string): Promise<{ seedHe
   return hydrateVaultSeedExclusive(exclusive, getVaultStorage, newSeedHex);
 }
 
-/** Stores a restored seed in the open vault, inside the same lock, and reports whether it reads back. */
+/**
+ * Stores a restored seed in the open vault, inside the same lock, and reports whether it will be there on
+ * the next visit. A vault that was sealed again elsewhere no longer keeps what this tab writes.
+ */
 export function storeSeedInVault(seedHex: string): Promise<boolean> {
-  return exclusive(() => persistVaultSeed(getVaultStorage(), seedHex));
+  return exclusive(() => {
+    const storage = getVaultStorage();
+    return storage !== null && storage.isCurrent() && persistVaultSeed(storage, seedHex);
+  });
 }
 
 /** The sealed storage, or `null` while the vault is not open. All wallet persistence goes through this. */

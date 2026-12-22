@@ -169,8 +169,8 @@ export interface GrantExpectations {
   maxProofTtlSec?: number;
 }
 
-/** Most requests one verifier keeps open at a time. */
-const MAX_OPEN_PERMISSION_REQUESTS = 4096;
+/** Most unexpired requests a verifier keeps for one grant. Counted per grant, so a customer who asks for many cannot block another. */
+export const MAX_OPEN_REQUESTS_PER_GRANT = 256;
 
 /** Longest `proofTtlSec` a relying party accepts unless it says otherwise. */
 export const DEFAULT_MAX_PROOF_TTL_SEC = 3600;
@@ -457,7 +457,7 @@ export class PermissionProofVerifier {
   private readonly consumedPeriods = new Set<string>();
   private readonly consumedCounts = new Map<string, number>();
   /** requestNonce hex -> challenge hex of every request this verifier issued or adopted. */
-  private readonly issuedRequests = new Map<string, { challengeHex: string; expiresAtSec: number }>();
+  private readonly issuedRequests = new Map<string, { grantKey: string; challengeHex: string; expiresAtSec: number }>();
 
   /**
    * Accepts a grant only if it matches what this relying party requires. Throws
@@ -544,13 +544,17 @@ export class PermissionProofVerifier {
     if (!g) throw new Error("Unregistered permission grant");
     // Requests whose window has closed can never be accepted again; dropping them keeps the table bounded.
     const issuedAt = Number.isFinite(request.issuedAtSec) ? request.issuedAtSec : 0;
+    const grantKey = bytesToHex(request.grantId);
+    let openForGrant = 0;
     for (const [nonce, entry] of this.issuedRequests) {
       if (entry.expiresAtSec <= issuedAt) this.issuedRequests.delete(nonce);
+      else if (entry.grantKey === grantKey) openForGrant++;
     }
-    if (this.issuedRequests.size >= MAX_OPEN_PERMISSION_REQUESTS) {
-      throw new Error(`Too many open permission requests (${MAX_OPEN_PERMISSION_REQUESTS}); wait for some to expire`);
+    if (openForGrant >= MAX_OPEN_REQUESTS_PER_GRANT) {
+      throw new Error(`This grant already has ${MAX_OPEN_REQUESTS_PER_GRANT} open requests; wait for one of them to expire`);
     }
     this.issuedRequests.set(bytesToHex(request.requestNonce), {
+      grantKey,
       challengeHex: bytesToHex(computePermissionChallenge(g, request)),
       expiresAtSec: request.expiresAtSec,
     });

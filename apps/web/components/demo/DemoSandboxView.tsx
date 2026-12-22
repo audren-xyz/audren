@@ -309,8 +309,8 @@ export function DemoSandboxView(props: {
             <strong style={{ fontSize: 14.5 }}>3. Encrypted Contact Channel</strong>
           </div>
           <p style={{ fontSize: 13, color: "var(--muted)", margin: 0, lineHeight: 1.55 }}>
-            Runs a first-contact handshake, establishes a forward-secure Contact Channel, and verifies compact repeat
-            memos with automatic view-tag filtering.
+            Runs a first-contact handshake, establishes a Contact Channel, rotates its key, and verifies a compact repeat
+            memo with automatic view-tag filtering. Rotation protects earlier payments only.
           </p>
           <div>
             <button type="button" className="btn-secondary" disabled={chanBusy} onClick={handleChannelClick} style={{ padding: "9px 14px", fontSize: 13 }}>

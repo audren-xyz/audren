@@ -329,20 +329,22 @@ final class ConformanceTests: XCTestCase {
 
         // Router spec hashing over the flags the program sees: one account listed writable once and
         // read-only three times is writable everywhere, the authority is read-only everywhere, and an
-        // account the transaction marks writable is writable.
+        // account the transaction marks writable is writable. The System Program is read-only even when a
+        // route lists it writable: Solana never lets a transaction write it.
         let wsol = "So11111111111111111111111111111111111111112"
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         let systemProgram = "11111111111111111111111111111111"
         let listedRoute = [
             FfiRouterAccount(pubkey: wsol, isWritable: true), FfiRouterAccount(pubkey: wsol, isWritable: false),
             FfiRouterAccount(pubkey: pid, isWritable: true), FfiRouterAccount(pubkey: wsol, isWritable: false),
-            FfiRouterAccount(pubkey: wsol, isWritable: false), FfiRouterAccount(pubkey: systemProgram, isWritable: false),
+            FfiRouterAccount(pubkey: usdc, isWritable: false), FfiRouterAccount(pubkey: systemProgram, isWritable: true),
         ]
         let routerSpec = try audrenHashRouterSpec(
-            routerIxData: Data("route".utf8), routerAccounts: listedRoute, outerWritable: [systemProgram], authority: pid
+            routerIxData: Data("route".utf8), routerAccounts: listedRoute, outerWritable: [usdc], authority: pid
         )
-        XCTAssertEqual(routerSpec.accounts.map { $0.isWritable }, [true, true, false, true, true, true])
+        XCTAssertEqual(routerSpec.accounts.map { $0.isWritable }, [true, true, false, true, true, false])
         XCTAssertEqual(routerSpec.accounts.map { $0.pubkey }, listedRoute.map { $0.pubkey })
-        XCTAssertEqual(dataToHex(routerSpec.routerAccsHash), "b87a455e99777f40e6bf1b2f2515b324a6c2d3c0f35bb7e66d5136b354c3152e")
+        XCTAssertEqual(dataToHex(routerSpec.routerAccsHash), "c59e64c662b6ec84fc07de1bdb96bb174ac95089674d01a06573c7463be53d2d")
         XCTAssertEqual(dataToHex(routerSpec.routerIxHash), "8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976")
         let routerSpecAgain = try audrenHashRouterSpec(
             routerIxData: Data("route".utf8), routerAccounts: routerSpec.accounts, outerWritable: [], authority: pid

@@ -248,11 +248,13 @@ function borrowsRegistryLabel(text: string): boolean {
  * The symbol and name to SHOW for a mint.
  *
  * A mint in the curated registry gets the registry's label and `verified: true`. Any other mint's
- * symbol and name are text its creator chose, so they are kept only when they cannot be mistaken for
- * a registry token: a label that matches a registry symbol or name, contains a registry symbol as a
+ * symbol and name are text its creator chose, so each is kept only when it cannot be mistaken for a
+ * registry token: a label that matches a registry symbol or name, contains a registry symbol as a
  * word or a multi-word registry name as a run of words (ignoring case, spacing and punctuation), or
  * that contains anything other than printable ASCII (letters from other scripts and
  * combining marks can look identical to a registry label), is replaced by the shortened mint address.
+ * The two are judged one by one: a staked-SOL token called "jupSOL" keeps that symbol although its
+ * name, "Jupiter Staked SOL", is not shown. Without a symbol to show, the name is not shown either.
  */
 export function resolveTokenLabel(params: {
   mint: string;
@@ -268,9 +270,8 @@ export function resolveTokenLabel(params: {
   const tidy = (text: string | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
   const symbolCandidate = tidy(params.embeddedSymbol) || tidy(params.metaplexSymbol);
   const nameCandidate = tidy(params.embeddedName) || tidy(params.metaplexName);
-  const impersonates = borrowsRegistryLabel(symbolCandidate) || borrowsRegistryLabel(nameCandidate);
   if (
-    impersonates ||
+    borrowsRegistryLabel(symbolCandidate) ||
     symbolCandidate === "" ||
     symbolCandidate.length > MAX_UNVERIFIED_SYMBOL_CHARS ||
     foldLabel(symbolCandidate) === "" ||
@@ -278,7 +279,8 @@ export function resolveTokenLabel(params: {
   ) {
     return { symbol: short, name: `Unverified token ${short}`, verified: false };
   }
-  return { symbol: symbolCandidate, name: nameCandidate && isPlainAscii(nameCandidate) ? nameCandidate : `Token ${short}`, verified: false };
+  const nameIsItsOwn = nameCandidate !== "" && isPlainAscii(nameCandidate) && !borrowsRegistryLabel(nameCandidate);
+  return { symbol: symbolCandidate, name: nameIsItsOwn ? nameCandidate : `Token ${short}`, verified: false };
 }
 
 /**

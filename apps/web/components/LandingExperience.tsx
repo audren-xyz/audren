@@ -95,9 +95,9 @@ const HOLDINGS_SCENARIOS = [
     chip: "Watch-only keys",
     vault: "Merchant POS or continuous treasury",
     question: "What if a checkout system or auditor truly needs ongoing visibility?",
-    claim: "Incoming-only (audivk1…) or full read-only (audfvk1…)",
+    claim: "Incoming-only (audivk1…) or Vault history (audfvk1…)",
     detail:
-      "Optional continuous viewing keys track incoming payments for merchants or full Vault history for accountants—with zero spending authority.",
+      "Optional continuous viewing keys track incoming payments for merchants or Vault history for accountants, with zero spending authority. Swap outputs and refunds appear as hints and are not counted in the balance.",
     ctaHref: "/demo/?mode=permissions&view=verify",
     ctaLabel: "Open Auditor Verifier",
   },
@@ -140,7 +140,7 @@ const POOL_CASES: readonly PoolCase[] = [
     resultText:
       "Your main Vault balance stays separate on-chain, and a single cold-seed reclaim lets your recovery seed sweep unused Card funds and excess rent back to your wallet if you lose your phone.",
     hiddenLabel: "Your main Vault balance, deposit source, and other private notes (subject to funding timing/amount correlation)",
-    publicLabel: "The Card’s public checkout payment, merchant address, token, $5 amount, and network fee",
+    publicLabel: "The Card’s public checkout payment, merchant address, token, $5 amount, network fee, and the wallet its leftover funds return to",
     txHref: "/demo/?tab=card",
     txLabel: "Open Spending Card in app",
     tone: "pool",
@@ -178,7 +178,7 @@ const POOL_CASES: readonly PoolCase[] = [
       { phase: "Receive", headline: "Native SOL", detail: "Public payout" },
     ],
     resultText:
-      "Full exits emit zero private change and remain open during a soft pause within per-asset outflow limits (unless hard-frozen).",
+      "Full exits emit zero private change and stay open during a soft pause within each mint’s caps. A hard pause by the pool authority stops all pool spends.",
     hiddenLabel: "Which prior deposit or private note funded the withdrawal (subject to timing and exact-amount correlation)",
     publicLabel: "Destination wallet, token, amount, fee payer, and any gateway fee",
     txHref: "/demo/?mode=sandbox",
@@ -681,7 +681,7 @@ export function LandingExperience() {
             <p className={styles.holdingsNote}>
               Start with least privilege: share one transaction (<code>audtx1…</code>), a chosen Audit Bundle, or a
               recipient- and expiry-bound balance proof. Only share continuous watch-only keys (<code>audivk1…</code>{" "}
-              incoming-only or <code>audfvk1…</code> full read-only) when an auditor or POS terminal genuinely needs
+              incoming-only or <code>audfvk1…</code> Vault history) when an auditor or POS terminal genuinely needs
               ongoing access.
             </p>
           </div>
@@ -730,7 +730,7 @@ export function LandingExperience() {
                 <h3>Neutral protocol. Optional gateways. Zero lock-in.</h3>
                 <p>
                   Submit directly with your own Solana wallet, build raw transactions against our published IDLs without
-                  any SDK, or relay through any independent zero-database Gateway. Anyone can deploy a Gateway on
+                  any SDK, or relay through any independent Gateway. Anyone can deploy a Gateway on
                   Cloudflare Workers in minutes—and no one has to use ours.
                 </p>
               </div>
@@ -758,7 +758,7 @@ export function LandingExperience() {
               <h2>Inspect every line and byte.</h2>
               <p>
                 Audren is open-source Apache-2.0 across its Solana program, local browser prover, four optional SDKs
-                (Rust, TypeScript, Swift, Kotlin), and zero-database Gateway.
+                (Rust, TypeScript, Swift, Kotlin), and Gateway.
               </p>
 
               <div className={styles.linkGroups}>
@@ -829,8 +829,9 @@ export function LandingExperience() {
                 <h3>Before using real funds</h3>
                 <p>
                   Audren is open-source and pre-audit. Always back up your recovery seed. Per-mint safety guards cap
-                  outflows, and whole-note exits remain available during a soft pause within those per-mint caps. Token
-                  issuers retain their underlying mint freeze controls.
+                  outflows, and whole-note exits remain available during a soft pause within those per-mint caps. A note above
+                  its mint’s per-withdrawal cap cannot exit whole until the soft pause ends, and a hard pause by the pool
+                  authority stops all pool spends. Token issuers retain their underlying mint freeze controls.
                 </p>
                 <Link href="/architecture/">
                   Read the security model &amp; spec <ArrowRight size={14} />

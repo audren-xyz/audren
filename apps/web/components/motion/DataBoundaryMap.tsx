@@ -26,7 +26,7 @@ const ZONES = [
     items: [
       "RPC serves public compact ledger pages",
       "Gateway relays proofs & pays SOL fees",
-      "Zero custody, zero database, replaceable anytime",
+      "Zero custody, replaceable anytime",
     ],
     foot: "Deploy your own Cloudflare Gateway in three steps.",
   },

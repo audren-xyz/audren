@@ -226,7 +226,6 @@ export function GatewaysExperience() {
   const invalidFeeOwner = Boolean(feeOwner.trim()) && !isValidBase58Pubkey(feeOwner);
   const parsedDailyCapSol = Number(dailyCapSol.trim());
   const invalidDailyCap =
-    pricingMode === "subsidized" &&
     Boolean(dailyCapSol.trim()) &&
     (!Number.isFinite(parsedDailyCapSol) || parsedDailyCapSol <= 0 || parsedDailyCapSol > 1000);
 
@@ -258,7 +257,7 @@ export function GatewaysExperience() {
       vars.SOL_PRICE_USD = "<set-current-SOL-USD-price>";
     }
   }
-  if (pricingMode === "subsidized" && !invalidDailyCap && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
+  if (!invalidDailyCap && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
     vars.MAX_DAILY_SPONSORED_SOL = dailyCapSol.trim();
   }
   if (customRates.length > 0) {
@@ -276,7 +275,10 @@ export function GatewaysExperience() {
       compatibility_date: "2026-11-01",
       minify: true,
       workers_dev: true,
-      observability: { enabled: false },
+      observability: { logs: { enabled: true, invocation_logs: false } },
+      // Budgets, relay locks and operation records for every isolate; `wrangler deploy` creates it.
+      durable_objects: { bindings: [{ name: "GATEWAY_STATE", class_name: "GatewayState" }] },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["GatewayState"] }],
       triggers: { crons: ["*/2 * * * *"] },
       vars,
     },
@@ -342,7 +344,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         detail: gatewayReported(
           `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
         ),
-        fix: "Deploy from audren-xyz/gateway (v1.11.0+).",
+        fix: "Deploy the current version of audren-xyz/gateway.",
       });
       results.push({
         label: "Audren Program ID match",
@@ -459,7 +461,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               <p className={s.heroLead}>
                 Gateways are 100% optional—users can always submit directly to Solana without a gateway. When you want
                 sponsored fees, 0-SOL exits, or custom compliance policies, deploy an independent multi-asset Gateway on
-                Cloudflare Workers or Node 22+ with zero database required.
+                Cloudflare Workers or Node 22+, with no database or indexer to set up.
               </p>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 20 }}>
                 <a href="#builder" className="btn-ink">
@@ -485,7 +487,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>868.34 KiB raw · 281.48 KiB gzipped</span>
+                <span>About 1 MB · 0.3 MB gzipped</span>
               </div>
             </div>
           </div>
@@ -589,7 +591,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               <span role="alert" style={{ fontSize: 12.5, color: "var(--vermilion)" }}>{operatorBalanceError}</span>
                             )}
                             <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                              Covers temporary in-flight proof-buffer rent (auto-refunded on settlement) + gas liquidity for {maxConcurrentProofs} concurrent relays (0.10 SOL minimum readiness floor).
+                              Covers {maxConcurrentProofs} relay{maxConcurrentProofs === 1 ? "" : "s"} at the same time: mostly proof-account rent that comes back when each one settles, plus fees. One relay at a time needs 0.07 SOL.
                             </span>
                           </div>
                         ) : (
@@ -695,7 +697,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           >
                             <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "subsidized" ? "var(--vault)" : "var(--ink)" }}>Free / Subsidized ($0)</div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
-                              Relays compatible SPL or Token-2022 mints at $0 user fee with a per-instance {dailyCapSol || "0.25"} SOL/day safety cap (tracked in memory per Worker isolate / Node process).
+                              Relays compatible SPL or Token-2022 mints at $0 user fee. You spend at most {invalidDailyCap || !dailyCapSol.trim() ? "0.25" : dailyCapSol.trim()} SOL a day: two fifths each for relays and new ledger pages, one fifth for free Card payments. A relay that needs a used-up part is refused until 00:00 UTC.
                             </div>
                           </button>
                         </div>
@@ -840,26 +842,25 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               </span>
                             )}
                           </label>
-                        ) : (
-                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                            <span className={s.compareLabel}>Daily Sponsorship Cap (SOL/day · per-instance)</span>
-                            <input
-                              name="dailyCapSol"
-                              type="number"
-                              min={0.01}
-                              max={1000}
-                              step={0.05}
-                              value={dailyCapSol}
-                              onChange={(e) => setDailyCapSol(e.target.value)}
-                              style={INPUT_STYLE}
-                            />
-                            {invalidDailyCap && (
-                              <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
-                                Daily cap must be between 0.01 and 1000 SOL.
-                              </span>
-                            )}
-                          </label>
-                        )}
+                        ) : null}
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                          <span className={s.compareLabel}>Daily Out-of-Pocket Cap (SOL/day)</span>
+                          <input
+                            name="dailyCapSol"
+                            type="number"
+                            min={0.01}
+                            max={1000}
+                            step={0.05}
+                            value={dailyCapSol}
+                            onChange={(e) => setDailyCapSol(e.target.value)}
+                            style={INPUT_STYLE}
+                          />
+                          {invalidDailyCap && (
+                            <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                              Daily cap must be between 0.01 and 1000 SOL.
+                            </span>
+                          )}
+                        </label>
                         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
                           <span className={s.compareLabel}>Max Concurrent Relays ({maxConcurrentProofs})</span>
                           <input
@@ -1224,7 +1225,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code style={{ whiteSpace: "nowrap" }}>GET /v1/ledger/pages</code></td>
-                    <td>Optional public read-only route serving paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots; when an RPC reader is provided, wallets cross-check pool/config state, active pages, and touched IMT shard roots directly against Solana RPC.</td>
+                    <td>Optional public read-only route serving paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots; when an RPC reader is provided, wallets verify leaf and nullifier pages against the on-chain roots that RPC returns. Memo and mail pages are checked for structure and completeness only.</td>
                   </tr>
                 </tbody>
               </table>

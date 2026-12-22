@@ -1037,51 +1037,29 @@ function encodeChannelScopeParts(scope: OutgoingContactChannelScope): {
 
 /**
  * Deterministically derive a fresh 64-byte X-Wing encapsulation seed for outgoing Contact Channel recovery
- * (`channelIndex = 0, 1, ...`), strictly scoped to `(programId, cluster, epoch)` when `scope` is supplied
- * (preventing cross-cluster or cross-epoch ChaCha20-Poly1305 `(key, nonce)` reuse).
+ * (`channelIndex = 0, 1, ...`), strictly scoped to `(programId, cluster, epoch)` so that a
+ * ChaCha20-Poly1305 `(key, nonce)` is never reused on another cluster or in another epoch.
  */
 export function deriveDeterministicContactChannelCoins(
   senderSeed32: Uint8Array,
   recipientOwnerPk32: Uint8Array,
   recipientXwingPk: Uint8Array,
-  channelIndex = 0,
-  scope?: OutgoingContactChannelScope,
+  channelIndex: number,
+  scope: OutgoingContactChannelScope,
 ): Uint8Array {
   const ep = u32le(channelIndex);
-  if (scope) {
-    const { pidBytes, clLenBuf, clBytes, epBuf } = encodeChannelScopeParts(scope);
-    const p0 = sha256Slices(
-      utf8("AUDR-CHAN-COINS0-V2|"),
-      pidBytes,
-      clLenBuf,
-      clBytes,
-      epBuf,
-      senderSeed32,
-      recipientOwnerPk32,
-      recipientXwingPk,
-      ep,
-    );
-    const p1 = sha256Slices(
-      utf8("AUDR-CHAN-COINS1-V2|"),
-      pidBytes,
-      clLenBuf,
-      clBytes,
-      epBuf,
-      senderSeed32,
-      recipientOwnerPk32,
-      recipientXwingPk,
-      ep,
-    );
-    return concatBytes(p0, p1);
-  }
-  const p0 = sha256Slices(utf8("AUDR-CHAN-COINS0|"), senderSeed32, recipientOwnerPk32, recipientXwingPk, ep);
-  const p1 = sha256Slices(utf8("AUDR-CHAN-COINS1|"), senderSeed32, recipientOwnerPk32, recipientXwingPk, ep);
-  return concatBytes(p0, p1);
+  const { pidBytes, clLenBuf, clBytes, epBuf } = encodeChannelScopeParts(scope);
+  const half = (domain: string): Uint8Array =>
+    sha256Slices(utf8(domain), pidBytes, clLenBuf, clBytes, epBuf, senderSeed32, recipientOwnerPk32, recipientXwingPk, ep);
+  return concatBytes(half("AUDR-CHAN-COINS0-V2|"), half("AUDR-CHAN-COINS1-V2|"));
 }
 
 export interface RecoveredOutgoingContactChannel {
   channelIndex: number;
+  /** The channel at `nextRotEpoch`, ready for the next payment. */
   channel: ContactChannel;
+  /** The channel as its first message set it up, before any rotation. */
+  baseChannel: ContactChannel;
   firstContactGlobalPos: number;
   /** Decrypted first-contact X-Wing payment note (verified against `ledger.leaves[firstContactGlobalPos]`), enabling seed-only `audtx1…` receipt export for outgoing first contacts too! */
   firstContactNote: DecryptedNote | null;
@@ -1090,13 +1068,21 @@ export interface RecoveredOutgoingContactChannel {
 }
 
 /**
+ * How many first contacts one sender can make with one recipient (per program, cluster and epoch).
+ * Sending picks its index from this range and recovery looks at every index in it: indices are skipped
+ * whenever a first contact did not land, so a run of missing ones never means that no later one exists.
+ */
+export const CONTACT_CHANNEL_INDICES = 64;
+
+/**
  * Recover an outgoing seed-derived Contact Channel to a recipient purely from
  * `(senderSeed32, recipientOwnerPk, recipientXwingPk, scope)` and an on-chain `AudrenLedgerState`
  * (ZERO localStorage, ZERO public sender-recipient linkage!).
  *
- * Scans deterministic `channelIndex = 0..` against `CiphertextPage` X-Wing ciphertexts (`ctXwing`), then
- * scans ALL `55 B` repeat `CompactMemoPage` payments from the base channel epoch (never skipping
- * out-of-order lower-epoch memos!) and returns the channel fast-forwarded to `nextRotEpoch`.
+ * Looks for the first contact of every `channelIndex` in the `CiphertextPage` X-Wing ciphertexts
+ * (`ctXwing`), takes the highest one found, then scans ALL `55 B` repeat `CompactMemoPage` payments from
+ * its base channel epoch (never skipping out-of-order lower-epoch memos!) and returns the channel
+ * fast-forwarded to `nextRotEpoch`.
  */
 export function recoverOutgoingContactChannel(
   senderSeed32: Uint8Array,
@@ -1112,8 +1098,6 @@ export function recoverOutgoingContactChannel(
     cluster: string;
     programId?: string | Uint8Array;
     epoch?: number;
-    maxChannels?: number;
-    gapLimit?: number;
     maxRotations?: number;
   },
 ): RecoveredOutgoingContactChannel | null {
@@ -1125,26 +1109,16 @@ export function recoverOutgoingContactChannel(
     epoch: opts.epoch ?? ledger.epoch ?? 0,
   };
   encodeChannelScopeParts(scope);
-  const maxChannels = Math.min(Math.max(1, opts.maxChannels ?? 32), 256);
-  const gapLimit = Math.max(1, opts.gapLimit ?? 4);
   const maxRot = Math.max(1, opts.maxRotations ?? 128);
   const ownerBytes = digestToBytes(recipientOwnerPk);
 
-  let latestFound: RecoveredOutgoingContactChannel | null = null;
-  let gap = 0;
-
-  for (let channelIndex = 0; channelIndex < maxChannels; channelIndex++) {
+  for (let channelIndex = CONTACT_CHANNEL_INDICES - 1; channelIndex >= 0; channelIndex--) {
     const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, channelIndex, scope);
     const { sharedSecret: ssXwing, ciphertext: ctXwing } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
     const mailHit = ledger.mails.find(
       (m) => m.mail.length >= XWING_CT_LEN && bytesEqual(m.mail.subarray(0, XWING_CT_LEN), ctXwing),
     );
-    if (!mailHit) {
-      gap += 1;
-      if (gap >= gapLimit) break;
-      continue;
-    }
-    gap = 0;
+    if (!mailHit) continue;
     const baseChannel = ContactChannel.fromXwingSharedSecret(recipientOwnerPk, ssXwing, ctXwing);
 
     // Also decrypt the sender's own first-contact X-Wing mail using deterministic `ssXwing` so outgoing receipts recover purely from seed!
@@ -1194,16 +1168,17 @@ export function recoverOutgoingContactChannel(
     const readyChannel = baseChannel.clone();
     const targetRot = maxUsedEpoch >= 0 ? maxUsedEpoch + 1 : 0;
     while (readyChannel.rotEpoch < targetRot) readyChannel.rotate();
-    latestFound = {
+    return {
       channelIndex,
       channel: readyChannel,
+      baseChannel,
       firstContactGlobalPos: mailHit.globalPos,
       firstContactNote,
       repeatPayments,
       nextRotEpoch: readyChannel.rotEpoch,
     };
   }
-  return latestFound;
+  return null;
 }
 
 /**
@@ -1235,7 +1210,6 @@ export function sendStealthXwingSeedRecoverable(
      * contact; with this floor a hidden mail can never cause an index (and its key and nonce) to be reused.
      */
     minChannelIndex?: number;
-    maxChannels?: number;
   },
 ): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel; channelIndex: number } {
   if (senderSeed32.length !== 32) throw new RangeError("senderSeed must be exactly 32 bytes");
@@ -1247,7 +1221,6 @@ export function sendStealthXwingSeedRecoverable(
   };
   encodeChannelScopeParts(scope);
   const ownerBytes = digestToBytes(recipientOwnerPk);
-  const maxChannels = Math.min(Math.max(1, opts.maxChannels ?? 64), 256);
 
   const isCtOnChain = (ct: Uint8Array): boolean =>
     ledger.mails.some((m) => m.mail.length >= XWING_CT_LEN && bytesEqual(m.mail.subarray(0, XWING_CT_LEN), ct));
@@ -1258,7 +1231,7 @@ export function sendStealthXwingSeedRecoverable(
   // One past the highest index seen on chain, and never below the caller's floor. Gaps below it are
   // never filled, by either path: a gap may be a first contact the ledger source is hiding.
   let next = floor;
-  for (let idx = maxChannels - 1; idx >= next; idx--) {
+  for (let idx = CONTACT_CHANNEL_INDICES - 1; idx >= next; idx--) {
     const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, idx, scope);
     const { ciphertext: ct } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
     if (isCtOnChain(ct)) {
@@ -1269,8 +1242,8 @@ export function sendStealthXwingSeedRecoverable(
 
   if (opts.channelIndex !== undefined) {
     const idx = opts.channelIndex;
-    if (!Number.isInteger(idx) || idx < 0 || idx >= maxChannels) {
-      throw new RangeError(`channelIndex must be an integer in 0..${maxChannels - 1}`);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= CONTACT_CHANNEL_INDICES) {
+      throw new RangeError(`channelIndex must be an integer in 0..${CONTACT_CHANNEL_INDICES - 1}`);
     }
     if (idx < next) {
       throw new Error(
@@ -1282,8 +1255,8 @@ export function sendStealthXwingSeedRecoverable(
     return { ...built, channelIndex: idx };
   }
 
-  if (next >= maxChannels) {
-    throw new Error(`No unused outgoing contact channelIndex found within 0..${maxChannels - 1}`);
+  if (next >= CONTACT_CHANNEL_INDICES) {
+    throw new Error(`No unused outgoing contact channelIndex found within 0..${CONTACT_CHANNEL_INDICES - 1}`);
   }
   const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, next, scope);
   const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);

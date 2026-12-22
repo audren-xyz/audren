@@ -29,7 +29,8 @@ const SLOT_SLACK = 1_500;
 /**
  * Remembers the slots a wallet session has read and refuses a slot that is implausibly far from them.
  * An expiry is computed from a slot the RPC reports; one overstated slot would otherwise tie funds up
- * for as long as the RPC cared to claim.
+ * for as long as the RPC cared to claim. The first slot of a session has nothing to be compared with: it
+ * is taken from the RPC the user chose, which the wallet already relies on to learn what is settled.
  */
 export function createSlotClock(now: () => number = () => Date.now()) {
   let base: { slot: number; atMs: number } | null = null;

@@ -3805,3 +3805,53 @@ fn litesvm_route_repeating_an_account_with_mixed_flags_settles_only_when_hashed_
 
     println!("[T17] route repeating one account (w, r, r, r): hash over listed flags -> 7125 at 0x0E | hash over normalised accounts -> settled in {settle_cu} CU");
 }
+
+/// T18: a route that marks a reserved account (here the rent sysvar) writable.
+///
+/// The runtime never lets a transaction write to a reserved account, so the program sees it as
+/// read-only whatever the route says, and only a hash that treats it as read-only can settle.
+#[test]
+fn litesvm_route_marking_a_reserved_account_writable_settles_only_when_hashed_as_read_only() {
+    let mut env = SweepEnv::new(UsdcVaultPolicy::default());
+    const NOTE: u64 = 30_000_000;
+    env.deposit_usdc(NOTE, 1).unwrap();
+    env.deposit_usdc(NOTE, 2).unwrap();
+    let router_ix = SweepEnv::router_ix(NOTE);
+    let rent = Address::from_str_const("SysvarRent111111111111111111111111111111111");
+    let route = |env: &mut SweepEnv, note_idx: usize, esc_tag: u8| {
+        let nf = env.nullifier(note_idx);
+        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, esc_tag);
+        accs.push(AccountMeta::new(rent, false));
+        (esc_src, esc_dst, accs)
+    };
+    let hash_with_rent_flag = |accs: &[AccountMeta], writable: bool| {
+        let keys: Vec<u8> = accs.iter().flat_map(|a| a.pubkey.as_ref().to_vec()).collect();
+        let flags: Vec<u8> = accs.iter().map(|a| u8::from(if a.pubkey == rent { writable } else { a.is_writable })).collect();
+        sha256_slices(&[&keys, &flags])
+    };
+    let expiry = env.cur_slot + 50;
+
+    // ---- (1) Hash with the sysvar writable, as the route lists it. ----
+    let (esc_src, esc_dst, listed) = route(&mut env, 0, 0x50);
+    let esc_auth = pda::escrow_auth_pda(&env.pid, env.epoch, &env.nullifier(0)).0;
+    let as_listed = hash_with_rent_flag(&normalize_router_accounts_for_hash(&listed, &[], Some(&esc_auth)), true);
+    let stuck = env.open_ticket_on(0, 0x81, expiry, 8_001, esc_src, esc_dst, listed, as_listed);
+    let settle = env.settle_ix(&stuck, 0, true);
+    assert_custom_err(env.send(vec![settle]), 7125, "the program never sees a sysvar as writable");
+    assert_eq!(read_token_amount(&env.svm, &stuck.esc_src), NOTE, "nothing moved");
+
+    // ---- (2) The hash the client computes. ----
+    let (esc_src, esc_dst, listed) = route(&mut env, 1, 0x60);
+    let esc_auth = pda::escrow_auth_pda(&env.pid, env.epoch, &env.nullifier(1)).0;
+    let normalized = normalize_router_accounts_for_hash(&listed, &[], Some(&esc_auth));
+    assert!(normalized.iter().any(|a| a.pubkey == rent && !a.is_writable));
+    let accs_hash = hash_router_spec(&router_ix, &normalized).1;
+    assert_eq!(accs_hash, hash_with_rent_flag(&normalized, false));
+    let ticket = env.open_ticket_on(1, 0x82, expiry, 8_002, esc_src, esc_dst, listed, accs_hash);
+    let settle = env.settle_ix(&ticket, 1, true);
+    let settle_cu = env.send(vec![settle]).expect("0x0E execute over a route that marks a sysvar writable");
+    assert_eq!(token_amount_or_zero(&env.svm, &ticket.esc_src), 0);
+    assert_eq!(env.t22().tracked_tvl, read_token_amount(&env.svm, &env.t22_vault_ata));
+
+    println!("[T18] route marking the rent sysvar writable: hashed as listed -> 7125 at 0x0E | hashed as read-only -> settled in {settle_cu} CU");
+}

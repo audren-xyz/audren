@@ -1580,11 +1580,12 @@ test("A discovery scan's answer is reused for five seconds and shared by identic
     return reply(calls.length, init);
   };
   let client = 0;
-  const send = (body, cluster = "mainnet") => {
+  const send = (body, cluster = "mainnet", ctx = undefined) => {
     client += 1;
     return worker.fetch(
       new Request(`${ORIGIN}/api/rpc/${cluster}`, { method: "POST", headers: { ...sameOrigin, "cf-connecting-ip": `100.80.${client >> 8}.${client & 0xff}` }, body: JSON.stringify(body) }),
       baseEnv(),
+      ctx,
     );
   };
   const text = async (body, cluster) => { const r = await send(body, cluster); assert.equal(r.status, 200); return r.text(); };
@@ -1686,6 +1687,20 @@ test("A discovery scan's answer is reused for five seconds and shared by identic
     release();
     const bodies = await Promise.all(pending.map(async (p) => (await p).text()));
     assert.deepEqual(new Set(bodies), new Set([JSON.stringify({ jsonrpc: "2.0", result: ["shared"], id: 1 })]));
+    assert.equal(calls.length, 1);
+  });
+
+  // A scan is kept running for the others who wait for it when the client that started it goes away.
+  calls.length = 0;
+  const kept = [];
+  reply = async () => new Response(JSON.stringify({ jsonrpc: "2.0", result: ["kept"], id: 1 }), { status: 200 });
+  await withFetch(upstream, async () => {
+    const abandoned = send(cards("abandoned"), "mainnet", { waitUntil: (p) => kept.push(p) });
+    await settle();
+    assert.equal(kept.length, 1, "the scan is registered with waitUntil before it has finished");
+    await Promise.all(kept);
+    await abandoned;
+    assert.equal(await text(cards("abandoned")), JSON.stringify({ jsonrpc: "2.0", result: ["kept"], id: 1 }));
     assert.equal(calls.length, 1);
   });
 

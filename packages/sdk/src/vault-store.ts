@@ -266,20 +266,28 @@ export interface ReconcileEvidence {
   /** Solana RPC used to read the outcome of the final signature of transactions the wallet broadcast itself. */
   rpc?: { getSignatureOutcomes(signatures: readonly string[]): Promise<Array<{ outcome: "landed" | "failed" | "unknown"; slot?: number }>> };
   /**
-   * On-chain `next_tap` per Spending Card address, read from a live card account. Leave a card out when
-   * its account is closed (a tombstone says nothing about which taps landed).
+   * What Solana shows per Spending Card address: the `next_tap` of a live card account, or `"closed"` for
+   * the tombstone a closed card leaves (`parseCardState(...).tombstone`), which can take no more taps and
+   * no longer says which ones landed. Leave out a card that could not be read.
    */
-  cardNextTaps?: ReadonlyMap<string, number>;
+  cardNextTaps?: ReadonlyMap<string, number | "closed">;
   /** True when a note commitment (hex) is a leaf of the ledger the caller synced and verified. */
   hasLeafCommitment?: (commitmentHex: string) => boolean;
   /**
-   * The Solana slot that ALL the chain evidence passed in one call describes: the spent set, the card
-   * counters and the leaf lookup must come from one verified ledger snapshot, or from reads at or after
-   * this slot (`findNullifiersOnChain` / `findLeafCommitmentsOnChain` return it as `asOfSlot`). It is
-   * what "too late to land" and "spent by something else" are judged against; without it neither is
-   * ever concluded, and the record stays pending.
+   * A Solana slot that every piece of chain evidence in this call is at least as recent as: the lowest of
+   * the slots the spent set, the card counters and the leaf lookup were read at (`findNullifiersOnChain`
+   * and `findLeafCommitmentsOnChain` return theirs as `asOfSlot`). An operation whose effect is missing
+   * from evidence newer than its `validUntilSlot` can never land. Without it nothing is concluded from
+   * an effect that is missing, and the record stays pending.
    */
   asOfSlot?: number;
+  /**
+   * True only when `spentNullifiers` and `hasLeafCommitment` come from ONE verified ledger (the result of
+   * a single `syncLedger`). A spent note whose outputs are missing from the same ledger was spent by
+   * something else, and that is known at once. Two separate reads cannot show it: the spend may have
+   * landed between them.
+   */
+  oneLedger?: boolean;
   nowMs?: number;
 }
 
@@ -293,17 +301,18 @@ function normHex(hex: string): string {
  *
  * An operation that was handed off (`"uploading"`, `"submitted"`, or a `"confirmed"` nobody verified)
  * becomes `"confirmed"` only when Solana shows ITS effect:
- *   - its first nullifier is in the spent set AND, when the record lists `outputCommitmentsHex` and
- *     `hasLeafCommitment` is supplied, one of its own output notes is on chain (a spent nullifier alone
- *     says only that SOME spend of that note landed). A record without output commitments is attributed
- *     the spend of its note, so record them whenever the operation creates notes;
+ *   - its first nullifier is in the spent set AND, when the record lists `outputCommitmentsHex`, its
+ *     own output notes are on chain. A spent nullifier alone says only that SOME spend of that note
+ *     landed, so such a record stays pending until `hasLeafCommitment` is supplied. A record without
+ *     output commitments is attributed the spend of its note: record them whenever the operation creates
+ *     notes;
  *   - its Spending Card's on-chain `next_tap` is exactly one past the tap it signed (the program lets a
  *     tap skip indices, so a later tap landing says nothing about an earlier one);
  *   - (wallet-broadcast only) its `finalSignature` landed.
- * It becomes `"failed"` only when its effect is absent AND can no longer happen as of `asOfSlot`:
- * `validUntilSlot` has passed, the input note was spent by a different operation, or (wallet-broadcast,
- * nothing else to watch) its final signature failed. A tap whose card counter has moved more than one
- * past it becomes `"outcome_unknown"`.
+ * It becomes `"failed"` only when its effect is absent AND can no longer happen: `validUntilSlot` had
+ * passed as of `asOfSlot`, one ledger (`oneLedger`) shows the input note spent without this operation's
+ * outputs, or (wallet-broadcast, nothing else to watch) its final signature failed. A tap whose card
+ * counter has moved more than one past it, or whose card has been closed, becomes `"outcome_unknown"`.
  *
  * Every state reached from chain evidence is marked `settledBy: "chain"` and never changes again: a
  * later call with an older or partial view cannot undo it. A gateway's report — including
@@ -350,18 +359,15 @@ export async function reconcilePendingOperations(
     if (op.nullifier1Hex) {
       if (isSpent(op.nullifier1Hex)) {
         const outputs = (op.outputCommitmentsHex ?? []).map(normHex);
-        if (outputs.length === 0 || !evidence.hasLeafCommitment) {
-          out.push(settle(op, "confirmed"));
-          continue;
-        }
         const check = evidence.hasLeafCommitment;
-        if (outputs.some((cm) => check(cm))) {
+        if (outputs.length === 0 || (check && outputs.every((cm) => check(cm)))) {
           out.push(settle(op, "confirmed"));
           continue;
         }
-        // The note is spent and cannot be spent again. With one consistent view of the chain, the missing
-        // outputs mean another operation spent it; without that guarantee the leaf view may simply be older.
-        if (asOfSlot !== undefined) {
+        // The note is spent and the outputs were looked for and are missing. That means another operation
+        // spent it only if the leaf view cannot be older than the spend: it is the same ledger, or it is
+        // newer than the last slot this operation could land in.
+        if (check && (evidence.oneLedger || tooLate(op))) {
           out.push(settle(op, "failed", "The input note was spent by a different transaction; this one did not land."));
           continue;
         }
@@ -370,7 +376,11 @@ export async function reconcilePendingOperations(
         continue;
       }
     } else if (op.cardPda && op.cardTapIndex !== undefined && evidence.cardNextTaps?.has(op.cardPda)) {
-      const nextTap = evidence.cardNextTaps.get(op.cardPda) as number;
+      const nextTap = evidence.cardNextTaps.get(op.cardPda) as number | "closed";
+      if (nextTap === "closed") {
+        out.push(settle(op, "outcome_unknown", "The card was closed; this tap can no longer land, and a closed card does not say which taps did."));
+        continue;
+      }
       if (nextTap === op.cardTapIndex + 1) {
         out.push(settle(op, "confirmed"));
         continue;

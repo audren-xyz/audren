@@ -2,7 +2,7 @@ export const AUDREN = {
   name: "Audren",
   version: "1.0.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.21.2",
+  publishedSdkVersion: "1.22.0",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   poolConfigPda: "79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z",
   maspPoolPda: "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",
@@ -68,7 +68,7 @@ export const INSTRUCTIONS: readonly InstructionRow[] = [
   { tag: "0x02", name: "RegisterAssetVault", lane: "Vault", cu: "~42k", summary: "Permissionlessly register Native SOL, Classic SPL, or Token-2022 into the shared MASP epoch with neutral defaults (Pool Authority can optionally configure per-asset VaultGuard caps, TVL cap, or deposit attester)." },
   { tag: "0x03", name: "DepositMasp", lane: "Vault", cu: "42k–72k", summary: "Shield any amount (full u64) of SOL, SPL, or Token-2022 in 1 TX with O(1) <=1-hash append, automatic transfer-fee accounting, and optional 55 B self-backup or 1,166 B X-Wing mail." },
   { tag: "0x04", name: "SpendMasp", lane: "Vault", cu: "1,229k–1,258k", summary: "Atomically verify zero-conjecture 1-in SmallWood+GKR (SUITE_1IN_UNION) with optional user-set validUntilSlot expiry, update Depth-30 IMT + NullifierPage, write change/recipient outputs, and close ProofBuf." },
-  { tag: "0x05", name: "ExecViaEscrowMasp", lane: "DeFi", cu: "~1,250k", summary: "Atomically route a shielded spend (with optional user-set validUntilSlot expiry) through a one-time per-nullifier escrow into any compatible Solana program or DEX router, re-shielding output + any partial fill privately with watch-only FVK tracking." },
+  { tag: "0x05", name: "ExecViaEscrowMasp", lane: "DeFi", cu: "~1,250k", summary: "Atomically route a shielded spend (with optional user-set validUntilSlot expiry) through a one-time per-nullifier escrow into any compatible Solana program or DEX router, re-shielding output + any partial fill privately (a watch-only FVK sees them as unauthenticated hints)." },
   { tag: "0x06", name: "RegisterStealthDir", lane: "Vault", cu: "~28k", summary: "Publish your 1,216 B X-Wing public key and owner key (owner_pk) on-chain (StealthDir) so senders can resolve you from your Solana address." },
   { tag: "0x07", name: "InitCiphertextPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 9,600 B CiphertextPage for 1,166 B X-Wing first-contact mail (including encrypted 88-bit invoice references)." },
   { tag: "0x08", name: "InitCompactMemoPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 8,256 B CompactMemoPage for 55 B self-backups, repeat contact channels (with 88-bit invoice refs), and DeFi recovery records." },
@@ -79,13 +79,13 @@ export const INSTRUCTIONS: readonly InstructionRow[] = [
   { tag: "0x0D", name: "OpenDefiEscrow", lane: "DeFi", cu: "~1,258k", summary: "Step 1 of 2-TX Heavy DeFi: verify zero-conjecture SUITE_1IN_UNION proof and fund a bounded 480 B DefiTicket escrow for complex multi-hop routes." },
   { tag: "0x0E", name: "SettleDefiEscrow", lane: "DeFi", cu: "67k–73k", summary: "Step 2 of 2-TX Heavy DeFi: execute DEX CPI with ~1.33M CU free (or permissionlessly re-shield on expiry timeout)." },
   { tag: "0x0F", name: "CardPay", lane: "Spending Card", cu: "46k–57k", summary: "Single-transaction everyday tap payment (1.3 KB v1 / 5.0 KB PQ v2) authorized by WOTS+ — zero per-tap nullifier rent." },
-  { tag: "0x10", name: "AdminControl", lane: "Governance", cu: "~26k", summary: "Instant Guardian Soft Pause (full exits stay open), instant Authority Hard Pause, 2-step timelocked unpause & authority handover, VaultGuard & TVL-cap updates, and checkpoint interval governance." },
+  { tag: "0x10", name: "AdminControl", lane: "Governance", cu: "~26k", summary: "Instant Guardian Soft Pause (whole-note exits stay open within each mint's caps), instant Authority Hard Pause, 2-step timelocked unpause & authority handover, VaultGuard & TVL-cap updates, and checkpoint interval governance." },
   { tag: "0x11", name: "CardReclaim", lane: "Spending Card", cu: "~56k", summary: "Close a Spending Card via instant 576 B stateless cold-seed proof (mode=0) or inactivity timeout (mode=1), sweeping remaining balance + excess rent to the configured reclaim destination (leaving a 16 B tombstone)." },
   { tag: "0x12", name: "CardSwap", lane: "Spending Card", cu: "~55k", summary: "1-TX everyday card swap through any compatible Solana DEX router (~1.34M CU free) with strict post-CPI balance and firewall checks." },
   { tag: "0x13", name: "StartResumableSpend", lane: "Vault", cu: "~1,157k", summary: "Stage 1 of zero-conjecture 2-in/2-out verification (SUITE_2IN_UNION): verifies proof stage 1/2 against RootHistory or CheckpointRing, enforces optional user-set validUntilSlot (clamping ProofState expiry), and writes a 4,288 B ProofState PDA (verification completes in 0x14)." },
   { tag: "0x14", name: "FinishResumableSpend", lane: "Vault", cu: "~846k", summary: "Stage 2 of zero-conjecture 2-in/2-out verification: completes verification, inserts fresh Depth-30 IMT witnesses & NullifierPages, settles outputs/memos, closes ProofState unconditionally, and auto-closes ProofBuf (100% rent refunded when AUTO_CLOSE_PROOF is set)." },
   { tag: "0x15", name: "CloseProofState", lane: "Proof Buffer", cu: "~12k", summary: "Close an expired or abandoned ProofState PDA and refund 100% of temporary rent back to its payer." },
-  { tag: "0x16", name: "PinCheckpoint", lane: "Vault", cu: "~6k", summary: "Permissionlessly pin the active forest peaks into CheckpointRing (9,952 B, 6 slots) so deposit bursts can never evict proofs in flight." },
+  { tag: "0x16", name: "PinCheckpoint", lane: "Vault", cu: "~6k", summary: "Permissionlessly pin the active forest peaks into CheckpointRing (9,952 B, 6 slots). A proof bound to a pinned snapshot stays valid through a deposit burst until later pins evict that entry." },
 ] as const;
 
 export interface AccountRow {
@@ -99,8 +99,8 @@ export interface AccountRow {
 export const ACCOUNTS: readonly AccountRow[] = [
   { name: "PoolConfig", magic: "AUDRCFG1", seed: "audren_cfg + epoch", bytes: "256 B", purpose: "Epoch governance authority, guardian, pause state, timelock state, checkpoint interval, and active page IDs." },
   { name: "MaspPool", magic: "AUDRMSP1", seed: "audren_masp + epoch", bytes: "8,432 B", purpose: "O(1) 4-ary 16×16 MASP Forest (212 sealed depth-11 subtrees + 44 active peaks, 889M notes/epoch) and global nullifier counter." },
-  { name: "RootHistory", magic: "AUDRHST1", seed: "audren_hist + epoch", bytes: "10,048 B", purpose: "Dual-Ring undo journal guaranteeing >=168-append worst-case (256-typical) concurrent race immunity." },
-  { name: "CheckpointRing", magic: "AUDRCKP1", seed: "audren_ckpt + epoch", bytes: "9,952 B", purpose: "6-slot ring of 1,648 B active-peaks snapshots pinned via 0x16 PinCheckpoint — immune to single-slot deposit-burst eviction." },
+  { name: "RootHistory", magic: "AUDRHST1", seed: "audren_hist + epoch", bytes: "10,048 B", purpose: "Dual-Ring undo journal that keeps a proof valid through at least 168 later appends (256 typical)." },
+  { name: "CheckpointRing", magic: "AUDRCKP1", seed: "audren_ckpt + epoch", bytes: "9,952 B", purpose: "6-slot ring of 1,648 B active-peaks snapshots pinned via 0x16 PinCheckpoint. A proof survives a larger deposit burst only while its exact snapshot is in the ring; otherwise it is re-proved." },
   { name: "ImtShard", magic: "AUDRIM30", seed: "audren_imt + epoch + shard", bytes: "1,056 B", purpose: "256 sharded Depth-30 SHA-256 Indexed Merkle Trees (1.07B nullifiers per shard; $0 per-spend nullifier PDA rent)." },
   { name: "AssetVault", magic: "AUDRVLT1", seed: "audren_avlt + epoch + asset_id", bytes: "288 B", purpose: "Permissionless per-asset vault config (SOL, SPL, or Token-2022) with VaultGuard limits (single-transaction cap + net outflow cap per window), vault TVL cap, and optional deposit attester." },
   { name: "LeafPage", magic: "AUDRLFP1", seed: "audren_leaf + epoch + page", bytes: "8,256 B", purpose: "Sequential page of 256 note commitments enabling pure getMultipleAccounts (gMA) wallet recovery without any indexer." },
@@ -151,7 +151,7 @@ export const QUANTUM_MATRIX: readonly QuantumRow[] = [
     layer: "Repeat contacts & self-memos",
     primitive: "ChaCha20-Poly1305 + SHA-256 symmetric ratchet · 55 B memo w/ 88-bit invoice ref & 24-bit view tag",
     status: "Post-Quantum",
-    notes: "55 B forward-secure rotatable contact memos and 55 B self-backups (carrying 11 B encrypted invoice refs at $0 extra rent) with 99.999994% view-tag skip rate.",
+    notes: "55 B contact memos and 55 B self-backups (carrying 11 B encrypted invoice refs at $0 extra rent) with 99.999994% view-tag skip rate. Rotating a channel key protects earlier payments only; a leaked key opens later ones.",
   },
   {
     layer: "Nullifier non-membership",

@@ -10,7 +10,7 @@ import {
 } from "@audren-xyz/sdk";
 import { loadLib } from "./helpers/load-lib.mjs";
 
-const { signatureFromSignedWire } = await loadLib("tx-signature");
+const { confirmSentTransaction, signatureFromSignedWire } = await loadLib("tx-signature");
 
 const BLOCKHASH = base58Encode(new Uint8Array(32).fill(3));
 
@@ -64,4 +64,16 @@ test("Bytes without a real signature give no signature to track", () => {
   shortV1[0] = 0x81;
   shortV1[1] = 1;
   assert.equal(signatureFromSignedWire(shortV1), null);
+});
+
+test("A transaction that is not confirmed in time is looked up again, and sending it again is not advised", async () => {
+  const wait = (confirm, outcome) =>
+    confirmSentTransaction({ confirmTransaction: confirm, getSignatureOutcomes: async () => { if (!outcome) throw new Error("rpc down"); return [{ outcome }]; } }, "sig-1");
+  const timedOut = async () => { throw new Error("confirmation timed out"); };
+  await wait(async () => ({ slot: 1, confirmationStatus: "confirmed" }), null);
+  await wait(timedOut, "landed");
+  await assert.rejects(wait(async () => { throw new Error("Transaction sig-1 failed on-chain: {}"); }, "failed"), /failed on-chain/);
+  for (const outcome of ["unknown", null]) {
+    await assert.rejects(wait(timedOut, outcome), (e) => /signature sig-1/.test(e.message) && /may still have gone through/.test(e.message) && !/submit again/i.test(e.message));
+  }
 });

@@ -950,6 +950,8 @@ pub enum PermissionReject {
     /// The presented request is not one this verifier issued (unknown nonce, or its times or
     /// snapshot differ from the issued ones).
     UnissuedRequest,
+    /// The grant has [`MAX_OPEN_REQUESTS_PER_GRANT`] unexpired requests.
+    TooManyOpenRequests,
     ChallengeMismatch,
     TermsMismatch,
     VerifierMismatch,
@@ -1137,6 +1139,16 @@ pub fn validate_permission_policy(
     Ok(())
 }
 
+/// Most unexpired requests a [`PermissionProofVerifier`] keeps for one grant. Counted per grant, so
+/// a customer who asks for many cannot block another.
+pub const MAX_OPEN_REQUESTS_PER_GRANT: usize = 256;
+
+struct IssuedRequest {
+    grant_id: [u8; 32],
+    challenge: [u8; 32],
+    expires_at_sec: u64,
+}
+
 /// Stateful relying-party verifier for Proof Permissions: the grants it has accepted, the requests
 /// it has issued, and the replay state of both.
 ///
@@ -1150,8 +1162,8 @@ pub fn validate_permission_policy(
 #[derive(Default)]
 pub struct PermissionProofVerifier {
     grants: HashMap<[u8; 32], ProofPermissionGrant>,
-    /// `request_nonce` -> challenge of every request this verifier issued.
-    issued_requests: HashMap<[u8; 32], [u8; 32]>,
+    /// `request_nonce` -> every unexpired request this verifier issued.
+    issued_requests: HashMap<[u8; 32], IssuedRequest>,
     consumed_nonces: HashSet<[u8; 32]>,
     consumed_periods: HashSet<([u8; 32], u64)>,
     consumed_counts: HashMap<[u8; 32], u32>,
@@ -1186,9 +1198,21 @@ impl PermissionProofVerifier {
     /// Record a request this relying party issued for a registered grant. `req.request_nonce`
     /// must be 32 fresh random bytes; `req.snapshot` is the pool state the relying party read
     /// (for a historical grant, the pinned snapshot).
+    ///
+    /// Requests that expired by `req.issued_at_sec` can never be accepted and are dropped. A grant
+    /// with [`MAX_OPEN_REQUESTS_PER_GRANT`] unexpired requests gets no further one.
     pub fn register_issued_request(&mut self, req: &ProofPermissionRequest) -> Result<(), PermissionReject> {
         let grant = self.grants.get(&req.grant_id).ok_or(PermissionReject::UnknownGrant)?;
-        self.issued_requests.insert(req.request_nonce, compute_permission_challenge(grant, req));
+        let challenge = compute_permission_challenge(grant, req);
+        self.issued_requests.retain(|_, issued| issued.expires_at_sec > req.issued_at_sec);
+        let open_for_grant = self.issued_requests.values().filter(|issued| issued.grant_id == req.grant_id).count();
+        if open_for_grant >= MAX_OPEN_REQUESTS_PER_GRANT {
+            return Err(PermissionReject::TooManyOpenRequests);
+        }
+        self.issued_requests.insert(
+            req.request_nonce,
+            IssuedRequest { grant_id: req.grant_id, challenge, expires_at_sec: req.expires_at_sec },
+        );
         Ok(())
     }
 
@@ -1247,7 +1271,7 @@ impl PermissionProofVerifier {
             return Err(PermissionReject::PeriodAlreadyUsed);
         }
         let challenge = compute_permission_challenge(grant, req);
-        if self.issued_requests.get(&req.request_nonce) != Some(&challenge) {
+        if self.issued_requests.get(&req.request_nonce).map(|issued| issued.challenge) != Some(challenge) {
             return Err(PermissionReject::UnissuedRequest);
         }
         if proof.threshold != grant.min_amount {
@@ -1465,6 +1489,36 @@ mod tests {
                 &self.snap,
             )
         }
+    }
+
+    #[test]
+    fn open_requests_are_bounded_per_grant_and_expired_ones_are_dropped() {
+        let fx = fixture();
+        let mut verifier = fx.verifier();
+        let other = ProofPermissionGrant { grant_id: [0x77; 32], ..fx.grant.clone() };
+        verifier.register_grant(other.clone(), &fx.relying_party_terms()).unwrap();
+        let request = |grant_id: [u8; 32], n: usize| {
+            let mut nonce = [0u8; 32];
+            nonce[..8].copy_from_slice(&(n as u64 + 1).to_le_bytes());
+            nonce[8..].copy_from_slice(&grant_id[8..]);
+            ProofPermissionRequest { grant_id, request_nonce: nonce, ..fx.req.clone() }
+        };
+        while verifier.issued_requests.values().filter(|r| r.grant_id == fx.grant.grant_id).count() < MAX_OPEN_REQUESTS_PER_GRANT {
+            let n = verifier.issued_requests.len();
+            verifier.register_issued_request(&request(fx.grant.grant_id, n)).unwrap();
+        }
+        let one_more = request(fx.grant.grant_id, 9_999);
+        assert_eq!(verifier.register_issued_request(&one_more), Err(PermissionReject::TooManyOpenRequests));
+        // Another grant is not affected.
+        verifier.register_issued_request(&request(other.grant_id, 1)).unwrap();
+        // Once the open requests have expired, the grant gets new ones and the table shrinks.
+        let later = ProofPermissionRequest {
+            issued_at_sec: fx.req.expires_at_sec,
+            expires_at_sec: fx.req.expires_at_sec + 300,
+            ..one_more
+        };
+        verifier.register_issued_request(&later).unwrap();
+        assert_eq!(verifier.issued_requests.len(), 1);
     }
 
     #[test]

@@ -702,6 +702,11 @@ const DISCOVERY_MAX_BUFFERING = 8;
 const DISCOVERY_SHARE_WAIT_MS = 3_000;
 const DISCOVERY_MAX_KEY_CHARS = 1_024;
 
+/** The part of the Workers execution context this Worker uses. */
+interface Waiter {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
 const discoveryCache = new Map<string, { expiresAt: number; bytes: Uint8Array<ArrayBuffer> }>();
 let discoveryCacheBytes = 0;
 const discoveryInFlight = new Map<string, Promise<Uint8Array<ArrayBuffer> | null>>();
@@ -736,8 +741,17 @@ function isRpcResult(bytes: Uint8Array): boolean {
  * is read to its end before anything is sent, so a failure of it has a proper status. A larger answer
  * is streamed as it arrives and held nowhere. Memory is bounded by the cache's entry and byte limits
  * plus `DISCOVERY_MAX_BUFFERING` answers being read.
+ *
+ * The scan is handed to `waitUntil`: others may be waiting for it, so it is read to its end, and gives
+ * back its place among the scans in flight, even when the client that started it goes away.
  */
-async function relayDiscoveryScan(upstreamUrl: string, cluster: string, call: Json): Promise<Response> {
+function relayDiscoveryScan(upstreamUrl: string, cluster: string, call: Json, ctx?: Waiter): Promise<Response> {
+  const scan = runDiscoveryScan(upstreamUrl, cluster, call);
+  ctx?.waitUntil(scan.then(() => undefined, () => undefined));
+  return scan;
+}
+
+async function runDiscoveryScan(upstreamUrl: string, cluster: string, call: Json): Promise<Response> {
   const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(call) };
   const opts: UpstreamOptions = { maxBytes: MAX_DISCOVERY_RESPONSE_BYTES, passClientErrorReason: false };
   const key = `${cluster}|${init.body}`;
@@ -1112,7 +1126,7 @@ function preflightResponse(request: Request): Response {
   });
 }
 
-async function handleRpcProxy(request: Request, upstreamUrl: string, cluster: string): Promise<Response> {
+async function handleRpcProxy(request: Request, upstreamUrl: string, cluster: string, ctx?: Waiter): Promise<Response> {
   if (request.method === "OPTIONS") return preflightResponse(request);
   if (request.method !== "POST") return jsonError("Method not allowed", 405);
   const body = await readBodyCapped(request, MAX_API_BODY_BYTES);
@@ -1129,7 +1143,7 @@ async function handleRpcProxy(request: Request, upstreamUrl: string, cluster: st
   const checked = checkRpcCall(parsed);
   if (!checked.ok) return jsonError(checked.message, checked.status);
   // Only the validated, re-built call is forwarded: never the raw body, never an unknown member.
-  if (checked.discovery) return relayDiscoveryScan(upstreamUrl, cluster, checked.call);
+  if (checked.discovery) return relayDiscoveryScan(upstreamUrl, cluster, checked.call, ctx);
   return proxyUpstream(
     upstreamUrl,
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(checked.call) },
@@ -1489,17 +1503,17 @@ interface ApiRoute {
   serve(): Promise<Response>;
 }
 
-function apiRoute(request: Request, env: Env, pathname: string): ApiRoute {
+function apiRoute(request: Request, env: Env, pathname: string, ctx?: Waiter): ApiRoute {
   switch (pathname) {
     case "/api/rpc/mainnet":
       return {
         strict: request.method !== "OPTIONS",
-        serve: () => handleRpcProxy(request, env.MAINNET_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com", "mainnet"),
+        serve: () => handleRpcProxy(request, env.MAINNET_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com", "mainnet", ctx),
       };
     case "/api/rpc/devnet":
       return {
         strict: request.method !== "OPTIONS",
-        serve: () => handleRpcProxy(request, env.DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com", "devnet"),
+        serve: () => handleRpcProxy(request, env.DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com", "devnet", ctx),
       };
     case "/api/swap/providers":
       return {
@@ -1542,13 +1556,13 @@ function apiRoute(request: Request, env: Env, pathname: string): ApiRoute {
   }
 }
 
-async function route(request: Request, env: Env): Promise<Response> {
+async function route(request: Request, env: Env, ctx?: Waiter): Promise<Response> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/")) return serveAsset(request, env, url);
 
   // Cloudflare sets CF-Connecting-IP on every request it delivers to a Worker.
   const client = rateLimitKeyForAddress(request.headers.get("cf-connecting-ip"));
-  const target = apiRoute(request, env, url.pathname);
+  const target = apiRoute(request, env, url.pathname, ctx);
   // The guard comes first. A request it refuses is charged to the client's "refused" key, never to
   // the key its own requests use: another website can make a visitor's browser send requests here,
   // and those must not use up the budget of the visitor's wallet.
@@ -1565,9 +1579,9 @@ async function route(request: Request, env: Env): Promise<Response> {
 }
 
 const worker = {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: Waiter): Promise<Response> {
     try {
-      return await route(request, env);
+      return await route(request, env, ctx);
     } catch (err) {
       return unexpectedError(request, err);
     }

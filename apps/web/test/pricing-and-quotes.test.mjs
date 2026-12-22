@@ -1,16 +1,17 @@
+import { loadLib } from "./helpers/load-lib.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PAUSE_STATE, USDC_MINT, WSOL_MINT, deriveAssetId, zeroDigest } from "@audren-xyz/sdk";
-import {
+const {
   buildSendIntentKey,
   isSendQuoteReusable,
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
-} from "../dist/test-lib/withdrawal-plan.js";
+} = await loadLib("withdrawal-plan");
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 

@@ -80,7 +80,7 @@ export function DemoPrivacyLens({
         ["TX view key (audtx1…)", "Exact token, amount & on-chain match for ONE payment only"],
         ["Audit bundle", "Chosen subset of verified payments & per-asset totals"],
         ["Proof Permission", "Minimum balance, recipient, purpose, expiry & live/historical root"],
-        ["Watch-only keys", "Incoming-only (audivk1…) or full read-only history (audfvk1…)"],
+        ["Watch-only keys", "Incoming-only (audivk1…) or Vault history (audfvk1…); swap outputs and refunds are hints, not in the balance"],
       ],
       hiddenTitle: "Stays sealed",
       hidden: [
@@ -93,17 +93,19 @@ export function DemoPrivacyLens({
       shortHint: "Audren is a neutral protocol—gateways and SDKs are always optional.",
       title: "What external services observe",
       summary:
-        "The protocol reads compact Solana pages directly via any Solana RPC (this hosted web app proxies RPC through audren.xyz by default; the SDK/CLI or self-hosted app can point directly at your own RPC). Whichever RPC or Gateway you use observes your IP address, requested pages, and timing. When a gateway route is selected, the fee shown under a form comes from a quote request to that gateway. The wallet sends it only once the form holds a complete payment and has stopped changing; it tells the gateway the token, the kind of payment (private send, Card payment or withdrawal), whether one or two notes will be spent, whether it is your first payment to that recipient, and whether the destination's token account exists. It does not include the amount, the recipient or your notes.",
+        "The protocol reads compact Solana pages directly via any Solana RPC (this hosted web app proxies RPC through audren.xyz by default; the SDK/CLI or self-hosted app can point directly at your own RPC). Whichever RPC or Gateway you use observes your IP address, requested pages, and timing. When a gateway route is selected, the fee shown under a form comes from a quote request to that gateway. The wallet sends it only once the form holds a complete payment and has stopped changing; it tells the gateway the token, the kind of payment (private send, Card payment or withdrawal), whether one or two notes will be spent, how many of them are the first in their part of the pool's list of spent notes (which decides the fee), whether it is your first payment to that recipient, and whether the destination's token account exists. It does not include the amount, the recipient or which notes are yours.",
       visibleTitle: "Visible to RPC or optional gateway",
       visible: [
         ["Pool sync", "Public page reads, IP address & timing (no secret keys sent)"],
         ["Transaction route", feePayerLabel],
+        ["Recipient lookup", "Paying an aud1… or Solana address looks it up on the RPC, which shows the recipient to it"],
+        ["Card tab", "Opening it reads your Card’s own address"],
         ["External DeFi swap", "One-time escrow PDA, router, token pair, and trade size"],
       ],
-      hiddenTitle: "Excluded from every request",
+      hiddenTitle: "Not included in requests",
       hidden: [
         ["Pool sync", "Your seed, viewing key, and which notes are yours"],
-        ["Private send", "Recipient address and payment amount (fee mint public if token fee > 0)"],
+        ["Private send", "Payment amount, and the recipient if you use a full audpq1… address (fee mint public if token fee > 0)"],
         ["Gateway custody", "Zero—proofs cryptographically bind outputs & fees"],
       ],
     },
@@ -117,6 +119,7 @@ export function DemoPrivacyLens({
         ["Pool #0", poolBundleCount ? `${poolBundleCount} shielded notes` : "Syncing live…"],
         ["Fee payer & fee leg", submissionMode === "direct" ? "Connected wallet publicly funds a temporary signer (browser) or pays directly (CLI/SDK); no token fee leg" : "Gateway fee payer + fee mint/amount/ATA when fee > 0"],
         ["Deposit, exit, Card or DeFi", "Public account/escrow, token, amount & timing"],
+        ["Card reclaim destination", "Stored in plain form; links the Card to your connected wallet"],
       ],
       hiddenTitle: "Hidden in a private vault send",
       hidden: [

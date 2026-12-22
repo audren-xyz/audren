@@ -1,3 +1,4 @@
+import { loadLib } from "./helpers/load-lib.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,6 +14,7 @@ import {
   COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
   FOREST_SUBTREES,
+  ImtClient,
   LEAF_PAGE_HDR,
   LEAF_PAGE_SIZE,
   MAGIC,
@@ -39,7 +41,7 @@ import {
 import {
   DIRECT_BURNER_CLEAR_PREFIX,
   DIRECT_BURNER_COOLDOWN_MS,
-  DIRECT_BURNER_STORAGE_KEY,
+  DIRECT_BURNER_FUND_PREFIX,
   advanceDirectBurnerPreBroadcast,
   canAutoClearOnSync,
   createDirectBurnerRecord,
@@ -50,14 +52,13 @@ import {
   removeDirectBurnerIfMatches,
   safelyClearEmptyDirectBurner,
 } from "../dist/test-lib/direct-recovery.js";
-import {
+const {
   buildExitIntentKey,
   buildSendIntentKey,
   canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
   clusterCardNonceOffset,
   computeDefaultSelfSplitAmount,
-  defaultFullExitTarget,
   filterNotesByMint,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
@@ -80,7 +81,10 @@ import {
   upsertPendingDefiTicket,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
-} from "../dist/test-lib/withdrawal-plan.js";
+  newImtShardsOf,
+  quotedNotes,
+  quotePreview,
+} = await loadLib("withdrawal-plan");
 
 const PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 const T22_MINT = "So11111111111111111111111111111111111111113"; // synthetic 6-decimal Token-2022 mint (5% transfer fee)
@@ -188,28 +192,26 @@ test("Direct Self-Pay: wallet-prompt rejection never matches confirmation HTTP 5
   assert.equal(isWalletPromptUserRejection(new Error("Wallet disconnected")), false);
 });
 
-test("Direct Self-Pay: an entry without a timestamp receives the full 90s cooldown & persists a timestamp", async () => {
+test("Direct Self-Pay: a funded session is kept for the full 90s cooldown, then cleared once it is empty", async () => {
   const { signer } = generateEd25519Signer();
+  const t0 = 1_700_000_000_000;
   const storage = makeMemoryStorage({
-    [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify({
+    [`${DIRECT_BURNER_FUND_PREFIX}${signer.publicKey}`]: JSON.stringify({
       secretHex: "aa".repeat(64),
       pubkey: signer.publicKey,
       owner: signer.publicKey,
       cluster: "mainnet-beta",
       fundingSubmitted: true,
       fundingConfirmed: false,
-      // Deliberately omit createdAtMs, fundingSubmittedAtMs & revision (legacy untimestamped entry)
+      createdAtMs: t0,
+      revision: 1,
     }),
   });
 
-  const t0 = 1_700_000_000_000;
   const loaded = loadNormalizedDirectBurner(storage, PROGRAM_ID, t0);
   assert.ok(loaded);
   assert.equal(loaded.createdAtMs, t0);
   assert.equal(loaded.revision, 1);
-  // Timestamp must be written back immediately so reloads cannot bypass the cooldown
-  const persistedAgain = JSON.parse(storage.getItem(DIRECT_BURNER_STORAGE_KEY));
-  assert.equal(persistedAgain.createdAtMs, t0);
 
   let rpcCalls = 0;
   const checkLive = async () => {
@@ -270,7 +272,7 @@ test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-cha
     revision: 2,
   };
   const storage = makeMemoryStorage({
-    [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify(entry),
+    [`${DIRECT_BURNER_FUND_PREFIX}${signer.publicKey}`]: JSON.stringify(entry),
   });
 
   // Still valid at blockHeight 1000 even 120s later!
@@ -1616,44 +1618,6 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     "fee-free Token-2022 (hasTransferFee: false, transferFeeMax: 0n) must NEVER fire false Token-2022 reconfirm!",
   );
 
-  // Legacy v1 + v2 funded record coexistence: removing matching funded snapshot MUST remove BOTH v2 and legacy v1!
-  {
-    const { signer: legSigner } = generateEd25519Signer();
-    const legStorage = makeMemoryStorage();
-    const t0 = 1_700_000_000_000;
-    const created = createDirectBurnerRecord(
-      legStorage,
-      {
-        secretHex: "dd".repeat(64),
-        pubkey: legSigner.publicKey,
-        owner: legSigner.publicKey,
-        cluster: "mainnet-beta",
-        bufferAddress: legSigner.publicKey,
-        fundingSubmitted: false,
-        fundingConfirmed: false,
-        createdAtMs: t0,
-      },
-      PROGRAM_ID,
-      t0,
-    );
-    assert.equal(created.ok, true);
-    const funded = advanceDirectBurnerPreBroadcast(
-      legStorage,
-      created.saved,
-      { fundingSubmitted: true, fundingSubmittedAtMs: t0 + 10 },
-      PROGRAM_ID,
-      t0 + 10,
-    );
-    assert.equal(funded.ok, true);
-    // Simulate identical legacy v1 key coexisting with funded v2 record
-    legStorage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(funded.saved));
-    const rem = removeDirectBurnerIfMatches(legStorage, funded.saved, PROGRAM_ID, t0 + 20);
-    assert.equal(rem.removed, true);
-    assert.equal(rem.replacement, null);
-    assert.equal(legStorage.getItem(DIRECT_BURNER_STORAGE_KEY), null, "matching legacy v1 key MUST be removed!");
-    assert.equal(loadNormalizedDirectBurner(legStorage, PROGRAM_ID, t0 + 20), null);
-  }
-
   // Unknown epoch key MUST NEVER allow preview quote reuse even if both preview and fresh saw unknown epoch!
   const unknownKey = formatTransferFeeKey({
     hasTransferFee: true,
@@ -1674,7 +1638,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   );
 });
 
-test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 2 on 3+ note vaults", async () => {
+test("A withdrawal without an amount takes one or two whole notes, and none pays out nothing", async () => {
   const makeLocalFetcher = (fees) => async (op) => ({
     operation: op,
     feeAmt: op === "spend" ? (fees.spend ?? fees.swap) : fees[op],
@@ -1684,79 +1648,28 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
     expiresAtMs: Date.now() + 60_000,
     quotedAtMs: Date.now(),
   });
-  assert.equal(defaultFullExitTarget([]), null);
-  assert.equal(defaultFullExitTarget([makeNote(WSOL_MINT, 0n, 0)]), null);
-
-  // 1 note -> exact single note
-  const one = [makeNote(WSOL_MINT, 5_000_000n, 0)];
-  assert.equal(defaultFullExitTarget(one), 5_000_000n);
-
-  // 2 notes -> combines BOTH notes (0.005 + 0.00908 = 0.01408 SOL) into one atomic `0x04 SpendMasp` full exit!
-  const two = [makeNote(WSOL_MINT, 5_000_000n, 0), makeNote(WSOL_MINT, 9_080_000n, 1)];
-  const targetTwo = defaultFullExitTarget(two);
-  assert.equal(targetTwo, 14_080_000n);
-  {
-    const fetchQuote = makeLocalFetcher({ exit: 247_425n, swap: 506_257n });
-    const res = await resolveWithdrawalPlan({
-      mint: WSOL_MINT,
-      targetAmt: targetTwo,
-      notes: two,
-      poolPauseState: PAUSE_STATE.LIVE,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(res.route, "full_exit");
-    assert.equal(res.plan.selection.ok, true);
-    assert.equal(res.plan.selection.selected.length, 2);
-    assert.equal(res.selectedTotal, 14_080_000n);
-    assert.equal(res.feeAmt, 247_425n);
-    assert.equal(res.recipientNet, 14_080_000n - 247_425n);
-    assert.equal(res.privateChange, 0n);
-  }
-
-  // 3 notes -> atomically exits the 2 largest notes (14M) leaving the smallest note (2M) untouched in Vault
-  const three = [
-    makeNote(WSOL_MINT, 2_000_000n, 0),
-    makeNote(WSOL_MINT, 9_000_000n, 1),
-    makeNote(WSOL_MINT, 5_000_000n, 2),
-  ];
-  const targetThree = defaultFullExitTarget(three);
-  assert.equal(targetThree, 14_000_000n);
-  for (const pauseState of [PAUSE_STATE.LIVE, PAUSE_STATE.SOFT]) {
-    const fetchQuote = makeLocalFetcher({ exit: 247_425n, swap: 506_257n });
-    const res = await resolveWithdrawalPlan({
-      mint: WSOL_MINT,
-      targetAmt: targetThree,
-      notes: three,
-      poolPauseState: pauseState,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(res.route, "full_exit");
-    assert.equal(res.plan.selection.ok, true);
-    assert.equal(res.plan.selection.selected.length, 2);
-    assert.equal(res.selectedTotal, 14_000_000n);
-    assert.equal(res.recipientNet, 14_000_000n - 247_425n);
-    assert.equal(res.privateChange, 0n);
-  }
-
-  // 2 notes where note[0] alone (100k) is smaller than exitFee (247k), but combined sum (5.1M) exits cleanly!
-  const smallFirst = [makeNote(WSOL_MINT, 100_000n, 0), makeNote(WSOL_MINT, 5_000_000n, 1)];
-  const targetSmallFirst = defaultFullExitTarget(smallFirst);
-  assert.equal(targetSmallFirst, 5_100_000n);
-  {
-    const fetchQuote = makeLocalFetcher({ exit: 247_425n, swap: 506_257n });
-    const res = await resolveWithdrawalPlan({
-      mint: WSOL_MINT,
-      targetAmt: targetSmallFirst,
-      notes: smallFirst,
-      poolPauseState: PAUSE_STATE.LIVE,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(res.route, "full_exit");
-    assert.equal(res.plan.selection.selected.length, 2);
-    assert.equal(res.recipientNet, 5_100_000n - 247_425n);
+  // One note; two notes in one proof; the two largest of three, during a soft pause as well; and a first note that
+  // alone is worth less than the fee.
+  for (const [amounts, total] of [
+    [[5_000_000n], 5_000_000n],
+    [[5_000_000n, 9_080_000n], 14_080_000n],
+    [[2_000_000n, 9_000_000n, 5_000_000n], 14_000_000n],
+    [[100_000n, 5_000_000n], 5_100_000n],
+  ]) {
+    for (const poolPauseState of [PAUSE_STATE.LIVE, PAUSE_STATE.SOFT]) {
+      const res = await resolveWithdrawalPlan({
+        mint: WSOL_MINT,
+        targetAmt: null,
+        notes: amounts.map((amount, i) => makeNote(WSOL_MINT, amount, i)),
+        poolPauseState,
+        isDirect: false,
+        fetchQuote: makeLocalFetcher({ exit: 247_425n, swap: 506_257n }),
+      });
+      assert.deepEqual(
+        [res.route, res.plan.selection.ok, res.plan.selection.selected.length, res.selectedTotal, res.feeAmt, res.recipientNet, res.privateChange],
+        ["full_exit", true, Math.min(2, amounts.length), total, 247_425n, total - 247_425n, 0n],
+      );
+    }
   }
 
   // Zero-net Token-2022 payouts MUST be blocked on BOTH Full Exit and Escrow Payout (never burn a note for 0 net!)
@@ -2198,7 +2111,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   upsertPendingDefiTicket(storage, { ...openTkt, status: "open" });
 
   // Deterministic Claim Link reservation: wallet-owner scoping, failed-TX exclusion, concurrent lock, and createdAtMs preservation
-  const { reserveNextBearerLinkIndexLocked, upsertBearerLinkStrictLocked } = await import("../dist/test-lib/withdrawal-plan.js");
+  const { reserveNextBearerLinkIndexLocked, upsertBearerLinkStrictLocked } = await loadLib("withdrawal-plan");
   const rStore = makeMemoryStorage();
   // Seed 12 links for Wallet A and 1 failed link for Wallet B -> Wallet B MUST still start at index 0!
   for (let i = 0; i < 12; i++) {
@@ -2237,3 +2150,61 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.equal(updatedA0.find((x) => x.link === "audb1walletA_0")?.createdAtMs, 1_000, "Rescanning existing link MUST preserve original createdAtMs");
 });
 
+test("A fee quote names the nullifier shards the notes it will spend open, and is reused only for as many", async () => {
+  const imt = new ImtClient();
+  const nf = (shard, tail) => { const b = new Uint8Array(32).fill(tail); b[0] = shard; return b; };
+  imt.insert(nf(5, 1));
+  const note = (amount, nullifierBytes, pos) => ({ ...makeNote(WSOL_MINT, amount, pos), nullifierBytes });
+  const assetId = deriveAssetId(WSOL_MINT);
+  const ledger = { imt };
+  const big = note(100_000_000n, nf(5, 2), 0); // its shard is in use
+  const small = note(1_000_000n, nf(6, 2), 1); // its shard is not
+  assert.equal(newImtShardsOf(ledger, [big]), 0);
+  assert.equal(newImtShardsOf(ledger, [big, small]), 1);
+  assert.equal(newImtShardsOf(null, [big]), undefined);
+  assert.equal(newImtShardsOf(ledger, [big, note(5n, undefined, 5)]), undefined, "unknown nullifier: let the gateway decide");
+
+  // A gateway that charges the rent of each new shard on top of its fee.
+  const count = (spends) => newImtShardsOf(ledger, spends);
+  const FEE = 651_338n, RENT = 3_048_800n;
+  const quoting = (asked) => async (suiteId, shards) => {
+    asked.push(shards);
+    return { totalFeeAtomic: (FEE * (suiteId === SUITE_2IN_UNION ? 2n : 1n) + RENT * BigInt(shards ?? 1)).toString() };
+  };
+  const resolve = async (notes, targetAmount) => {
+    const asked = [];
+    return { ...(await resolveSpendFeeQuote({ notes, assetId, targetAmount, nOut: 2, countNewShards: count, fetchQuote: quoting(asked) })), asked };
+  };
+  const paid = await resolve([big, small], 50_000_000n);
+  assert.deepEqual([paid.asked, paid.newImtShards, paid.quote.totalFeeAtomic], [[0], 0, FEE.toString()], "a small note it does not spend costs nothing");
+
+  // The fee moves the payment to another note: the quote is asked for again, for that note's shard.
+  const nearly = note(50_100_000n, nf(5, 3), 2);
+  const larger = note(60_000_000n, nf(7, 2), 3);
+  const moved = await resolve([nearly, larger], 50_000_000n);
+  assert.deepEqual([moved.asked, moved.newImtShards, moved.selection.selected[0].globalPos], [[0, 1, 0], 1, 3], "and once whether the first note pays it whole");
+  // Each note is judged by its own fee: the first one is short by its shard's rent, the second opens none.
+  const covers = note(51_000_000n, nf(8, 2), 4);
+  const settled = await resolve([covers, note(70_000_000n, nf(5, 4), 5)], 50_000_000n);
+  assert.deepEqual([settled.asked, settled.selection.selected[0].globalPos, settled.quote.totalFeeAtomic], [[1, 0], 5, FEE.toString()]);
+
+  // What is on screen is reused only with the notes it was quoted for, while they open as many shards.
+  const preview = quotePreview({ ...paid.quote, quoteId: "q" }, {
+    mint: WSOL_MINT, kemCount: 0, nOut: 2, gatewayUrl: "g", suiteId: paid.suiteId, newImtShards: paid.newImtShards, spends: paid.selection.selected,
+  });
+  const reused = (notes, counted = count) => quotedNotes(preview, notes, counted)?.map((n) => n.globalPos) ?? null;
+  assert.deepEqual(reused([big, small]), [0]);
+  assert.deepEqual(reused([small, larger, big]), [0], "a note that arrived since then changes nothing");
+  assert.equal(reused([small, larger]), null, "the quoted note has been spent");
+  assert.equal(reused([big, small], () => 1), null, "the quoted note opens another number of shards");
+  assert.equal(quotedNotes({ ...preview, notesKey: undefined }, [big], count), null, "nothing covered the payment");
+
+  // Withdrawals follow the same rule.
+  const exits = [];
+  const plan = await resolveWithdrawalPlan({
+    mint: WSOL_MINT, targetAmt: 50_000_000n, notes: [big, small], poolPauseState: 0, isDirect: false, countNewShards: count,
+    fetchQuote: async (operation, suiteId, shards) => { exits.push([operation, shards]); return { operation, feeAmt: FEE + RENT * BigInt(shards ?? 1), feeDest: "gw", quoteId: "q", ataRentLam: 0n }; },
+  });
+  assert.equal(plan.route, "partial_spend_payout");
+  assert.deepEqual(exits, [["spend", 0]]);
+});

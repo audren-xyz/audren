@@ -162,6 +162,43 @@ pub fn compute_spend_ctx_with_expiry(
     }
 }
 
+/// Accounts Solana never lets a transaction write (its native programs and sysvars): marking one
+/// writable has no effect, and a program sees it as read-only. Same list as the validator's reserved
+/// account keys.
+pub const RESERVED_ACCOUNT_KEYS: [Address; 31] = [
+    solana_address::address!("AddressLookupTab1e1111111111111111111111111"),
+    solana_address::address!("BPFLoader2111111111111111111111111111111111"),
+    solana_address::address!("BPFLoader1111111111111111111111111111111111"),
+    solana_address::address!("BPFLoaderUpgradeab1e11111111111111111111111"),
+    solana_address::address!("ComputeBudget111111111111111111111111111111"),
+    solana_address::address!("Config1111111111111111111111111111111111111"),
+    solana_address::address!("Ed25519SigVerify111111111111111111111111111"),
+    solana_address::address!("Feature111111111111111111111111111111111111"),
+    solana_address::address!("LoaderV411111111111111111111111111111111111"),
+    solana_address::address!("KeccakSecp256k11111111111111111111111111111"),
+    solana_address::address!("Secp256r1SigVerify1111111111111111111111111"),
+    solana_address::address!("StakeConfig11111111111111111111111111111111"),
+    solana_address::address!("Stake11111111111111111111111111111111111111"),
+    solana_address::address!("11111111111111111111111111111111"),
+    solana_address::address!("Vote111111111111111111111111111111111111111"),
+    solana_address::address!("ZkE1Gama1Proof11111111111111111111111111111"),
+    solana_address::address!("ZkTokenProof1111111111111111111111111111111"),
+    solana_address::address!("SysvarC1ock11111111111111111111111111111111"),
+    solana_address::address!("SysvarEpochRewards1111111111111111111111111"),
+    solana_address::address!("SysvarEpochSchedu1e111111111111111111111111"),
+    solana_address::address!("SysvarFees111111111111111111111111111111111"),
+    solana_address::address!("Sysvar1nstructions1111111111111111111111111"),
+    solana_address::address!("SysvarLastRestartS1ot1111111111111111111111"),
+    solana_address::address!("SysvarRecentB1ockHashes11111111111111111111"),
+    solana_address::address!("SysvarRent111111111111111111111111111111111"),
+    solana_address::address!("SysvarRewards111111111111111111111111111111"),
+    solana_address::address!("SysvarS1otHashes111111111111111111111111111"),
+    solana_address::address!("SysvarS1otHistory11111111111111111111111111"),
+    solana_address::address!("SysvarStakeHistory1111111111111111111111111"),
+    solana_address::address!("NativeLoader1111111111111111111111111111111"),
+    solana_address::address!("Sysvar1111111111111111111111111111111111111"),
+];
+
 /// Give every router account the writable flag the program sees at run time. Call it BEFORE
 /// hashing the accounts ([`hash_router_spec`], [`compute_defi_ctx`]) and pass the returned metas,
 /// unchanged, to the builder that performs the CPI ([`ix_exec_via_escrow_masp`],
@@ -173,6 +210,7 @@ pub fn compute_spend_ctx_with_expiry(
 /// account the surrounding transaction marks writable. The program hashes the flags it sees, so a
 /// hash taken over the flags as an aggregator listed them does not match on chain and the
 /// settlement is refused (`7125`), for a two-step ticket after the ticket is already open.
+/// Native programs and sysvars ([`RESERVED_ACCOUNT_KEYS`]) are read-only whatever the route says.
 ///
 /// - `router_accs`: the route's accounts, in order.
 /// - `outer_writable`: every account the transaction marks writable outside the router list: the
@@ -196,19 +234,22 @@ pub fn normalize_router_accounts_for_hash(
             pubkey: a.pubkey,
             is_signer: false,
             is_writable: demote_authority != Some(&a.pubkey)
+                && !RESERVED_ACCOUNT_KEYS.contains(&a.pubkey)
                 && (writable_somewhere.contains(&&a.pubkey) || outer_writable.contains(&a.pubkey)),
         })
         .collect()
 }
 
 /// Concatenated keys and writable flags of a router account list, as the program hashes them: an
-/// account that is writable in any position of the list is writable in every position.
+/// account that is writable in any position of the list is writable in every position, except the
+/// [`RESERVED_ACCOUNT_KEYS`], which never are.
 fn router_keys_and_flags(router_accs: &[AccountMeta]) -> (Vec<u8>, Vec<u8>) {
     let mut keys = Vec::with_capacity(router_accs.len() * 32);
     let mut flags = Vec::with_capacity(router_accs.len());
     for a in router_accs {
         keys.extend_from_slice(a.pubkey.as_ref());
-        flags.push(u8::from(router_accs.iter().any(|b| b.is_writable && b.pubkey == a.pubkey)));
+        let writable = !RESERVED_ACCOUNT_KEYS.contains(&a.pubkey) && router_accs.iter().any(|b| b.is_writable && b.pubkey == a.pubkey);
+        flags.push(u8::from(writable));
     }
     (keys, flags)
 }

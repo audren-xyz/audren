@@ -58,11 +58,14 @@ function makeMockSwapIx(programId, escrowAddr, extraAccounts = []) {
 
 test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct + auto parallel racing", async () => {
   const seenUrls = [];
+  /** URL and body of every request, as the aggregator would see them. */
+  const seenRequests = [];
   const seenHeaders = new Map();
 
   const mockFetch = async (input, init = {}) => {
     const url = String(input);
     seenUrls.push(url);
+    seenRequests.push({ url, text: `${url} ${init?.body ?? ""}` });
     const hdrs = init.headers ?? {};
     if (url.includes("lite-api.jup.ag/swap/v1/quote") || url.includes("api.jup.ag/swap/v1/quote")) {
       return new Response(
@@ -270,6 +273,7 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
   assert.equal(seenHeaders.get("okx")["OK-ACCESS-KEY"], "k");
   assert.ok(seenHeaders.get("okx")["OK-ACCESS-SIGN"].length > 20);
 
+  const beforeRace = seenRequests.length;
   const raced = await router.planPrivateSwap({
     epoch: 0,
     nf1: NF1,
@@ -284,6 +288,12 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
   assert.equal(raced.quote.outAmount, 15_400_000n);
   assert.equal(raced.candidates.length, 6);
   assert.ok(seenUrls.length >= 12);
+  // Six aggregators were asked; only the winner learned the address the swap will settle from.
+  const raceRequests = seenRequests.slice(beforeRace);
+  assert.ok(new Set(raceRequests.map((r) => new URL(r.url).host)).size >= 6);
+  const told = raceRequests.filter((r) => r.text.includes(raced.escrowAuthority.address));
+  assert.ok(told.length > 0);
+  assert.deepEqual([...new Set(told.map((r) => /titan/.test(new URL(r.url).host)))], [true]);
 });
 
 test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDirectRoutes, u64 precision & custom adapter validation", async () => {
@@ -1381,7 +1391,7 @@ test("Third-party APIs and token metadata are untrusted: bounded bodies, bounded
         { address: JupiterLendPrivateClient.JL_WSOL_SHARE_MINT, assetAddress: WSOL_MINT, symbol: "x", name: "y", decimals: 9 },
         { address: mintA, assetAddress: USDC_MINT, symbol: "USDC\u202E", name: "x", decimals: 6 },
         { address: mintB, assetAddress: USDC_MINT, symbol: "jl-USDC", name: "x", decimals: 6 },
-        { address: mintC, assetAddress: USDC_MINT, symbol: "MYVAULT", name: "Jupiter Lend WSOL", decimals: 6 },
+        { address: mintC, assetAddress: USDC_MINT, symbol: "MYVAULT", name: "Wrapped SOL", decimals: 6 },
         { address: mintD, assetAddress: USDC_MINT, symbol: "jlPYUSD", name: "Jupiter Lend PYUSD", decimals: 6 },
         { address: mintD, assetAddress: USDC_MINT, symbol: "second row for the same share mint", name: "ignored", decimals: 6 },
         { address: fakeMint, assetAddress: USDC_MINT, symbol: "noDecimals" },
@@ -1402,7 +1412,7 @@ test("Third-party APIs and token metadata are untrusted: bounded bodies, bounded
       // Any other row may not borrow a registry label or a pinned share label; one row per share mint.
       unverified(mintA),
       unverified(mintB),
-      unverified(mintC),
+      ["MYVAULT", `Token ${shortMintLabel(mintC)}`, 6, false],
       ["jlPYUSD", "Jupiter Lend PYUSD", 6, false],
     ],
   );
@@ -1432,8 +1442,25 @@ test("Third-party APIs and token metadata are untrusted: bounded bodies, bounded
       verified: false,
     });
   }
-  assert.equal(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "MYCOIN", embeddedName: "USD Coin" }).symbol, short);
-  assert.equal(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "MYCOIN", embeddedName: "USD Coin (Official)" }).symbol, short);
+  // Symbol and name are judged one by one: a borrowed name is not shown, and a symbol of its own stays.
+  for (const [embeddedSymbol, embeddedName] of [
+    ["MYCOIN", "USD Coin"],
+    ["MYCOIN", "USD Coin (Official)"],
+    ["jupSOL", "Jupiter Staked SOL"],
+    ["BNSOL", "Binance Staked SOL"],
+  ]) {
+    assert.deepEqual(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol, embeddedName }), {
+      symbol: embeddedSymbol,
+      name: `Token ${short}`,
+      verified: false,
+    });
+  }
+  // A name of its own does not make a borrowed symbol acceptable.
+  assert.deepEqual(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "USDC", embeddedName: "My Coin" }), {
+    symbol: short,
+    name: `Unverified token ${short}`,
+    verified: false,
+  });
   assert.equal(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "  MY   COIN " }).symbol, "MY COIN");
   assert.deepEqual(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", metaplexSymbol: "MYCOIN", metaplexName: "My Coin" }), {
     symbol: "MYCOIN",
@@ -1493,5 +1520,39 @@ test("Router account flags are hashed as the program sees them: writable anywher
   const asListed = listed.map((a) => ({ ...a, isSigner: false }));
   assert.notDeepEqual(hashRouterSpec(data, normalized).routerAccsHash, hashRouterSpec(data, asListed).routerAccsHash);
   // Normalising twice changes nothing.
+  // Solana never lets a transaction write its sysvars and native programs, however a route marks them.
+  const rent = "SysvarRent111111111111111111111111111111111";
+  const route = (isWritable) => [{ pubkey: rent, isSigner: false, isWritable }, { pubkey: mint, isSigner: false, isWritable: true }];
+  assert.equal(normalizeRouterAccountsForHash(route(true), { outerWritablePubkeys: new Set([rent]) })[0].isWritable, false);
+  assert.deepEqual(hashRouterSpec(data, route(true)).routerAccsHash, hashRouterSpec(data, route(false)).routerAccsHash);
   assert.deepEqual(normalizeRouterAccountsForHash(normalized, { outerWritablePubkeys: new Set([mint]), demoteEscrowAuth: auth }), normalized);
+});
+
+test("A transaction with several signers carries each signature at its signer's place, in both wire formats", async () => {
+  const { buildAndSignLegacyTransaction, buildAndSignV1Transaction, generateEd25519Signer, base58Decode } = await import("../dist/index.js");
+  const { createPublicKey, verify } = await import("node:crypto");
+  const signedBy = (pubkey, message, signature) =>
+    verify(null, message, createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), base58Decode(pubkey)]), format: "der", type: "spki" }), signature);
+  const [payer, writable, readonly] = [0, 1, 2].map(() => generateEd25519Signer().signer);
+  const key = (signer, isWritable) => ({ pubkey: signer.publicKey, isSigner: true, isWritable });
+  const params = {
+    feePayer: payer,
+    recentBlockhash: DEFAULT_PROGRAM_ID,
+    // The read-only signer is named first: the message orders signers itself, whatever the caller's order.
+    extraSigners: [readonly, writable],
+    instructions: [{ programId: SPL_TOKEN_PROGRAM_ID, keys: [key(readonly, false), key(writable, true)], data: new Uint8Array([1]) }],
+  };
+  const legacy = buildAndSignLegacyTransaction(params);
+  const v1 = buildAndSignV1Transaction({ ...params, config: { computeUnitLimit: 10_000 } });
+  for (const [tx, signaturesAt, messageAt] of [
+    [legacy, 1, 1 + 3 * 64],
+    [v1, v1.wireBytes.length - 3 * 64, 0],
+  ]) {
+    assert.deepEqual(tx.compiled.signerPubkeys, [payer.publicKey, writable.publicKey, readonly.publicKey]);
+    const message = tx.wireBytes.subarray(messageAt, messageAt + tx.compiled.messageBytes.length);
+    tx.compiled.signerPubkeys.forEach((pubkey, i) => {
+      assert.ok(signedBy(pubkey, message, tx.wireBytes.subarray(signaturesAt + 64 * i, signaturesAt + 64 * (i + 1))), `signer ${i}`);
+    });
+  }
+  assert.throws(() => buildAndSignLegacyTransaction({ ...params, extraSigners: [writable] }), /Missing Ed25519 signer/);
 });

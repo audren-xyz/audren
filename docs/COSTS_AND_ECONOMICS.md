@@ -21,10 +21,19 @@ The table below lists **protocol execution transactions** (as relayed by a Gatew
 
 Instead of allocating a permanent `~0.001 SOL` PDA per spent nullifier, Audren inserts spent nullifiers into a `256`-shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShard`, `1,056 B` each, fixed max footprint for the entire epoch) and appends the 32-byte nullifier into a shared sequential `NullifierPage` (`8,256 B` / `256` nullifiers = `32 B` amortized per spend). Ephemeral `ProofBuf` and `ProofState` PDAs created during proof verification are automatically closed back to the fee-payer on settlement (`0x04`/`0x05`/`0x0D`/`0x14`), so Gateways require **zero persistent proof-buffer rent lockup**.
 
+### Who pays for a ledger page
+
+The per-payment figures above are each payment's share of a page. On chain, the whole rent is paid by whoever opens the page, and it is permanent: about `0.022 SOL` for a `LeafPage`, `CompactMemoPage` or `NullifierPage`, `0.025 SOL` for a `CiphertextPage`, `0.003 SOL` for an `ImtShard`. Opening one is permissionless (`0x07`, `0x08`, `0x0B`, or inside the settlement that needs it).
+
+- **Through a Gateway:** the Gateway opens pages, collects each payment's share in its fee, and covers the difference from a daily allowance. Once most of that allowance is used, the quote for a payment that is the first to need a page includes its rent (`ledgerOpenRentLamports`), and the wallet shows the fee before you confirm.
+- **Direct Self-Pay:** the payment that needs a new page opens it and pays its rent. The wallet includes it in the SOL it asks for.
+
+Deposits do not pay a share, so someone who makes many small deposits with first-contact mails can fill `CiphertextPage`s cheaply and make others open new ones. That raises costs; it puts no funds at risk.
+
 ## 3. Repeat Contact-Channel Savings (`1,166 B` -> `55 B`)
 
 - **First contact to `@bob`:** Appends `1,166 B` X-Wing mail (carrying an encrypted 88-bit `inv_ref`) into `CiphertextPage` (`9,600 B`, 8 mails/page) and establishes a symmetric Contact Channel automatically.
-- **Every subsequent payment to `@bob`:** Uses only a `55 B` memo (also carrying encrypted `inv_ref` at `$0` extra rent!) inside the fixed `64 B` slot of `CompactMemoPage` (`8,256 B`, `128` memos/page) — cutting default 1-in/2-out amortized page rent by **`~83.4%`** while keeping forward-secure key rotation and `24-bit` view tags (`99.999994%` skip rate).
+- **Every subsequent payment to `@bob`:** Uses only a `55 B` memo (also carrying encrypted `inv_ref` at `$0` extra rent!) inside the fixed `64 B` slot of `CompactMemoPage` (`8,256 B`, `128` memos/page) — cutting default 1-in/2-out amortized page rent by **`~83.4%`** with the same `24-bit` view tags (`99.999994%` skip rate).
 
 ## 4. Everyday Micropayments via Spending Cards
 

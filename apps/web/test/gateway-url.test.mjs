@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { GatewayClientError, HttpBoundsError, SolanaRpcHttpError } from "@audren-xyz/sdk";
+import { AudrenGatewayClient, GatewayClientError, HttpBoundsError, SolanaRpcClient, SolanaRpcHttpError } from "@audren-xyz/sdk";
 import { loadLib } from "./helpers/load-lib.mjs";
 
-const { GatewayMismatchError, checkGatewayUrl, gatewayReported, explainOperationError, explainRelayFailure, linkedGatewayPrompt, resolveActiveGateway } =
+const { GatewayMismatchError, checkGatewayUrl, gatewayReported, explainOperationError, linkedGatewayPrompt, resolveActiveGateway } =
   await loadLib("gateway-url");
 const { OutcomeUnknownError } = await loadLib("settlement");
 
@@ -116,15 +116,20 @@ test("A gateway error is stated once, without the request path, and with the gat
   }
 });
 
-test("A relay that got no answer is described as unreachable, not with the browser's fetch wording", () => {
-  assert.match(explainRelayFailure(new TypeError("Failed to fetch")), /could not be reached/);
-  assert.equal(explainRelayFailure(new GatewayClientError(500, "HTTP_500", "Gateway POST /v1/relay/vault failed (500).")), "The gateway answered with an error (HTTP 500).");
+test("A gateway or an RPC that gave no answer is described as unreachable, not with the browser's fetch wording", async () => {
+  const offline = async () => { throw new TypeError("Failed to fetch"); };
+  const failure = (request) => request.then(() => assert.fail("must fail"), (e) => e);
+  const unreachable = "could not be reached, or the connection dropped before it answered.";
+  const gateway = new AudrenGatewayClient("https://gw.example", { fetch: offline });
+  assert.equal(explainOperationError(await failure(gateway.quote({ operation: "card_pay", mint: "11111111111111111111111111111111" }))), `The gateway ${unreachable}`);
+  assert.equal(explainOperationError(await failure(new SolanaRpcClient("https://rpc.example", { fetch: offline }).getSlot())), `Solana RPC ${unreachable}`);
+  assert.equal(explainOperationError(new GatewayClientError(500, "HTTP_500", "Gateway POST /v1/relay/vault failed (500).")), "The gateway answered with an error (HTTP 500).");
 });
 
 test("An answer the wallet gave up on is described without the request path or the raw limit", () => {
   const relayTimeout = explainOperationError(new HttpBoundsError("timeout", "Gateway POST /v1/relay/vault did not answer within 180000 ms"));
   assert.equal(relayTimeout, "The gateway did not answer in time.");
-  assert.equal(explainRelayFailure(new HttpBoundsError("timeout", "Gateway POST /v1/relay/card did not answer within 180000 ms")), "The gateway did not answer in time.");
+  assert.equal(explainOperationError(new HttpBoundsError("timeout", "Gateway POST /v1/relay/card did not answer within 180000 ms")), "The gateway did not answer in time.");
   const tooLarge = explainOperationError(new HttpBoundsError("too_large", "Gateway response exceeds 262144 bytes"));
   assert.equal(tooLarge, "The gateway sent an answer larger than the wallet accepts, so the wallet ignored it.");
   const redirect = explainOperationError(new HttpBoundsError("redirect", "Gateway POST /v1/quote returned unexpected HTTP redirect (302)"));

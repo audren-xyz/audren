@@ -204,7 +204,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        "Your brand-new wallet receives SOL publicly. Full withdrawals remain open even during a soft pause within per-asset limits.",
+        "Your brand-new wallet receives SOL publicly. Full withdrawals within each token’s caps stay open during a soft pause; a hard pause stops them.",
       packets: [
         { id: "fee", from: "outA", to: "outA", label: "Fee settled", tone: "fee" },
         { id: "sol", from: "pool", to: "outB", label: "1.25 SOL", tone: "public" },

@@ -499,6 +499,16 @@ export class ImtClient {
     return this.shards[nf32[0]].contains(nf32);
   }
 
+  /** True once a nullifier has been spent into the shard, which is when its on-chain account exists. */
+  isShardOpen(shardId: number): boolean {
+    return this.shards[shardId].nextIdx() > 1;
+  }
+
+  /** How many shards these nullifiers would be the first to use. */
+  countNewShards(nullifiers: readonly Uint8Array[]): number {
+    return new Set(nullifiers.map((nf) => nf[0]).filter((id) => !this.isShardOpen(id))).size;
+  }
+
   buildWitness(nf32: Uint8Array): Uint8Array {
     return this.shards[nf32[0]].buildWitness(nf32);
   }

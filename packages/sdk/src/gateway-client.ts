@@ -103,7 +103,8 @@ export interface GatewayHealth {
   activeLeafPage?: number;
   activeMemoPage?: number;
   activeCtPage?: number;
-  preopenActionsPending?: number;
+  /** Ledger pages the next settlements need that do not exist yet; the gateway opens them by itself. */
+  ledgerPagesToOpen?: number;
 }
 
 export type GatewayQuoteOperation =
@@ -131,11 +132,24 @@ export interface GatewayQuoteRequest {
   createEscrowAta?: boolean;
   createEscrowAtas?: boolean;
   extraAtaCount?: number;
+  /**
+   * How many of the spend's nullifiers are the first in their shard (0 to the number of inputs), which
+   * opens an account for the shard. The gateway charges its rent only when its daily allowance for new
+   * ledger accounts is used up. Left out, the gateway counts every input as a new shard until all are open.
+   * `ledger.imt.countNewShards(nullifiers)` gives the number.
+   */
+  newImtShards?: number;
 }
 
 export interface GatewayQuoteResponse {
   quoteId: string;
+  /**
+   * When the quote stops being valid, on THIS device's clock: `AudrenGatewayClient.quote` works it out from
+   * how long the gateway said the quote is good for, so a device clock that is minutes off does not matter.
+   */
   expiresAtMs: number;
+  /** When the gateway issued the quote, on the gateway's own clock. */
+  issuedAtMs?: number;
   operation?: string;
   suiteId?: number;
   estimatedTxCount?: number;
@@ -144,6 +158,8 @@ export interface GatewayQuoteResponse {
   amortizedKemRentLamports?: string;
   /** Convenience sum of `amortizedLedgerRentLamports + amortizedKemRentLamports`. */
   amortizedPageRentLamports: string;
+  /** Rent for ledger accounts this operation is the first to need, charged once the gateway's daily allowance is used up. */
+  ledgerOpenRentLamports?: string;
   ataCreationRentLamports?: string;
   quotedLamportsTotal?: string;
   totalFeeAtomic: string;
@@ -462,6 +478,9 @@ function normalizeQuote(raw: unknown): GatewayQuoteResponse {
   if (typeof raw.expiresAtMs !== "number" || !Number.isFinite(raw.expiresAtMs) || raw.expiresAtMs < 0) {
     throw malformed("expiresAtMs");
   }
+  if (raw.issuedAtMs !== undefined && (typeof raw.issuedAtMs !== "number" || !Number.isFinite(raw.issuedAtMs) || raw.issuedAtMs < 0)) {
+    throw malformed("issuedAtMs");
+  }
   if (parseU64Decimal(raw.totalFeeAtomic) === null) throw malformed("totalFeeAtomic is not a u64 decimal string");
   if (parseU64Decimal(raw.baseFeeLamports) === null) throw malformed("baseFeeLamports is not a u64 decimal string");
   for (const field of [
@@ -469,6 +488,7 @@ function normalizeQuote(raw: unknown): GatewayQuoteResponse {
     "amortizedKemRentLamports",
     "amortizedPageRentLamports",
     "ataCreationRentLamports",
+    "ledgerOpenRentLamports",
     "quotedLamportsTotal",
   ] as const) {
     if (raw[field] !== undefined && parseU64Decimal(raw[field]) === null) {
@@ -515,8 +535,9 @@ function normalizeQuote(raw: unknown): GatewayQuoteResponse {
 
 /**
  * What a relay fee may cost before the caller has to opt in explicitly. A gateway recovers Solana
- * transaction fees and amortised rent — a few thousand to a few million lamports — so anything far above
- * that is a mistake or a hostile gateway, whatever the size of the payment.
+ * transaction fees and amortised rent, a few thousand to a few million lamports, and the rent of a ledger
+ * page (about 0.025 SOL) when the payment is the first to need one. Anything above the ceiling is a
+ * mistake, a hostile gateway or several new pages at once, and is for the caller to accept.
  */
 export interface GatewayFeePolicy {
   /** Ceiling for a fee paid in SOL / WSOL (default 0.05 SOL). */
@@ -532,6 +553,9 @@ export const DEFAULT_GATEWAY_FEE_POLICY: Readonly<GatewayFeePolicy> = Object.fre
   maxUsdStableAtomic: 10_000_000n,
   maxShareBps: 1_000,
 });
+
+const FEE_ABOVE_LIMIT =
+  "Gateway fee is above the limit for relaying a transaction. If this payment is the first to need a new ledger page, the fee includes that page's rent and a payment a little later may not; you can also submit directly on Solana.";
 
 const USD_STABLE_MINTS: ReadonlySet<string> = new Set([USDC_MINT, USDC_MINT_DEVNET, USDT_MINT_MAINNET, USDS_MINT_MAINNET]);
 
@@ -598,7 +622,7 @@ export function evaluateGatewayFee(params: {
           code: "above_lamport_ceiling",
           feeAtomic,
           ceilingAtomic: policy.maxLamports,
-          reason: "Gateway fee is far above the Solana network cost of relaying a transaction.",
+          reason: FEE_ABOVE_LIMIT,
         };
   }
   if (USD_STABLE_MINTS.has(params.mint)) {
@@ -609,7 +633,7 @@ export function evaluateGatewayFee(params: {
           code: "above_stablecoin_ceiling",
           feeAtomic,
           ceilingAtomic: policy.maxUsdStableAtomic,
-          reason: "Gateway fee is far above the Solana network cost of relaying a transaction.",
+          reason: FEE_ABOVE_LIMIT,
         };
   }
   if (params.amountAtomic === undefined || params.amountAtomic <= 0n) {
@@ -800,10 +824,17 @@ export class AudrenGatewayClient {
         ? { createEscrowAta: body.createEscrowAtas }
         : {}),
     };
+    const askedAtMs = Date.now();
     const quote = normalizeQuote((await this.req("POST", "/v1/quote", wire, this.control())).json);
+    // The gateway issued the quote after it was asked, so counting its lifetime from the request is on the safe side.
+    if (quote.issuedAtMs !== undefined) quote.expiresAtMs = askedAtMs + (quote.expiresAtMs - quote.issuedAtMs);
     // A usable quote is valid for at least a few seconds (a proof still has to be built) and at most a day.
     const remainingMs = quote.expiresAtMs - Date.now();
-    if (remainingMs < MIN_QUOTE_VALIDITY_MS) throw malformed("quote is expired or about to expire");
+    if (remainingMs < MIN_QUOTE_VALIDITY_MS) {
+      throw malformed(
+        quote.issuedAtMs !== undefined ? "quote is expired or about to expire" : "quote is expired or about to expire, or this device's clock is ahead",
+      );
+    }
     if (remainingMs > MAX_QUOTE_VALIDITY_MS) throw malformed("quote expiry is implausibly far in the future");
     if (opts?.enforceFeePolicy !== false) {
       const verdict = evaluateGatewayFee({

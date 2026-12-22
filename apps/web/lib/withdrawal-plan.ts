@@ -11,10 +11,15 @@ import {
   selectSpendableNotes,
   stealthDirPda,
   type AssetIdKb,
+  type GatewayQuoteRequest,
+  type AudrenLedgerState,
   type NoteSelectionResult,
   type ProofSuiteId,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
+import { NoteQuotes, largestTwoNotes, largestTwoTotal, notesOfAsset, quotePayment, refusesThisKind, selectionOf, totalOf, type CountNewShards, type QuotedNotes } from "./note-quotes";
+
+export { largestTwoNotes, largestTwoTotal, selectionOf, type CountNewShards } from "./note-quotes";
 
 export type PaymentPlanRoute =
   | "full_exit"
@@ -52,20 +57,24 @@ function planPaymentRoute(params: {
     };
   }
 
-  // First check exact 1-or-2-note match for full exit (gross == amount, fee deducted from exit).
   const grossSel = selectSpendableNotes(notes, assetId, amount);
-  if (grossSel.ok && grossSel.exactMatch && grossSel.totalSelected > feeAtomic) {
-    return {
-      route: "full_exit",
-      selection: grossSel,
-      feeDeductedFromExit: true,
-      summary: "Full public exit via SpendMasp (zero private change; stays open under Soft Pause).",
-      privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
-    };
-  }
+  if (grossSel.ok && grossSel.exactMatch && grossSel.totalSelected > feeAtomic) return grossExitPlan(grossSel);
+  return planWithFee(selectSpendableNotes(notes, assetId, amount + feeAtomic), poolPauseState);
+}
 
-  // Next check `amount + feeAtomic` (exact match -> zero-change full exit; surplus -> partial spend with private change).
-  const withFeeSel = selectSpendableNotes(notes, assetId, amount + feeAtomic);
+/** The amount is exactly one or two notes: they leave as a whole and the fee comes out of the payout. */
+function grossExitPlan(selection: NoteSelectionResult): PaymentPlan {
+  return {
+    route: "full_exit",
+    selection,
+    feeDeductedFromExit: true,
+    summary: "Full public exit via SpendMasp (zero private change; stays open under Soft Pause within the token’s withdrawal cap).",
+    privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
+  };
+}
+
+/** The route of a payout whose fee is paid on top, for the notes chosen to cover amount plus fee. */
+function planWithFee(withFeeSel: NoteSelectionResult, poolPauseState: number): PaymentPlan {
   if (withFeeSel.ok) {
     if (withFeeSel.exactMatch) {
       return {
@@ -76,15 +85,7 @@ function planPaymentRoute(params: {
         privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
       };
     }
-    if (poolPauseState === PAUSE_STATE.SOFT) {
-      return {
-        route: "blocked",
-        selection: withFeeSel,
-        feeDeductedFromExit: false,
-        summary: "Soft Pause is active — full exits (exact 1-or-2-note balance with zero private change) remain open; partial payouts with new private change are paused.",
-        privacyNote: "Select an exact note balance or leave amount blank for a full exit.",
-      };
-    }
+    if (poolPauseState === PAUSE_STATE.SOFT) return softPausedPlan(withFeeSel);
     return {
       route: "partial_spend_payout",
       selection: withFeeSel,
@@ -104,12 +105,26 @@ function planPaymentRoute(params: {
     };
   }
 
+  return insufficientPlan(withFeeSel);
+}
+
+function insufficientPlan(selection: NoteSelectionResult): PaymentPlan {
   return {
     route: "insufficient_balance",
-    selection: withFeeSel,
+    selection,
     feeDeductedFromExit: false,
     summary: "Insufficient shielded balance to cover withdrawal amount plus relay fee.",
     privacyNote: "Shield additional funds or lower the withdrawal amount.",
+  };
+}
+
+function softPausedPlan(selection: NoteSelectionResult): PaymentPlan {
+  return {
+    route: "blocked",
+    selection,
+    feeDeductedFromExit: false,
+    summary: "Soft Pause is active — full exits (exact 1-or-2-note balance with zero private change, within the token’s withdrawal cap) remain open; partial payouts with new private change are paused.",
+    privacyNote: "Select an exact note balance or leave amount blank for a full exit.",
   };
 }
 
@@ -137,7 +152,8 @@ export const QUOTE_FALLBACK_MAX_AGE_MS = 40_000;
 
 export interface WithdrawalPreviewContext {
   mint: string;
-  targetAmt: bigint;
+  /** The amount asked for, or `null` for the most that one withdrawal can pay out. */
+  targetAmt: bigint | null;
   dstOwner: string;
   gatewayUrl: string;
   dstAtaMissing: boolean;
@@ -187,30 +203,6 @@ export function computeDefaultSelfSplitAmount(balance: bigint, feeAtomic: bigint
   return balance > feeAtomic ? (balance - feeAtomic) / 2n : 0n;
 }
 
-/**
- * Default gross withdrawal target when the user leaves the Exit amount blank ("Full exit").
- * Sums up to the 2 largest unspent notes so 1-note and 2-note vaults exit 100% of their
- * balance in a single atomic `0x04 SpendMasp` full-exit proof (1 fee instead of 2), while 3+ note vaults
- * atomically exit their 2 largest notes (exact 2-input gross match) and leave smaller notes
- * safely untouched in the Vault.
- */
-export function defaultFullExitTarget(notes: readonly RecoveredNote[]): bigint | null {
-  const positive = notes.filter((n) => n.amount > 0n);
-  if (positive.length === 0) return null;
-  if (positive.length === 1) return positive[0].amount;
-  let max1 = 0n;
-  let max2 = 0n;
-  for (const n of positive) {
-    if (n.amount >= max1) {
-      max2 = max1;
-      max1 = n.amount;
-    } else if (n.amount > max2) {
-      max2 = n.amount;
-    }
-  }
-  return max1 + max2;
-}
-
 export function formatTransferFeeKey(params: {
   hasTransferFee?: boolean;
   transferFeeBps?: number;
@@ -248,16 +240,21 @@ export function isWithdrawalQuoteReusable(
 /**
  * Gate deciding whether `handleFullExit` may reuse the displayed preview quote without re-quoting.
  * Requires fresh on-chain `notesKey`, `poolPauseState`, `transferFeeKey`, and `dstAtaMissing`
- * to match the displayed preview 100%, in addition to `isWithdrawalQuoteReusable`.
+ * to match the displayed preview 100%, and the notes to open as many nullifier shards as were quoted,
+ * in addition to `isWithdrawalQuoteReusable`.
  */
 export function canReuseWithdrawalPreview(params: {
   preview: (WithdrawalPreviewContext & { plan: ResolvedWithdrawalPlan }) | null;
   fresh: WithdrawalPreviewContext;
   isDirect: boolean;
+  /** Counts with the ledger the withdrawal is about to be made on: another spend may have opened a shard since. */
+  countNewShards?: CountNewShards;
   nowMs?: number;
 }): boolean {
   const { preview, fresh, isDirect, nowMs } = params;
   if (isDirect || !preview) return false;
+  const selection = preview.plan.plan.selection;
+  if (selection.ok && preview.plan.newImtShards !== params.countNewShards?.(selection.selected)) return false;
   if (
     preview.transferFeeKey.endsWith(":epoch-unknown") ||
     fresh.transferFeeKey.endsWith(":epoch-unknown")
@@ -292,6 +289,8 @@ export interface ResolvedWithdrawalPlan {
   route: ResolvedWithdrawalRoute;
   plan: PaymentPlan;
   quote: WithdrawalQuoteInfo | null;
+  /** The new nullifier shards the quote was given for. */
+  newImtShards?: number;
   feeAmt: bigint;
   /** Exact withdrawal amount passed into `0x04 SpendMasp` (`pubOut` = `targetAmt`, or `totalSelected - feeAmt` on exact gross exit). */
   targetAmt: bigint;
@@ -306,30 +305,6 @@ export interface ResolvedWithdrawalPlan {
   transferFeeKey: string;
   summary: string;
   privacyNote: string;
-}
-
-function anyOneOrTwoNoteSumInRange(
-  notes: readonly RecoveredNote[],
-  mint: string,
-  loExclusive: bigint,
-  hiInclusive: bigint,
-): boolean {
-  if (hiInclusive <= loExclusive) return false;
-  const aid = deriveAssetId(mint);
-  const eligible: bigint[] = [];
-  for (const n of notes) {
-    if (n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1]) {
-      eligible.push(n.amount);
-    }
-  }
-  for (let i = 0; i < eligible.length; i++) {
-    if (eligible[i] > loExclusive && eligible[i] <= hiInclusive) return true;
-    for (let j = i + 1; j < eligible.length; j++) {
-      const s = eligible[i] + eligible[j];
-      if (s > loExclusive && s <= hiInclusive) return true;
-    }
-  }
-  return false;
 }
 
 function finalizeResolved(params: {
@@ -488,10 +463,13 @@ function finalizeResolved(params: {
  * 3. When `route === "partial_spend_payout"`, `quote.operation` is ALWAYS `"spend"` (or `null` in Direct Self-Pay).
  * 4. Multi-note exact exits (`[100, 20]` or `[60, 40, 20]` requesting `100 - exitFee`) ALWAYS discover the
  *    cheaper exact `0x04 SpendMasp` full exit without demanding unnecessary consolidation.
+ * 5. The quote is the one given for the selected notes: as many of them, opening as many nullifier shards.
+ * 6. Without an amount, the notes chosen are the one or two that pay out the most after their own fee.
  */
 export async function resolveWithdrawalPlan(params: {
   mint: string;
-  targetAmt: bigint;
+  /** The amount to pay out, or `null` for the most that one withdrawal can. */
+  targetAmt: bigint | null;
   notes: readonly RecoveredNote[];
   poolPauseState: number;
   isDirect: boolean;
@@ -499,9 +477,13 @@ export async function resolveWithdrawalPlan(params: {
   transferFeeBps?: number;
   transferFeeMax?: bigint;
   transferFeeEpochUnknown?: boolean;
-  fetchQuote?: (op: "exit" | "spend", suiteId: ProofSuiteId) => Promise<WithdrawalQuoteInfo>;
+  countNewShards?: CountNewShards;
+  fetchQuote?: (op: "exit" | "spend", suiteId: ProofSuiteId, newImtShards: number | undefined) => Promise<WithdrawalQuoteInfo>;
 }): Promise<ResolvedWithdrawalPlan> {
-  const { mint, targetAmt, notes, poolPauseState, isDirect } = params;
+  const { mint, notes, poolPauseState, isDirect } = params;
+  const assetId = deriveAssetId(mint);
+  const assetNotes = notesOfAsset(notes, assetId);
+  const targetAmt = params.targetAmt ?? largestTwoTotal(assetNotes);
   const t22Opts = {
     hasTransferFee: params.hasTransferFee,
     transferFeeBps: params.transferFeeBps,
@@ -550,141 +532,67 @@ export async function resolveWithdrawalPlan(params: {
     });
   }
 
-  const suiteForPlan = (p: PaymentPlan): ProofSuiteId =>
-    p.selection.ok && p.selection.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
-
-  const quoteAndPlan = async (
-    op: "exit" | "spend",
-    initialSuite: ProofSuiteId,
-  ): Promise<{ quote: WithdrawalQuoteInfo; plan: PaymentPlan }> => {
-    const q1 = await params.fetchQuote!(op, initialSuite);
-    const p1 = planPaymentRoute({
-      intent: "public_payout",
-      mint,
-      amount: targetAmt,
-      feeAtomic: q1.feeAmt,
-      notes,
-      poolPauseState,
+  const fetchQuote = params.fetchQuote;
+  const quotesFor = (op: "exit" | "spend") =>
+    new NoteQuotes<WithdrawalQuoteInfo>({
+      countNewShards: params.countNewShards,
+      fetchQuote: (suiteId, newImtShards) => fetchQuote(op, suiteId, newImtShards),
+      feeOf: (quote) => quote.feeAmt,
     });
-    const actualSuite = suiteForPlan(p1);
-    if (actualSuite !== initialSuite && p1.selection.ok) {
-      const q2 = await params.fetchQuote!(op, actualSuite);
-      const p2 = planPaymentRoute({
-        intent: "public_payout",
-        mint,
-        amount: targetAmt,
-        feeAtomic: q2.feeAmt,
-        notes,
-        poolPauseState,
-      });
-      return { quote: q2, plan: p2 };
+  const exits = quotesFor("exit");
+  const spends = quotesFor("spend");
+  const resolved = (
+    route: ResolvedWithdrawalRoute,
+    plan: PaymentPlan,
+    quoted: QuotedNotes<WithdrawalQuoteInfo> | null,
+    amount = targetAmt,
+  ): ResolvedWithdrawalPlan => ({
+    ...finalizeResolved({ route, plan, quote: quoted?.quote ?? null, targetAmt: amount, mint, ...t22Opts }),
+    ...(quoted?.newImtShards !== undefined ? { newImtShards: quoted.newImtShards } : {}),
+  });
+  /** What a gateway refused for one choice of notes; reported only when no other choice pays the withdrawal. */
+  let refusal: { error: unknown } | null = null;
+  const unlessRefused = async <T>(ask: Promise<T>): Promise<T | null> => {
+    try {
+      return await ask;
+    } catch (err) {
+      if (!refusesThisKind(err)) throw err;
+      refusal ??= { error: err };
+      return null;
     }
-    return { quote: q1, plan: p1 };
   };
 
-  const initialSuite = suiteForPlan(initialPlan);
-
-  // Case I: Exact gross match or Soft Pause -> quote `exit` FIRST!
-  if (initialPlan.route === "full_exit" || poolPauseState === PAUSE_STATE.SOFT) {
-    const { quote: exitQ, plan: exitPlan } = await quoteAndPlan("exit", initialSuite);
-    if (exitPlan.route === "full_exit") {
-      return finalizeResolved({
-        route: "full_exit",
-        plan: exitPlan,
-        quote: exitQ,
-        targetAmt,
-        mint,
-        ...t22Opts,
-      });
-    }
-    if (poolPauseState === PAUSE_STATE.SOFT) {
-      const softRoute: ResolvedWithdrawalRoute =
-        exitPlan.route === "insufficient_balance" ? "insufficient_balance" : "blocked";
-      return finalizeResolved({
-        route: softRoute,
-        plan: exitPlan,
-        quote: exitQ,
-        targetAmt,
-        mint,
-        ...t22Opts,
-      });
-    }
-    const { quote: spendQ, plan: spendPlan } = await quoteAndPlan("spend", suiteForPlan(exitPlan));
-    if (spendPlan.route === "partial_spend_payout" || (spendPlan.route === "full_exit" && !spendPlan.feeDeductedFromExit)) {
-      return finalizeResolved({
-        route: "partial_spend_payout",
-        plan: spendPlan,
-        quote: spendQ,
-        targetAmt,
-        mint,
-        ...t22Opts,
-      });
-    }
-    const fallbackRoute: ResolvedWithdrawalRoute =
-      spendPlan.route === "consolidate_first"
-        ? "consolidate_first"
-        : spendPlan.route === "blocked"
-          ? "blocked"
-          : "insufficient_balance";
-    return finalizeResolved({
-      route: fallbackRoute,
-      plan: spendPlan,
-      quote: spendQ,
-      targetAmt,
-      mint,
-      ...t22Opts,
-    });
-  }
-
-  // Case II: Live pool & non-exact gross amount -> quote `spend`, and check if any 1-or-2-note sum
-  // falls in `(targetAmt, targetAmt + spendQ.feeAmt]` where `exit` avoids change completely.
-  const { quote: spendQ, plan: spendPlan } = await quoteAndPlan("spend", initialSuite);
-
-  const couldBeExactExit =
-    spendPlan.route === "full_exit" ||
-    spendPlan.route === "insufficient_balance" ||
-    spendPlan.route === "consolidate_first" ||
-    anyOneOrTwoNoteSumInRange(notes, mint, targetAmt, targetAmt + spendQ.feeAmt);
-
-  if (couldBeExactExit) {
-    const { quote: exitQ, plan: exitPlan } = await quoteAndPlan("exit", suiteForPlan(spendPlan));
-    if (exitPlan.route === "full_exit") {
-      return finalizeResolved({
-        route: "full_exit",
-        plan: exitPlan,
-        quote: exitQ,
-        targetAmt,
-        mint,
-        ...t22Opts,
-      });
+  if (params.targetAmt === null) {
+    const most = await exits.most(assetNotes);
+    if (most) {
+      const total = totalOf(most.spends);
+      return resolved("full_exit", grossExitPlan(selectionOf(most.spends, total)), most, total);
     }
   }
 
-  if (spendPlan.route === "partial_spend_payout" || (spendPlan.route === "full_exit" && !spendPlan.feeDeductedFromExit)) {
-    return finalizeResolved({
-      route: "partial_spend_payout",
-      plan: spendPlan,
-      quote: spendQ,
-      targetAmt,
-      mint,
-      ...t22Opts,
-    });
+  // The amount is exactly one or two notes: they leave as a whole.
+  const gross = selectSpendableNotes(assetNotes, assetId, targetAmt);
+  if (gross.ok && gross.exactMatch) {
+    const quoted = await unlessRefused(exits.quoteFor(gross.selected));
+    if (quoted && gross.totalSelected > quoted.fee) return resolved("full_exit", grossExitPlan(gross), quoted);
   }
 
-  const endRoute: ResolvedWithdrawalRoute =
-    spendPlan.route === "consolidate_first"
-      ? "consolidate_first"
-      : spendPlan.route === "blocked"
-        ? "blocked"
-        : "insufficient_balance";
-  return finalizeResolved({
-    route: endRoute,
-    plan: spendPlan,
-    quote: spendQ,
-    targetAmt,
-    mint,
-    ...t22Opts,
-  });
+  // While the pool is softly paused only an exit without change is open.
+  const softPaused = poolPauseState === PAUSE_STATE.SOFT;
+  const paid = softPaused
+    ? await exits.exact(assetNotes, targetAmt).then((exact) => exact && { ...exact, whole: true })
+    : await unlessRefused(quotePayment(assetNotes, targetAmt, { whole: exits, withChange: spends }));
+  if (paid) {
+    return resolved(paid.whole ? "full_exit" : "partial_spend_payout", planWithFee(selectionOf(paid.spends, targetAmt + paid.fee), poolPauseState), paid);
+  }
+
+  // Nothing pays it. The quote shown is the one of the notes that come closest.
+  if (refusal && gross.ok && !softPaused) throw (refusal as { error: unknown }).error;
+  const quoted = await unlessRefused((softPaused ? exits : spends).quoteFor(gross.ok ? gross.selected : largestTwoNotes(assetNotes, assetId)));
+  const selection = quoted ? selectSpendableNotes(assetNotes, assetId, targetAmt + quoted.fee) : gross;
+  const plan = !selection.ok ? planWithFee(selection, poolPauseState) : softPaused ? softPausedPlan(selection) : insufficientPlan(selection);
+  const route = plan.route === "insufficient_balance" || plan.route === "consolidate_first" ? plan.route : "blocked";
+  return resolved(softPaused && route === "consolidate_first" ? "blocked" : route, plan, quoted);
 }
 
 export type WithdrawalQuoteDriftResult =
@@ -870,6 +778,12 @@ export interface SendFeePreviewRecord {
   feeMint?: string;
   /** Notes the quoted spend would consume (1 or 2), or `null` when the balance cannot cover amount plus fee. */
   selectedNotes?: number | null;
+  /** The notes the quote was given for (`formatWithdrawalNotesKey`); absent when none cover the payment. */
+  notesKey?: string;
+  /** New nullifier shards the quote was given for. */
+  newImtShards?: number;
+  /** Private notes the payment creates, change included, that the quote was given for. */
+  nOut: NotesCreated;
   quoteId?: string;
   feeAta?: string;
   expiresAtMs?: number;
@@ -878,56 +792,128 @@ export interface SendFeePreviewRecord {
   pricingSource?: string;
 }
 
+/** Private notes each kind of payment creates, change included. A quote prices the ledger space they take. */
+export const NOTES_CREATED = { payment: 2, merge: 1, claim: 1, publicPayout: 1, cardTap: 0 } as const;
+export type NotesCreated = (typeof NOTES_CREATED)[keyof typeof NOTES_CREATED];
+
+/** The notes a payment creates when it spends its notes whole: all but the change. */
+const withoutChange = (nOut: NotesCreated): NotesCreated => (nOut === 2 ? 1 : 0);
+
 /**
- * Resolves the exact spend proof suite (`SUITE_1IN_UNION` vs `SUITE_2IN_UNION`) and live Gateway
- * quote for a private send or Card load, including the 1->2 note fee-bump case where `targetAmount`
- * alone fits in 1 note but `targetAmount + fee` requires merging 2 notes. Shared by both the live
- * fee preview and submission handler so previews always match execution on the first click.
+ * The request for the price of a Vault spend or exit. Everything its price depends on has to be given
+ * here: what a request leaves out, a gateway prices as the dearer case.
+ */
+export function vaultQuoteRequest(p: {
+  mint: string;
+  suiteId: ProofSuiteId;
+  /** Private notes the spend creates, change included. One that creates none is an exit. */
+  nOut: NotesCreated;
+  /** Messages to a first contact: 0 or 1. */
+  kemCount: number;
+  newImtShards: number | undefined;
+  createRecipientAta?: boolean;
+}): GatewayQuoteRequest {
+  const { mint, suiteId, nOut, kemCount, newImtShards, createRecipientAta } = p;
+  return {
+    operation: nOut > 0 ? "spend" : "exit",
+    mint,
+    suiteId,
+    ...(nOut > 0 ? { nOut, hasXwing: kemCount > 0, hasCompactMemo: true } : {}),
+    newImtShards,
+    ...(createRecipientAta ? { createRecipientAta } : {}),
+  };
+}
+
+/** The record of a quote the wallet shows: its terms, and the payment and notes it was given for. */
+export function quotePreview(
+  quote: { totalFeeAtomic: string; feeMint?: string; quoteId?: string; feeDest?: string; expiresAtMs?: number },
+  given: {
+    mint: string;
+    kemCount: number;
+    nOut: NotesCreated;
+    gatewayUrl: string;
+    suiteId: ProofSuiteId;
+    newImtShards: number | undefined;
+    /** The notes the payment spends, or `null` when none cover it. */
+    spends: readonly RecoveredNote[] | null;
+  },
+): SendFeePreviewRecord {
+  const { spends, ...terms } = given;
+  return {
+    ...terms,
+    selectedNotes: spends ? spends.length : null,
+    ...(spends ? { notesKey: formatWithdrawalNotesKey(spends) } : {}),
+    feeLam: gatewayAmount(quote.totalFeeAtomic),
+    feeMint: quote.feeMint,
+    quoteId: quote.quoteId,
+    feeAta: quote.feeDest,
+    expiresAtMs: quote.expiresAtMs,
+    quotedAtMs: Date.now(),
+  };
+}
+
+/**
+ * How many nullifier shards the given notes would be the first to use, or `undefined` when that is not
+ * known. Sent with a quote request, so that a gateway charges for opening exactly those.
+ */
+export function newImtShardsOf(ledger: Pick<AudrenLedgerState, "imt"> | null, notes: readonly RecoveredNote[]): number | undefined {
+  if (!ledger) return undefined;
+  const nullifiers = notes.flatMap((n) => (n.nullifierBytes ? [n.nullifierBytes] : []));
+  return nullifiers.length === 0 || nullifiers.length !== notes.length ? undefined : ledger.imt.countNewShards(nullifiers);
+}
+
+/** Asks for the price of a payment that spends notes of this kind and creates `nOut` notes. */
+export type FetchSpendQuote<Q> = (suiteId: ProofSuiteId, newImtShards: number | undefined, nOut: NotesCreated) => Promise<Q>;
+
+/**
+ * Chooses the notes of a private payment together with the Gateway quote for exactly those notes: ones
+ * the payment spends whole, else the smallest note that pays the amount and its own fee, else the
+ * smallest pair that does. Shared by the live fee preview and the submission, so that what is shown is
+ * what is sent. When nothing covers the payment, the quote is the one for the largest notes and
+ * `selection` says what is missing.
  */
 export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: string }>(params: {
   notes: readonly RecoveredNote[];
   assetId: AssetIdKb;
   targetAmount: bigint;
-  fetchQuote: (suiteId: ProofSuiteId) => Promise<TQuote>;
-}): Promise<{ suiteId: ProofSuiteId; quote: TQuote; selection: ReturnType<typeof selectSpendableNotes> }> {
-  const { notes, assetId, targetAmount, fetchQuote } = params;
-  const probeTarget = targetAmount > 0n ? targetAmount : 1n;
-  const preSel = targetAmount > 0n ? selectSpendableNotes(notes, assetId, targetAmount) : null;
-  const firstSuite: ProofSuiteId = preSel?.ok && preSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
-  const qFirst = await fetchQuote(firstSuite);
-  const fee1 = gatewayAmount(qFirst.totalFeeAtomic);
+  /** Private notes the payment creates when it leaves change, the change included. */
+  nOut: NotesCreated;
+  countNewShards?: CountNewShards;
+  fetchQuote: FetchSpendQuote<TQuote>;
+}): Promise<{
+  suiteId: ProofSuiteId;
+  quote: TQuote;
+  selection: NoteSelectionResult;
+  /** The number of new shards the quote was given for. */
+  newImtShards: number | undefined;
+  /** The number of created notes the quote was given for. */
+  nOut: NotesCreated;
+}> {
+  const { notes, assetId, nOut } = params;
+  const amount = params.targetAmount > 0n ? params.targetAmount : 1n;
+  const withChange = quotesOfSpend(params.countNewShards, params.fetchQuote, nOut);
+  const whole = quotesOfSpend(params.countNewShards, params.fetchQuote, withoutChange(nOut));
+  const paid = await quotePayment(notesOfAsset(notes, assetId), amount, { whole, withChange });
+  const quoted = paid ?? (await withChange.quoteFor(largestTwoNotes(notes, assetId)));
+  return {
+    suiteId: quoted.suiteId,
+    quote: quoted.quote,
+    selection: paid ? selectionOf(paid.spends, amount + paid.fee) : selectSpendableNotes(notes, assetId, amount + quoted.fee),
+    newImtShards: quoted.newImtShards,
+    nOut: paid?.whole ? withoutChange(nOut) : nOut,
+  };
+}
 
-  if (firstSuite === SUITE_1IN_UNION) {
-    const selSingle = selectSpendableNotes(notes, assetId, probeTarget + fee1, { maxInputs: 1 });
-    if (selSingle.ok) {
-      return { suiteId: SUITE_1IN_UNION, quote: qFirst, selection: selSingle };
-    }
-    const qTwo = await fetchQuote(SUITE_2IN_UNION);
-    const fee2 = gatewayAmount(qTwo.totalFeeAtomic);
-    const selTwo = selectSpendableNotes(notes, assetId, probeTarget + fee2, { maxInputs: 2 });
-    if (selTwo.ok && selTwo.selected.length === 1) {
-      // Defensive: if a single note somehow covers target+fee2, it also covers target+fee1 when fee1 <= fee2
-      const retrySingle = selectSpendableNotes(notes, assetId, probeTarget + fee1, { maxInputs: 1 });
-      if (retrySingle.ok) {
-        return { suiteId: SUITE_1IN_UNION, quote: qFirst, selection: retrySingle };
-      }
-    }
-    return { suiteId: SUITE_2IN_UNION, quote: qTwo, selection: selTwo };
-  }
-
-  // firstSuite === SUITE_2IN_UNION: check strictly with maxInputs: 2; NEVER downgrade to SUITE_1IN_UNION when insufficient!
-  const selTwo = selectSpendableNotes(notes, assetId, probeTarget + fee1, { maxInputs: 2 });
-  if (selTwo.ok && selTwo.selected.length === 1) {
-    // Re-evaluating under the 2-in fee collapsed back to a single large note (e.g. [4M, 6.65M, 20M]):
-    // settle cleanly on the cheaper 1-in quote with maxInputs: 1 so quote suite and note count stay identical!
-    const qOne = await fetchQuote(SUITE_1IN_UNION);
-    const feeOne = gatewayAmount(qOne.totalFeeAtomic);
-    const selOne = selectSpendableNotes(notes, assetId, probeTarget + feeOne, { maxInputs: 1 });
-    if (selOne.ok) {
-      return { suiteId: SUITE_1IN_UNION, quote: qOne, selection: selOne };
-    }
-  }
-  return { suiteId: SUITE_2IN_UNION, quote: qFirst, selection: selTwo };
+function quotesOfSpend<TQuote extends { totalFeeAtomic: string }>(
+  countNewShards: CountNewShards | undefined,
+  fetchQuote: FetchSpendQuote<TQuote>,
+  nOut: NotesCreated,
+): NoteQuotes<TQuote> {
+  return new NoteQuotes({
+    countNewShards,
+    fetchQuote: (suiteId, newImtShards) => fetchQuote(suiteId, newImtShards, nOut),
+    feeOf: (quote) => gatewayAmount(quote.totalFeeAtomic),
+  });
 }
 
 /**
@@ -940,11 +926,6 @@ export function gatewayAmount(value: unknown, field = "fee"): bigint {
     throw new RangeError(`The gateway sent a ${field} that is not a valid amount. Nothing was sent.`);
   }
   return parsed;
-}
-
-/** How many notes a resolved fee quote would actually spend; `null` when no selection covers amount plus fee. */
-export function selectedNoteCount(selection: { ok: boolean; selected?: readonly unknown[] }): number | null {
-  return selection.ok && selection.selected ? selection.selected.length : null;
 }
 
 /**
@@ -963,20 +944,22 @@ export type SendFeeConfirmationCheck =
   | { status: "reconfirm"; reason: string };
 
 /**
- * Returns true when the displayed Send quote still matches the exact `(mint, kemCount, gatewayUrl)`
+ * Returns true when the displayed Send quote still matches the exact `(mint, kemCount, nOut, gatewayUrl)`
  * being executed and has enough margin (>= 15s) before expiry to reuse without re-quoting.
  */
 export function isSendQuoteReusable(params: {
   preview: SendFeePreviewRecord | null;
   mint: string;
   kemCount: number;
+  /** Private notes the payment creates, change included. */
+  nOut: NotesCreated;
   gatewayUrl: string;
   nowMs?: number;
 }): boolean {
-  const { preview, mint, kemCount, gatewayUrl, nowMs = Date.now() } = params;
+  const { preview, mint, kemCount, nOut, gatewayUrl, nowMs = Date.now() } = params;
   if (!preview || !preview.quoteId) return false;
   if (preview.feeLam > 0n && !preview.feeAta) return false;
-  if (preview.mint !== mint || preview.kemCount !== kemCount || preview.gatewayUrl !== gatewayUrl) {
+  if (preview.mint !== mint || preview.kemCount !== kemCount || preview.nOut !== nOut || preview.gatewayUrl !== gatewayUrl) {
     return false;
   }
   if (typeof preview.quotedAtMs === "number" && Number.isFinite(preview.quotedAtMs) && nowMs - preview.quotedAtMs >= 55_000) {
@@ -989,6 +972,50 @@ export function isSendQuoteReusable(params: {
     return nowMs - preview.quotedAtMs <= QUOTE_FALLBACK_MAX_AGE_MS;
   }
   return false;
+}
+
+/**
+ * The notes the displayed quote was given for, or `null` when the wallet no longer holds one of them or
+ * they no longer open as many nullifier shards. A payment reuses a quote only with these notes.
+ */
+export function quotedNotes(
+  preview: Pick<SendFeePreviewRecord, "notesKey" | "newImtShards">,
+  notes: readonly RecoveredNote[],
+  countNewShards: CountNewShards,
+): RecoveredNote[] | null {
+  if (!preview.notesKey) return null;
+  const spends: RecoveredNote[] = [];
+  for (const key of preview.notesKey.split(",")) {
+    const note = notes.find((n) => formatWithdrawalNotesKey([n]) === key);
+    if (!note) return null;
+    spends.push(note);
+  }
+  return countNewShards(spends) === preview.newImtShards ? spends : null;
+}
+
+/**
+ * The displayed quote and its notes, when the payment can be sent on them as shown: the quote is still
+ * good, the wallet still holds the notes, they cover the amount plus the fee, and the quote is for the
+ * number of notes the payment then creates.
+ */
+export function shownQuote(params: {
+  preview: SendFeePreviewRecord | null;
+  mint: string;
+  kemCount: number;
+  /** Private notes the payment creates when it leaves change, the change included. */
+  nOut: NotesCreated;
+  gatewayUrl: string;
+  nowMs: number;
+  amount: bigint;
+  notes: readonly RecoveredNote[];
+  countNewShards: CountNewShards;
+}): { fee: SendFeePreviewRecord; spends: RecoveredNote[] } | null {
+  const { preview: fee, amount } = params;
+  const spends = fee && quotedNotes(fee, params.notes, params.countNewShards);
+  if (!fee || !spends) return null;
+  const change = totalOf(spends) - amount - fee.feeLam;
+  const nOut = change === 0n ? withoutChange(params.nOut) : params.nOut;
+  return change >= 0n && isSendQuoteReusable({ ...params, nOut }) ? { fee, spends } : null;
 }
 
 /**
@@ -1116,7 +1143,6 @@ export function buildExitIntentKey(params: {
 export const CARD_TAP_FLOOR_PREFIX = "audren_demo_card_tap_floor_v1:";
 export const SAVED_BEARER_LINKS_KEY = "audren_demo_bearer_links_v1";
 export const PENDING_DEFI_TICKETS_KEY = "audren_demo_defi_tickets_v2";
-const LEGACY_PENDING_DEFI_TICKET_KEY = "audren_demo_defi_ticket_v1";
 
 /**
  * Separates Devnet and Mainnet Spending Card derivations into disjoint nonce domains so a
@@ -1164,69 +1190,33 @@ export function lamportsPerByteFromRent1024(rentFor1024Bytes: bigint | null | un
 }
 
 /**
- * Computes the true spendable maximum for an asset without overshooting when 2 notes are needed
- * (where a 2-input Gateway quote is larger than a 1-input preview quote) and without letting a
- * dust second note reduce the spendable maximum below spending only the largest single note.
+ * The most an asset can pay in one spend after the relay fee, over every choice of one or two notes, each
+ * with its own fee. It spends the notes whole, so the fee is the one of a payment without change. A second
+ * note worth less than the extra fee it causes does not lower the maximum.
  */
 export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: string }>(params: {
-  notes: readonly { assetId: readonly [number, number]; amount: bigint }[];
-  assetId: readonly [number, number];
-  currentPreviewFee: bigint;
-  currentPreviewSuiteId?: ProofSuiteId;
-  fetchSuite1Quote?: () => Promise<Q>;
-  fetchSuite2Quote?: () => Promise<Q>;
-}): Promise<{
-  maxAmount: bigint;
-  feeLam: bigint;
-  suiteId: ProofSuiteId;
-  fetchedQuote?: Q;
-  /** @deprecated Alias kept for compatibility when SUITE_2IN_UNION was fetched. */
-  fetchedSuite2Quote?: Q;
-}> {
-  const matching = params.notes
-    .filter((n) => n.assetId[0] === params.assetId[0] && n.assetId[1] === params.assetId[1])
-    .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
-  if (matching.length === 0) {
-    return { maxAmount: 0n, feeLam: 0n, suiteId: SUITE_1IN_UNION };
-  }
-  const top1 = matching[0].amount;
-  const needSuite1Fetch = Boolean(params.fetchSuite1Quote) && params.currentPreviewSuiteId !== SUITE_1IN_UNION;
-  const needSuite2Fetch =
-    matching.length >= 2 && Boolean(params.fetchSuite2Quote) && params.currentPreviewSuiteId !== SUITE_2IN_UNION;
-
-  const [q1, q2] = await Promise.all([
-    needSuite1Fetch ? params.fetchSuite1Quote!() : Promise.resolve(undefined),
-    needSuite2Fetch ? params.fetchSuite2Quote!() : Promise.resolve(undefined),
-  ]);
-
-  const fee1 = q1
-    ? gatewayAmount(q1.totalFeeAtomic)
-    : params.currentPreviewSuiteId === SUITE_1IN_UNION || !params.fetchSuite1Quote
-      ? params.currentPreviewFee
-      : 0n;
-  const max1 = top1 > fee1 ? top1 - fee1 : 0n;
-
-  if (matching.length === 1) {
-    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION, fetchedQuote: q1 };
-  }
-
-  const gross2 = top1 + matching[1].amount;
-  const fee2 = q2
-    ? gatewayAmount(q2.totalFeeAtomic)
-    : params.currentPreviewSuiteId === SUITE_2IN_UNION || !params.fetchSuite2Quote
-      ? params.currentPreviewFee
-      : fee1;
-  const max2 = gross2 > fee2 ? gross2 - fee2 : 0n;
-
-  if (max1 > max2) {
-    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION, fetchedQuote: q1 };
-  }
+  notes: readonly RecoveredNote[];
+  assetId: AssetIdKb;
+  /** Private notes such a payment creates when it leaves change, the change included. */
+  nOut: NotesCreated;
+  countNewShards?: CountNewShards;
+  /** Absent when the wallet pays the network itself, outside the amount. */
+  fetchQuote?: FetchSpendQuote<Q>;
+}): Promise<{ maxAmount: bigint; suiteId: ProofSuiteId; spends: readonly RecoveredNote[]; nOut: NotesCreated; quote?: Q; newImtShards?: number }> {
+  const largest = largestTwoNotes(params.notes, params.assetId);
+  const suiteId = largest.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+  const nOut = withoutChange(params.nOut);
+  const total = totalOf(largest);
+  if (total === 0n || !params.fetchQuote) return { maxAmount: total, suiteId, spends: largest, nOut };
+  const best = await quotesOfSpend(params.countNewShards, params.fetchQuote, nOut).most(notesOfAsset(params.notes, params.assetId));
+  if (!best) return { maxAmount: 0n, suiteId, spends: [], nOut };
   return {
-    maxAmount: max2,
-    feeLam: fee2,
-    suiteId: SUITE_2IN_UNION,
-    fetchedQuote: q2,
-    fetchedSuite2Quote: q2,
+    maxAmount: totalOf(best.spends) - best.fee,
+    suiteId: best.suiteId,
+    spends: best.spends,
+    nOut,
+    quote: best.quote,
+    ...(best.newImtShards !== undefined ? { newImtShards: best.newImtShards } : {}),
   };
 }
 
@@ -1552,12 +1542,6 @@ export function loadPendingDefiTickets(storage: Storage | null): PendingDefiTick
   } catch {
     // ignore corrupt entry
   }
-  try {
-    const legacy = storage.getItem(LEGACY_PENDING_DEFI_TICKET_KEY);
-    if (legacy) add(JSON.parse(legacy) as PendingDefiTicketRecord);
-  } catch {
-    // ignore corrupt legacy entry
-  }
   return list;
 }
 
@@ -1568,14 +1552,12 @@ function savePendingDefiTicketsStrict(storage: Storage | null, list: readonly Pe
   try {
     if (list.length === 0) {
       storage.removeItem(PENDING_DEFI_TICKETS_KEY);
-      storage.removeItem(LEGACY_PENDING_DEFI_TICKET_KEY);
     } else {
       const serialized = JSON.stringify(list);
       storage.setItem(PENDING_DEFI_TICKETS_KEY, serialized);
       if (storage.getItem(PENDING_DEFI_TICKETS_KEY) !== serialized) {
         throw new Error("read-back verification failed");
       }
-      storage.removeItem(LEGACY_PENDING_DEFI_TICKET_KEY);
     }
   } catch (err) {
     throw new Error(

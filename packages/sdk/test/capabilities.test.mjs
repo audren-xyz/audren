@@ -24,6 +24,7 @@ import {
   AudrenWallet,
   ImtClient,
   PermissionGrantRejectedError,
+  MAX_OPEN_REQUESTS_PER_GRANT,
   PermissionProofVerifier,
   RedundantForestClient,
   WalletPermissionController,
@@ -198,6 +199,17 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   const once = new PermissionProofVerifier();
   once.registerGrant(gOnce, goldmanTerms);
   assert.throws(() => once.registerGrant({ ...gOnce, purpose: "Trading eligibility" }, goldmanTerms), (e) => e instanceof PermissionGrantRejectedError && /already registered/.test(e.message));
+  // Open requests are bounded per grant: one customer asking for many does not block another.
+  const busy = new PermissionProofVerifier();
+  const gOther = { ...gOnce, grantId: new Uint8Array(32).fill(0x77) };
+  busy.registerGrant(gOnce, goldmanTerms);
+  busy.registerGrant(gOther, goldmanTerms);
+  const ask = (grantId, nowSec) => busy.issueRequest({ grantId, nowSec, snapshot: s0.snap });
+  const firstAsked = ask(gOnce.grantId, T);
+  for (let i = 1; i < MAX_OPEN_REQUESTS_PER_GRANT; i++) ask(gOnce.grantId, T);
+  assert.throws(() => ask(gOnce.grantId, T), /open requests/);
+  assert.doesNotThrow(() => ask(gOther.grantId, T));
+  assert.doesNotThrow(() => ask(gOnce.grantId, firstAsked.expiresAtSec), "expired requests make room");
   // Amounts are bigint u64 values; a number or string never compares its way past the threshold.
   assert.equal(rejectCode(gOnce, { ...goldmanTerms, minAmount: 100_000_000_000 }), "min_amount_mismatch");
   assert.equal(rejectCode({ ...gOnce, minAmount: "999999999999999" }, goldmanTerms), "min_amount_mismatch");
@@ -922,14 +934,22 @@ test("A gateway is untrusted: responses are validated, fees are capped, and sett
   for (const bad of [NaN, -1, 1.5, "501"]) assert.equal((await run(pending, new Set(), { asOfSlot: bad })).status, "submitted");
 
   // A spent nullifier only says SOME spend of that note landed. When the record knows its own output
-  // notes, one of them must be on chain; "spent by something else" is concluded only from one
-  // consistent view (asOfSlot given), because a leaf view older than the nullifier view looks the same.
+  // notes, they must be on chain. That they are missing means "spent by something else" only when the
+  // leaf view cannot be older than the spend: one ledger, or reads newer than the last slot it could land in.
   const mineCm = "cd".repeat(32);
   const withOutputs = { ...base, operationId: "s", nullifier1Hex: nfHex, outputCommitmentsHex: ["0x" + mineCm.toUpperCase()] };
   assert.equal((await run(withOutputs, new Set([nfHex]), { hasLeafCommitment: (cm) => cm === mineCm })).status, "confirmed");
   assert.equal((await run(withOutputs, new Set([nfHex]), { hasLeafCommitment: () => false, gatewayClient: liar("confirmed") })).status, "submitted");
-  const superseded = await run(withOutputs, new Set([nfHex]), { hasLeafCommitment: () => false, asOfSlot: 10, gatewayClient: liar("confirmed") });
-  assert.deepEqual([superseded.status, superseded.settledBy, /different transaction/.test(superseded.errorMessage)], ["failed", "chain", true]);
+  // No leaf lookup at all: the spend cannot be attributed yet.
+  assert.equal((await run(withOutputs, new Set([nfHex]), { asOfSlot: 900 })).status, "submitted");
+  // The payment landed at slot 105; the leaves were read at 100 and the nullifiers at 110.
+  const between = await run({ ...withOutputs, validUntilSlot: 500 }, new Set([nfHex]), { hasLeafCommitment: () => false, asOfSlot: 100 });
+  assert.deepEqual([between.status, between.settledBy], ["submitted", undefined]);
+  assert.equal((await run(between, new Set([nfHex]), { hasLeafCommitment: (cm) => cm === mineCm, asOfSlot: 110 })).status, "confirmed");
+  for (const conclusive of [{ oneLedger: true }, { asOfSlot: 501 }]) {
+    const superseded = await run({ ...withOutputs, validUntilSlot: 500 }, new Set([nfHex]), { hasLeafCommitment: () => false, gatewayClient: liar("confirmed"), ...conclusive });
+    assert.deepEqual([superseded.status, superseded.settledBy, /different transaction/.test(superseded.errorMessage)], ["failed", "chain", true]);
+  }
   assert.equal((await run({ ...withOutputs, nullifier1Hex: "0x" + nfHex.toUpperCase() }, new Set([nfHex]), { hasLeafCommitment: (cm) => cm === mineCm })).status, "confirmed");
 
   // An operation that never left the wallet is not settled by someone else's spend of its note.
@@ -962,7 +982,10 @@ test("A gateway is untrusted: responses are validated, fees are capped, and sett
   assert.equal((await tapAt(3, { validUntilSlot: 800 }, { asOfSlot: undefined })).status, "submitted");
   const skipped = await tapAt(9, { validUntilSlot: 800 });
   assert.deepEqual([skipped.status, skipped.settledBy], ["outcome_unknown", "chain"]);
-  // A closed card is left out of the evidence: nothing is concluded.
+  // A closed card takes no more taps and no longer says which ones landed.
+  const closed = await tapAt("closed", { validUntilSlot: 800 });
+  assert.deepEqual([closed.status, closed.settledBy, /closed/.test(closed.errorMessage)], ["outcome_unknown", "chain", true]);
+  // A card that could not be read is left out of the evidence: nothing is concluded.
   assert.equal((await run(cardOp, new Set(), { gatewayClient: liar("confirmed"), asOfSlot: 900 })).status, "submitted");
 
   // The wallet's own broadcast (no gateway): only its FINAL signature is evidence; a landed upload chunk is not.
@@ -1259,6 +1282,7 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
     ctPagePda,
     poolConfigPda,
     pubkeyBytes,
+    CONTACT_CHANNEL_INDICES,
     recoverOutgoingContactChannel,
     recoverWalletPortfolio,
     sealBearerFundingMemo,
@@ -2070,6 +2094,22 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   assert.equal(doorFvk.canSpend, false);
   assert.equal(doorFvk.unspentNotes.length, 1);
 
+  // The search covers every index a sender may use, so a channel after a gap, up to the last index, is found.
+  const lastIndex = CONTACT_CHANNEL_INDICES - 1;
+  const far = sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 7n, usdcAsset, gwLedger, {
+    cluster: "mainnet-beta",
+    channelIndex: lastIndex,
+  });
+  const farLedger = {
+    epoch: gwLedger.epoch,
+    leaves: [...gwLedger.leaves, far.cm],
+    mails: [...gwLedger.mails, { globalPos: gwLedger.leaves.length, mail: far.mail1166 }],
+    memos: gwLedger.memos,
+  };
+  const farChannel = recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, farLedger, { cluster: "mainnet-beta" });
+  assert.equal(farChannel?.channelIndex, lastIndex);
+  assert.equal(farChannel?.firstContactNote?.amount, 7n);
+
   const doorIvk = await inspectReadOnlyViewingKeyOnChain(bob.exportIvk().toBech32(), mockRpc, { cluster: "mainnet-beta", ledger: gwLedger });
   assert.equal(doorIvk.ok, true);
   assert.equal(doorIvk.scope, "incoming_only");
@@ -2839,6 +2879,31 @@ test("A pool-wide discovery scan that outgrows the response ceiling is repeated 
   };
   assert.deepEqual(await scanProgramAccountsInRanges(slowThenLimited, { prefixOffset: 56, key: (a) => a.pubkey, delayMs: 0 }), [{ pubkey: "three" }]);
   assert.equal(limited, 3);
+  // An RPC that is slow once answers the repeated request: no ranges now, and none the next time either.
+  const slowOnce = {};
+  const asked = [];
+  const answers = (timeouts) => async (range) => {
+    asked.push(range ?? null);
+    if (timeouts-- > 0) throw new HttpBoundsError("timeout", "too slow");
+    return [{ pubkey: "all" }];
+  };
+  for (const timeouts of [1, 0]) {
+    await scanProgramAccountsInRanges(answers(timeouts), { prefixOffset: 32, key: (a) => a.pubkey, delayMs: 0, memo: slowOnce });
+  }
+  assert.deepEqual(asked, [null, null, null]);
+  // The same inside a range walk: one slow range is asked again instead of being split into 256.
+  let slowRange = 0;
+  let rangeRequests = 0;
+  await scanProgramAccountsInRanges(
+    async (range) => {
+      if (!range) throw new HttpBoundsError("too_large", "x");
+      rangeRequests++;
+      if (base58Decode(range.memcmp.bytes)[0] === 9 && slowRange++ === 0) throw new HttpBoundsError("timeout", "too slow");
+      return [];
+    },
+    { prefixOffset: 32, key: (a) => a.pubkey, delayMs: 0 },
+  );
+  assert.equal(rangeRequests, 257);
   // Once a scan is known not to fit, the same client goes straight to ranges.
   const memo = {};
   let whole = 0;
@@ -2856,4 +2921,63 @@ test("A pool-wide discovery scan that outgrows the response ceiling is repeated 
     HttpBoundsError,
   );
   assert.equal(depth, 4);
+});
+
+test("Waiting for a confirmation survives failed status requests and ends at its own deadline", async () => {
+  const { SolanaRpcClient, HttpBoundsError } = await import("../dist/index.js");
+  const answer = (status, body, headers) => new Response(body, { status, headers });
+  const landed = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 9, err: null, confirmationStatus: "confirmed" }] } });
+  const replies = [() => answer(502, "bad gateway"), () => answer(504, "upstream timed out"), () => { throw new TypeError("network"); }, () => answer(200, landed)];
+  const flaky = new SolanaRpcClient("https://rpc.example", { fetch: async () => replies.shift()() });
+  assert.deepEqual(await flaky.confirmTransaction("sig", { pollMs: 1 }), { slot: 9, confirmationStatus: "confirmed" });
+
+  // The endpoint asks for a 15 s pause; the caller only has a fifth of a second.
+  const limited = new SolanaRpcClient("https://rpc.example", { fetch: async () => answer(429, "slow down", { "retry-after": "15" }) });
+  const from = Date.now();
+  await assert.rejects(limited.confirmTransaction("sig", { timeoutMs: 200, pollMs: 20 }), /timed out after 200 ms; the last status request failed: .*429/);
+  assert.ok(Date.now() - from < 2_000);
+
+  const failed = new SolanaRpcClient("https://rpc.example", {
+    fetch: async () => answer(200, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 9, err: { InstructionError: [0, { Custom: 6001 }] }, confirmationStatus: "processed" }] } })),
+  });
+  await assert.rejects(failed.confirmTransaction("sig"), /failed on-chain: .*6001/);
+
+  // A timeout reported by a proxy is a timeout, not an HTTP failure.
+  for (const status of [504, 524]) {
+    const proxy = new SolanaRpcClient("https://rpc.example", { fetch: async () => answer(status, "x") });
+    await assert.rejects(proxy.getSlot(), (e) => e instanceof HttpBoundsError && e.reason === "timeout");
+  }
+});
+
+test("A quote is good for as long as the gateway said, whatever this device's clock shows", async (t) => {
+  const { AudrenGatewayClient, WSOL_MINT, DEFAULT_PROGRAM_ID } = await import("../dist/index.js");
+  const gatewayNow = 1_800_000_000_000;
+  const quoteWith = async (extra) => {
+    const body = { quoteId: "q1", expiresAtMs: gatewayNow + 60_000, baseFeeLamports: "5000", totalFeeAtomic: "10000", feeMint: WSOL_MINT, feeDest: DEFAULT_PROGRAM_ID, ...extra };
+    const gw = new AudrenGatewayClient("https://gw.example", { fetch: async () => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } }) });
+    return gw.quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true });
+  };
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (const skewMs of [-3_600_000, 0, 300_000, 3 * 86_400_000]) {
+    t.mock.timers.setTime(gatewayNow + skewMs);
+    const quote = await quoteWith({ issuedAtMs: gatewayNow });
+    assert.equal(quote.expiresAtMs, gatewayNow + skewMs + 60_000);
+  }
+  // A quote that says nothing about its issue time can only be read against this clock.
+  await assert.rejects(quoteWith({}), /this device's clock is ahead/);
+  await assert.rejects(quoteWith({ issuedAtMs: gatewayNow + 58_000 }), /expired or about to expire$/);
+  await assert.rejects(quoteWith({ issuedAtMs: "now" }), /issuedAtMs/);
+});
+
+test("ImtClient.countNewShards counts each shard nobody has spent into once", () => {
+  const imt = new ImtClient();
+  const nf = (shard, tail) => { const b = new Uint8Array(32).fill(tail); b[0] = shard; return b; };
+  assert.equal(imt.isShardOpen(7), false);
+  imt.insert(nf(7, 1));
+  assert.equal(imt.isShardOpen(7), true);
+  assert.equal(imt.countNewShards([nf(7, 2)]), 0);
+  assert.equal(imt.countNewShards([nf(7, 2), nf(9, 2)]), 1);
+  assert.equal(imt.countNewShards([nf(9, 1), nf(9, 2)]), 1, "two notes of one shard open it once");
+  assert.equal(imt.countNewShards([nf(0, 1), nf(255, 2)]), 2);
+  assert.equal(imt.countNewShards([]), 0);
 });

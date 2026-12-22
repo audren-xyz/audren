@@ -565,16 +565,22 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert_ne!(spec.router_accs_hash, audren_prover::sha256_slices(&[&keys, &[1u8, 0, 1, 0, 0, 0, 0]]).to_vec());
     assert!(audren_hash_router_spec(vec![], listed, vec![], "not-an-address".into()).is_err());
     // The same route the Swift and Kotlin suites hash, with the same expected bytes.
-    let (wsol, system, pid_s) = ("So11111111111111111111111111111111111111112", "11111111111111111111111111111111", v["program_id"].as_str().unwrap());
+    // The System Program is listed writable: Solana never lets a transaction write it, so it counts as read-only.
+    let (wsol, usdc, system, pid_s) = (
+        "So11111111111111111111111111111111111111112",
+        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        "11111111111111111111111111111111",
+        v["program_id"].as_str().unwrap(),
+    );
     let named = |k: &str, is_writable: bool| FfiRouterAccount { pubkey: k.to_string(), is_writable };
     let shared = audren_hash_router_spec(
         b"route".to_vec(),
-        vec![named(wsol, true), named(wsol, false), named(pid_s, true), named(wsol, false), named(wsol, false), named(system, false)],
-        vec![system.to_string()],
+        vec![named(wsol, true), named(wsol, false), named(pid_s, true), named(wsol, false), named(usdc, false), named(system, true)],
+        vec![usdc.to_string()],
         pid_s.to_string(),
     )
     .unwrap();
-    assert_eq!(hex_enc(&shared.router_accs_hash), "b87a455e99777f40e6bf1b2f2515b324a6c2d3c0f35bb7e66d5136b354c3152e");
+    assert_eq!(hex_enc(&shared.router_accs_hash), "c59e64c662b6ec84fc07de1bdb96bb174ac95089674d01a06573c7463be53d2d");
     assert_eq!(hex_enc(&shared.router_ix_hash), "8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976");
 
     // Mobile portfolio recovery exports: fast card matcher + fast cold reclaim + local DeFi ticket matching

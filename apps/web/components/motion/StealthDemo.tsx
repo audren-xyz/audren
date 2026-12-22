@@ -9,7 +9,7 @@ import { usePhase } from "./useDocks";
 
 const PAYMENTS = [
   { payer: "Alice", amount: "500 USDC", note: "First contact · 1,166 B X-Wing channel setup", commitment: "0x34ec…291a" },
-  { payer: "Alice", amount: "120 USDC", note: "Repeat contact · 55 B memo (reuses rotated channel)", commitment: "0x2ee1…8d13" },
+  { payer: "Alice", amount: "120 USDC", note: "Repeat contact · 55 B memo (reuses saved channel)", commitment: "0x2ee1…8d13" },
   { payer: "Carol", amount: "2 SOL", note: "Fresh sender · unique one-time owner", commitment: "0x9c40…2723" },
 ] as const;
 

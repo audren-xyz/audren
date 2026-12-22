@@ -913,8 +913,6 @@ impl AudrenWallet {
         recipient_owner_pk: &Digest,
         recipient_xwing_pk: &[u8; XWING_PK_LEN],
         ledger: &AudrenLedgerState,
-        max_channels: u32,
-        gap_limit: u32,
         max_rotations: u32,
     ) -> Option<RecoveredOutgoingContactChannel> {
         recover_outgoing_contact_channel(
@@ -925,8 +923,6 @@ impl AudrenWallet {
             recipient_owner_pk,
             recipient_xwing_pk,
             ledger,
-            max_channels,
-            gap_limit,
             max_rotations,
         )
     }
@@ -948,7 +944,6 @@ impl AudrenWallet {
         ledger: &AudrenLedgerState,
         channel_index: Option<u32>,
         min_channel_index: u32,
-        max_channels: u32,
     ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel, u32), &'static str> {
         send_stealth_xwing_seed_recoverable(
             program_id,
@@ -963,7 +958,6 @@ impl AudrenWallet {
             ledger,
             channel_index,
             min_channel_index,
-            max_channels,
         )
     }
 }
@@ -1514,7 +1508,14 @@ impl std::fmt::Debug for RecoveredOutgoingContactChannel {
     }
 }
 
+/// How many first contacts one sender can make with one recipient (per program, cluster and epoch).
+/// Sending picks its index from this range and recovery looks at every index in it: indices are
+/// skipped whenever a first contact did not land, so a run of missing ones never means that no later
+/// one exists.
+pub const CONTACT_CHANNEL_INDICES: u32 = 64;
+
 /// Recover an outgoing seed-derived Contact Channel purely from `(program_id, cluster, epoch, sender_seed, recipient_owner_pk, recipient_xwing_pk)` + `ledger`.
+/// The channel of the highest first-contact index found on chain is returned.
 #[allow(clippy::too_many_arguments)]
 pub fn recover_outgoing_contact_channel(
     program_id: &[u8; 32],
@@ -1524,18 +1525,12 @@ pub fn recover_outgoing_contact_channel(
     recipient_owner_pk: &Digest,
     recipient_xwing_pk: &[u8; XWING_PK_LEN],
     ledger: &AudrenLedgerState,
-    max_channels: u32,
-    gap_limit: u32,
     max_rotations: u32,
 ) -> Option<RecoveredOutgoingContactChannel> {
-    let cap = max_channels.clamp(1, 256);
-    let eff_gap = gap_limit.max(1);
     let eff_rot = max_rotations.clamp(1, MAX_CHANNEL_ROTATIONS);
     let owner_bytes = digest_to_bytes(recipient_owner_pk);
-    let mut latest: Option<RecoveredOutgoingContactChannel> = None;
-    let mut gap = 0u32;
 
-    for channel_index in 0..cap {
+    for channel_index in (0..CONTACT_CHANNEL_INDICES).rev() {
         let coins = derive_deterministic_contact_channel_coins(
             program_id,
             cluster,
@@ -1557,13 +1552,8 @@ pub fn recover_outgoing_contact_channel(
         .ok()?;
         let ct_xwing = &probe_mail[..XWING_CT_LEN];
         let Some(mail_hit) = ledger.mails.iter().find(|m| &m.mail[..XWING_CT_LEN] == ct_xwing) else {
-            gap += 1;
-            if gap >= eff_gap {
-                break;
-            }
             continue;
         };
-        gap = 0;
         let mut repeat_payments = Vec::new();
         let mut max_used_epoch: Option<u32> = None;
         // Scan every CONTACT_CH memo from unmutated `base_ch` (rot_epoch = 0) so out-of-order lower-epoch memos are never missed!
@@ -1592,7 +1582,7 @@ pub fn recover_outgoing_contact_channel(
                 ready_ch.rotate();
             }
         }
-        latest = Some(RecoveredOutgoingContactChannel {
+        return Some(RecoveredOutgoingContactChannel {
             channel_index,
             next_rot_epoch: ready_ch.rot_epoch,
             channel: ready_ch,
@@ -1600,7 +1590,7 @@ pub fn recover_outgoing_contact_channel(
             repeat_payments,
         });
     }
-    latest
+    None
 }
 
 /// Seed-recoverable first-contact X-Wing mail sender, strictly scoped to `(program_id, cluster, epoch)`.
@@ -1622,7 +1612,7 @@ pub fn recover_outgoing_contact_channel(
 ///
 /// `channel_index = Some(i)` pins an index (rejected when `i < min_channel_index` or already on
 /// chain). `None` selects one past the highest index seen on-chain within
-/// `min_channel_index..max_channels.clamp(1, 256)` (or `min_channel_index` when none is): holes
+/// `min_channel_index..CONTACT_CHANNEL_INDICES` (or `min_channel_index` when none is): holes
 /// below a later on-chain index are never filled, because a hole is exactly what a withheld or
 /// still in-flight mail looks like.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1639,10 +1629,8 @@ pub fn send_stealth_xwing_seed_recoverable(
     ledger: &AudrenLedgerState,
     channel_index: Option<u32>,
     min_channel_index: u32,
-    max_channels: u32,
 ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel, u32), &'static str> {
     let owner_bytes = digest_to_bytes(recipient_owner_pk);
-    let cap = max_channels.clamp(1, 256);
     let ct_on_chain = |ct: &[u8]| ledger.mails.iter().any(|m| &m.mail[..XWING_CT_LEN] == ct);
     let seal = |idx: u32| {
         let coins = derive_deterministic_contact_channel_coins(
@@ -1665,6 +1653,9 @@ pub fn send_stealth_xwing_seed_recoverable(
     };
 
     if let Some(idx) = channel_index {
+        if idx >= CONTACT_CHANNEL_INDICES {
+            return Err("outgoing contact channel_index is out of range");
+        }
         if idx < min_channel_index {
             return Err("outgoing contact channel_index is below the caller's min_channel_index floor");
         }
@@ -1676,13 +1667,13 @@ pub fn send_stealth_xwing_seed_recoverable(
     }
 
     let mut next = min_channel_index;
-    for idx in min_channel_index..cap {
+    for idx in min_channel_index..CONTACT_CHANNEL_INDICES {
         let (_, _, mail, _) = seal(idx)?;
         if ct_on_chain(&mail[..XWING_CT_LEN]) {
             next = idx + 1;
         }
     }
-    if next >= cap {
+    if next >= CONTACT_CHANNEL_INDICES {
         return Err("no unused outgoing contact channel_index within scan range");
     }
     let (rho, cm, mail, ch) = seal(next)?;
@@ -1910,7 +1901,6 @@ mod contact_ch_self_backup_tests {
                 &ledger,
                 None,
                 0,
-                16,
             )
             .expect("seed-recoverable first contact");
         assert_eq!(ch_idx, 0);
@@ -1928,7 +1918,6 @@ mod contact_ch_self_backup_tests {
                 &ledger,
                 None,
                 0,
-                16,
             )
             .expect("devnet first contact");
         assert_ne!(&mail1166[..XWING_CT_LEN], &dev_mail[..XWING_CT_LEN]);
@@ -1972,8 +1961,6 @@ mod contact_ch_self_backup_tests {
                 &bob.owner_pk(),
                 &bob.public_address().xwing_pk,
                 &ledger,
-                16,
-                4,
                 32,
             )
             .expect("recover outgoing channel");
@@ -1990,8 +1977,6 @@ mod contact_ch_self_backup_tests {
                 &bob.owner_pk(),
                 &bob.public_address().xwing_pk,
                 &ledger,
-                16,
-                4,
                 32,
             )
             .is_none());
@@ -2010,7 +1995,6 @@ mod contact_ch_self_backup_tests {
                 ledger,
                 channel_index,
                 min_channel_index,
-                16,
             )
         };
         assert!(send(&ledger, Some(0), 0).is_err());
@@ -2027,7 +2011,8 @@ mod contact_ch_self_backup_tests {
         assert_eq!(floored_idx, 1);
         assert_ne!(&floored_mail[..XWING_CT_LEN], &mail1166[..XWING_CT_LEN]);
         assert!(send(&withheld, Some(0), ch_idx + 1).is_err(), "pinned index below the floor is rejected");
-        assert!(send(&withheld, None, 16).is_err(), "floor at the scan ceiling leaves no index");
+        assert!(send(&withheld, None, CONTACT_CHANNEL_INDICES).is_err(), "a floor at the end of the range leaves no index");
+        assert!(send(&withheld, Some(CONTACT_CHANNEL_INDICES), 0).is_err(), "recovery would never look at this index");
         // With the mail visible the automatic selection skips it as well.
         assert_eq!(send(&ledger, None, 0).unwrap().4, 1);
         assert_eq!(send(&ledger, None, 2).unwrap().4, 2);
@@ -2042,6 +2027,20 @@ mod contact_ch_self_backup_tests {
             mail: mail_idx2,
         });
         assert_eq!(send(&only_idx2, None, 0).unwrap().4, 3);
+
+        // Recovery finds a first contact wherever the sender could have put it, however many before it never landed.
+        let mut only_last = withheld.clone();
+        let (_, _, mail, _, last) = send(&withheld, Some(CONTACT_CHANNEL_INDICES - 1), 0).unwrap();
+        only_last.mails.push(CiphertextMailEntry {
+            global_pos: 1,
+            kem_mode: KEM_MODE_XWING,
+            view_tag: [mail[1120], mail[1121], mail[1122]],
+            mail,
+        });
+        let found = alice
+            .recover_outgoing_contact_channel(&pid, "mainnet-beta", 0, &bob.owner_pk(), &bob.public_address().xwing_pk, &only_last, 32)
+            .expect("the last index is found");
+        assert_eq!(found.channel_index, last);
 
         // DeFi escrow tickets are matched locally among ALL program tickets by the `nf1` stored
         // inside each account; nothing wallet-specific is ever derived into an RPC query.
@@ -2304,7 +2303,7 @@ mod authenticated_scan_tests {
         let (notes, _) = bob.recover_all_from_gma(&ledger, None, u32::MAX);
         assert_eq!(notes.len(), 1);
         assert!(recover_outgoing_contact_channel(
-            &[0x11u8; 32], "mainnet-beta", 0, &[0x91u8; 32], &bob.owner_pk(), &xwing_pk, &ledger, 4, 2, u32::MAX,
+            &[0x11u8; 32], "mainnet-beta", 0, &[0x91u8; 32], &bob.owner_pk(), &xwing_pk, &ledger, u32::MAX,
         )
         .is_none());
 

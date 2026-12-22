@@ -76,7 +76,7 @@ export default function TermsPage() {
                   <tr>
                     <td className={s.tableLead}>Gateway Contract</td>
                     <td><code>{AUDREN.gatewayApiVersion}</code></td>
-                    <td><code>Zero-database Cloudflare Workers + Node 22+</code></td>
+                    <td><code>Cloudflare Workers + Node 22+</code></td>
                   </tr>
                 </tbody>
               </table>

@@ -1144,7 +1144,7 @@ export class SolanaRpcHttpError extends Error {
 const SCAN_RANGE_MAX_PREFIX_BYTES = 4;
 /** Pause between range requests: 120 a minute, leaving room under a typical per-minute RPC rate limit for everything else. */
 const SCAN_RANGE_DELAY_MS = 500;
-/** How often one range is asked again after the RPC said "too many requests", and the longest single wait. */
+/** How often one request is asked again after the RPC said "too many requests", and the longest single wait. */
 const SCAN_RANGE_MAX_RETRIES = 5;
 const SCAN_RANGE_MAX_WAIT_MS = 30_000;
 /** The same for any single RPC call. */
@@ -1167,18 +1167,36 @@ const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * byte deeper (up to four bytes). The ranges are always all 256 values in order, so the requests never
  * depend on what a wallet owns. Results are merged by `key`.
  *
- * A range answered with "too many requests" is asked again after the wait the RPC named. Pass the RPC
- * client as `memo` to skip the single-answer attempt once it is known not to fit.
+ * A request answered with "too many requests" is repeated after the wait the RPC named, and one that
+ * ran into the deadline is repeated once: an RPC that was slow for a moment must not turn one request
+ * into hundreds. Pass the RPC client as `memo` to skip the single-answer attempt once it is known not to fit.
  */
 export async function scanProgramAccountsInRanges<T>(
   scan: (range?: { memcmp: { offset: number; bytes: string } }) => Promise<T[]>,
   opts: { prefixOffset: number; key: (item: T) => string; delayMs?: number; memo?: object },
 ): Promise<T[]> {
   const doesNotFit = (err: unknown): boolean => err instanceof HttpBoundsError && (err.reason === "too_large" || err.reason === "timeout");
+  const ask = async (range?: { memcmp: { offset: number; bytes: string } }): Promise<T[]> => {
+    let limited = 0;
+    let timedOut = false;
+    for (;;) {
+      try {
+        return await scan(range);
+      } catch (err) {
+        if (err instanceof HttpBoundsError && err.reason === "timeout" && !timedOut) {
+          timedOut = true;
+        } else if (err instanceof SolanaRpcHttpError && err.status === 429 && limited++ < SCAN_RANGE_MAX_RETRIES) {
+          await pause(Math.min(err.retryAfterMs ?? 2_000, SCAN_RANGE_MAX_WAIT_MS));
+        } else {
+          throw err;
+        }
+      }
+    }
+  };
   const known = opts.memo ? scansNeedingRanges.get(opts.memo) : undefined;
   if (!known?.has(opts.prefixOffset)) {
     try {
-      return await scan();
+      return await ask();
     } catch (err) {
       if (!doesNotFit(err)) throw err;
     }
@@ -1186,22 +1204,12 @@ export async function scanProgramAccountsInRanges<T>(
   }
   const delayMs = opts.delayMs ?? SCAN_RANGE_DELAY_MS;
   const merged = new Map<string, T>();
-  const scanRange = async (bytes: Uint8Array): Promise<T[]> => {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await scan({ memcmp: { offset: opts.prefixOffset, bytes: base58Encode(bytes) } });
-      } catch (err) {
-        if (!(err instanceof SolanaRpcHttpError) || err.status !== 429 || attempt >= SCAN_RANGE_MAX_RETRIES) throw err;
-        await pause(Math.min(err.retryAfterMs ?? 2_000, SCAN_RANGE_MAX_WAIT_MS));
-      }
-    }
-  };
   const walk = async (prefix: number[]): Promise<void> => {
     for (let b = 0; b < 256; b++) {
       const bytes = Uint8Array.from([...prefix, b]);
       if (delayMs > 0) await pause(delayMs);
       try {
-        for (const item of await scanRange(bytes)) merged.set(opts.key(item), item);
+        for (const item of await ask({ memcmp: { offset: opts.prefixOffset, bytes: base58Encode(bytes) } })) merged.set(opts.key(item), item);
       } catch (err) {
         if (!doesNotFit(err) || bytes.length >= SCAN_RANGE_MAX_PREFIX_BYTES) throw err;
         await walk(Array.from(bytes));
@@ -1230,6 +1238,12 @@ const SCALAR_RPC_METHODS: ReadonlySet<string> = new Set([
   "getFeeForMessage",
   "isBlockhashValid",
 ]);
+
+interface SignatureStatus {
+  slot: number;
+  err: unknown;
+  confirmationStatus?: string;
+}
 
 export interface SolanaRpcClientOptions {
   fetch?: typeof fetch;
@@ -1262,9 +1276,10 @@ export class SolanaRpcClient {
   /**
    * One JSON-RPC call under a deadline and a body ceiling. The RPC endpoint is untrusted input:
    * an oversized or never-ending answer is an `HttpBoundsError`, and RPC-supplied error text is
-   * sanitised and truncated before it reaches the thrown message.
+   * sanitised and truncated before it reaches the thrown message. `retryUntilMs` (a `Date.now()` value)
+   * stops the waits after "too many requests" at a deadline of the caller's own.
    */
-  async call<T>(method: string, params: unknown[]): Promise<T> {
+  async call<T>(method: string, params: unknown[], opts?: { retryUntilMs?: number }): Promise<T> {
     // "Too many requests" is the endpoint asking for a pause, not a failure: wait as long as it said
     // (bounded) and ask again, a limited number of times. Nothing was processed, so repeating is safe.
     for (let attempt = 0; ; attempt++) {
@@ -1272,7 +1287,9 @@ export class SolanaRpcClient {
         return await this.callOnce<T>(method, params);
       } catch (err) {
         if (!(err instanceof SolanaRpcHttpError) || err.status !== 429 || attempt >= RPC_RATE_LIMIT_RETRIES) throw err;
-        await pause(Math.min(err.retryAfterMs ?? 1_000, RPC_RATE_LIMIT_MAX_WAIT_MS));
+        const waitMs = Math.min(err.retryAfterMs ?? 1_000, RPC_RATE_LIMIT_MAX_WAIT_MS);
+        if (opts?.retryUntilMs !== undefined && Date.now() + waitMs >= opts.retryUntilMs) throw err;
+        await pause(waitMs);
       }
     }
   }
@@ -1299,6 +1316,10 @@ export class SolanaRpcClient {
       // (A bare 413 is not enough: it is also the status for a request body that is too large.)
       if (/"RESPONSE_TOO_LARGE"/.test(text)) {
         throw new HttpBoundsError("too_large", `Solana RPC ${method} answer is larger than the endpoint will relay`);
+      }
+      // A gateway timeout (504, or Cloudflare's 524) is the same event as our own deadline, seen from closer to the RPC.
+      if (resp.status === 504 || resp.status === 524) {
+        throw new HttpBoundsError("timeout", `Solana RPC ${method} timed out behind the endpoint (HTTP ${resp.status})`);
       }
       const retryAfter = resp.headers.get("retry-after");
       const retryAfterSec = retryAfter !== null && /^\d{1,6}$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : undefined;
@@ -1870,6 +1891,11 @@ export class SolanaRpcClient {
     return out;
   }
 
+  /**
+   * Waits until `signature` reaches `commitment`. Throws when Solana shows that it failed, or when
+   * `timeoutMs` (default 60 s) is over. A status request that fails says nothing about the transaction,
+   * so it is asked again until then.
+   */
   async confirmTransaction(
     signature: string,
     opts?: { commitment?: "confirmed" | "finalized"; timeoutMs?: number; pollMs?: number },
@@ -1878,15 +1904,20 @@ export class SolanaRpcClient {
     const timeoutMs = opts?.timeoutMs ?? 60_000;
     const pollMs = opts?.pollMs ?? 800;
     const deadline = Date.now() + timeoutMs;
+    let readFailure = "";
     while (Date.now() < deadline) {
-      const r = await this.call<{
-        value: Array<{
-          slot: number;
-          err: unknown;
-          confirmationStatus?: string;
-        } | null>;
-      }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }]);
-      const st = r.value[0];
+      let st: SignatureStatus | null = null;
+      try {
+        const r = await this.call<{ value?: Array<SignatureStatus | null> } | null>(
+          "getSignatureStatuses",
+          [[signature], { searchTransactionHistory: true }],
+          { retryUntilMs: deadline },
+        );
+        st = r?.value?.[0] ?? null;
+        readFailure = "";
+      } catch (err) {
+        readFailure = `; the last status request failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
       if (st) {
         if (st.err) {
           throw new Error(`Transaction ${signature} failed on-chain: ${JSON.stringify(st.err)}`);
@@ -1899,7 +1930,7 @@ export class SolanaRpcClient {
       }
       await new Promise((res) => setTimeout(res, pollMs));
     }
-    throw new Error(`Transaction ${signature} confirmation timed out after ${timeoutMs} ms`);
+    throw new Error(`Transaction ${signature} confirmation timed out after ${timeoutMs} ms${readFailure}`);
   }
 
   async sendAndConfirmV1(params: {

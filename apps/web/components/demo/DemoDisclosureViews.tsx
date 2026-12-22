@@ -847,7 +847,7 @@ export function ShareTxAuditPanel(props: {
             <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
               <div style={{ fontWeight: 600, color: "var(--ink)" }}>Full Watch-Only Key (<code>audfvk1…</code>)</div>
               <div style={{ marginTop: 4 }}>
-                Sees your entire Vault history, incoming payments, swaps, and live spent status—cannot spend funds or access Spending Cards.
+                Sees your deposits, change, incoming payments, and live spent status. Swap outputs and refunds appear as hints and are not counted in the balance. Cannot spend funds or access Spending Cards.
               </div>
               {wallet && (
                 <button
@@ -1705,7 +1705,7 @@ export function AuditorVerifierPanel(props: {
                 <strong>
                   {result.keyKind === "ivk"
                     ? "Incoming payments only (spent status unavailable)"
-                    : "Full read-only Vault history + live spentness"}
+                    : "Vault history + live spentness (this key cannot verify the amounts of swap outputs and refunds, so the balance leaves them out)"}
                 </strong>{" "}
                 · <strong>Read-only (cannot spend)</strong> · {result.notes.length} note{result.notes.length === 1 ? "" : "s"} found
               </div>
@@ -1784,8 +1784,15 @@ export function AuditorVerifierPanel(props: {
                         <span style={{ marginLeft: 8, color: "var(--muted)" }}>{sourceLabel(n.source)}</span>
                         {inv && <span style={{ marginLeft: 8, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>Ref: {inv}</span>}
                       </div>
-                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: n.spent ? "var(--muted)" : "var(--vault)" }}>
-                        Pos #{n.globalPos}{result.spentStatusAvailable ? (n.spent ? " · Spent" : " · Unspent") : ""}
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: n.spent || !n.commitmentAuthenticated ? "var(--muted)" : "var(--vault)" }}>
+                        Pos #{n.globalPos}
+                        {n.spent
+                          ? " · Spent"
+                          : !n.commitmentAuthenticated
+                            ? " · Amount not verified"
+                            : result.spentStatusAvailable
+                              ? " · Unspent"
+                              : ""}
                       </span>
                     </div>
                   );

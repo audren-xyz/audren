@@ -282,17 +282,19 @@ class ConformanceTest {
 
         // Router spec hashing over the flags the program sees: one account listed writable once and
         // read-only three times is writable everywhere, the authority is read-only everywhere, and an
-        // account the transaction marks writable is writable.
+        // account the transaction marks writable is writable. The System Program is read-only even when a
+        // route lists it writable: Solana never lets a transaction write it.
         val wsol = "So11111111111111111111111111111111111111112"
+        val usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         val systemProgram = "11111111111111111111111111111111"
         val listedRoute = listOf(
             FfiRouterAccount(wsol, true), FfiRouterAccount(wsol, false), FfiRouterAccount(pid, true),
-            FfiRouterAccount(wsol, false), FfiRouterAccount(wsol, false), FfiRouterAccount(systemProgram, false),
+            FfiRouterAccount(wsol, false), FfiRouterAccount(usdc, false), FfiRouterAccount(systemProgram, true),
         )
-        val routerSpec = audrenHashRouterSpec("route".toByteArray(Charsets.UTF_8), listedRoute, listOf(systemProgram), pid)
-        assertEquals(listOf(true, true, false, true, true, true), routerSpec.accounts.map { it.isWritable })
+        val routerSpec = audrenHashRouterSpec("route".toByteArray(Charsets.UTF_8), listedRoute, listOf(usdc), pid)
+        assertEquals(listOf(true, true, false, true, true, false), routerSpec.accounts.map { it.isWritable })
         assertEquals(listedRoute.map { it.pubkey }, routerSpec.accounts.map { it.pubkey })
-        assertEquals("b87a455e99777f40e6bf1b2f2515b324a6c2d3c0f35bb7e66d5136b354c3152e", bytesToHex(routerSpec.routerAccsHash))
+        assertEquals("c59e64c662b6ec84fc07de1bdb96bb174ac95089674d01a06573c7463be53d2d", bytesToHex(routerSpec.routerAccsHash))
         assertEquals("8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976", bytesToHex(routerSpec.routerIxHash))
         val routerSpecAgain = audrenHashRouterSpec("route".toByteArray(Charsets.UTF_8), routerSpec.accounts, emptyList(), pid)
         assertContentEquals(routerSpec.routerAccsHash, routerSpecAgain.routerAccsHash)

@@ -100,7 +100,7 @@ test("Relay gate refuses a fee above policy unless exactly that ask was approved
     blocked = e;
     assert.ok(e instanceof GatewayFeeBlockedError);
     assert.equal(e.verdict.code, "above_lamport_ceiling");
-    assert.match(e.message, /This gateway asks 2 SOL, far more than relaying a payment costs on Solana\. Normal network cost is at most 0\.05 SOL\./);
+    assert.match(e.message, /This gateway asks 2 SOL, more than the wallet accepts for a relay without asking you\. The limit is 0\.05 SOL\./);
     return true;
   });
   assert.doesNotThrow(() => assertGatewayFeeAllowed({ ...ask, feeAtomic: 5_000n, approval: null }));
@@ -153,14 +153,14 @@ test("A malformed fee or a fee in another token can never be approved", () => {
 
 test("Rejected-fee wording names the fee, the reason and the normal ceiling", () => {
   const share = describeRejectedFee(judgeGatewayFee({ feeAtomic: 500_000n, asset: OTHER, amountAtomic: 1_000_000n }), OTHER);
-  assert.equal(share.sentence, "This gateway asks 0.5 ABC, more than 10% of the amount you are moving. Normal network cost is at most 0.1 ABC.");
+  assert.equal(share.sentence, "This gateway asks 0.5 ABC, more than 10% of the amount you are moving. The limit is 0.1 ABC. A payment that has to open several new ledger pages can cost more; one made a little later may not have to.");
   const mint = describeRejectedFee(judgeGatewayFee({ feeAtomic: 1n, feeMint: USDC_MINT, asset: SOL }), SOL);
   assert.equal(mint.normal, null);
   assert.match(mint.sentence, /different token/);
 });
 
 test("One parser decides what a gateway amount is, for quotes and for fee planning alike", async () => {
-  const plan = await import("../dist/test-lib/withdrawal-plan.js");
+  const plan = await loadLib("withdrawal-plan");
   assert.equal(plan.gatewayAmount("5000"), gatewayAmount("5000"));
   for (const bad of ["-1", "1.5", "0x10", "", "18446744073709551616", -3, 1.5, 7, 7n, null]) {
     assert.throws(() => plan.gatewayAmount(bad), RangeError, `must reject ${String(bad)}`);

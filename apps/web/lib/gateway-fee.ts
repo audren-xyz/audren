@@ -223,8 +223,8 @@ function exactAmount(atomic: bigint, asset: Pick<FeeAsset, "decimals" | "symbol"
 }
 
 /**
- * Plain-language account of a rejected fee: what the gateway asks, why the wallet objects, and the most
- * a relay normally costs. `sentence` joins the three for places that show a single line.
+ * Plain-language account of a rejected fee: what the gateway asks, why the wallet objects, and the limit
+ * it was held against. `sentence` joins the three for places that show a single line.
  */
 export function describeRejectedFee(
   verdict: RejectedGatewayFee,
@@ -237,7 +237,7 @@ export function describeRejectedFee(
   switch (verdict.code) {
     case "above_lamport_ceiling":
     case "above_stablecoin_ceiling":
-      why = "far more than relaying a payment costs on Solana";
+      why = "more than the wallet accepts for a relay without asking you";
       break;
     case "above_share_ceiling":
       why = `more than ${DEFAULT_GATEWAY_FEE_POLICY.maxShareBps / 100}% of the amount you are moving`;
@@ -252,7 +252,7 @@ export function describeRejectedFee(
       why = "the value is not a valid amount";
   }
   if (verdict.ceilingAtomic !== undefined) {
-    normal = `Normal network cost is at most ${exactAmount(verdict.ceilingAtomic, asset)}.`;
+    normal = `The limit is ${exactAmount(verdict.ceilingAtomic, asset)}. A payment that has to open several new ledger pages can cost more; one made a little later may not have to.`;
   }
   const sentence = `${asks}, ${why}.${normal ? ` ${normal}` : ""}`;
   return { asks, why, normal, sentence };

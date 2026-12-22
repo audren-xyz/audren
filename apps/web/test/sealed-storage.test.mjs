@@ -302,6 +302,50 @@ test("Setting, changing or removing the passphrase seals every entry again under
   }
 });
 
+test("A record written while the passphrase key is being derived is in the vault afterwards", async () => {
+  const backing = memoryStorage();
+  const deps = { backing, deviceKeys: deviceKeyStore(), subtle: crypto.subtle };
+  const vault = await openSealedVault(deps);
+  hydrateVaultSeed(vault.storage, () => SEED);
+  // Writes at every turn of the event loop until the change is done, as a payment in progress would.
+  let changing = true;
+  let written = 0;
+  const change = vault.setPassphrase("correct horse battery").finally(() => (changing = false));
+  while (changing) {
+    vault.storage.setItem(`receipt-${written}`, String(written));
+    written++;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(await change, { ok: true });
+  assert.ok(written > 1, "the change took long enough for writes in between");
+  const reopened = (await (await openSealedVault(deps)).unlock("correct horse battery")).vault.storage;
+  for (let i = 0; i < written; i++) assert.equal(reopened.getItem(`receipt-${i}`), String(i), `record ${i} of ${written}`);
+  assert.equal(reopened.getItem(SEED_STORAGE_KEY), SEED);
+});
+
+test("A vault whose creation stops half-way opens on the next visit instead of staying locked", async () => {
+  const backing = memoryStorage();
+  const deviceKeys = deviceKeyStore();
+  const deps = { backing, deviceKeys, subtle: crypto.subtle };
+  const set = backing.setItem.bind(backing);
+  backing.setItem = (name, value) => {
+    if (name === WRAPPED_STORAGE_KEY_NAME) throw new Error("the tab was closed here");
+    set(name, value);
+  };
+  await openSealedVault(deps).catch(() => {});
+  backing.setItem = set;
+  const put = deviceKeys.putAcceptedKeys.bind(deviceKeys);
+  deviceKeys.putAcceptedKeys = async () => {
+    throw new Error("the tab was closed here");
+  };
+  await openSealedVault(deps).catch(() => {});
+  deviceKeys.putAcceptedKeys = put;
+  const next = await openSealedVault(deps);
+  assert.equal(next.status, "ready");
+  next.storage.setItem("contacts", "[1]");
+  assert.equal((await openSealedVault(deps)).storage.getItem("contacts"), "[1]");
+});
+
 test("A key record saved before the passphrase was set opens nothing when it is written back", async () => {
   const backing = memoryStorage();
   const deps = { backing, deviceKeys: deviceKeyStore(), subtle: crypto.subtle };

@@ -130,6 +130,7 @@ function explainUnusableAnswer(err: HttpBoundsError): string {
   const who = err.message.startsWith("Gateway ") ? "The gateway" : err.message.startsWith("Solana RPC ") ? "Solana RPC" : null;
   if (!who) return `${err.message}.`;
   if (err.reason === "timeout") return `${who} did not answer in time.`;
+  if (err.reason === "unreachable") return `${who} could not be reached, or the connection dropped before it answered.`;
   if (err.reason === "too_large") return `${who} sent an answer larger than the wallet accepts, so the wallet ignored it.`;
   return `${who} answered with a redirect, which the wallet does not follow.`;
 }
@@ -158,13 +159,4 @@ export function explainOperationError(err: unknown): string {
   if (err instanceof SolanaRpcHttpError) return explainRpcHttpError(err);
   if (err instanceof Error && FINAL_TEXT_ERRORS.has(err.name)) return err.message;
   return describeAudrenError(err instanceof Error ? err.message : String(err));
-}
-
-/**
- * The sentence for a failed hand-off to a gateway. A request that got no answer at all is said to be
- * exactly that, instead of the browser's own wording for a failed fetch.
- */
-export function explainRelayFailure(err: unknown): string {
-  if (err instanceof TypeError) return "The gateway could not be reached, or the connection dropped before it answered.";
-  return explainOperationError(err);
 }

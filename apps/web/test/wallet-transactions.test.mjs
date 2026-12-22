@@ -1,3 +1,4 @@
+import { loadLib } from "./helpers/load-lib.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -30,7 +31,7 @@ import {
   serializeV1Transaction,
   zeroDigest,
 } from "@audren-xyz/sdk";
-import {
+const {
   computeDirectSelfPayFundingLamports,
   computeMaxSpendableWithFee,
   lamportsPerByteFromRent1024,
@@ -38,7 +39,7 @@ import {
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
-} from "../dist/test-lib/withdrawal-plan.js";
+} = await loadLib("withdrawal-plan");
 import { DIRECT_BURNER_QUIET_MS, canAutoClearOnSync } from "../dist/test-lib/direct-recovery.js";
 
 test("Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
@@ -337,10 +338,11 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   const previewRes = await resolveSpendFeeQuote({
     notes: twoNotes,
     assetId: solAsset,
+    nOut: 2,
     targetAmount: 1_200_000n,
     fetchQuote: mockQuote(previewCalls),
   });
-  assert.deepEqual(previewCalls, [SUITE_1IN_UNION, SUITE_2IN_UNION]);
+  assert.deepEqual(previewCalls, [SUITE_1IN_UNION, SUITE_2IN_UNION, SUITE_1IN_UNION], "the last asks whether one note is exactly the amount plus its fee");
   assert.equal(previewRes.suiteId, SUITE_2IN_UNION);
   assert.equal(previewRes.quote.totalFeeAtomic, "3863150");
 
@@ -349,6 +351,7 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   const submitRes = await resolveSpendFeeQuote({
     notes: twoNotes,
     assetId: solAsset,
+    nOut: 2,
     targetAmount: 1_200_000n,
     fetchQuote: mockQuote(submitCalls),
   });
@@ -377,6 +380,7 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   const emptyRes = await resolveSpendFeeQuote({
     notes: twoNotes,
     assetId: solAsset,
+    nOut: 2,
     targetAmount: 0n,
     fetchQuote: mockQuote(emptyCalls),
   });
@@ -388,6 +392,7 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   const singleRes = await resolveSpendFeeQuote({
     notes: [makeNote(0, 10_000_000n)],
     assetId: solAsset,
+    nOut: 2,
     targetAmount: 1_200_000n,
     fetchQuote: mockQuote(singleCalls),
   });
@@ -395,7 +400,7 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   assert.equal(singleRes.suiteId, SUITE_1IN_UNION);
 });
 
-test("Dynamic Direct Self-Pay rollover funding, 2-in Max spendable, and cluster-scoped backup contacts", async () => {
+test("Dynamic Direct Self-Pay rollover funding and cluster-scoped backup contacts", async () => {
   // M4: Simultaneous LeafPage (8,256 B) + CompactMemoPage (8,256 B) + ProofBuf (48 + 15,103 B) at 2,575 lam/B
   const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
   assert.equal(lpb, 2_575n);
@@ -408,36 +413,6 @@ test("Dynamic Direct Self-Pay rollover funding, 2-in Max spendable, and cluster-
   // Peak rent alone is 32,047 * 2,575 = 82,521,025 lamports; dynamic funding MUST exceed both rent and old 70M cap!
   assert.ok(peakRolloverLamports > 82_521_025n, `Expected > 82,521,025 lamports, got ${peakRolloverLamports}`);
   assert.equal(lamportsPerByteFromRent1024(null), 6_960n, "RPC rent read fallback must use conservative 6,960 lam/B");
-
-  // M5: Two 50M-lamport notes with 1-in preview fee (651,338) vs 2-in fee (752,486) MUST resolve exact 99,247,514 max
-  const solAsset = deriveNativeSolAssetId();
-  const maxRes = await computeMaxSpendableWithFee({
-    notes: [
-      { assetId: solAsset, amount: 50_000_000n },
-      { assetId: solAsset, amount: 50_000_000n },
-    ],
-    assetId: solAsset,
-    currentPreviewFee: 651_338n,
-    currentPreviewSuiteId: SUITE_1IN_UNION,
-    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
-  });
-  assert.equal(maxRes.suiteId, SUITE_2IN_UNION);
-  assert.equal(maxRes.feeLam, 752_486n);
-  assert.equal(maxRes.maxAmount, 99_247_514n);
-
-  // M5 edge case: dust second note (50,000 lam) smaller than extra 2-in fee delta (101,148 lam) keeps 1-in max!
-  const dustRes = await computeMaxSpendableWithFee({
-    notes: [
-      { assetId: solAsset, amount: 50_000_000n },
-      { assetId: solAsset, amount: 50_000n },
-    ],
-    assetId: solAsset,
-    currentPreviewFee: 651_338n,
-    currentPreviewSuiteId: SUITE_1IN_UNION,
-    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
-  });
-  assert.equal(dustRes.suiteId, SUITE_1IN_UNION);
-  assert.equal(dustRes.maxAmount, 49_348_662n);
 
   // Backup contacts are restored per network; contacts without a network are not assigned to one.
   const scoped = planScopedBackupContactsRestore({
@@ -456,7 +431,7 @@ test("Dynamic Direct Self-Pay rollover funding, 2-in Max spendable, and cluster-
   assert.deepEqual(planScopedBackupContactsRestore({ permissionsState: undefined }).byCluster, {});
 });
 
-test("NullifierPage/ImtShard rollover funding, DeFi canonical sizes, and stale 2-in preview Max spendable", async () => {
+test("NullifierPage/ImtShard rollover funding and DeFi canonical sizes", async () => {
   const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
   // H1: Missing CompactMemoPage (8,256 B) + missing NullifierPage (8,256 B) + ProofBuf (48 + 15,103 B)
   const nfRolloverFunding = computeDirectSelfPayFundingLamports({
@@ -479,31 +454,31 @@ test("NullifierPage/ImtShard rollover funding, DeFi canonical sizes, and stale 2
     rentLamportsPerByte: lpb,
   });
   assert.equal(defiCanonical - defiOld, 960_475n, "Canonical AssetVault (288 B) + vaultAta (165 B) delta matches exact 960,475 lamports");
+});
 
-  // M6: Single 50M note or 50M+50K notes when previous preview was SUITE_2IN_UNION (752,486) MUST resolve exact 1-in max (49,348,662)!
-  const solAsset = deriveNativeSolAssetId();
-  const singleWithStale2In = await computeMaxSpendableWithFee({
-    notes: [{ assetId: solAsset, amount: 50_000_000n }],
-    assetId: solAsset,
-    currentPreviewFee: 752_486n,
-    currentPreviewSuiteId: SUITE_2IN_UNION,
-    fetchSuite1Quote: async () => ({ totalFeeAtomic: "651338" }),
-    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
-  });
-  assert.equal(singleWithStale2In.suiteId, SUITE_1IN_UNION);
-  assert.equal(singleWithStale2In.maxAmount, 49_348_662n);
+test("The maximum is what one or two notes leave after their own fee", async () => {
+  const assetId = deriveNativeSolAssetId();
+  const notes = (...amounts) => amounts.map((amount, globalPos) => ({ assetId, amount, globalPos }));
+  const fees = { [SUITE_1IN_UNION]: "651338", [SUITE_2IN_UNION]: "752486" };
+  const max = (list, extra = {}) =>
+    computeMaxSpendableWithFee({ notes: list, assetId, nOut: 2, fetchQuote: async (suiteId) => ({ totalFeeAtomic: fees[suiteId] }), ...extra });
 
-  const dustWithStale2In = await computeMaxSpendableWithFee({
-    notes: [
-      { assetId: solAsset, amount: 50_000_000n },
-      { assetId: solAsset, amount: 50_000n },
-    ],
-    assetId: solAsset,
-    currentPreviewFee: 752_486n,
-    currentPreviewSuiteId: SUITE_2IN_UNION,
-    fetchSuite1Quote: async () => ({ totalFeeAtomic: "651338" }),
-    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
+  const both = await max(notes(50_000_000n, 50_000_000n));
+  assert.deepEqual([both.suiteId, both.maxAmount, both.quote.totalFeeAtomic], [SUITE_2IN_UNION, 99_247_514n, "752486"]);
+  const single = await max(notes(50_000_000n));
+  assert.deepEqual([single.suiteId, single.maxAmount], [SUITE_1IN_UNION, 49_348_662n]);
+  const dust = await max(notes(50_000_000n, 50_000n));
+  assert.deepEqual([dust.suiteId, dust.maxAmount], [SUITE_1IN_UNION, 49_348_662n], "a second note worth less than its extra fee is left alone");
+  const selfPaid = await max(notes(50_000_000n, 50_000n), { fetchQuote: undefined });
+  assert.deepEqual([selfPaid.suiteId, selfPaid.maxAmount, selfPaid.quote], [SUITE_2IN_UNION, 50_050_000n, undefined]);
+  assert.equal((await max([])).maxAmount, 0n);
+
+  // Each option is quoted for the shards its own notes open: here only the smaller note opens one.
+  const asked = [];
+  const shards = await max(notes(50_000_000n, 40_000_000n), {
+    countNewShards: (spends) => spends.filter((n) => n.amount === 40_000_000n).length,
+    fetchQuote: async (suiteId, newImtShards) => { asked.push([suiteId, newImtShards]); return { totalFeeAtomic: fees[suiteId] }; },
   });
-  assert.equal(dustWithStale2In.suiteId, SUITE_1IN_UNION);
-  assert.equal(dustWithStale2In.maxAmount, 49_348_662n);
+  assert.deepEqual(asked, [[SUITE_2IN_UNION, 1]], "the largest note alone cannot leave more than both do");
+  assert.equal(shards.newImtShards, 1);
 });

@@ -50,7 +50,7 @@ import { NATIVE_SOL_ASSET_KEY, tokenLabel, type DiscoveredAsset } from "@/lib/as
 import { syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { AUDREN } from "@/lib/protocol";
 import { getVaultStorage } from "@/lib/vault-storage";
-import { defaultFullExitTarget, parseStrictWebAmount } from "@/lib/withdrawal-plan";
+import { largestTwoTotal, parseStrictWebAmount } from "@/lib/withdrawal-plan";
 import {
   assetIdForToken,
   formatCompactBalance,
@@ -298,10 +298,8 @@ export function DemoPermissionsView(props: {
   const maxProvableLive = useMemo(() => {
     if (!activeAsset) return 0n;
     const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
-    const matching = shieldedNotes.filter(
-      (n) => n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1],
-    );
-    return defaultFullExitTarget(matching) ?? 0n;
+    const matching = shieldedNotes.filter((n) => n.assetId[0] === aid[0] && n.assetId[1] === aid[1]);
+    return matching.length > 0 ? largestTwoTotal(matching) : 0n;
   }, [activeAsset, shieldedNotes]);
 
   const effectiveThresholdInput =
@@ -1630,7 +1628,7 @@ export function DemoPermissionsView(props: {
             Click <strong style={{ color: "var(--ink)" }}>Prove my live balance</strong> (or{" "}
             <strong style={{ color: "var(--ink)" }}>Try sample proof</strong>) to generate a real zero-knowledge proof
             in your browser bound to your exact recipient, purpose, cadence, and validity window—then test replay,
-            expiration, wrong recipient, post-spend invalidation, and instant revocation live.
+            expiration, wrong recipient, post-spend invalidation, and revocation live.
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1745,9 +1743,9 @@ export function DemoPermissionsView(props: {
 
         <p style={{ fontSize: 12.5, color: "var(--muted)", margin: 0, lineHeight: 1.58 }}>
           <strong style={{ color: "var(--ink)" }}>Cryptographic boundary:</strong> Expiration and single-use are enforced
-          by cooperating verifiers; revocation stops all future proofs immediately. Already-copied proofs remain
-          mathematically verifiable against their historical snapshot, which is why Audren never shares your permanent
-          viewing key for temporary checks.
+          by cooperating verifiers. Once you revoke, this wallet stops answering new requests; a verifier stops accepting
+          proofs once it records the revocation. Already-copied proofs remain mathematically verifiable against their
+          historical snapshot, which is why Audren never shares your permanent viewing key for temporary checks.
         </p>
 
         {receiptResult && (

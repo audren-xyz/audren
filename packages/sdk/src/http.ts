@@ -6,13 +6,13 @@
  * byte ceiling before and while reading, and hands back the bytes exactly once.
  */
 
-export type HttpBoundsReason = "timeout" | "too_large" | "redirect";
+export type HttpBoundsReason = "timeout" | "too_large" | "redirect" | "unreachable";
 
 export class HttpBoundsError extends Error {
   readonly reason: HttpBoundsReason;
 
-  constructor(reason: HttpBoundsReason, message: string) {
-    super(message);
+  constructor(reason: HttpBoundsReason, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "HttpBoundsError";
     this.reason = reason;
   }
@@ -124,6 +124,10 @@ export async function fetchBounded(
   } catch (e) {
     if (timedOut) {
       throw new HttpBoundsError("timeout", `${bounds.label} did not answer within ${bounds.timeoutMs} ms`);
+    }
+    // `fetch` reports every network failure as a bare TypeError that names neither the remote nor the request.
+    if (e instanceof TypeError && !outer?.aborted) {
+      throw new HttpBoundsError("unreachable", `${bounds.label} could not be reached, or the connection dropped before it answered`, { cause: e });
     }
     throw e;
   } finally {

@@ -26,8 +26,8 @@
 |---|---|---|
 | `audren.so` (Verifiable Docker sBPFv3 ELF) | `609,672 B` (`v1.0.0`, commit `3ca967b741408b030a46b3cfa3ad9b52fcf68d8f`) | Raw SHA-256 `395c541bfcc6556c253b2e90ff8e7535f0597230593d820b617b0e44618b5f99` · `solana-verify` hash `082faba35bd54ac6d5c768d59a8c42c00ed44ec610ab571681810cbf3c936724` · OtterSec `is_verified: true` |
 | `audren_prover.wasm` | `636,513 B` (`0 B` proving key) | SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15` |
-| `@audren-xyz/sdk` | `1.21.2` | Published on npm (`latest`) |
-| `@audren-xyz/gateway-core` | `1.11.0` | Published on npm (`latest`) |
+| `@audren-xyz/sdk` | `1.22.0` | Published on npm (`latest`) |
+| `@audren-xyz/gateway-core` | `1.12.0` | Published on npm (`latest`) |
 | `@audren-xyz/gateway-conformance` | `1.5.0` | Published on npm (`latest`) |
 | Verifiable Docker Base Image | Pinned digest | `solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` |
 | GitHub Release | `v1.0.0` | `https://github.com/audren-xyz/audren/releases/tag/v1.0.0` |

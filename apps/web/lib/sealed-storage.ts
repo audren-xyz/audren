@@ -451,12 +451,13 @@ function readyVault(deps: VaultDeps, deviceKey: CryptoKey, firstKey: Uint8Array,
         const nextKey = randomBytes(32);
         const nextStorage = createSealedStorage(deps.backing, nextKey);
         const nextPolicy: LockPolicy = next === null ? "device" : "passphrase";
-        const names: string[] = [];
-        for (let i = 0; i < storage.length; i++) {
-          const name = storage.key(i);
-          if (name !== null && name !== LOCK_POLICY_ENTRY) names.push(name);
+        const inner = await aesSeal(deps.subtle, deviceKey, nextKey);
+        let wrapped = `d1.${toB64(inner)}`;
+        if (next !== null) {
+          const salt = randomBytes(VAULT_PASSPHRASE_KDF.saltBytes);
+          const key = await passphraseKey(deps.subtle, next, salt, VAULT_PASSPHRASE_KDF.iterations);
+          wrapped = `p1.${VAULT_PASSPHRASE_KDF.iterations}.${toB64(salt)}.${toB64(await aesSeal(deps.subtle, key, inner))}`;
         }
-        const previousKeys = [...names, LOCK_POLICY_ENTRY].map((name) => storage.storedKeyFor(name));
         const written: string[] = [];
         const undo = async (): Promise<PassphraseChange> => {
           for (const name of written) nextStorage.removeItem(name);
@@ -469,6 +470,14 @@ function readyVault(deps: VaultDeps, deviceKey: CryptoKey, firstKey: Uint8Array,
         } catch {
           return { ok: false, reason: "not_stored" };
         }
+        // From here to the switch nothing is awaited: a value this page writes while the passphrase key is being
+        // derived is in the copy, and none can be written between the copy and the switch and then be deleted.
+        const names: string[] = [];
+        for (let i = 0; i < storage.length; i++) {
+          const name = storage.key(i);
+          if (name !== null && name !== LOCK_POLICY_ENTRY) names.push(name);
+        }
+        const previousKeys = [...names, LOCK_POLICY_ENTRY].map((name) => storage.storedKeyFor(name));
         try {
           for (const name of [...names, LOCK_POLICY_ENTRY]) {
             const value = name === LOCK_POLICY_ENTRY ? nextPolicy : storage.getItem(name);
@@ -480,21 +489,13 @@ function readyVault(deps: VaultDeps, deviceKey: CryptoKey, firstKey: Uint8Array,
         } catch {
           return undo();
         }
-
-        const inner = await aesSeal(deps.subtle, deviceKey, nextKey);
-        let wrapped = `d1.${toB64(inner)}`;
-        if (next !== null) {
-          const salt = randomBytes(VAULT_PASSPHRASE_KDF.saltBytes);
-          const key = await passphraseKey(deps.subtle, next, salt, VAULT_PASSPHRASE_KDF.iterations);
-          wrapped = `p1.${VAULT_PASSPHRASE_KDF.iterations}.${toB64(salt)}.${toB64(await aesSeal(deps.subtle, key, inner))}`;
-        }
         // The record is the switch: before it is written the previous key is in force and the new entries
         // are removed again; after it, the previous key is no longer accepted and its entries are deleted.
         if (!writeRecord(wrapped)) return undo();
-        await deps.deviceKeys.putAcceptedKeys([storageKeyId(nextKey)]).catch(() => {});
-        for (const k of previousKeys) deps.backing.removeItem(k);
         storageKey = nextKey;
         storage = nextStorage;
+        for (const k of previousKeys) deps.backing.removeItem(k);
+        await deps.deviceKeys.putAcceptedKeys([storageKeyId(nextKey)]).catch(() => {});
         return { ok: true };
       });
     },
@@ -509,9 +510,11 @@ async function createKeys(deps: VaultDeps, existingDeviceKey: CryptoKey | null):
   }
   const storageKey = randomBytes(32);
   const wrapped = `d1.${toB64(await aesSeal(deps.subtle, deviceKey, storageKey))}`;
+  // The key is accepted before its record exists: stopped in between, the next visit finds no record and starts over.
+  // The other way round it would find a record whose key was never accepted, and the empty vault would stay locked.
+  await deps.deviceKeys.putAcceptedKeys([storageKeyId(storageKey)]);
   deps.backing.setItem(WRAPPED_STORAGE_KEY_NAME, wrapped);
   if (deps.backing.getItem(WRAPPED_STORAGE_KEY_NAME) !== wrapped) return { status: "unavailable" };
-  await deps.deviceKeys.putAcceptedKeys([storageKeyId(storageKey)]);
   return (await admit(deps, deviceKey, storageKey, "device")) ?? { status: "unavailable" };
 }
 

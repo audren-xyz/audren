@@ -63,7 +63,10 @@ export default function PrivacyPage() {
                     Solana RPC requests through its hosted <code>/api/rpc</code> proxy (with no custom RPC input inside
                     the hosted UI). At the protocol level, self-hosting <code>apps/web</code> or using any SDK / raw
                     client connects directly to your chosen Solana RPC. Any RPC node or Gateway you call can see your IP
-                    address and request timing unless you use a VPN, Tor, or self-hosted endpoint.
+                    address and request timing unless you use a VPN, Tor, or self-hosted endpoint. Paying an{" "}
+                    <code>aud1…</code> or Solana address looks that address up on the RPC, which shows the recipient to
+                    it; a full <code>audpq1…</code> address avoids the lookup. Opening the Card tab reads your Card’s own
+                    address.
                   </li>
                   <li>
                     <strong>Direct Self-Pay Vault Transfer:</strong> In local-signer SDK/CLI flows, your signer is the
@@ -84,7 +87,9 @@ export default function PrivacyPage() {
                   <li>
                     <strong>Spending Card, Deposits, Exits &amp; DeFi:</strong> Spending Card checkouts (amount, token,
                     Card PDA, merchant), Deposits, Full Exits, and DeFi escrow swaps (one-time escrow PDA, router, tokens,
-                    amounts) are public on Solana. Even when cryptographic linkage is hidden, timing and exact-amount
+                    amounts) are public on Solana. The Card account also stores its reclaim destination in plain form.
+                    The wallet app sets it to your connected wallet (or that wallet’s token account), which links the
+                    Card to that wallet. Even when cryptographic linkage is hidden, timing and exact-amount
                     patterns can still correlate adjacent actions.
                   </li>
                 </ul>

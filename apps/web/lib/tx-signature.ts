@@ -1,4 +1,4 @@
-import { base58Encode } from "@audren-xyz/sdk";
+import { base58Encode, type SolanaRpcClient } from "@audren-xyz/sdk";
 
 const SIGNATURE_BYTES = 64;
 const TRANSACTION_V1_PREFIX = 0x81;
@@ -29,4 +29,25 @@ export function signatureFromSignedWire(wire: Uint8Array): string | null {
   const signature = wire.subarray(start, start + SIGNATURE_BYTES);
   if (signature.every((b) => b === 0)) return null;
   return base58Encode(signature);
+}
+
+/**
+ * Waits until Solana confirms a transaction a browser wallet sent. When it does not in time, the
+ * transaction is looked up once more, and what is not known is said: a wallet extension may have sent
+ * it with a newer blockhash, so its expiry cannot be told and no advice to send again is given.
+ */
+export async function confirmSentTransaction(
+  rpc: Pick<SolanaRpcClient, "confirmTransaction" | "getSignatureOutcomes">,
+  signature: string,
+): Promise<void> {
+  try {
+    await rpc.confirmTransaction(signature, { commitment: "confirmed", timeoutMs: 60_000 });
+  } catch (err) {
+    const seen = await rpc.getSignatureOutcomes([signature]).then(([s]) => s.outcome, () => "unknown" as const);
+    if (seen === "landed") return;
+    if (seen === "failed") throw err;
+    throw new Error(
+      `Solana has not confirmed the transaction (signature ${signature}). It may still have gone through, so check your balance or look the signature up on Solscan before trying again.`,
+    );
+  }
 }

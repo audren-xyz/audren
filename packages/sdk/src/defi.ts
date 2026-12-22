@@ -25,6 +25,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
+  RESERVED_ACCOUNT_KEYS,
 } from "./constants.js";
 import { fetchBounded, sanitizeRemoteText } from "./http.js";
 import { hashRouterSpec, ixSettleDefiEscrow } from "./instructions.js";
@@ -858,6 +859,7 @@ export function discoverIntermediateEscrowAtas(params: {
  * here, read-only there) and an account the outer instruction marks writable (a Token-2022 mint being
  * harvested, an escrow token account) are writable in all their occurrences. A hash taken over the
  * flags as the aggregator listed them would never match on chain, and the settlement would be refused.
+ * Native programs and sysvars (`RESERVED_ACCOUNT_KEYS`) are read-only whatever the route says.
  *
  * Pass `demoteEscrowAuth` (for `0x05`/`0x0E`) or `demoteCardPda` (for `0x12`): the CPI authority must
  * stay read-only in every occurrence, as the on-chain firewall requires.
@@ -874,6 +876,7 @@ export function normalizeRouterAccountsForHash(
   for (const a of routerAccs) if (a.isWritable) writableSomewhere.add(a.pubkey);
   return routerAccs.map((a) => {
     const forceReadonly =
+      RESERVED_ACCOUNT_KEYS.has(a.pubkey) ||
       (opts?.demoteCardPda && a.pubkey === opts.demoteCardPda) ||
       (opts?.demoteEscrowAuth && a.pubkey === opts.demoteEscrowAuth);
     return {
@@ -2508,6 +2511,11 @@ export class AudrenSwapRouter {
    * (or `'auto'` parallel race), and compiles instructions in ranked best-output order — automatically
    * falling back to the next valid candidate if the top quote fails CPI firewall, intermediate-ATA,
    * or Solana Tx v1 settlement-size validation!
+   *
+   * The escrow address appears on chain when the swap settles, so whoever sees it beforehand can tie the
+   * swap to the caller. In an `'auto'` race every aggregator therefore quotes for a throwaway address. Only
+   * the one being compiled learns the escrow address, and one that binds the address into its quote is asked
+   * again: its new quote must still pay at least the minimum output of the one that won.
    */
   async planPrivateSwap(
     req: Omit<SwapAdapterQuoteRequest, "userAuthority"> & {
@@ -2530,13 +2538,21 @@ export class AudrenSwapRouter {
     plan: NormalizedSwapRoutePlan;
   }> {
     const escrowAuthority = this.deriveEscrowAuthority(req.epoch, req.nf1);
+    const isRace = normalizeAggregatorId(req.provider ?? this.defaultProvider) === "auto";
     const { rankedQuotes, candidates } = await this.quote({
       ...req,
-      userAuthority: escrowAuthority.address,
+      userAuthority: isRace ? base58Encode(crypto.getRandomValues(new Uint8Array(32))) : escrowAuthority.address,
     });
     const failures: string[] = [];
-    for (const candidateQuote of rankedQuotes) {
+    for (const rankedQuote of rankedQuotes) {
+      let candidateQuote = rankedQuote;
       try {
+        if (isRace && this.adapters.get(rankedQuote.provider)?.capabilities.quoteRequiresUserPubkey) {
+          candidateQuote = (await this.quote({ ...req, provider: rankedQuote.provider, userAuthority: escrowAuthority.address })).winner;
+          if (candidateQuote.outAmount < rankedQuote.minOut) {
+            throw new Error("the price fell below the quoted minimum output before the route was built");
+          }
+        }
         const plan = await this.swapInstructions({
           quote: candidateQuote,
           userAuthority: escrowAuthority.address,
@@ -2575,8 +2591,8 @@ export class AudrenSwapRouter {
         return { escrowAuthority, quote: candidateQuote, candidates, plan };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        failures.push(`${candidateQuote.provider}: ${msg}`);
-        const entry = candidates.find((c) => c.provider === candidateQuote.provider);
+        failures.push(`${rankedQuote.provider}: ${msg}`);
+        const entry = candidates.find((c) => c.provider === rankedQuote.provider);
         if (entry) entry.error = msg;
       }
     }

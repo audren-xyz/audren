@@ -9,7 +9,7 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX, shortHash, solscanAccou
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
-  { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "~5.4k CU", pct: 0.4, note: "6-slot active-peaks ring · defeats deposit-burst RootHistory eviction" },
+  { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "~5.4k CU", pct: 0.4, note: "6-slot active-peaks ring · a pinned snapshot stays provable until later pins evict it" },
   { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "42k–72k CU", pct: 5.1, note: "Single tx today & w/ ML-DSA-44 · 889M pool" },
   { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "46k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
   { name: "0x12 CardSwap (WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "Single tx · ~1.34M CU free for any compatible Solana DEX/CPI route" },
@@ -104,14 +104,16 @@ export function ArchitectureExperience() {
               <strong>Capacity, Epochs &amp; Governance:</strong> Each epoch’s O(1) 4-ary 16×16 forest holds{" "}
               {AUDREN.maxNotesPerEpoch} notes (24.3 years at 100,000 notes/day; 243 years at 10k/day), and new epochs
               chain cleanly via <code>0x01 InitMaspEpoch</code> so the protocol never saturates permanently. Dual-Ring{" "}
-              <code>RootHistory</code> guarantees &ge;{AUDREN.rootHistoryMinAppends} concurrent appends of race immunity
-              (256 typical), backed by a 6-slot <code>CheckpointRing</code> (<code>0x16 PinCheckpoint</code>) that
-              defeats single-slot deposit-burst eviction. Every spend appends its nullifier(s) to a lazy-auto-init
+              <code>RootHistory</code> keeps a proof valid through &ge;{AUDREN.rootHistoryMinAppends} later appends (256
+              typical). A proof survives a larger deposit burst only if its exact snapshot was pinned in the 6-slot{" "}
+              <code>CheckpointRing</code> (<code>0x16 PinCheckpoint</code>) and later pins have not evicted that entry;
+              otherwise the sender re-proves, with no funds at risk. Every spend appends its nullifier(s) to a lazy-auto-init
               sequential <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to
               rebuild all 256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
               The escalation-only <code>guardian</code> is strictly capped at instant <code>PAUSE_SOFT (1)</code> (which blocks new private
               mints while keeping full public exits via <code>0x04 SpendMasp</code> or <code>0x13/0x14</code> with zero private change open within
-              per-asset <code>VaultGuard</code> limits); Pool Authority can trigger an instant <code>PAUSE_HARD (2)</code>, while unpausing
+              per-asset <code>VaultGuard</code> limits; a note larger than its mint’s per-instruction cap cannot exit whole during a soft
+              pause). Pool Authority can trigger an instant <code>PAUSE_HARD (2)</code>, which stops all pool spends, while unpausing
               and authority/parameter changes enforce the timelock delay (100 slots to 14 days at 200 ms slots, 24h execution grace).
               Token-2022 mints pass a safe 7-extension allowlist (<code>TransferFeeConfig</code>, <code>MetadataPointer</code>,{" "}
               <code>TokenMetadata</code>, <code>GroupPointer</code>, <code>TokenGroup</code>,{" "}

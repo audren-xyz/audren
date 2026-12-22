@@ -26,6 +26,7 @@ import {
   Wallet,
 } from "lucide-react";
 import {
+  CARD_MAX_TAPS,
   ASSET_KIND,
   AudrenLedgerState,
   AudrenSwapRouter,
@@ -76,6 +77,7 @@ import {
   decodeCompactAddress,
   decodeFullAddress,
   decryptVaultBackup,
+  MAX_VAULT_BACKUP_BYTES,
   defiTicketPda,
   deriveCardId,
   deriveCardSeedsFromMaster,
@@ -132,7 +134,6 @@ import {
   scanSenderBearerLinks,
   pubkeyBytes,
   receiveStealthXwing,
-  recoverOutgoingContactChannel,
   sealBearerFundingMemo,
   sealSelfBackupRandom,
   selectSpendableNotes,
@@ -154,6 +155,7 @@ import {
   type GatewayInfo,
   type NormalizedSwapQuote,
   type ProofSuiteId,
+  type NoteSelectionResult,
   type RecoveredNote,
   type SolanaInstruction,
   type SwapQuoteCandidate,
@@ -179,7 +181,6 @@ import {
   clusterCardNonceOffset,
   computeDirectSelfPayFundingLamports,
   computeMaxSpendableWithFee,
-  defaultFullExitTarget,
   feeBasisLabel,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
@@ -196,9 +197,17 @@ import {
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
+  largestTwoNotes,
+  largestTwoTotal,
+  newImtShardsOf,
+  quotedNotes,
+  shownQuote,
+  selectionOf,
+  quotePreview,
+  vaultQuoteRequest,
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
-  selectedNoteCount,
+  NOTES_CREATED,
   upsertBearerLinkStrictLocked,
   upsertPendingDefiTicketLocked,
   verifySendFeeConfirmation,
@@ -206,6 +215,7 @@ import {
   type PendingDefiTicketRecord,
   type ResolvedWithdrawalPlan,
   type SavedBearerLinkRecord,
+  type NotesCreated,
   type SendFeePreviewRecord,
   type WithdrawalPreviewContext,
   type WithdrawalQuoteInfo,
@@ -227,12 +237,12 @@ import {
   GatewayMismatchError,
   checkGatewayUrl,
   explainOperationError,
-  explainRelayFailure,
   gatewayReported,
   linkedGatewayPrompt,
   resolveActiveGateway,
 } from "@/lib/gateway-url";
 import { sealFirstContact } from "@/lib/channel-floor";
+import { usableChannel } from "@/lib/contact-channels";
 import {
   FeeApprovalSlot,
   GatewayFeeBlockedError,
@@ -249,7 +259,7 @@ import { STALE_LEDGER_EXPLANATION, StaleLedgerError, resetLedgerFloor, syncLedge
 import { MIN_VAULT_PASSPHRASE_LENGTH, VAULT_PASSPHRASE_KDF } from "@/lib/sealed-storage";
 import { walletEntryName, walletScopedStorage, type WalletStorage } from "@/lib/wallet-scope";
 import { isCompletePayment, scheduleFeePreview } from "@/lib/fee-preview";
-import { signatureFromSignedWire } from "@/lib/tx-signature";
+import { confirmSentTransaction, signatureFromSignedWire } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
   OutcomeUnknownError,
@@ -258,6 +268,8 @@ import {
   applyLedgerSnapshot,
   createSelfPayGate,
   describeEarlierAttemptLanded,
+  readSwapOutcome,
+  TAP_COUNTER_ONLY_CAVEAT,
   discardInDoubtSpends,
   findUnjudgeableSpends,
   guardMessageIsCurrent,
@@ -400,10 +412,35 @@ function currentTimestampMs(): number {
 
 /**
  * How long a signed payment stays valid, in slots (`SLOT_SECONDS` each; `slotsToMinutes` gives the time).
- * A self-paid proof is valid three times as long as one handed to a gateway, because that route waits for
- * a wallet approval and sends several transactions before the one that settles.
+ * The time starts before the proof is computed, which can take a minute on a slow device. A self-paid
+ * proof and a swap are valid longer than a proof handed to a gateway, because they also wait for a wallet
+ * approval and send several transactions before the one that settles. A Card tap needs no proof.
  */
-const VALIDITY_SLOTS = { gatewayProof: 600n, selfPaidProof: 1_800n, cardTap: 600n, swapTicket: 600n } as const;
+const VALIDITY_SLOTS = { gatewayProof: 1_200n, selfPaidProof: 1_800n, cardTap: 600n, swapTicket: 1_800n } as const;
+
+/**
+ * How many first-contact mails a payment to this recipient carries, as far as the wallet can tell on its own:
+ * none when it has an encrypted channel with them, else one.
+ */
+function firstContactMails(
+  recipient: string,
+  known: { contactBook: ContactChannelBook; wallet: AudrenWallet | null; ledger: AudrenLedgerState | null; cluster: ClusterId },
+): 0 | 1 {
+  const { contactBook, wallet, ledger, cluster } = known;
+  const full = decodeFullAddress(recipient);
+  const compact = full ? null : decodeCompactAddress(recipient);
+  const spendPk = full?.spendPk ?? compact?.spendPk;
+  const pk = spendPk ? digestFromBytes(spendPk) : null;
+  if (wallet && ledger && pk && full) {
+    const scope = { cluster, programId: AUDREN.programId, epoch: 0 };
+    return usableChannel({ book: contactBook, wallet, recipientOwnerPk: pk, recipientXwingPk: full.xwingPk, ledger, scope }) ? 0 : 1;
+  }
+  // Looking for the channel in the ledger needs the key in the recipient's directory entry. That lookup
+  // names the recipient to the RPC provider, so it happens once, when the payment is submitted; until
+  // then a saved contact is taken to have a channel.
+  if (pk && contactBook.getChannel(bytesToHex(digestToBytes(pk)))) return 0;
+  return contactBook.list().some((ch) => ch.address === recipient) ? 0 : 1;
+}
 
 /** What `submitVaultSpend` reports back to the form that started the payment. */
 interface VaultSpendResult {
@@ -619,11 +656,6 @@ function labelForMint(assets: readonly DiscoveredAsset[], mint: string): string 
   return found ? tokenLabel(found) : shortMintLabel(mint);
 }
 
-/** True when the synced ledger holds at least one nullifier in shard `shardId`, which means the shard's account exists. */
-function shardHoldsNullifier(ledger: AudrenLedgerState, shardId: number): boolean {
-  return ledger.imt.shards[shardId].leaves.some((leaf) => leaf.val.some((b) => b !== 0));
-}
-
 function noteNullifier(note: RecoveredNote, ownerNk: DigestKb): Uint8Array {
   return note.nullifierBytes ?? digestToBytes(hashNullifier(note.ephemNk ?? ownerNk, note.rho, note.globalPos));
 }
@@ -710,7 +742,6 @@ export function DemoExperience() {
     setDiscoveredActiveCards([]);
     setSelectedDiscoveredCard(null);
     setCardDiscoveryWarnings([]);
-    setLegacyCardFound(null);
     setCardLookupError(null);
     setConfirmCloseCard(false);
     setSwapQuote(null);
@@ -861,17 +892,6 @@ export function DemoExperience() {
     balance: bigint;
     nextTap: number;
   } | null>(null);
-  const [legacyCardFound, setLegacyCardFound] = useState<{
-    address: string;
-    ataAddress: string;
-    reclaimDest: string;
-    balance: bigint;
-    balanceUnavailable?: boolean;
-    inactivitySlots: bigint;
-    effectiveCardNonce: number;
-    label: string;
-  } | null>(null);
-  const [legacyLookupUnavailable, setLegacyLookupUnavailable] = useState(false);
   const [discoveredActiveCards, setDiscoveredActiveCards] = useState<DiscoveredSpendingCard[]>([]);
   const [selectedDiscoveredCard, setSelectedDiscoveredCard] = useState<DiscoveredSpendingCard | null>(null);
   const [cardDiscoveryWarnings, setCardDiscoveryWarnings] = useState<string[]>([]);
@@ -948,7 +968,6 @@ export function DemoExperience() {
   function resetCardSelectionState() {
     cardRefreshSeqRef.current += 1;
     setCardLiveInfo(null);
-    setLegacyCardFound(null);
     setCardLookupError(null);
     setCardFundFeePreview(null);
     setCardPayFeePreview(null);
@@ -1334,6 +1353,10 @@ export function DemoExperience() {
     return sortAssetsForDisplay(mapped);
   }, [discoveredAssets, shieldedByAssetKey]);
 
+  /** An asset's shielded balance as text: a dash while the Vault is locked or has not read the pool. */
+  const shieldedText = (a: { shieldedBalance: bigint; decimals: number }, digits: number): string =>
+    wallet && ledger ? formatCompactBalance(a.shieldedBalance, a.decimals, digits) : "—";
+
   const visibleVaultAssets = useMemo(() => {
     if (showEmptyAssets) return assetsWithShielded;
     const customSet = new Set(customMints);
@@ -1678,33 +1701,20 @@ export function DemoExperience() {
             : Promise.resolve({ ok: true as const, list: [] }),
         ]);
         const openTicketAddrs = new Set(openEscrows.list.map((e) => e.ticketAddress));
-        const checked = clusterTickets.map((t) =>
-          openEscrows.ok
-            ? { ok: true as const, info: openTicketAddrs.has(t.ticketAddress) ? { owner: AUDREN.programId } : null, ticket: t }
-            : { ok: false as const, info: null, ticket: t },
-        );
         const onchainDiscoveredEscrows = openEscrows.list;
         if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
         const liveSlot = BigInt(liveSlotNum);
         const surviving: PendingDefiTicketRecord[] = [];
         const seenTicketAddrs = new Set<string>();
-        for (const item of checked) {
-          if (!item.ok) {
-            surviving.push(item.ticket);
-            seenTicketAddrs.add(item.ticket.ticketAddress);
-          } else if (item.info && item.info.owner === AUDREN.programId) {
-            const confirmedOpen = item.ticket.status === "open" ? item.ticket : { ...item.ticket, status: "open" as const };
-            surviving.push(confirmedOpen);
-            seenTicketAddrs.add(confirmedOpen.ticketAddress);
-          } else if (item.info === null) {
-            const expired = liveSlot > 0n && liveSlot > BigInt(item.ticket.expirySlot);
-            if (expired) {
-              await removePendingDefiTicketLocked(walletStore(), item.ticket.cluster, item.ticket.ticketAddress);
-            } else {
-              surviving.push(item.ticket);
-              seenTicketAddrs.add(item.ticket.ticketAddress);
-            }
+        for (const ticket of clusterTickets) {
+          const listed = openTicketAddrs.has(ticket.ticketAddress);
+          if (!listed && openEscrows.ok && liveSlot > BigInt(ticket.expirySlot)) {
+            await removePendingDefiTicketLocked(walletStore(), ticket.cluster, ticket.ticketAddress);
+            continue;
           }
+          // A swap is called open only when this refresh saw its ticket.
+          surviving.push({ ...ticket, status: listed ? "open" : ticket.status === "open" ? "submitted" : ticket.status });
+          seenTicketAddrs.add(ticket.ticketAddress);
         }
         // Merge any open or expired DefiTicket found on chain from the seed alone.
         for (const esc of onchainDiscoveredEscrows) {
@@ -1806,13 +1816,12 @@ export function DemoExperience() {
     maxResolveSeqRef.current += 1;
   }, [selectedAssetKey, cardAssetKey, sendRecipient, submissionMode, activeGatewayUrl, cluster, walletTab, seedHex]);
 
-  // Refresh active Spending Card on-chain status when on Card tab (sequence-guarded + legacy-card discovery!)
+  // Refresh active Spending Card on-chain status when on Card tab (sequence-guarded)
   const refreshCardInfo = useCallback(async () => {
     const seq = ++cardRefreshSeqRef.current;
     const reqCluster = cluster;
     if (!wallet || !activeCardAsset || !connectedPubkey) {
       setCardLiveInfo(null);
-      setLegacyCardFound(null);
       setCardLookupError(null);
       return;
     }
@@ -1851,36 +1860,13 @@ export function DemoExperience() {
     const cPda = cardPda(AUDREN.programId, card.cardId, cfgHash).address;
     const cAta = cardAtaPda(AUDREN.programId, cPda).address;
 
-    // Historical card configurations (216k slots, plus non-offset Devnet cards) so previously created cards stay reclaimable!
-    const legacyCandidates: Array<{ effectiveCardNonce: number; inactivitySlots: bigint; label: string; address: string; ataAddress: string }> = [];
-    const pushLegacy = (nonceVal: number, slotsVal: bigint, label: string) => {
-      if (nonceVal === effectiveCardNonce && slotsVal === inactivitySlots) return;
-      const lc = wallet.deriveSpendingCard({ cardNonce: nonceVal, assetKind, mintKey, reclaimDest, inactivitySlots: slotsVal });
-      const lh = computeCardConfigHash({ assetKind, mintKey, wotsRoot: lc.root, recoveryRoot: lc.recoveryRoot, reclaimDest, inactivitySlots: slotsVal });
-      const lp = cardPda(AUDREN.programId, lc.cardId, lh).address;
-      if (lp === cPda || legacyCandidates.some((x) => x.address === lp)) return;
-      legacyCandidates.push({ effectiveCardNonce: nonceVal, inactivitySlots: slotsVal, label, address: lp, ataAddress: cardAtaPda(AUDREN.programId, lp).address });
-    };
-    pushLegacy(effectiveCardNonce, 216_000n, "216k-slot settings");
-    if (reqCluster === "devnet") {
-      pushLegacy(cardNonce, 216_000n, "previous Devnet settings (216k slots)");
-      pushLegacy(cardNonce, 432_000n, "previous Devnet settings (432k slots)");
-    }
-
     try {
-      let legacyCheckFailed = false;
       // A Card's balance and tap counter can only be read at the Card's own address; these reads show the RPC
       // provider which Card this session is looking at. They run only on the Card tab.
-      const [cInfo, balInfo, cardRent, legacyInfos] = await Promise.all([
+      const [cInfo, balInfo, cardRent] = await Promise.all([
         rpc.getAccountInfo(cPda, "confirmed"),
         isSol ? rpc.getBalance(cPda, "confirmed") : rpc.getAccountInfo(cAta, "confirmed"),
         isSol ? rpc.getMinimumBalanceForRentExemption(288).catch(() => 2_895_360n) : Promise.resolve(0n),
-        legacyCandidates.length > 0
-          ? rpc.getMultipleAccounts(legacyCandidates.map((c) => c.address), "confirmed").catch(() => {
-              legacyCheckFailed = true;
-              return legacyCandidates.map(() => null);
-            })
-          : Promise.resolve([] as Array<Uint8Array | null>),
       ]);
       if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
       let status: "active" | "closed" | "uninitialized" = "uninitialized";
@@ -1907,55 +1893,13 @@ export function DemoExperience() {
         balance = new DataView(balInfo.data.buffer, balInfo.data.byteOffset, balInfo.data.byteLength).getBigUint64(64, true);
       }
 
-      // Inspect any active legacy card so users can seamlessly reclaim funds from older configurations
-      let foundLegacy: {
-        address: string;
-        ataAddress: string;
-        reclaimDest: string;
-        balance: bigint;
-        balanceUnavailable?: boolean;
-        inactivitySlots: bigint;
-        effectiveCardNonce: number;
-        label: string;
-      } | null = null;
-      for (let i = 0; i < legacyCandidates.length; i++) {
-        const raw = legacyInfos[i];
-        if (!raw || raw.length !== 288) continue;
-        try {
-          const parsed = parseCardState(raw);
-          if (parsed.tombstone) continue;
-          const cand = legacyCandidates[i];
-          let legBal = 0n;
-          let legBalUnavailable = false;
-          if (isSol) {
-            try {
-              const lam = await rpc.getBalance(cand.address, "confirmed");
-              legBal = lam > cardRent ? lam - cardRent : 0n;
-            } catch {
-              legBalUnavailable = true;
-            }
-          } else {
-            try {
-              const ataInfo = await rpc.getAccountInfo(cand.ataAddress, "confirmed");
-              if (ataInfo && ataInfo.data.length >= 72) {
-                legBal = new DataView(ataInfo.data.buffer, ataInfo.data.byteOffset, ataInfo.data.byteLength).getBigUint64(64, true);
-              }
-            } catch {
-              legBalUnavailable = true;
-            }
-          }
-          if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
-          foundLegacy = { ...cand, reclaimDest, balance: legBal, balanceUnavailable: legBalUnavailable };
-          break;
-        } catch {
-          // ignore non-card data
-        }
-      }
-
       setCardLookupError(null);
-      setLegacyLookupUnavailable(legacyCheckFailed);
-      setLegacyCardFound(foundLegacy);
       setCardLiveInfo({ address: cPda, ataAddress: cAta, reclaimDest, status, exists, balance, nextTap });
+      setDiscoveredActiveCards((prev) =>
+        prev.flatMap((c) =>
+          c.address !== cPda ? [c] : exists ? [{ ...c, balance, nextTap, remainingTaps: Math.max(0, CARD_MAX_TAPS - nextTap) }] : [],
+        ),
+      );
 
       // On fresh devices where Card #0 is permanently closed (AUDRCDCL tombstone), automatically advance to the next usable slot!
       if (status === "closed" && !hasExplicitCardNonce) {
@@ -1987,9 +1931,7 @@ export function DemoExperience() {
     } catch (e) {
       if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
       setCardLiveInfo(null);
-      setLegacyCardFound(null);
-      setLegacyLookupUnavailable(false);
-      setCardLookupError(e instanceof Error ? e.message : "Could not read Spending Card status from Solana RPC.");
+      setCardLookupError(explainOperationError(e));
     }
   }, [wallet, activeCardAsset, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, walletStore]);
 
@@ -2028,65 +1970,25 @@ export function DemoExperience() {
       clear: () => setSendFeePreview(null),
       ask: () => {
       void (async () => {
-        let kemCount: 0 | 1 | 2 = 0;
-        if (rawRecip.length > 0) {
-          const full = decodeFullAddress(rawRecip);
-          const compact = full ? null : decodeCompactAddress(rawRecip);
-          let pk: DigestKb | null = null;
-          const xwingPk: Uint8Array | null = full?.xwingPk ?? null;
-          if (full?.spendPk) {
-            pk = digestFromBytes(full.spendPk);
-          } else if (compact?.spendPk) {
-            pk = digestFromBytes(compact.spendPk);
-          }
-          const pkHex = pk ? bytesToHex(digestToBytes(pk)) : "";
-          const hasSaved =
-            (pkHex && Boolean(contactBook.getChannel(pkHex))) ||
-            contactBook.list().some((ch) => ch.address === rawRecip);
-          if (hasSaved) {
-            kemCount = 0;
-          } else if (wallet && ledger && pk && xwingPk) {
-            // A full address carries everything needed to look for an existing channel in the synced ledger.
-            const recOut = recoverOutgoingContactChannel(wallet.masterSeed, pk, xwingPk, ledger, {
-              cluster,
-              programId: AUDREN.programId,
-              epoch: 0,
-            });
-            kemCount = recOut ? 0 : 1;
-          } else {
-            // A short address or Solana address needs the recipient's directory entry. That lookup names the
-            // recipient to the RPC provider, so it happens once, when the payment is submitted; until then the
-            // preview assumes a first-contact payment.
-            kemCount = 1;
-          }
-        }
-        const { suiteId, quote: q, selection } = await resolveSpendFeeQuote({
+        const kemCount = firstContactMails(rawRecip, { contactBook, wallet, ledger, cluster });
+        const { quote: q, selection, ...kind } = await resolveSpendFeeQuote({
           notes: recoveredNotes,
           assetId: activeAsset.assetId,
           targetAmount: targetAmt,
-          fetchQuote: (sId) =>
-            gatewayClient.quote({
-              operation: "spend",
-              mint: quoteMint,
-              suiteId: sId,
-              hasXwing: kemCount > 0,
-              hasCompactMemo: true,
-            }),
+          nOut: NOTES_CREATED.payment,
+          countNewShards: (spends) => newImtShardsOf(ledger, spends),
+          fetchQuote: (suiteId, newImtShards, nOut) => gatewayClient.quote(vaultQuoteRequest({ mint: quoteMint, suiteId, nOut, kemCount, newImtShards })),
         });
         if (cancelled) return;
-        setSendFeePreview({
-          mint: quoteMint,
-          kemCount,
-          suiteId,
-          selectedNotes: selectedNoteCount(selection),
-          gatewayUrl: activeGatewayUrl,
-          feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-          quoteId: q.quoteId,
-          feeAta: q.feeDest,
-          expiresAtMs: q.expiresAtMs,
-          quotedAtMs: currentTimestampMs(),
-        });
+        setSendFeePreview(
+          quotePreview(q, {
+            ...kind,
+            mint: quoteMint,
+            kemCount,
+            gatewayUrl: activeGatewayUrl,
+            spends: selection.ok ? selection.selected : null,
+          }),
+        );
       })().catch(() => {
         if (!cancelled) setSendFeePreview(null);
       });
@@ -2136,24 +2038,22 @@ export function DemoExperience() {
         notes: recoveredNotes,
         assetId: activeCardAsset.assetId,
         targetAmount: cardFundTargetAmt,
-        fetchQuote: (suiteId) =>
-          gatewayClient.quote({ operation: "spend", mint: cardQuoteMint, suiteId, hasCompactMemo: true }),
+        nOut: NOTES_CREATED.publicPayout,
+        countNewShards: (spends) => newImtShardsOf(ledger, spends),
+        fetchQuote: (suiteId, newImtShards, nOut) =>
+          gatewayClient.quote(vaultQuoteRequest({ mint: cardQuoteMint, suiteId, nOut, kemCount: 0, newImtShards })),
       })
-        .then(({ suiteId, quote: q, selection }) => {
+        .then(({ quote: q, selection, ...kind }) => {
           if (cancelled) return;
-          setCardFundFeePreview({
-            mint: cardQuoteMint,
-            kemCount: 0,
-            suiteId,
-            selectedNotes: selectedNoteCount(selection),
-            gatewayUrl: activeGatewayUrl,
-            feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-            quoteId: q.quoteId,
-            feeAta: q.feeDest,
-            expiresAtMs: q.expiresAtMs,
-            quotedAtMs: Date.now(),
-          });
+          setCardFundFeePreview(
+            quotePreview(q, {
+              ...kind,
+              mint: cardQuoteMint,
+              kemCount: 0,
+              gatewayUrl: activeGatewayUrl,
+              spends: selection.ok ? selection.selected : null,
+            }),
+          );
         })
         .catch(() => {
           if (!cancelled) setCardFundFeePreview(null);
@@ -2179,6 +2079,7 @@ export function DemoExperience() {
           setCardPayFeePreview({
             mint: cardQuoteMint,
             kemCount: 0,
+            nOut: NOTES_CREATED.cardTap,
             gatewayUrl: activeGatewayUrl,
             feeLam: gatewayAmount(q.totalFeeAtomic),
             feeMint: q.feeMint,
@@ -2196,7 +2097,7 @@ export function DemoExperience() {
       cancelFundPreview();
       cancelPayPreview();
     };
-  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeCardAsset, cardLiveInfo?.exists, cardFundAmount, cardPayRecipient, cardPayAmount, recoveredNotes, rpc]);
+  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeCardAsset, cardLiveInfo?.exists, cardFundAmount, cardPayRecipient, cardPayAmount, recoveredNotes, ledger, rpc]);
 
   // Inspect incoming or pasted audb1… claim link whenever ledger or claimLinkInput updates
   useEffect(() => {
@@ -2245,30 +2146,22 @@ export function DemoExperience() {
         notes: recoveredNotes,
         assetId: activeAsset.assetId,
         targetAmount: targetAmt,
-        fetchQuote: (suiteId) =>
-          gatewayClient.quote({
-            operation: "spend",
-            mint: quoteMint,
-            suiteId,
-            hasXwing: false,
-            hasCompactMemo: true,
-          }),
+        nOut: NOTES_CREATED.payment,
+        countNewShards: (spends) => newImtShardsOf(ledger, spends),
+        fetchQuote: (suiteId, newImtShards, nOut) =>
+          gatewayClient.quote(vaultQuoteRequest({ mint: quoteMint, suiteId, nOut, kemCount: 0, newImtShards })),
       })
-        .then(({ suiteId, quote: q, selection }) => {
+        .then(({ quote: q, selection, ...kind }) => {
           if (cancelled) return;
-          setLinkCreateFeePreview({
-            mint: quoteMint,
-            kemCount: 0,
-            suiteId,
-            selectedNotes: selectedNoteCount(selection),
-            gatewayUrl: activeGatewayUrl,
-            feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-            quoteId: q.quoteId,
-            feeAta: q.feeDest,
-            expiresAtMs: q.expiresAtMs,
-            quotedAtMs: Date.now(),
-          });
+          setLinkCreateFeePreview(
+            quotePreview(q, {
+              ...kind,
+              mint: quoteMint,
+              kemCount: 0,
+              gatewayUrl: activeGatewayUrl,
+              spends: selection.ok ? selection.selected : null,
+            }),
+          );
         })
         .catch(() => {
           if (!cancelled) setLinkCreateFeePreview(null);
@@ -2279,7 +2172,7 @@ export function DemoExperience() {
       cancelled = true;
       cancelPreview();
     };
-  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeAsset, linkAmount, recoveredNotes]);
+  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeAsset, linkAmount, recoveredNotes, ledger]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2325,27 +2218,21 @@ export function DemoExperience() {
         setClaimFeePreviewError(null);
       }
     });
-    void gatewayClient.quote({
-        operation: "spend",
-        mint: qMint,
-        suiteId: SUITE_1IN_UNION,
-        hasXwing: false,
-        hasCompactMemo: true,
-      })
+    const claimShards = newImtShardsOf(ledger, [firstNote]);
+    void gatewayClient.quote(vaultQuoteRequest({ mint: qMint, suiteId: SUITE_1IN_UNION, nOut: NOTES_CREATED.claim, kemCount: 0, newImtShards: claimShards }))
       .then((q) => {
         if (cancelled) return;
-        setClaimFeePreview({
-          mint: qMint,
-          kemCount: 0,
-          suiteId: SUITE_1IN_UNION,
-          gatewayUrl: activeGatewayUrl,
-          feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-          quoteId: q.quoteId,
-          feeAta: q.feeDest,
-          expiresAtMs: q.expiresAtMs,
-          quotedAtMs: currentTimestampMs(),
-        });
+        setClaimFeePreview(
+          quotePreview(q, {
+            mint: qMint,
+            kemCount: 0,
+            nOut: NOTES_CREATED.claim,
+            suiteId: SUITE_1IN_UNION,
+            newImtShards: claimShards,
+            gatewayUrl: activeGatewayUrl,
+            spends: [firstNote],
+          }),
+        );
         setClaimFeePreviewStatus("ready");
         setClaimFeePreviewError(null);
       })
@@ -2359,7 +2246,7 @@ export function DemoExperience() {
     return () => {
       cancelled = true;
     };
-  }, [mode, gatewayClient, activeGatewayUrl, claimInspection, assetsWithShielded]);
+  }, [mode, gatewayClient, activeGatewayUrl, claimInspection, assetsWithShielded, ledger]);
 
   // Live Withdrawal Preview on Withdraw tab (checks ACTUAL recipient ATA existence!)
   useEffect(() => {
@@ -2389,15 +2276,10 @@ export function DemoExperience() {
         cancelled = true;
       };
     }
-    let targetAmt: bigint;
+    /** `null` (a blank amount) asks for the most that one withdrawal can pay out. */
+    let targetAmt: bigint | null;
     try {
-      if (!exitAmount.trim()) {
-        const defTarget = defaultFullExitTarget(notesForAsset);
-        if (!defTarget) return;
-        targetAmt = defTarget;
-      } else {
-        targetAmt = parseStrictWebAmount(exitAmount, activeAsset.decimals);
-      }
+      targetAmt = exitAmount.trim() ? parseStrictWebAmount(exitAmount, activeAsset.decimals) : null;
     } catch {
       queueMicrotask(() => {
         if (!cancelled) {
@@ -2424,7 +2306,7 @@ export function DemoExperience() {
     // The preview reads the destination's token account from RPC and, on a gateway route, asks for quotes,
     // so it runs once the amount and destination are complete and have stopped changing.
     const cancelPreview = scheduleFeePreview({
-      complete: isCompletePayment({ amountAtomic: targetAmt, recipientValid: isValidSolanaPubkey(dstOwner) }),
+      complete: targetAmt === null ? isValidSolanaPubkey(dstOwner) : isCompletePayment({ amountAtomic: targetAmt, recipientValid: isValidSolanaPubkey(dstOwner) }),
       clear: () => {
         setExitPreview(null);
         setExitPreviewCtx(null);
@@ -2446,14 +2328,10 @@ export function DemoExperience() {
         hasTransferFee: activeAsset.hasTransferFee,
         transferFeeBps: activeAsset.transferFeeBps,
         transferFeeMax: activeAsset.transferFeeMax,
+        countNewShards: (spends) => newImtShardsOf(ledger, spends),
         fetchQuote: gatewayClient
-          ? async (op, suiteId): Promise<WithdrawalQuoteInfo> => {
-              const q = await gatewayClient.quote({
-                operation: op,
-                mint: quoteMintForAsset(activeAsset),
-                suiteId,
-                createRecipientAta: needsRecipientAta,
-              });
+          ? async (op, suiteId, newImtShards): Promise<WithdrawalQuoteInfo> => {
+              const q = await gatewayClient.quote(vaultQuoteRequest({ mint: quoteMintForAsset(activeAsset), suiteId, nOut: op === "exit" ? 0 : NOTES_CREATED.publicPayout, kemCount: 0, newImtShards, createRecipientAta: needsRecipientAta }));
               return {
                 operation: op,
                 feeAmt: gatewayAmount(q.totalFeeAtomic),
@@ -2639,7 +2517,7 @@ export function DemoExperience() {
         setExitRecipient(pk);
       }
     } catch (e) {
-      setOpError(e instanceof Error ? e.message : String(e));
+      setOpError(explainOperationError(e));
     }
   }
 
@@ -2946,15 +2824,7 @@ export function DemoExperience() {
       }, 3_000);
     }
     try {
-      await rpc.confirmTransaction(sig, { commitment: "confirmed", timeoutMs: 60_000 });
-    } catch (confErr) {
-      const curHeight = await rpc.getBlockHeight("confirmed").catch(() => 0);
-      if (curHeight > bh.lastValidBlockHeight) {
-        throw new Error(
-          `Transaction blockhash expired while waiting for wallet approval or confirmation (sig ${sig.slice(0, 10)}…). Please submit again now that your wallet is unlocked.`,
-        );
-      }
-      throw confErr;
+      await confirmSentTransaction(rpc, sig);
     } finally {
       if (rebroadcastTimer !== null) clearInterval(rebroadcastTimer);
     }
@@ -3350,7 +3220,7 @@ export function DemoExperience() {
           label: p.label,
           viaGateway,
           send,
-          describeFailure: viaGateway ? explainRelayFailure : explainOperationError,
+          describeFailure: explainOperationError,
         });
         if (settled.outcome === "earlier_landed") {
           return { sigs: [], reportedSigs: [], txConfirmed: false, viaGateway, earlierLanded: settled.earlierLabel, confirmedBy: null, caveat: null, ownSignature: null };
@@ -3392,10 +3262,8 @@ export function DemoExperience() {
       const nfNeedIds = isDirectPath ? Array.from(new Set([nfCurId, nfEndId])) : [];
       // Rent for a nullifier shard that has no account yet is decided from the synced ledger (a shard account
       // exists once it holds a nullifier). Asking the RPC for the shard would name the note about to be spent.
-      const newShardIds = isDirectPath
-        ? Array.from(new Set(p.nf2 ? [p.nf1[0], p.nf2[0]] : [p.nf1[0]])).filter((sid) => !shardHoldsNullifier(p.freshLedger, sid))
-        : [];
-      for (let i = 0; i < newShardIds.length; i++) directInitAccountSizes.push(1_056);
+      const newShards = isDirectPath ? p.freshLedger.imt.countNewShards(p.nf2 ? [p.nf1, p.nf2] : [p.nf1]) : 0;
+      for (let i = 0; i < newShards; i++) directInitAccountSizes.push(1_056);
       const probeKeys: string[] = [
         ...leafNeedIds.map((id) => leafPagePda(AUDREN.programId, 0, id).address),
         ...(memoPage1 !== undefined
@@ -3704,7 +3572,7 @@ export function DemoExperience() {
         detail: `Swept ${formatCompactBalance(res.sweptLamports, 9, 6)} SOL back to ${shortMintLabel(connectedPubkey)}.`,
       });
     } catch (e) {
-      setOpError(e instanceof Error ? e.message : String(e));
+      setOpError(explainOperationError(e));
     } finally {
       setOpBusy(null);
     }
@@ -3773,7 +3641,7 @@ export function DemoExperience() {
         return false;
       }
     } catch (e) {
-      setOpError(`Could not verify mint ${shortMintLabel(m)}: ${e instanceof Error ? e.message : String(e)}`);
+      setOpError(`Could not verify mint ${shortMintLabel(m)}: ${explainOperationError(e)}`);
       return false;
     }
     const next = customMints.includes(m) ? customMints : [...customMints, m];
@@ -3839,50 +3707,39 @@ export function DemoExperience() {
 
   async function resolveAndSetMaxSpendable(params: {
     asset: DiscoveredAsset & { assetId: AssetIdKb };
-    preview: SendFeePreviewRecord | null;
     setPreview: (next: SendFeePreviewRecord | null) => void;
     setAmount: (val: string) => void;
     kemCount: number;
+    /** Private notes the payment creates when it leaves change, the change included. */
+    nOut: NotesCreated;
   }) {
     const mySeq = ++maxResolveSeqRef.current;
     const quoteMint = quoteMintForAsset(params.asset);
-    const quoteForSuite =
-      gatewayClient && activeGatewayUrl
-        ? (suiteId: ProofSuiteId) =>
-            gatewayClient.quote({
-              operation: "spend",
-              mint: quoteMint,
-              suiteId,
-              hasXwing: params.kemCount > 0,
-              hasCompactMemo: true,
-            })
-        : undefined;
+    const quoteGateway = gatewayClient && activeGatewayUrl ? { client: gatewayClient, url: activeGatewayUrl } : null;
     try {
       const res = await computeMaxSpendableWithFee({
         notes: recoveredNotes,
         assetId: params.asset.assetId,
-        currentPreviewFee: params.preview?.feeLam ?? 0n,
-        currentPreviewSuiteId: params.preview?.suiteId,
-        fetchSuite1Quote: quoteForSuite ? () => quoteForSuite(SUITE_1IN_UNION) : undefined,
-        fetchSuite2Quote: quoteForSuite ? () => quoteForSuite(SUITE_2IN_UNION) : undefined,
+        nOut: params.nOut,
+        countNewShards: (spends) => newImtShardsOf(ledger, spends),
+        fetchQuote: quoteGateway
+          ? (suiteId, newImtShards, nOut) =>
+              quoteGateway.client.quote(vaultQuoteRequest({ mint: quoteMint, suiteId, nOut, kemCount: params.kemCount, newImtShards }))
+          : undefined,
       });
       if (mySeq !== maxResolveSeqRef.current) return;
-      if (res.fetchedQuote && activeGatewayUrl) {
-        const q = res.fetchedQuote;
-        params.setPreview({
-          mint: quoteMint,
-          kemCount: params.kemCount,
-          suiteId: res.suiteId,
-          // The maximum is computed for the notes it spends, so the suite and the note count agree.
-          selectedNotes: res.suiteId === SUITE_2IN_UNION ? 2 : 1,
-          gatewayUrl: activeGatewayUrl,
-          feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-          quoteId: q.quoteId,
-          feeAta: q.feeDest,
-          expiresAtMs: q.expiresAtMs,
-          quotedAtMs: currentTimestampMs(),
-        });
+      if (res.quote && quoteGateway) {
+        params.setPreview(
+          quotePreview(res.quote, {
+            mint: quoteMint,
+            kemCount: params.kemCount,
+            nOut: res.nOut,
+            suiteId: res.suiteId,
+            newImtShards: res.newImtShards,
+            gatewayUrl: quoteGateway.url,
+            spends: res.spends,
+          }),
+        );
       }
       params.setAmount(formatTokenAmount(res.maxAmount, params.asset.decimals, params.asset.decimals));
     } catch (err) {
@@ -3954,7 +3811,7 @@ export function DemoExperience() {
         detail: "Includes your recovery seed, network-scoped contact channels, unredeemed Claim Links, and Spending Card tap counters.",
       });
     } catch (e) {
-      setOpError(e instanceof Error ? e.message : String(e));
+      setOpError(explainOperationError(e));
     }
   }
 
@@ -3962,6 +3819,10 @@ export function DemoExperience() {
     const pwd = backupPassword.trim();
     if (!pwd) {
       setOpError("Enter your backup passphrase first before restoring the backup file.");
+      return;
+    }
+    if (file.size > MAX_VAULT_BACKUP_BYTES) {
+      setOpError("This file is too large to be an Audren vault backup.");
       return;
     }
     try {
@@ -4085,7 +3946,7 @@ export function DemoExperience() {
         detail: `Restored ${restoredItems.join(", ")}.${warnings.length > 0 ? ` Warnings: ${warnings.join("; ")}. Keep your backup file safe.` : ""} Syncing notes from Solana…`,
       });
     } catch (e) {
-      setOpError(e instanceof Error ? e.message : String(e));
+      setOpError(explainOperationError(e));
     }
   }
 
@@ -4383,28 +4244,24 @@ export function DemoExperience() {
 
       const rawAmtInput = opts?.bearerMode ? (opts.amountOverride ?? linkAmount) : (opts?.amountOverride ?? sendAmount);
       const rawInvInput = opts?.bearerMode ? linkInvRef : sendInvRef;
-      const topTwoSum = (() => {
-        const sorted = rec.unspent
-          .filter((n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1])
-          .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
-        return sorted.length >= 2 ? sorted[0].amount + sorted[1].amount : sorted[0]?.amount ?? 0n;
-      })();
+      // Combining always spends the two largest notes.
+      const topTwo = largestTwoNotes(rec.unspent, activeAsset.assetId);
+      const topTwoSum = topTwo.reduce((sum, n) => sum + n.amount, 0n);
+      const countNewShards = (spends: readonly RecoveredNote[]) => newImtShardsOf(freshLedger, spends);
       let targetAmt = opts?.selfConsolidate && !rawAmtInput.trim() ? topTwoSum : parseStrictWebAmount(rawAmtInput, activeAsset.decimals);
       const invRefBytes = rawInvInput.trim() ? normalizeInvRef(rawInvInput.trim()) : undefined;
       const bobPkHex = bytesToHex(digestToBytes(bobOwnerPk));
-      let existingCh = isThirdParty && !opts?.bearerMode ? contactBook.getChannel(bobPkHex) : null;
-      if (!existingCh && isThirdParty && !opts?.bearerMode && bobXwingPk) {
-        const recOut = recoverOutgoingContactChannel(wallet.masterSeed, bobOwnerPk, bobXwingPk, freshLedger, {
-          cluster,
-          programId: AUDREN.programId,
-          epoch: 0,
-        });
-        if (recOut) {
-          existingCh = recOut.channel;
-          contactBook.saveChannel(recOut.channel, { address: rawRecip });
-          walletStore()?.setItem(contactsStorageKeyForCluster(cluster), JSON.stringify(contactBook.toJSON()));
-        }
-      }
+      const existingCh =
+        isThirdParty && !opts?.bearerMode && bobXwingPk
+          ? usableChannel({
+              book: contactBook,
+              wallet,
+              recipientOwnerPk: bobOwnerPk,
+              recipientXwingPk: bobXwingPk,
+              ledger: freshLedger,
+              scope: { cluster, programId: AUDREN.programId, epoch: 0 },
+            })
+          : null;
       const needsXwing = Boolean(isThirdParty && !opts?.bearerMode && !existingCh && bobXwingPk);
       const sendQuoteMint = quoteMintForAsset(activeAsset);
       const activeFeePrev = opts?.bearerMode ? linkCreateFeePreview : sendFeePreview;
@@ -4420,80 +4277,59 @@ export function DemoExperience() {
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
       let feeMint: string | undefined;
-      let resolvedSuiteOverride: ProofSuiteId | null = null;
+      /** The notes a gateway quoted for; without a gateway they are chosen for the amount alone. */
+      let quoted: NoteSelectionResult | null = null;
       if (gatewayClient && activeGatewayUrl) {
-        const sendNowMs = currentTimestampMs();
-        const canReuseDisplayedSend =
-          activeFeePrev !== null &&
-          isSendQuoteReusable({
-            preview: activeFeePrev,
-            mint: sendQuoteMint,
-            kemCount: needsXwing ? 1 : 0,
-            gatewayUrl: activeGatewayUrl,
-            nowMs: sendNowMs,
-          }) &&
-          (() => {
-            if (opts?.selfConsolidate) {
-              return activeFeePrev.suiteId === SUITE_2IN_UNION && topTwoSum > activeFeePrev.feeLam;
-            }
-            const postSel = selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt + activeFeePrev.feeLam, {
-              maxInputs: activeFeePrev.suiteId === SUITE_1IN_UNION ? 1 : 2,
-            });
-            const neededSuite: ProofSuiteId = postSel.ok && postSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
-            return postSel.ok && activeFeePrev.suiteId === neededSuite;
-          })();
-        if (canReuseDisplayedSend && activeFeePrev) {
+        const kemCount = needsXwing ? 1 : 0;
+        const forPayment = { mint: sendQuoteMint, kemCount, gatewayUrl: activeGatewayUrl };
+        const shown = shownQuote({
+          ...forPayment,
+          preview: activeFeePrev,
+          nOut: NOTES_CREATED.payment,
+          nowMs: currentTimestampMs(),
+          // Combining pays both notes, less the fee, back to this Vault.
+          amount: opts?.selfConsolidate ? topTwoSum - (activeFeePrev?.feeLam ?? 0n) : targetAmt,
+          notes: opts?.selfConsolidate ? topTwo : rec.unspent,
+          countNewShards,
+        });
+        if (shown && (!opts?.selfConsolidate || (shown.spends.length === 2 && topTwoSum > shown.fee.feeLam))) {
           const gwInfo = await verifyGatewayInfo(gatewayClient);
-          relayerFee = activeFeePrev.feeLam;
-          feeDest = relayerFee > 0n ? activeFeePrev.feeAta : undefined;
-          quoteId = activeFeePrev.quoteId;
-          feeMint = activeFeePrev.feeMint;
+          relayerFee = shown.fee.feeLam;
+          feeDest = relayerFee > 0n ? shown.fee.feeAta : undefined;
+          quoteId = shown.fee.quoteId;
+          feeMint = shown.fee.feeMint;
           boundRelayer = gwInfo.feePayer;
-          resolvedSuiteOverride = activeFeePrev.suiteId ?? null;
-          if (opts?.selfConsolidate) {
-            targetAmt = topTwoSum - relayerFee;
-          }
+          if (opts?.selfConsolidate) targetAmt = topTwoSum - relayerFee;
+          quoted = selectionOf(shown.spends, targetAmt + relayerFee);
         } else {
+          const quoteSpend = (suiteId: ProofSuiteId, newImtShards: number | undefined, nOut: NotesCreated) =>
+            gatewayClient.quote(vaultQuoteRequest({ mint: sendQuoteMint, suiteId, nOut, kemCount, newImtShards }));
+          const resolveMerge = async () => {
+            if (topTwo.length < 2) throw new Error("Combining needs at least two notes of this asset.");
+            const newImtShards = countNewShards(topTwo);
+            const nOut: NotesCreated = NOTES_CREATED.merge;
+            return { suiteId: SUITE_2IN_UNION as ProofSuiteId, quote: await quoteSpend(SUITE_2IN_UNION, newImtShards, nOut), selection: null, newImtShards, nOut };
+          };
           const [gwInfo, resolved] = await Promise.all([
             verifyGatewayInfo(gatewayClient),
             opts?.selfConsolidate
-              ? gatewayClient.quote({
-                    operation: "spend",
-                    mint: sendQuoteMint,
-                    suiteId: SUITE_2IN_UNION,
-                    hasXwing: false,
-                    hasCompactMemo: true,
-                  })
-                  .then((q) => ({ suiteId: SUITE_2IN_UNION as ProofSuiteId, quote: q, selection: null }))
+              ? resolveMerge()
               : resolveSpendFeeQuote({
                   notes: rec.unspent,
                   assetId: activeAsset.assetId,
                   targetAmount: targetAmt,
-                  fetchQuote: (suiteId) =>
-                    gatewayClient.quote({
-                      operation: "spend",
-                      mint: sendQuoteMint,
-                      suiteId,
-                      hasXwing: needsXwing,
-                      hasCompactMemo: true,
-                    }),
+                  nOut: NOTES_CREATED.payment,
+                  countNewShards,
+                  fetchQuote: quoteSpend,
                 }),
           ]);
-          const q = resolved.quote;
-          const freshPreview: SendFeePreviewRecord = {
-            mint: sendQuoteMint,
-            kemCount: needsXwing ? 1 : 0,
+          const freshPreview = quotePreview(resolved.quote, {
+            ...forPayment,
+            nOut: resolved.nOut,
             suiteId: resolved.suiteId,
-            // Merging always spends the two largest notes; otherwise the count is what the quote's selection holds.
-            selectedNotes: resolved.selection ? selectedNoteCount(resolved.selection) : 2,
-            gatewayUrl: activeGatewayUrl,
-            feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-            quoteId: q.quoteId,
-            feeAta: q.feeDest,
-            expiresAtMs: q.expiresAtMs,
-            quotedAtMs: currentTimestampMs(),
-          };
+            newImtShards: resolved.newImtShards,
+            spends: resolved.selection === null ? topTwo : resolved.selection.ok ? resolved.selection.selected : null,
+          });
           const feeCheck = verifySendFeeConfirmation({
             preview: activeFeePrev,
             fresh: freshPreview,
@@ -4508,17 +4344,17 @@ export function DemoExperience() {
             return;
           }
           relayerFee = freshPreview.feeLam;
-          feeDest = relayerFee > 0n ? q.feeDest : undefined;
-          quoteId = q.quoteId;
+          feeDest = relayerFee > 0n ? freshPreview.feeAta : undefined;
+          quoteId = freshPreview.quoteId;
           boundRelayer = gwInfo.feePayer;
-          feeMint = q.feeMint;
-          resolvedSuiteOverride = resolved.suiteId;
+          feeMint = freshPreview.feeMint;
           if (opts?.selfConsolidate) {
             if (topTwoSum <= relayerFee) {
               throw new Error("Combined top 2 notes do not exceed the current Gateway relay fee.");
             }
             targetAmt = topTwoSum - relayerFee;
           }
+          quoted = resolved.selection ?? selectionOf(topTwo, targetAmt + relayerFee);
         }
       }
 
@@ -4530,9 +4366,7 @@ export function DemoExperience() {
         requireFeeAllowed({ feeAtomic: relayerFee, feeMint, asset: sendFeeAsset, amountAtomic: targetAmt });
       }
 
-      const sel = selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt + relayerFee, {
-        maxInputs: resolvedSuiteOverride === SUITE_1IN_UNION ? 1 : 2,
-      });
+      const sel = quoted ?? selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt + relayerFee);
       if (!sel.ok) {
         throw new Error(
           sel.needsConsolidation
@@ -4931,6 +4765,12 @@ export function DemoExperience() {
       }
 
       const note = freshInsp.unspentNotes[0];
+      if (note.globalPos !== claimInspection.unspentNotes[0]?.globalPos) {
+        // A link can hold several notes; the one on display is gone, so the next one is shown before it is claimed.
+        setClaimInspection(freshInsp);
+        setClaimFeePreview(null);
+        throw new Error("The funds this link showed have been claimed. It still holds the amount now shown; press Claim again to claim that.");
+      }
       const matchedAsset = assetsWithShielded.find(
         (a) => a.assetId[0] === note.assetId[0] && a.assetId[1] === note.assetId[1],
       );
@@ -4948,17 +4788,18 @@ export function DemoExperience() {
       let feeMint: string | undefined;
       if (gatewayClient && activeGatewayUrl && matchedAsset) {
         const claimQuoteMint = quoteMintForAsset(matchedAsset);
-        const claimNowMs = currentTimestampMs();
+        const claimShards = newImtShardsOf(freshLedger, [note]);
         const canReuseClaim =
           claimFeePreview !== null &&
           isSendQuoteReusable({
             preview: claimFeePreview,
             mint: claimQuoteMint,
             kemCount: 0,
+            nOut: NOTES_CREATED.claim,
             gatewayUrl: activeGatewayUrl,
-            nowMs: claimNowMs,
+            nowMs: currentTimestampMs(),
           }) &&
-          claimFeePreview.suiteId === SUITE_1IN_UNION;
+          quotedNotes(claimFeePreview, [note], () => claimShards) !== null;
         if (canReuseClaim && claimFeePreview) {
           const gwInfo = await verifyGatewayInfo(gatewayClient);
           relayerFee = claimFeePreview.feeLam;
@@ -4969,26 +4810,17 @@ export function DemoExperience() {
         } else {
           const [gwInfo, q] = await Promise.all([
             verifyGatewayInfo(gatewayClient),
-            gatewayClient.quote({
-              operation: "spend",
-              mint: claimQuoteMint,
-              suiteId: SUITE_1IN_UNION,
-              hasXwing: false,
-              hasCompactMemo: true,
-            }),
+            gatewayClient.quote(vaultQuoteRequest({ mint: claimQuoteMint, suiteId: SUITE_1IN_UNION, nOut: NOTES_CREATED.claim, kemCount: 0, newImtShards: claimShards })),
           ]);
-          const freshPreview: SendFeePreviewRecord = {
+          const freshPreview = quotePreview(q, {
             mint: claimQuoteMint,
             kemCount: 0,
+            nOut: NOTES_CREATED.claim,
             suiteId: SUITE_1IN_UNION,
+            newImtShards: claimShards,
             gatewayUrl: activeGatewayUrl,
-            feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-            quoteId: q.quoteId,
-            feeAta: q.feeDest,
-            expiresAtMs: q.expiresAtMs,
-            quotedAtMs: currentTimestampMs(),
-          };
+            spends: [note],
+          });
           const feeCheck = verifySendFeeConfirmation({
             preview: claimFeePreview,
             fresh: freshPreview,
@@ -5359,33 +5191,29 @@ export function DemoExperience() {
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
       let feeMint: string | undefined;
-      let resolvedSuiteOverride: ProofSuiteId | null = null;
+      /** The notes a gateway quoted for; without a gateway they are chosen for the amount alone. */
+      let quoted: NoteSelectionResult | null = null;
       if (gatewayClient && activeGatewayUrl) {
-        const cardNowMs = currentTimestampMs();
-        const canReuseCardFund =
-          cardFundFeePreview !== null &&
-          isSendQuoteReusable({
-            preview: cardFundFeePreview,
-            mint: cardQuoteMint,
-            kemCount: 0,
-            gatewayUrl: activeGatewayUrl,
-            nowMs: cardNowMs,
-          }) &&
-          (() => {
-            const postSel = selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt + cardFundFeePreview.feeLam, {
-              maxInputs: cardFundFeePreview.suiteId === SUITE_1IN_UNION ? 1 : 2,
-            });
-            const neededSuite: ProofSuiteId = postSel.ok && postSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
-            return postSel.ok && cardFundFeePreview.suiteId === neededSuite;
-          })();
-        if (canReuseCardFund && cardFundFeePreview) {
+        const countNewShards = (spends: readonly RecoveredNote[]) => newImtShardsOf(freshLedger, spends);
+        const shown = shownQuote({
+          preview: cardFundFeePreview,
+          mint: cardQuoteMint,
+          kemCount: 0,
+          nOut: NOTES_CREATED.publicPayout,
+          gatewayUrl: activeGatewayUrl,
+          nowMs: currentTimestampMs(),
+          amount: amt,
+          notes: rec.unspent,
+          countNewShards,
+        });
+        if (shown) {
           const gwInfo = await verifyGatewayInfo(gatewayClient);
-          relayerFee = cardFundFeePreview.feeLam;
-          feeDest = relayerFee > 0n ? cardFundFeePreview.feeAta : undefined;
-          quoteId = cardFundFeePreview.quoteId;
-          feeMint = cardFundFeePreview.feeMint;
+          relayerFee = shown.fee.feeLam;
+          feeDest = relayerFee > 0n ? shown.fee.feeAta : undefined;
+          quoteId = shown.fee.quoteId;
+          feeMint = shown.fee.feeMint;
           boundRelayer = gwInfo.feePayer;
-          resolvedSuiteOverride = cardFundFeePreview.suiteId ?? null;
+          quoted = selectionOf(shown.spends, amt + relayerFee);
         } else {
           const [gwInfo, resolved] = await Promise.all([
             verifyGatewayInfo(gatewayClient),
@@ -5393,24 +5221,21 @@ export function DemoExperience() {
               notes: rec.unspent,
               assetId: activeCardAsset.assetId,
               targetAmount: amt,
-              fetchQuote: (suiteId) =>
-                gatewayClient.quote({ operation: "spend", mint: cardQuoteMint, suiteId, hasCompactMemo: true }),
+              nOut: NOTES_CREATED.publicPayout,
+              countNewShards,
+              fetchQuote: (suiteId, newImtShards, nOut) =>
+                gatewayClient.quote(vaultQuoteRequest({ mint: cardQuoteMint, suiteId, nOut, kemCount: 0, newImtShards })),
             }),
           ]);
-          const q = resolved.quote;
-          const freshPreview: SendFeePreviewRecord = {
+          const freshPreview = quotePreview(resolved.quote, {
             mint: cardQuoteMint,
             kemCount: 0,
+            nOut: resolved.nOut,
             suiteId: resolved.suiteId,
-            selectedNotes: selectedNoteCount(resolved.selection),
+            newImtShards: resolved.newImtShards,
             gatewayUrl: activeGatewayUrl,
-            feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
-            quoteId: q.quoteId,
-            feeAta: q.feeDest,
-            expiresAtMs: q.expiresAtMs,
-            quotedAtMs: currentTimestampMs(),
-          };
+            spends: resolved.selection.ok ? resolved.selection.selected : null,
+          });
           const feeCheck = verifySendFeeConfirmation({
             preview: cardFundFeePreview,
             fresh: freshPreview,
@@ -5424,20 +5249,18 @@ export function DemoExperience() {
             return;
           }
           relayerFee = freshPreview.feeLam;
-          feeDest = relayerFee > 0n ? q.feeDest : undefined;
-          quoteId = q.quoteId;
+          feeDest = relayerFee > 0n ? freshPreview.feeAta : undefined;
+          quoteId = freshPreview.quoteId;
           boundRelayer = gwInfo.feePayer;
-          feeMint = q.feeMint;
-          resolvedSuiteOverride = resolved.suiteId;
+          feeMint = freshPreview.feeMint;
+          quoted = resolved.selection;
         }
       }
       const cardFeeAsset = feeAssetOf(activeCardAsset);
       if (gatewayClient) {
         requireFeeAllowed({ feeAtomic: relayerFee, feeMint, asset: cardFeeAsset, amountAtomic: amt });
       }
-      const sel = selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt + relayerFee, {
-        maxInputs: resolvedSuiteOverride === SUITE_1IN_UNION ? 1 : 2,
-      });
+      const sel = quoted ?? selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt + relayerFee);
       if (!sel.ok) throw new Error("Insufficient shielded Vault balance to fund Card.");
       const n1 = sel.selected[0];
       const n2 = sel.selected.length === 2 ? sel.selected[1] : undefined;
@@ -5539,10 +5362,8 @@ export function DemoExperience() {
         await Promise.all([reportEarlierAttemptLanded(earlierLanded), refreshCardInfo()]);
         return;
       }
-      // A load that used the whole note is settled by the spent note alone: shown as loaded, with the caveat.
-      const loaded = txConfirmed || caveat !== null;
       let verifiedCardCredit: bigint | null = null;
-      if (loaded && !ctx.isSol && activeCardAsset.isToken2022 && preCardAtaBal !== null) {
+      if (txConfirmed && !ctx.isSol && activeCardAsset.isToken2022 && preCardAtaBal !== null) {
         const postAtaInfo = await rpc.getAccountInfo(ctx.cAta, "confirmed").catch(() => null);
         if (postAtaInfo && postAtaInfo.data.length >= 72) {
           const postBal = new DataView(
@@ -5565,7 +5386,7 @@ export function DemoExperience() {
       setCardFundAmount("");
       setOpSuccess({
         confirmedBy: confirmedBy ?? undefined,
-        title: loaded
+        title: txConfirmed
           ? verifiedCardCredit !== null
             ? `Loaded ${formatCompactBalance(verifiedCardCredit, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} onto Spending Card`
             : t22CardEpochUnknown
@@ -5573,11 +5394,13 @@ export function DemoExperience() {
               : activeCardAsset.isToken2022 && activeCardAsset.hasTransferFee
                 ? `Loaded est. ${formatCompactBalance(expectedCardCredit, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} onto Spending Card`
                 : `Loaded ${formatCompactBalance(expectedCardCredit, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} onto Spending Card`
-          : `Card funding submitted — awaiting on-chain confirmation`,
+          : caveat !== null
+            ? `${formatCompactBalance(sel.totalSelected, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} left your Vault`
+            : `Card funding submitted — awaiting on-chain confirmation`,
         signatures: sigs,
         reportedSignatures: reportedSigs,
         detail: caveat !== null
-          ? caveat
+          ? `${caveat} The Card's balance shows what it holds now.`
           : txConfirmed
           ? verifiedCardCredit !== null
             ? actualT22Fee > 0n
@@ -5662,9 +5485,10 @@ export function DemoExperience() {
         const freshPreview: SendFeePreviewRecord = {
           mint: cardPayMint,
           kemCount: 0,
+          nOut: NOTES_CREATED.cardTap,
           gatewayUrl: activeGatewayUrl,
           feeLam: gatewayAmount(q.totalFeeAtomic),
-            feeMint: q.feeMint,
+          feeMint: q.feeMint,
           expiresAtMs: q.expiresAtMs,
           quotedAtMs: currentTimestampMs(),
         };
@@ -5739,7 +5563,7 @@ export function DemoExperience() {
         recipientIds: [recipOwner],
         label: payLabel,
         viaGateway,
-        describeFailure: viaGateway ? explainRelayFailure : explainOperationError,
+        describeFailure: explainOperationError,
         assertFeeAllowed: () => {
           if (viaGateway) requireFeeAllowed({ feeAtomic: fee, feeMint: quotedFeeMint, asset: cardFeeAsset, amountAtomic: amt });
         },
@@ -5868,19 +5692,25 @@ export function DemoExperience() {
           return { status: "confirmed", signatures };
         },
       });
-      const txConfirmed = settled.outcome === "landed";
       const usedLeafIdx = settled.leafIdx;
+      const tapAmount = `${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)}`;
       const { sigs, reportedSigs } = attributeSignatures(viaGateway, settled.reportedSignatures);
       setCardPayAmount("");
       setOpSuccess({
-        title: txConfirmed
-          ? `Card payment #${usedLeafIdx + 1} sent (${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)})`
-          : `Card payment #${usedLeafIdx + 1} submitted — awaiting on-chain confirmation`,
+        title:
+          settled.outcome !== "landed"
+            ? `Card payment #${usedLeafIdx + 1} submitted — awaiting on-chain confirmation`
+            : settled.confirmedBy === "own_transaction"
+              ? `Card payment #${usedLeafIdx + 1} sent (${tapAmount})`
+              : `Card tap #${usedLeafIdx + 1} was used (${tapAmount})`,
         signatures: sigs,
         reportedSignatures: reportedSigs,
-        detail: txConfirmed
-          ? "Settled in a single Solana transaction with zero pool ledger growth."
-          : awaitingChainDetail(viaGateway, "Card payment"),
+        detail:
+          settled.outcome !== "landed"
+            ? awaitingChainDetail(viaGateway, "Card payment")
+            : settled.confirmedBy === "own_transaction"
+              ? "Settled in a single Solana transaction with zero pool ledger growth."
+              : TAP_COUNTER_ONLY_CAVEAT,
       });
       await refreshCardInfo();
     } catch (e) {
@@ -5920,49 +5750,6 @@ export function DemoExperience() {
         title: "Spending Card closed & funds reclaimed",
         signatures: [sig],
         detail: `Remaining balance and excess rent returned to ${shortMintLabel(ctx.reclaimDest)} (minimum 16-byte tombstone rent retained on-chain to prevent replay).`,
-      });
-      await Promise.all([syncAll(), refreshCardInfo()]);
-    } catch (e) {
-      reportOperationError(e);
-    } finally {
-      setOpBusy(null);
-    }
-  }
-
-  async function handleReclaimLegacyCard(leg: NonNullable<typeof legacyCardFound>) {
-    if (!connectedPubkey || !activeCardAsset || !wallet) return;
-    setOpBusy("Closing previous-settings Spending Card and reclaiming funds…");
-    setOpError(null);
-    setOpSuccess(null);
-    try {
-      const isSol = Boolean(activeCardAsset.isNativeSol);
-      const assetKind = isSol ? ASSET_KIND.NATIVE_SOL : activeCardAsset.isToken2022 ? ASSET_KIND.TOKEN_2022 : ASSET_KIND.SPL_TOKEN;
-      const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(activeCardAsset.mint);
-      const legacyCard = wallet.deriveSpendingCard({
-        cardNonce: leg.effectiveCardNonce,
-        assetKind,
-        mintKey,
-        reclaimDest: leg.reclaimDest,
-        inactivitySlots: leg.inactivitySlots,
-      });
-      const coldSig = legacyCard.signReclaim(leg.address, leg.reclaimDest);
-      const ix = ixCardReclaim({
-        programId: AUDREN.programId,
-        payer: connectedPubkey,
-        cardPda: leg.address,
-        assetKind,
-        cardAta: isSol ? undefined : leg.ataAddress,
-        mint: isSol ? undefined : activeCardAsset.mint,
-        tokenProg: isSol ? undefined : activeCardAsset.tokenProgram,
-        reclaimDest: leg.reclaimDest,
-        coldSig,
-      });
-      const sig = await signAndSendWithExtension([ix]);
-      setLegacyCardFound(null);
-      setOpSuccess({
-        title: "Previous Spending Card closed & funds reclaimed",
-        signatures: [sig],
-        detail: `Reclaimed balance and excess rent from ${leg.label} back to ${shortMintLabel(leg.reclaimDest)}.`,
       });
       await Promise.all([syncAll(), refreshCardInfo()]);
     } catch (e) {
@@ -6146,7 +5933,7 @@ export function DemoExperience() {
       });
     } catch (e) {
       if (reqSeq === swapQuoteSeqRef.current) {
-        setOpError(e instanceof Error ? e.message : String(e));
+        setOpError(explainOperationError(e));
       }
     } finally {
       if (reqSeq === swapQuoteSeqRef.current) setQuotingSwap(false);
@@ -6238,7 +6025,8 @@ export function DemoExperience() {
       const nf1 = digestToBytes(hashNullifier(n1.ephemNk ?? wallet.nk, n1.rho, n1.globalPos));
       // A swap consumes a note like any other spend, so it waits while an earlier payment could still settle.
       const swapIntentKey = spendIntentKey({ kind: "swap", assetMint: activeAsset.mint, amountAtomic: swapQuote.inAmount, recipient: dstAsset.mint });
-      const swapLabel = `Private swap of ${formatCompactBalance(swapQuote.inAmount, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}`;
+      const swapAmountLabel = `${formatCompactBalance(swapQuote.inAmount, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}`;
+      const swapLabel = `Private swap of ${swapAmountLabel}`;
       await guardNewSpend(settlementDeps(), { nullifiersHex: [recordHex(nf1)], intentKey: swapIntentKey, recipientIds: [] });
       const escAuth = escrowAuthPda(AUDREN.programId, 0, nf1).address;
       const escSrcAta = associatedTokenAddress(escAuth, activeAsset.mint, activeAsset.tokenProgram).address;
@@ -6446,10 +6234,12 @@ export function DemoExperience() {
       const defiAuxProbe = await rpc.getMultipleAccounts([defiNfPageAddr], "confirmed").catch(() => null);
       if (!defiAuxProbe || !defiAuxProbe[0]) defiExtraAccountSizes.push(8_256);
       // Shard rent is decided from the synced ledger, so no request names the nullifier's shard.
-      if (!shardHoldsNullifier(freshLedger, proved.nf1[0])) defiExtraAccountSizes.push(1_056);
+      if (!freshLedger.imt.isShardOpen(proved.nf1[0])) defiExtraAccountSizes.push(1_056);
       let sigs: string[] = [];
       // Set when a step of the swap failed after its proof had started to leave the browser.
       let swapFailure: unknown = null;
+      /** Context slot of the read that showed the swap's ticket open. */
+      let ticketOpenSlot: number | undefined;
       const runSwap = (handOff: SpendHandOff) =>
         executeDirectSelfPay({
           session: swapBurner,
@@ -6530,8 +6320,9 @@ export function DemoExperience() {
             const lp1Id = postOpen.pool.nextSeq >>> 8;
             const needsLeafRollover = (postOpen.pool.nextSeq & 0xff) === 255;
             const [mp1Info, mp2Info, lp1Info, lp2Info] = await rpc
-              .getMultipleAccounts(
+              .getMultipleAccountsWithContext(
                 [
+                  tktRec.ticketAddress,
                   memoPagePda(AUDREN.programId, 0, mp1Id).address,
                   memoPagePda(AUDREN.programId, 0, mp1Id + 1).address,
                   leafPagePda(AUDREN.programId, 0, lp1Id).address,
@@ -6539,6 +6330,10 @@ export function DemoExperience() {
                 ],
                 "confirmed",
               )
+              .then(({ slot, accounts: [ticket, ...pages] }) => {
+                if (ticket) ticketOpenSlot = slot;
+                return pages.map((page) => page?.data ?? null);
+              })
               .catch(() => [null, null, null, null]);
             const mp1Count =
               mp1Info && mp1Info.length >= 18
@@ -6603,7 +6398,8 @@ export function DemoExperience() {
           sinceNfCount: freshLedger.pool.nfCount,
           sinceNextSeq: freshLedger.pool.nextSeq,
           validUntilSlot: expirySlot,
-          label: swapLabel,
+          // The note and its change show that the funds went into the escrow, never that the swap completed.
+          label: `Transfer of ${swapAmountLabel} into a swap escrow`,
           viaGateway: false,
           signerBound: true,
           describeFailure: explainOperationError,
@@ -6636,19 +6432,30 @@ export function DemoExperience() {
         await reportEarlierAttemptLanded(opened.earlierLabel);
         return;
       }
-      if (opened.outcome === "unattributable") {
-        // A step of the swap failed and the note is spent without a note of its own to show by what.
-        setOpSuccess(null);
-        setSettlementNotice(opened.caveat);
-        await syncAll({ force: true });
-        return;
-      }
       if (swapFailure !== null || opened.outcome !== "landed") {
-        // The funds are in the swap escrow; the pending swap entry stays so they can be refunded.
-        setSwapQuote(null);
-        throw new OutcomeUnknownError(
-          `${swapLabel}: the funds moved into the swap escrow, but the swap did not complete${swapFailure !== null ? ` (${explainOperationError(swapFailure)})` : ""}. Nothing is lost: once the escrow expires, refund it to your Vault from the pending swap shown above.`,
-        );
+        // The step that failed may have landed all the same; the escrow's ticket says so.
+        setOpBusy("Checking on Solana whether the swap completed…");
+        const ticket = { rpc, ticketAddress: tktRec.ticketAddress, openSlot: ticketOpenSlot, expirySlot };
+        let outcome = await readSwapOutcome(ticket);
+        if (outcome !== "settled") await syncAll({ force: true });
+        // The refresh takes a while, and the swap may have completed meanwhile.
+        if (outcome === "open") outcome = await readSwapOutcome({ ...ticket, waitMs: 0 });
+        if (outcome !== "settled") {
+          // The funds are in the swap escrow; the pending swap entry stays so they can be refunded.
+          setSwapQuote(null);
+          const reason = swapFailure !== null ? ` (${explainOperationError(swapFailure)})` : "";
+          if (outcome === "unknown" && opened.outcome === "unattributable") {
+            // A whole-note swap leaves no note of its own, so nothing shows that its escrow took the funds.
+            throw new OutcomeUnknownError(
+              `${swapLabel}: Solana shows these funds were spent, but the wallet could not read whether this swap opened or completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap that can be refunded once it expires. If this seed is also open on another device, the funds may have been spent there.`,
+            );
+          }
+          throw new OutcomeUnknownError(
+            outcome === "open"
+              ? `${swapLabel}: the funds moved into the swap escrow, but the swap has not completed${reason}. Nothing is lost: once the escrow expires, refund it to your Vault from the pending swap shown above.`
+              : `${swapLabel}: the funds moved into the swap escrow, and the wallet could not read from Solana whether the swap completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap that can be refunded once it expires.`,
+          );
+        }
       }
       setPendingDefiTickets(await removePendingDefiTicketLocked(walletStore(), tktRec.cluster, tktRec.ticketAddress));
       setSwapQuote(null);
@@ -6768,9 +6575,8 @@ export function DemoExperience() {
       const preSyncNotes = recoveredNotes.filter(
         (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
       );
-      const expectedTargetAmt = exitAmount.trim()
-        ? parseStrictWebAmount(exitAmount, activeAsset.decimals)
-        : defaultFullExitTarget(preSyncNotes);
+      const targetAmt = exitAmount.trim() ? parseStrictWebAmount(exitAmount, activeAsset.decimals) : null;
+      const expectedTargetAmt = targetAmt ?? largestTwoTotal(preSyncNotes);
 
       const freshLedger = await syncLedger();
       const rec = wallet.recoverFromLedger(freshLedger);
@@ -6778,10 +6584,6 @@ export function DemoExperience() {
         (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
       );
       if (notesForAsset.length === 0) throw new Error(`No shielded ${tokenLabel(activeAsset)} notes available to withdraw.`);
-
-      const targetAmt = exitAmount.trim()
-        ? parseStrictWebAmount(exitAmount, activeAsset.decimals)
-        : defaultFullExitTarget(notesForAsset)!;
 
       const isSol = Boolean(activeAsset.isNativeSol);
       // Refresh live Token-2022 transfer-fee parameters on-chain right before withdrawal (same as Deposit)!
@@ -6856,6 +6658,7 @@ export function DemoExperience() {
         preview: exitPreviewCtx && exitPreviewCtx.assetKey === activeAsset.assetKey ? exitPreviewCtx : null,
         fresh: freshCtx,
         isDirect: submissionMode === "direct",
+        countNewShards: (spends) => newImtShardsOf(freshLedger, spends),
         nowMs: withdrawNowMs,
       });
 
@@ -6872,18 +6675,14 @@ export function DemoExperience() {
               transferFeeBps: liveTransferFeeBps,
               transferFeeMax: liveTransferFeeMax,
               transferFeeEpochUnknown: liveTransferFeeEpochUnknown,
+              countNewShards: (spends) => newImtShardsOf(freshLedger, spends),
               fetchQuote: gatewayClient
-                ? async (op, suiteId): Promise<WithdrawalQuoteInfo> => {
-                    const q = await gatewayClient.quote({
-                      operation: op,
-                      mint: quoteMintForAsset(activeAsset),
-                      suiteId,
-                      createRecipientAta: needsRecipientAta,
-                    });
+                ? async (op, suiteId, newImtShards): Promise<WithdrawalQuoteInfo> => {
+                    const q = await gatewayClient.quote(vaultQuoteRequest({ mint: quoteMintForAsset(activeAsset), suiteId, nOut: op === "exit" ? 0 : NOTES_CREATED.publicPayout, kemCount: 0, newImtShards, createRecipientAta: needsRecipientAta }));
                     return {
                       operation: op,
                       feeAmt: gatewayAmount(q.totalFeeAtomic),
-                feeMint: q.feeMint,
+                      feeMint: q.feeMint,
                       feeDest: q.feeDest,
                       quoteId: q.quoteId,
                       ataRentLam: gatewayAmount(q.ataCreationRentLamports ?? "0", "rent amount"),
@@ -7035,17 +6834,19 @@ export function DemoExperience() {
       setExitAmount("");
       setOpSuccess({
         confirmedBy: confirmedBy ?? undefined,
-        // A withdrawal of the whole note is settled by the spent note alone: shown as withdrawn, with the caveat.
-        title: txConfirmed || caveat !== null
+        // Of a withdrawal of whole notes Solana shows that the notes were spent, not that this withdrawal spent them.
+        title: txConfirmed
           ? `Withdrew ${formatCompactBalance(plan.recipientNet, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}`
-          : `Withdrawal submitted — awaiting on-chain confirmation`,
+          : caveat !== null
+            ? `${formatCompactBalance(plan.selectedTotal, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} left your Vault`
+            : `Withdrawal submitted — awaiting on-chain confirmation`,
         signatures: sigs,
         reportedSignatures: reportedSigs,
         detail: caveat !== null
           ? caveat
           : txConfirmed
           ? hasChg
-            ? `Remaining ${formatCompactBalance(plan.privateChange, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} stayed privately in your Vault.`
+            ? `${formatCompactBalance(plan.privateChange, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} of private change went back to your Vault.`
             : "Public exit confirmed (zero private change)."
           : awaitingChainDetail(viaGateway, "withdrawal"),
       });
@@ -7740,8 +7541,11 @@ export function DemoExperience() {
                       href={solscanAccountUrl(tkt.ticketAddress, cluster) ?? undefined}
                       copyLabel="Copy DeFi escrow ticket address"
                     />{" "}
-                    {tkt.status === "open" ? "is open on-chain" : "was prepared/submitted"} (expires after slot{" "}
-                    <code>{tkt.expirySlot}</code>). Once expired, refund any unspent escrowed funds privately back into your Vault.
+                    {tkt.status === "open" ? "is open on-chain" : "was submitted"} (expires after slot{" "}
+                    <code>{tkt.expirySlot}</code>).{" "}
+                    {tkt.status === "open"
+                      ? "Once expired, refund any unspent escrowed funds privately back into your Vault."
+                      : "If the swap did not complete, its funds can be refunded to your Vault once it has expired."}
                   </div>
                   <button
                     type="button"
@@ -8053,7 +7857,7 @@ export function DemoExperience() {
                           </div>
                           <div style={{ textAlign: "right" }}>
                             <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 13.5, color: a.shieldedBalance > 0n ? "var(--vault)" : "var(--ink)" }}>
-                              {formatCompactBalance(a.shieldedBalance, a.decimals, 4)}
+                              {shieldedText(a, 4)}
                             </div>
                             <div style={{ fontSize: 11, color: "var(--muted)" }}>Shielded</div>
                           </div>
@@ -8294,7 +8098,7 @@ export function DemoExperience() {
                               setConfirmOverwriteSeed("seed");
                               setOpError(null);
                             } catch (e) {
-                              setOpError(e instanceof Error ? e.message : String(e));
+                              setOpError(explainOperationError(e));
                             }
                           }}
                         >
@@ -8349,7 +8153,7 @@ export function DemoExperience() {
                                   setConfirmOverwriteSeed(null);
                                   setOpSuccess({ title: "Recovery seed restored", signatures: [], detail: "Syncing shielded notes from Solana…" });
                                 } catch (e) {
-                                  setOpError(e instanceof Error ? e.message : String(e));
+                                  setOpError(explainOperationError(e));
                                 }
                               }}
                             >
@@ -8478,7 +8282,7 @@ export function DemoExperience() {
                     )}
                     {opSuccess.reportedSignatures && opSuccess.reportedSignatures.length > 0 && (
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 6, alignItems: "center" }}>
-                        <span style={{ fontSize: 11.5, color: "#9a5b0c" }}>Transaction reported by the gateway (the wallet has not tied it to this payment):</span>
+                        <span style={{ fontSize: 11.5, color: "#9a5b0c" }}>{opSuccess.reportedSignatures.length === 1 ? "Transaction reported by the gateway (the wallet has not tied it to this payment):" : "Transactions reported by the gateway (the wallet has not tied them to this payment):"}</span>
                         {opSuccess.reportedSignatures.map((sig, i) => (
                           <CopyableId
                             key={`${i}:${sig}`}
@@ -8545,7 +8349,7 @@ export function DemoExperience() {
                         Cannot shield this mint: {activeAsset.unsupportedReason}
                       </div>
                     )}
-                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                    <label htmlFor="depositAmount" style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                         <span>Amount ({tokenLabel(activeAsset)})</span>
                         {!activeAsset.balanceUnavailable && activeAsset.canonicalPublicBalance > 0n && (
@@ -8567,6 +8371,7 @@ export function DemoExperience() {
                         )}
                       </div>
                       <input
+                        id="depositAmount"
                         name="depositAmount"
                         type="text"
                         inputMode="decimal"
@@ -8608,7 +8413,7 @@ export function DemoExperience() {
                   <div id="wallet-panel-send" role="tabpanel" aria-labelledby="wallet-tab-send" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
                     <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
                       Shielded <strong style={{ color: "var(--ink)" }}>{tokenLabel(activeAsset)}</strong> balance:{" "}
-                      <strong style={{ color: "var(--ink)" }}>{formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} {tokenLabel(activeAsset)}</strong>.
+                      <strong style={{ color: "var(--ink)" }}>{shieldedText(activeAsset, 6)} {tokenLabel(activeAsset)}</strong>.
                       Repeat contacts automatically reuse saved encrypted channels to lower fees. Need to pay someone without an Audren address? Use{" "}
                       <button type="button" onClick={() => selectWalletTab("links")} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--vault)", textDecoration: "underline", fontSize: "inherit" }}>
                         Claim Links
@@ -8630,7 +8435,7 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                       />
                     </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                    <label htmlFor="sendAmount" style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                         <span>Amount ({tokenLabel(activeAsset)})</span>
                         {activeAsset.shieldedBalance > 0n && (
@@ -8639,10 +8444,10 @@ export function DemoExperience() {
                             onClick={() => {
                               void resolveAndSetMaxSpendable({
                                 asset: activeAsset,
-                                preview: activeSendFeePreview,
                                 setPreview: setSendFeePreview,
                                 setAmount: setSendAmount,
-                                kemCount: activeSendFeePreview?.kemCount ?? 0,
+                                kemCount: firstContactMails(sendRecipient.trim(), { contactBook, wallet, ledger, cluster }),
+                                nOut: NOTES_CREATED.payment,
                               });
                             }}
                             style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
@@ -8652,6 +8457,7 @@ export function DemoExperience() {
                         )}
                       </div>
                       <input
+                        id="sendAmount"
                         name="sendAmount"
                         type="text"
                         inputMode="decimal"
@@ -8759,9 +8565,9 @@ export function DemoExperience() {
                         <strong style={{ fontSize: 14 }}>Create a Claim Link</strong>
                         <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
                           Available shielded {tokenLabel(activeAsset)}:{" "}
-                          <strong style={{ color: "var(--ink)" }}>{formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} {tokenLabel(activeAsset)}</strong>
+                          <strong style={{ color: "var(--ink)" }}>{shieldedText(activeAsset, 6)} {tokenLabel(activeAsset)}</strong>
                         </span>
-                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                        <label htmlFor="linkAmount" style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                             <span>Amount ({tokenLabel(activeAsset)})</span>
                             {activeAsset.shieldedBalance > 0n && (
@@ -8770,10 +8576,10 @@ export function DemoExperience() {
                                 onClick={() => {
                                   void resolveAndSetMaxSpendable({
                                     asset: activeAsset,
-                                    preview: activeLinkCreateFeePreview,
                                     setPreview: setLinkCreateFeePreview,
                                     setAmount: setLinkAmount,
                                     kemCount: 0,
+                                    nOut: NOTES_CREATED.payment,
                                   });
                                 }}
                                 style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, color: "var(--vault)", textDecoration: "underline" }}
@@ -8783,6 +8589,7 @@ export function DemoExperience() {
                             )}
                           </div>
                           <input
+                            id="linkAmount"
                             name="linkAmount"
                             type="text"
                             inputMode="decimal"
@@ -9321,7 +9128,7 @@ export function DemoExperience() {
                               <option key={a.assetKey} value={a.assetKey}>
                                 {tokenLabel(a)} {a.isToken2022 ? "(T22)" : a.isNativeSol ? "(Native)" : "(SPL)"}
                                 {a.shieldedBalance > 0n
-                                  ? ` · Vault ${formatCompactBalance(a.shieldedBalance, a.decimals, 4)}`
+                                  ? ` · Vault ${shieldedText(a, 4)}`
                                   : ` · Public ${a.balanceUnavailable ? "Unavailable" : formatCompactBalance(a.publicBalance, a.decimals, 4)}`}
                               </option>
                             ))}
@@ -9412,94 +9219,6 @@ export function DemoExperience() {
                       </div>
                     )}
 
-                    {legacyCardFound && (
-                      <div
-                        role="alert"
-                        style={{
-                          padding: "11px 14px",
-                          borderRadius: 4,
-                          border: "1px solid #c97a16",
-                          background: "rgba(201, 122, 22, 0.08)",
-                          fontSize: 12.5,
-                          display: "flex",
-                          flexWrap: "wrap",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 10,
-                        }}
-                      >
-                        <span>
-                          <strong>Previous-settings Card #{cardNonce} found ({legacyCardFound.label}):</strong>{" "}
-                          {legacyCardFound.balanceUnavailable ? (
-                            <span>balance unavailable (RPC error)</span>
-                          ) : (
-                            <>
-                              {formatCompactBalance(legacyCardFound.balance, activeCardAsset.decimals, 6)} {tokenLabel(activeCardAsset)}
-                            </>
-                          )}{" "}
-                          at{" "}
-                          <CopyableId
-                            value={legacyCardFound.address}
-                            display={shortMintLabel(legacyCardFound.address)}
-                            href={solscanAccountUrl(legacyCardFound.address, cluster) ?? undefined}
-                            copyLabel="Copy previous Card address"
-                          />
-                          . Close it to reclaim remaining balance &amp; excess rent.
-                        </span>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {legacyCardFound.balanceUnavailable && (
-                            <button
-                              type="button"
-                              className="btn-secondary"
-                              style={{ padding: "6px 10px", fontSize: 12 }}
-                              disabled={Boolean(opBusy)}
-                              onClick={() => void refreshCardInfo()}
-                            >
-                              Retry balance
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn-primary"
-                            style={{ padding: "6px 11px", fontSize: 12 }}
-                            disabled={Boolean(opBusy)}
-                            onClick={() => void handleReclaimLegacyCard(legacyCardFound)}
-                          >
-                            Reclaim &amp; close previous card
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {legacyLookupUnavailable && !legacyCardFound && (
-                      <div
-                        role="status"
-                        style={{
-                          padding: "9px 12px",
-                          borderRadius: 4,
-                          border: "1px solid var(--rule)",
-                          background: "var(--paper)",
-                          fontSize: 12,
-                          color: "var(--muted)",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 8,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <span>Could not check for previous-settings Cards on Solana RPC right now.</span>
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          style={{ fontSize: 11.5, padding: "4px 9px" }}
-                          onClick={() => void refreshCardInfo()}
-                        >
-                          Retry check
-                        </button>
-                      </div>
-                    )}
-
                     {activeCardAsset.unsupportedReason && (
                       <div role="alert" style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5 }}>
                         Cannot use this mint on a Spending Card: {activeCardAsset.unsupportedReason}
@@ -9550,10 +9269,10 @@ export function DemoExperience() {
                                 onClick={() => {
                                   void resolveAndSetMaxSpendable({
                                     asset: activeCardAsset,
-                                    preview: activeCardFundFeePreview,
                                     setPreview: setCardFundFeePreview,
                                     setAmount: setCardFundAmount,
                                     kemCount: 0,
+                                    nOut: NOTES_CREATED.publicPayout,
                                   });
                                 }}
                                 style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, color: "var(--vault)", textDecoration: "underline" }}
@@ -9997,7 +9716,7 @@ export function DemoExperience() {
                   <div id="wallet-panel-exit" role="tabpanel" aria-labelledby="wallet-tab-exit" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
                     <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
                       Withdraw <strong style={{ color: "var(--ink)" }}>{tokenLabel(activeAsset)}</strong> to any public Solana address. Partial withdrawals
-                      return private change automatically, and full exits remain open even during a soft pause.
+                      return private change automatically, and full exits within each token&apos;s withdrawal cap stay open during a soft pause.
                     </div>
                     <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                       <span>Destination Solana address</span>
@@ -10013,7 +9732,7 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                       />
                     </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                    <label htmlFor="exitAmount" style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                         <span>Amount ({tokenLabel(activeAsset)} — leave blank for maximum available now)</span>
                         {activeAssetNotes.length > 0 && (
@@ -10022,17 +9741,18 @@ export function DemoExperience() {
                             onClick={() => setExitAmount("")}
                             style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
                           >
-                            {activeAssetNotes.length <= 2 ? "Full balance" : "Max available now (top 2 notes)"}
+                            Max available now
                           </button>
                         )}
                       </div>
                       <input
+                        id="exitAmount"
                         name="exitAmount"
                         type="text"
                         inputMode="decimal"
                         value={exitAmount}
                         onChange={(e) => setExitAmount(e.target.value)}
-                        placeholder={activeAssetNotes.length <= 2 ? "Full exit" : "Leave blank for top 2 notes"}
+                        placeholder="Maximum available now"
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />
                     </label>

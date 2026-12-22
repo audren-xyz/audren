@@ -90,7 +90,8 @@ export function HowItWorksExperience() {
                 <p className={s.cellLead}>
                   Top up a Spending Card from your private Vault whenever you want pocket money. Checkout taps are
                   public on Solana (amount, token, Card address, merchant), while your main Vault balance stays
-                  separate.
+                  separate. The Card account also stores its reclaim destination in plain form. The wallet app sets it to
+                  your connected wallet (or that wallet’s token account), which links the Card to that wallet.
                 </p>
                 <ul className={s.dashList}>
                   <li>

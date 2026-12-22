@@ -11,6 +11,8 @@ const {
   applyLedgerSnapshot,
   attemptCannotLand,
   SPENT_NOTE_ONLY_CAVEAT,
+  SWAP_OUTCOME_WAIT_MS,
+  readSwapOutcome,
   createSelfPayGate,
   createSessionRecordStore,
   describeUnknownOutcome,
@@ -204,7 +206,7 @@ test("A payment reported as failed that has landed stops the next send once and 
   const next = spend({ ...toBobFromB, outputCommitmentsHex: [OUT_2], send: async (handOff) => (await handOff.leaving(), sent++, { status: "confirmed", signatures: [] }) });
   await assert.rejects(relayAndSettleSpend(h.deps, next), (e) => {
     assert.equal(e.reason, "resolved_earlier");
-    assert.match(e.message, /Payment to Alice\) did land on Solana/);
+    assert.match(e.message, /^The new payment was not sent\. .*Payment to Alice\) did land on Solana/);
     return true;
   });
   assert.equal(sent, 0);
@@ -347,6 +349,32 @@ test("A payment from two notes ties up both of them", async () => {
   await assert.rejects(guardNewSpend(h.deps, { nullifiersHex: [NF_A, NF_C], intentKey: PAY_BOB, recipientIds: ["bob"] }), (e) => e.reason === "different_payment");
   // The same payment again, sharing the first note: Solana accepts at most one of the two proofs.
   await assert.doesNotReject(guardNewSpend(h.deps, { nullifiersHex: [NF_A, NF_C], intentKey: PAY_ALICE, recipientIds: ["alice"] }));
+});
+
+test("A repeat that pairs a note of the first attempt with another one is settled together with that attempt", async () => {
+  // The first attempt spends A and B. The repeat selects C first, and A.
+  const first = () => spend({ label: "First attempt", nullifiersHex: [NF_A, NF_B], send: refused });
+  const repeat = (send) => spend({ label: "Repeat", nullifiersHex: [NF_C, NF_A], outputCommitmentsHex: [OUT_2], send });
+  const during = async (change) => {
+    const h = harness();
+    await assert.rejects(relayAndSettleSpend(h.deps, first()), OutcomeUnknownError);
+    let recorded;
+    const outcome = await relayAndSettleSpend(h.deps, repeat(async (handOff) => {
+      await handOff.leaving();
+      recorded = loadInDoubtSpends(h.storage, SCOPE);
+      change(h.chain);
+      return { status: "submitted", signatures: [] };
+    })).then((res) => res, (err) => err);
+    assert.deepEqual(recorded.map((e) => [e.nfHex, e.attempts.map((a) => a.label)]), [[NF_A, ["First attempt", "Repeat"]]]);
+    return { outcome, left: loadInDoubtSpends(h.storage, SCOPE).length };
+  };
+  const firstLands = await during((c) => { c.spent.add(NF_A).add(NF_B); c.outputs.add(OUT_1); });
+  assert.deepEqual(firstLands, { outcome: { outcome: "earlier_landed", earlierLabel: "First attempt" }, left: 0 });
+  const repeatLands = await during((c) => { c.spent.add(NF_C).add(NF_A); c.outputs.add(OUT_2); });
+  assert.deepEqual([repeatLands.outcome.outcome, repeatLands.left], ["landed", 0]);
+  const neither = await during((c) => { c.asOfSlot = 701n; });
+  assert.match(neither.outcome.message, /Nothing was paid/);
+  assert.equal(neither.left, 0);
 });
 
 test("Expiry is judged from the slot of the same read that says not spent", async () => {
@@ -919,7 +947,12 @@ test("A card tap is settled from the card's counter, with the fee gate and the r
 
   const landed = tapHarness();
   const res = await relayAndSettleTap(landed.deps, pay({ send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); landed.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 101n }); throw new Error("HTTP 500"); } }));
-  assert.equal(res.outcome, "landed", "a refused relay that the counter shows as consumed has landed");
+  assert.deepEqual([res.outcome, res.confirmedBy], ["landed", "card_counter"], "a refused relay that the counter shows as consumed has landed");
+  const confirmed = async (viaGateway) => {
+    const own = tapHarness();
+    return (await relayAndSettleTap(own.deps, pay({ viaGateway, send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); own.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 101n }); return { status: "confirmed", signatures: ["s"] }; } }))).confirmedBy;
+  };
+  assert.deepEqual([await confirmed(false), await confirmed(true)], ["own_transaction", "card_counter"], "what a gateway confirms rests on the counter");
 
   const skipped = tapHarness();
   await assert.rejects(
@@ -1267,4 +1300,152 @@ test("Every update of the records runs inside the record lock", async () => {
     /replaced in another tab/,
   );
   assert.equal(relayed, 0);
+});
+
+test("A background check or a ledger sync says nothing about a payment this page is still settling", async () => {
+  // A relay can take longer than one check interval, so the check often sees the payment land first.
+  const h = harness();
+  const c = watchClock();
+  const found = [];
+  const landed = async (handOff) => {
+    await handOff.leaving();
+    const stop = watchUnresolvedPayments(h.deps, (f) => found.push(f), c.timers);
+    h.chain.spent.add(NF_A);
+    h.chain.outputs.add(OUT_1);
+    await c.tick();
+    stop();
+    return { status: "confirmed", signatures: ["sig"] };
+  };
+  assert.equal((await relayAndSettleSpend(h.deps, spend({ send: landed }))).outcome, "landed");
+  assert.deepEqual(found.map((f) => [f.announcements, f.changed]), [[[], false]], "the record is left to the payment");
+
+  const synced = harness();
+  let snapshot;
+  const viaSync = async (handOff) => {
+    await handOff.leaving();
+    synced.chain.spent.add(NF_A);
+    synced.chain.outputs.add(OUT_1);
+    snapshot = await applyLedgerSnapshot(synced.deps, { nfCount: 9, hasNullifier: () => true, outputsSince: () => new Set([OUT_1]) });
+    return { status: "confirmed", signatures: [] };
+  };
+  assert.equal((await relayAndSettleSpend(synced.deps, spend({ send: viaSync }))).outcome, "landed");
+  assert.deepEqual(snapshot.announcements, []);
+
+  const card = harness();
+  const cardFound = [];
+  const tapLands = async (handOff) => {
+    await handOff.leaving({ leafIdx: 4, expirySlot: 600n });
+    const stop = watchUnresolvedPayments(card.deps, (f) => cardFound.push(f), c.timers);
+    card.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 300n });
+    await c.tick();
+    stop();
+    return { status: "confirmed", signatures: [] };
+  };
+  const tapped = await relayAndSettleTap(card.deps, {
+    assertFeeAllowed: () => {}, cardPda: CARD, recipientIds: ["merchant"], label: "Card payment", viaGateway: true, send: tapLands, describeFailure: String,
+  });
+  assert.equal(tapped.outcome, "landed");
+  assert.deepEqual(cardFound.map((f) => f.announcements), [[]]);
+
+  // Once the call has ended with "outcome not known", news about that payment is announced again.
+  const later = harness();
+  await assert.rejects(relayAndSettleSpend(later.deps, spend({ label: "Payment to Alice", send: refused })), OutcomeUnknownError);
+  later.chain.spent.add(NF_A);
+  later.chain.outputs.add(OUT_1);
+  const news = await reconcileInDoubtSpends(later.deps, null, { background: true });
+  assert.match(news.announcements[0], /Payment to Alice\) did land on Solana/);
+  assert.doesNotMatch(news.announcements[0], /new payment/, "no new payment was being made");
+});
+
+test("A payment that ends without an answer is still reported, whatever was learned while it was being settled", async () => {
+  // A retry is on its way when another device with the same seed spends the note. The short read never
+  // says by what, so only a full ledger sync can tell, and it may run while the retry is being settled.
+  const spentByAnotherDevice = (h) => {
+    h.chain.spent.add(NF_A);
+    const read = h.deps.readEvidence;
+    h.deps.readEvidence = async (entries) => {
+      const r = await read(entries);
+      return { ...r, evidence: r.evidence.map((e) => (e.spent ? { spent: true, outputsOnChain: null } : e)) };
+    };
+    return applyLedgerSnapshot(h.deps, { nfCount: 9, hasNullifier: () => true, outputsSince: () => new Set() });
+  };
+  const sync = (h) => applyLedgerSnapshot(h.deps, { nfCount: 9, hasNullifier: () => true, outputsSince: () => new Set() });
+
+  for (const answer of ["error", "confirmed"]) {
+    const h = harness();
+    await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: refused })), OutcomeUnknownError);
+    let during;
+    const retry = relayAndSettleSpend(h.deps, spend({
+      outputCommitmentsHex: [OUT_2],
+      send: async (handOff) => {
+        await handOff.leaving();
+        during = await spentByAnotherDevice(h);
+        if (answer === "error") throw new Error("HTTP 409");
+        return { status: "confirmed", signatures: ["sig"] };
+      },
+    }));
+    if (answer === "error") await assert.rejects(retry, OutcomeUnknownError);
+    else assert.equal((await retry).outcome, "unconfirmed");
+    assert.deepEqual([during.announcements, during.remaining], [[], 1], "the sync leaves the record to the payment");
+    const after = await sync(h);
+    assert.equal(after.announcements.length, 1, `after "${answer}" the user is told what became of the payment`);
+    assert.match(after.announcements[0], /did not land/);
+    assert.equal(after.remaining, 0);
+  }
+
+  // Another tab may settle and remove the record; it told its own user, so this page still reports it.
+  const tab = harness();
+  const unanswered = relayAndSettleSpend(tab.deps, spend({
+    send: async (handOff) => {
+      await handOff.leaving();
+      await spentByAnotherDevice(tab);
+      await discardInDoubtSpends(tab.deps, [NF_A]);
+      return { status: "confirmed", signatures: [] };
+    },
+  }));
+  assert.equal((await unanswered).outcome, "unconfirmed");
+  assert.match((await sync(tab)).announcements[0], /did not land/);
+});
+
+test("A swap whose last step was reported as failed is settled when its ticket is gone before its expiry", async () => {
+  const ask = async (reads, over = {}) => {
+    let t = 0;
+    const asked = [];
+    const outcome = await readSwapOutcome({
+      rpc: {
+        getMultipleAccountsWithContext: async (keys, commitment, opts) => {
+          asked.push([keys, commitment, opts]);
+          const read = reads[Math.min(asked.length, reads.length) - 1];
+          if (read instanceof Error) throw read;
+          return { slot: read.slot, accounts: [read.open ? { owner: "p", data: new Uint8Array(), lamports: 1 } : null] };
+        },
+      },
+      ticketAddress: "ticket",
+      openSlot: 100,
+      expirySlot: 700n,
+      now: () => t,
+      sleep: async (ms) => void (t += ms),
+      ...over,
+    });
+    return { outcome, asked, elapsed: t };
+  };
+  // The confirmation timed out, and the swap landed a moment later.
+  const landed = await ask([{ slot: 101, open: true }, new Error("rpc down"), { slot: 104, open: false }]);
+  assert.equal(landed.outcome, "settled");
+  assert.deepEqual(landed.asked[0], [["ticket"], "confirmed", { minContextSlot: 100 }]);
+  // Still open after the wait: it has not completed.
+  const open = await ask([{ slot: 101, open: true }]);
+  assert.equal(open.outcome, "open");
+  assert.ok(open.elapsed > SWAP_OUTCOME_WAIT_MS - 5_000 && open.elapsed <= SWAP_OUTCOME_WAIT_MS);
+  // Gone, but nothing says it was the swap: past its expiry it may have been refunded, a node that is behind
+  // may not know the ticket yet, and a ticket that was never seen open may never have existed.
+  assert.equal((await ask([{ slot: 701, open: false }])).outcome, "unknown");
+  assert.equal((await ask([{ slot: 700, open: false }])).outcome, "settled");
+  assert.equal((await ask([{ slot: 99, open: false }])).outcome, "unknown");
+  assert.equal((await ask([new Error("rpc down")])).outcome, "unknown");
+  assert.equal((await ask([{ slot: 100, open: false }, { slot: 102, open: true }])).outcome, "open", "the slot that showed it open says no more");
+  assert.equal((await ask([{ slot: 101, open: true }, new Error("rpc down")])).outcome, "unknown", "a read from before the outage is out of date");
+  assert.deepEqual(await ask([], { openSlot: undefined }), { outcome: "unknown", asked: [], elapsed: 0 });
+  const once = await ask([{ slot: 101, open: true }], { waitMs: 0 });
+  assert.deepEqual([once.outcome, once.asked.length, once.elapsed], ["open", 1, 0]);
 });

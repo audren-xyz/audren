@@ -28,6 +28,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
   VIEW_TAG_LEN,
   XWING_PK_LEN,
+  RESERVED_ACCOUNT_KEYS,
 } from "./constants.js";
 import { computeCardConfigHash } from "./card.js";
 import {
@@ -91,7 +92,8 @@ export function computeTimelockHash(epoch: number, subPayload: Uint8Array): Uint
  *
  * The program hashes each router account with the writable flag it has at run time, and Solana makes
  * an account that is writable in any position writable in every position. A repeated account is
- * therefore hashed as writable in all its occurrences here too. Flags that depend on the rest of the
+ * therefore hashed as writable in all its occurrences here too, and a native program or sysvar
+ * (`RESERVED_ACCOUNT_KEYS`) as read-only even if the route marks it writable. Flags that depend on the rest of the
  * transaction (an account the outer instruction marks writable, the CPI authority that must stay
  * read-only) cannot be known here: pass accounts through `normalizeRouterAccountsForHash` first, and
  * put those same normalised accounts in the instruction.
@@ -104,7 +106,7 @@ export function hashRouterSpec(
   const keys = new Uint8Array(routerAccs.length * 32);
   const flags = new Uint8Array(routerAccs.length);
   const writableSomewhere = new Set<string>();
-  for (const a of routerAccs) if (a.isWritable) writableSomewhere.add(a.pubkey);
+  for (const a of routerAccs) if (a.isWritable && !RESERVED_ACCOUNT_KEYS.has(a.pubkey)) writableSomewhere.add(a.pubkey);
   for (let i = 0; i < routerAccs.length; i++) {
     keys.set(pubkeyBytes(routerAccs[i].pubkey), i * 32);
     flags[i] = writableSomewhere.has(routerAccs[i].pubkey) ? 1 : 0;

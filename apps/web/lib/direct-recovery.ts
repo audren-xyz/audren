@@ -7,7 +7,6 @@ import {
   type SolanaRpcClient,
 } from "@audren-xyz/sdk";
 
-export const DIRECT_BURNER_STORAGE_KEY = "audren_demo_direct_burner_v1";
 export const DIRECT_BURNER_BASE_PREFIX = "audren_demo_direct_burner_v2_base:";
 export const DIRECT_BURNER_FUND_PREFIX = "audren_demo_direct_burner_v2_fund:";
 export const DIRECT_BURNER_CLEAR_PREFIX = "audren_demo_direct_burner_v2_clear:";
@@ -167,9 +166,6 @@ function enumerateKeys(storage: StorageLike): string[] {
   } catch {
     // ignore
   }
-  if (storage.getItem(DIRECT_BURNER_STORAGE_KEY) !== null) {
-    keys.add(DIRECT_BURNER_STORAGE_KEY);
-  }
   return [...keys];
 }
 
@@ -178,7 +174,7 @@ function parseNormalizedRecord(
   programId: string,
   nowMs: number,
   defaultFundingSubmitted: boolean,
-): { record: PersistedDirectBurner; neededTimestampStamp: boolean } | null {
+): { record: PersistedDirectBurner } | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PersistedDirectBurner> | null;
@@ -214,7 +210,7 @@ function parseNormalizedRecord(
       createdAtMs,
       revision,
     };
-    return { record, neededTimestampStamp: !hasValidCreated && !hasValidSubmitted };
+    return { record };
   } catch {
     return null;
   }
@@ -234,20 +230,7 @@ function loadRecordForPubkey(
     return null;
   }
   const baseParsed = parseNormalizedRecord(storage.getItem(baseKey(pubkey)), programId, nowMs, false);
-  if (baseParsed) return baseParsed.record;
-
-  const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
-  if (legacyParsed && legacyParsed.record.pubkey === pubkey) {
-    if (legacyParsed.neededTimestampStamp) {
-      try {
-        storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
-      } catch {
-        // Ignore quota errors on opportunistic legacy timestamp stamping so reads never throw!
-      }
-    }
-    return legacyParsed.record;
-  }
-  return null;
+  return baseParsed ? baseParsed.record : null;
 }
 
 /**
@@ -285,27 +268,7 @@ export function listActiveDirectBurners(
     }
   }
 
-  // 3. Legacy single-key v1 entry (backward compatibility & immediate timestamp stamp!)
-  const legacyRaw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
-  if (legacyRaw !== null) {
-    const legacyParsed = parseNormalizedRecord(legacyRaw, programId, nowMs, true);
-    if (legacyParsed) {
-      const pk = legacyParsed.record.pubkey;
-      const cleared = !legacyParsed.record.fundingSubmitted && storage.getItem(clearKey(pk)) !== null;
-      if (!cleared && !byPubkey.has(pk)) {
-        if (legacyParsed.neededTimestampStamp && !opts?.readOnly) {
-          try {
-            storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
-          } catch {
-            // Ignore quota errors on opportunistic legacy timestamp stamping so reads never throw!
-          }
-        }
-        byPubkey.set(pk, legacyParsed.record);
-      }
-    }
-  }
-
-  // 4. Opportunistic GC of expired CLEAR tombstones (> 24h old) ONLY when no base/fund key exists
+  // 3. Opportunistic GC of expired CLEAR tombstones (> 24h old) ONLY when no base/fund key exists
   if (!opts?.readOnly) {
     for (const k of allKeys) {
       if (!k.startsWith(DIRECT_BURNER_CLEAR_PREFIX)) continue;
@@ -381,8 +344,6 @@ export function sameBurnerSnapshot(a: BurnerSnapshotKey, b: BurnerSnapshotKey): 
 
 /**
  * Loads the highest-priority active Direct Self-Pay recovery session from storage.
- * If a legacy untimestamped v1 entry has neither `fundingSubmittedAtMs` nor `createdAtMs`,
- * stamps `createdAtMs = nowMs` (and `revision = 1`) and persists it immediately so it ALWAYS receives a full 90-second cooldown!
  */
 export function loadNormalizedDirectBurner(
   storage: StorageLike | null | undefined,
@@ -539,7 +500,7 @@ export function mergeDirectBurnerPostBroadcast(
  *   writes `CLEAR_KEY(pk)` FIRST, then checks `FUND_KEY(pk)`. NEVER touches or removes `FUND_KEY(pk)`!
  *   If `FUND_KEY(pk)` exists, returns `{ removed: false, replacement: fundRecord }`.
  * - For FUNDED snapshots (`expected.fundingSubmitted === true`), verifies full snapshot identity on `FUND_KEY(pk)`
- *   before removing `FUND_KEY(pk)`, `BASE_KEY(pk)`, `CLEAR_KEY(pk)` (and matching legacy v1 key if present).
+ *   before removing `FUND_KEY(pk)`, `BASE_KEY(pk)`, `CLEAR_KEY(pk)`.
  */
 export function removeDirectBurnerIfMatches(
   storage: StorageLike | null | undefined,
@@ -563,17 +524,12 @@ export function removeDirectBurnerIfMatches(
       return { removed: false, replacement: fundParsed.record };
     }
 
-    // Check BASE_KEY(pk) / legacy v1 snapshot before removing unsigned base record
+    // Check the BASE_KEY(pk) snapshot before removing unsigned base record
     const baseParsed = parseNormalizedRecord(storage.getItem(baseKey(pk)), programId, nowMs, false);
     if (baseParsed && !sameBurnerSnapshot(baseParsed.record, expected)) {
       return { removed: false, replacement: baseParsed.record };
     }
     storageRemoveRetry(storage, baseKey(pk));
-
-    const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
-    if (legacyParsed && legacyParsed.record.pubkey === pk && sameBurnerSnapshot(legacyParsed.record, expected)) {
-      storageRemoveRetry(storage, DIRECT_BURNER_STORAGE_KEY);
-    }
 
     const other = loadNormalizedDirectBurner(storage, programId, nowMs);
     if (other && other.pubkey !== pk) {
@@ -589,27 +545,9 @@ export function removeDirectBurnerIfMatches(
       return { removed: false, replacement: fundParsed.record };
     }
     storageRemoveRetry(storage, fundKey(pk));
-    storageRemoveRetry(storage, baseKey(pk));
-    storageRemoveRetry(storage, clearKey(pk));
-    const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
-    if (legacyParsed && legacyParsed.record.pubkey === pk && sameBurnerSnapshot(legacyParsed.record, expected)) {
-      storageRemoveRetry(storage, DIRECT_BURNER_STORAGE_KEY);
-    }
-  } else {
-    const legacyRaw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
-    if (legacyRaw !== null) {
-      const legacyParsed = parseNormalizedRecord(legacyRaw, programId, nowMs, true);
-      if (!legacyParsed) {
-        return { removed: false, replacement: null };
-      }
-      if (!sameBurnerSnapshot(legacyParsed.record, expected)) {
-        return { removed: false, replacement: legacyParsed.record };
-      }
-      storageRemoveRetry(storage, DIRECT_BURNER_STORAGE_KEY);
-    }
-    storageRemoveRetry(storage, baseKey(pk));
-    storageRemoveRetry(storage, clearKey(pk));
   }
+  storageRemoveRetry(storage, baseKey(pk));
+  storageRemoveRetry(storage, clearKey(pk));
 
   const other = loadNormalizedDirectBurner(storage, programId, nowMs);
   if (other && other.pubkey !== pk) {
