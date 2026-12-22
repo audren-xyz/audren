@@ -1183,6 +1183,44 @@ test("Static HTML declares UTF-8 on first load, cached loads and HEAD without ch
   }
 });
 
+test("Only fresh HTTP/3 WebKit HTML gets a separate first chunk, with identical bytes and policy", async () => {
+  const body = htmlDocument(`self.amount = "30 USDC → Bob"; // ${"ü".repeat(10000)}`);
+  const etag = '"cold-sample-v1"';
+  const env = baseEnv({ ASSETS: assetsOf({ "/cold-sample/": { body, etag } }) });
+  const safari = "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/26.4 Safari/605.1.15";
+  async function get(protocol, ua, headers = {}) {
+    const req = new Request(`${ORIGIN}/cold-sample/`, { headers: { "user-agent": ua, ...headers } });
+    req.cf = { httpProtocol: protocol };
+    return worker.fetch(req, env);
+  }
+  let policy;
+  for (const [protocol, ua, split, headers] of [
+    ["HTTP/3", safari, true, { "sec-fetch-dest": "document" }],
+    ["HTTP/3", "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Mobile/15E148", true],
+    ["HTTP/3", safari, false, { "sec-fetch-dest": "empty" }],
+    ["HTTP/3", safari, false, { "sec-fetch-dest": "iframe" }],
+    ["HTTP/3", safari, false, { "if-modified-since": new Date(0).toUTCString() }],
+    ["HTTP/3", safari, false, { range: "bytes=0-12" }],
+    ["HTTP/2", safari, false],
+    ["HTTP/3", "Mozilla/5.0 AppleWebKit/537.36 Chrome/148 Safari/537.36", false],
+    ["HTTP/3", "Mozilla/5.0 Gecko/20100101 Firefox/149.0", false],
+  ]) {
+    const response = await get(protocol, ua, headers);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("etag"), etag);
+    policy ??= response.headers.get("content-security-policy");
+    assert.match(policy, /'sha256-/);
+    assert.equal(response.headers.get("content-security-policy"), policy);
+    const chunks = [];
+    for await (const chunk of response.body) chunks.push(chunk);
+    assert.equal(chunks.length, split ? 2 : 1);
+    assert.equal(Buffer.concat(chunks).toString(), body);
+  }
+  const fresh = await get("HTTP/3", safari);
+  await fresh.body.cancel();
+  assert.equal((await get("HTTP/3", safari, { "if-none-match": etag })).status, 304);
+});
+
 test("Every response carries the security headers, and an HTML document's script-src lists exactly the hashes of its own inline scripts", async () => {
   const inlineA = `(self.__next_f=self.__next_f||[]).push([0])`;
   const inlineB = `self.__next_f.push([1,"1:\\"$Sreact.fragment\\"\\n"])`;

@@ -1404,6 +1404,38 @@ function assetHeaders(assetResponse: Response, url: URL): Headers {
   return headers;
 }
 
+// In fresh macOS and iOS WebKit views, a small HTTP/3 navigation can finish with
+// status 200 but an empty DOM before a single script loads. Write the beginning
+// immediately and defer the rest for these initial navigations only. Preserve
+// the bytes, CSP and validators, and let the edge handle analytics and compression.
+function splitWebKitDocument(request: Request): boolean {
+  const protocol = (request as Request & { cf?: { httpProtocol?: string } }).cf?.httpProtocol;
+  if (protocol !== "HTTP/3" || request.method !== "GET") return false;
+  const { headers } = request;
+  if (headers.has("if-none-match") || headers.has("if-modified-since") || headers.has("range")) return false;
+  const dest = headers.get("sec-fetch-dest");
+  if (dest && dest !== "document") return false;
+  const ua = headers.get("user-agent") ?? "";
+  return ua.includes("AppleWebKit/") && !ua.includes("Chrome/");
+}
+
+function streamDocument(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  let timer: ReturnType<typeof setTimeout>;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const split = Math.min(8192, Math.floor(bytes.length / 2));
+      controller.enqueue(bytes.subarray(0, split));
+      timer = setTimeout(() => {
+        controller.enqueue(bytes.subarray(split));
+        controller.close();
+      }, 40);
+    },
+    cancel() {
+      clearTimeout(timer);
+    },
+  });
+}
+
 /**
  * Serves one static asset. Every answer about an HTML document carries the policy computed from that
  * document's own bytes, whatever the method and whether or not this isolate has seen the document:
@@ -1467,17 +1499,19 @@ async function serveAsset(request: Request, env: Env, url: URL): Promise<Respons
       !ranged && !headers.has("content-range") && (assetResponse.status === 200 || assetResponse.status === 404);
     const cacheKey = complete ? htmlCspKey(assetResponse.status, url.pathname, etag) : null;
     const known = cacheKey ? htmlCspCache.get(cacheKey) : undefined;
-    if (known) {
+    const split = complete && assetResponse.status === 200 && splitWebKitDocument(request);
+    if (known && !split) {
       // Same asset version as one already hashed: the body streams through untouched.
       headers.set("content-security-policy", known);
       return new Response(assetResponse.body, { status: assetResponse.status, statusText: assetResponse.statusText, headers });
     }
     // The document is served byte-for-byte; it is only read here to list its inline scripts in the CSP.
     const bytes = new Uint8Array(await assetResponse.arrayBuffer());
-    const csp = contentSecurityPolicy(await inlineScriptHashes(new TextDecoder().decode(bytes)));
-    if (cacheKey) rememberHtmlCsp(cacheKey, csp);
+    const csp = known ?? contentSecurityPolicy(await inlineScriptHashes(new TextDecoder().decode(bytes)));
+    if (cacheKey && !known) rememberHtmlCsp(cacheKey, csp);
     headers.set("content-security-policy", csp);
-    return new Response(bytes, { status: assetResponse.status, statusText: assetResponse.statusText, headers });
+    const body = split && bytes.length > 1 ? streamDocument(bytes) : bytes;
+    return new Response(body, { status: assetResponse.status, statusText: assetResponse.statusText, headers });
   }
   return new Response(assetResponse.body, {
     status: assetResponse.status,
