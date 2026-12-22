@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowLeft, ArrowRight, ChevronDown } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { BASE_FEE_SOL, GATEWAY_EXAMPLE, sampleHref } from "@/lib/payment-example";
 import s from "./SubpageShell.module.css";
 
 const OPTIONS = [
@@ -25,15 +26,37 @@ const COMPARE_ROWS = [
     audren: {
       label: "Private Vault sends",
       tone: "hidden" as const,
-      note: "The recipient and amount stay hidden. Solana shows the fee payer, either your wallet or a gateway. A token fee reveals the fee amount and token. Card purchases are public.",
+      note: "The initial deposit is public. A vault payment hides the recipient and amount. Solana shows the fee payer and any token fee. Card purchases are public.",
     },
+  },
+  {
+    feature: "Fee to send 30 USDC",
+    audren: {
+      label: "Gateway example",
+      tone: "partial" as const,
+      note: (
+        <>
+          About {GATEWAY_EXAMPLE.firstFee} USDC to pay Bob the first time or {GATEWAY_EXAMPLE.repeatFee} USDC to pay him again, quoted {GATEWAY_EXAMPLE.date}. Fees vary. You can also pay directly in SOL.
+          <br />
+          <Link href={sampleHref()} prefetch={false} className={s.textLink}>Try the 30 USDC payment <ArrowRight size={14} aria-hidden="true" /></Link>
+        </>
+      ),
+    },
+    publicSol: {
+      label: "Network fees",
+      tone: "partial" as const,
+      note: `${BASE_FEE_SOL} SOL per signature plus any priority fee. Creating a token account can also require rent.`,
+    },
+    cex: { label: "Exchange quote", tone: "partial" as const, note: "Check the withdrawal fee for USDC on Solana. An internal transfer can have a different price." },
+    curvePool: { label: "Pool quote", tone: "partial" as const, note: "Check the pool’s network costs, any relayer fee and account rent." },
+    starkOnly: { label: "Several transactions", tone: "partial" as const, note: "Include each proof upload and the final settlement when comparing network fees." },
   },
   {
     feature: "$5 coffee / everyday checkout",
     publicSol: {
-      label: "Fractions of a cent",
+      label: "Network fee",
       tone: "hidden" as const,
-      note: "Single Solana transaction (0.000005 SOL base fee + priority); exposes your main wallet",
+      note: "One transaction with a network fee. Your wallet and the amount are public.",
     },
     cex: { label: "Slow / custodial", tone: "partial" as const, note: "Custodial withdrawal fees & delays" },
     curvePool: { label: "Varies / rent", tone: "partial" as const, note: "Permanent per-spend nullifier rent grows over time" },
@@ -45,7 +68,59 @@ const COMPARE_ROWS = [
     audren: {
       label: "Single transaction",
       tone: "hidden" as const,
-      note: "Prepaid Spending Card settles in 1 tx (0.000005 SOL base fee or $0 sponsored) with zero pool page growth; checkout amount is public",
+      note: "A prepaid Spending Card settles in one transaction. The checkout amount is public. A sponsor can cover the network fee.",
+    },
+  },
+  {
+    feature: "If you lose your device",
+    publicSol: { label: "Wallet backup", tone: "hidden" as const, note: "Restore access with your wallet’s recovery method." },
+    cex: { label: "Account login", tone: "public" as const, note: "Custodial risk" },
+    curvePool: { label: "Often uses indexer", tone: "partial" as const, note: "Large history scans without compact pages" },
+    starkOnly: { label: "Often uses indexer", tone: "partial" as const, note: "Large proof and state scans" },
+    audren: {
+      label: "Recovery seed",
+      tone: "hidden" as const,
+      note: "Your recovery seed restores vault balances from Solana. An encrypted backup also saves outgoing contact channels and card counters.",
+    },
+  },
+  {
+    feature: "Shareable Claim Links (no recipient setup)",
+    publicSol: { label: "Separate escrow app", tone: "partial" as const, note: "Publicly links funder & claimer" },
+    cex: { label: "Platform account only", tone: "public" as const, note: "Requires exchange login" },
+    curvePool: { label: "Rare", tone: "partial" as const, note: "Usually requires recipient keys upfront" },
+    starkOnly: { label: "Rare", tone: "partial" as const, note: "Usually requires recipient keys upfront" },
+    audren: {
+      label: "Built-in (audb1…)",
+      tone: "hidden" as const,
+      note: "Ask Bob for his Audren address. If he doesn’t have one, send him a Claim Link privately. Anyone with the link can redeem it.",
+    },
+  },
+  {
+    feature: "Scoped balance proofs (offline)",
+    publicSol: { label: "Reveals full wallet", tone: "public" as const, note: "Zero privacy" },
+    cex: { label: "PDF / statement", tone: "public" as const, note: "Not cryptographic" },
+    curvePool: { label: "Rare", tone: "partial" as const, note: "Usually classical SNARK" },
+    starkOnly: { label: "Rare", tone: "partial" as const, note: "Large proofs" },
+    audren: {
+      label: "Built-in",
+      tone: "hidden" as const,
+      note: "Recipient-bound, expiring, revocable threshold proofs verified directly against Solana with zero on-chain transactions",
+    },
+  },
+  {
+    feature: "Two-way Solana DeFi & program CPI",
+    publicSol: { label: "Yes (public)", tone: "partial" as const, note: "Links main wallet directly" },
+    cex: { label: "No on-chain DeFi", tone: "public" as const, note: "Closed orderbook" },
+    curvePool: { label: "Varies", tone: "partial" as const, note: "Depends on escrow isolation & compute margin" },
+    starkOnly: {
+      label: "Tight compute budget",
+      tone: "public" as const,
+      note: "On-chain STARK verification leaves limited room for multi-hop routers inside one transaction",
+    },
+    audren: {
+      label: "Outbound + Inbound CPI",
+      tone: "hidden" as const,
+      note: "Spend privately into any compatible Solana program via isolated escrow (~1.3M CU free on 2-step tickets, plus direct Card swaps), or deposit from your own program via #![no_std] CPI; trade pairs & amounts remain public",
     },
   },
   {
@@ -76,58 +151,6 @@ const COMPARE_ROWS = [
       note: "Integrity-checked 622 KiB browser prover with no proving-key download",
     },
   },
-  {
-    feature: "Two-way Solana DeFi & program CPI",
-    publicSol: { label: "Yes (public)", tone: "partial" as const, note: "Links main wallet directly" },
-    cex: { label: "No on-chain DeFi", tone: "public" as const, note: "Closed orderbook" },
-    curvePool: { label: "Varies", tone: "partial" as const, note: "Depends on escrow isolation & compute margin" },
-    starkOnly: {
-      label: "Tight compute budget",
-      tone: "public" as const,
-      note: "On-chain STARK verification leaves limited room for multi-hop routers inside one transaction",
-    },
-    audren: {
-      label: "Outbound + Inbound CPI",
-      tone: "hidden" as const,
-      note: "Spend privately into any compatible Solana program via isolated escrow (~1.3M CU free on 2-step tickets, plus direct Card swaps), or deposit from your own program via #![no_std] CPI; trade pairs & amounts remain public",
-    },
-  },
-  {
-    feature: "Shareable Claim Links (no recipient setup)",
-    publicSol: { label: "Separate escrow app", tone: "partial" as const, note: "Publicly links funder & claimer" },
-    cex: { label: "Platform account only", tone: "public" as const, note: "Requires exchange login" },
-    curvePool: { label: "Rare", tone: "partial" as const, note: "Usually requires recipient keys upfront" },
-    starkOnly: { label: "Rare", tone: "partial" as const, note: "Usually requires recipient keys upfront" },
-    audren: {
-      label: "Built-in (audb1…)",
-      tone: "hidden" as const,
-      note: "Send a single bearer link anyone can redeem straight into their private Vault with zero prior wallet setup",
-    },
-  },
-  {
-    feature: "Independent wallet recovery (no indexer)",
-    publicSol: { label: "Yes", tone: "hidden" as const, note: "Standard Solana RPC" },
-    cex: { label: "Account login", tone: "public" as const, note: "Custodial risk" },
-    curvePool: { label: "Often uses indexer", tone: "partial" as const, note: "Large history scans without compact pages" },
-    starkOnly: { label: "Often uses indexer", tone: "partial" as const, note: "Large proof and state scans" },
-    audren: {
-      label: "Yes (no indexer)",
-      tone: "hidden" as const,
-      note: "Recovery seed restores balances & spent marks from compact on-chain pages; encrypted backup saves outgoing contact channels & Card counters",
-    },
-  },
-  {
-    feature: "Scoped balance proofs (offline)",
-    publicSol: { label: "Reveals full wallet", tone: "public" as const, note: "Zero privacy" },
-    cex: { label: "PDF / statement", tone: "public" as const, note: "Not cryptographic" },
-    curvePool: { label: "Rare", tone: "partial" as const, note: "Usually classical SNARK" },
-    starkOnly: { label: "Rare", tone: "partial" as const, note: "Large proofs" },
-    audren: {
-      label: "Built-in",
-      tone: "hidden" as const,
-      note: "Recipient-bound, expiring, revocable threshold proofs verified directly against Solana with zero on-chain transactions",
-    },
-  },
 ] as const;
 
 function pillClass(tone: "hidden" | "partial" | "public") {
@@ -152,7 +175,7 @@ export function CompareExperience() {
               </Link>
               <h1>Compare payments on Solana.</h1>
               <p className={s.heroLead}>
-                See who can read a payment, what checkout costs and how you get your money back if you lose a device.
+                Compare who can see your payment, what you pay in fees and how to recover funds if you lose a device.
                 Audren lets you pay privately from a Vault or use a separate Spending Card for public purchases.
               </p>
             </div>
@@ -198,8 +221,9 @@ export function CompareExperience() {
             </div>
 
             <p className={s.editorialNote}>
-              <span className={s.noteLead}>Notes &amp; references:</span>{" "}
-              Solana’s base fee is 0.000005 SOL per signature plus optional priority fees (
+              <Link href="/faq/#costs" className={s.textLink}>How the payment fees were calculated</Link>.{" "}
+              The gateway example uses one private note with change and excludes rent for extra storage on Solana.{" "}
+              Solana’s base fee is {BASE_FEE_SOL} SOL per signature plus optional priority fees (
               <a
                 href="https://solana.com/developers/docs/core/fees"
                 target="_blank"
@@ -223,7 +247,7 @@ export function CompareExperience() {
           <div className="container">
             <div className={s.sectionIntro}>
               <h2>When to use the Vault vs. a Spending Card.</h2>
-              <p>Both derive from the same recovery seed—pick the lane that fits the moment.</p>
+              <p>Your spending card and vault share one recovery seed. The amount visible at checkout depends on how you pay.</p>
             </div>
             <div className={s.ledger3}>
               <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
@@ -259,12 +283,15 @@ export function CompareExperience() {
         <section className={s.closing}>
           <div className={`container ${s.closingInner}`}>
             <div>
-              <h2>See how it works firsthand.</h2>
-              <p>Try the browser wallet, Spending Card, Proof Permissions, or zero-wallet local sandbox.</p>
+              <h2>Try the 30 USDC payment.</h2>
+              <p>See what Bob receives and what appears on Solana. The sample runs in your browser without a wallet or real funds.</p>
             </div>
             <div className={s.closingActions}>
-              <Link href="/demo/" className="btn-paper">
-                Open App <ArrowRight size={15} />
+              <Link href={sampleHref()} prefetch={false} className="btn-paper">
+                Try a payment <ArrowRight size={15} aria-hidden="true" />
+              </Link>
+              <Link href="/demo/" className={s.closingLink}>
+                Open App <ArrowRight size={15} aria-hidden="true" />
               </Link>
               <Link href="/developers/" className={s.closingLink}>
                 SDKs &amp; Raw Protocol <ArrowRight size={15} />

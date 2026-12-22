@@ -19,7 +19,7 @@ export const FEE_ROUTES = [
     label: "Gateway · token fee",
     feesHref: "/faq/#costs",
     payer: "Gateway",
-    note: "A gateway submits the payment for Alice. Its address, the fee she pays in USDC and the time are public.",
+    note: "Alice pays a gateway in USDC. It pays Solana from its own wallet, so Alice’s wallet isn’t listed. The fee and time are public.",
   },
   {
     id: "direct",
@@ -35,7 +35,7 @@ export const FEE_ROUTES = [
     label: "Gateway · sponsored",
     feesHref: "/faq/#sponsored",
     payer: "Gateway",
-    note: "When available, a sponsor covers the fee. The gateway’s address and the time are public. The payment token stays hidden.",
+    note: "A sponsor covers the fee. Solana lists the gateway’s address in place of Alice’s. The time is public. The token stays hidden.",
   },
 ] as const;
 

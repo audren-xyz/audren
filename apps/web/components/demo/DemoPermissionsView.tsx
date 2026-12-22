@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
-import { BALANCE_EXAMPLES, balanceHref, type BalanceExample } from "@/lib/balance-example";
-import previewStyles from "./BalancePreview.module.css";
+import {
+  SAMPLE_PRESETS, U64_MAX, checkPermission, formatThresholdDisplay, sampleSource,
+  type ActivePermissionDemo, type CadencePreset, type DurationPreset,
+  type PermissionSource, type ProofTtlPreset,
+} from "@/lib/permission-checks";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import {
   AlertCircle,
@@ -47,8 +49,6 @@ import {
   type AudrenInputWitness,
   type DigestKb,
   type PermissionSnapshot,
-  type PermissionedHoldingsProof,
-  type ProofPermissionGrant,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 import { NATIVE_SOL_ASSET_KEY, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
@@ -73,94 +73,6 @@ import { AuditorVerifierPanel, ShareTxAuditPanel } from "./DemoDisclosureViews";
 
 export type PermissionsSubView = "share" | "verify" | "balance";
 
-type DurationPreset = "once" | "24h" | "7d" | "30d" | "scheduled" | "until_revoked";
-type CadencePreset = "once" | "daily" | "max3";
-type ProofTtlPreset = "60s" | "5m" | "1h";
-
-interface EnforcementCheck {
-  label: string;
-  passed: boolean;
-  detail: string;
-}
-
-interface ActivePermissionDemo {
-  grant: ProofPermissionGrant;
-  presentation: PermissionedHoldingsProof;
-  verifiedOk: boolean;
-  sourceLabel: "live_vault" | "synthetic_fixture";
-  sourceDetail: string;
-  assetSymbol: string;
-  decimals: number;
-  proveMs: number;
-  proofBytesLen: number;
-  checks: EnforcementCheck[];
-  revoked: boolean;
-  revokeCheckDetail?: string;
-  controller: WalletPermissionController;
-  verifier: PermissionProofVerifier;
-  snapshot: PermissionSnapshot;
-  evalNowSec: number;
-  forestRoots: DigestKb[];
-  forestBasePos: Uint32Array;
-  imt: ImtClient;
-  in1: AudrenInputWitness;
-  in2?: AudrenInputWitness;
-  slot: bigint;
-}
-
-const SAMPLE_PRESETS: Record<
-  string,
-  { recipient: string; purpose: string; threshold: string; preferAsset: "sol" | "usdc"; duration?: DurationPreset; cadence?: CadencePreset }
-> = {
-  "vip-sol": {
-    recipient: "Gated Community",
-    purpose: "20 SOL minimum membership check",
-    threshold: BALANCE_EXAMPLES["vip-sol"].threshold,
-    preferAsset: "sol",
-    duration: "once",
-    cadence: "once",
-  },
-  "otc-usdc": {
-    recipient: "Institutional Desk",
-    purpose: "Trading eligibility (10,000 USDC minimum)",
-    threshold: BALANCE_EXAMPLES["otc-usdc"].threshold,
-    preferAsset: "usdc",
-    duration: "30d",
-    cadence: "daily",
-  },
-  "asset-only": {
-    recipient: "Solana App",
-    purpose: "Prove positive SOL holding (exact balance hidden)",
-    threshold: "0.000000001",
-    preferAsset: "sol",
-    duration: "once",
-    cadence: "once",
-  },
-  "portfolio-sol-usdc": {
-    recipient: "Prime Venue",
-    purpose: "Dual-asset reserve eligibility",
-    threshold: "20",
-    preferAsset: "sol",
-    duration: "7d",
-    cadence: "max3",
-  },
-  receipt: {
-    recipient: "Accountant",
-    purpose: "Single payment verification",
-    threshold: "420",
-    preferAsset: "usdc",
-    duration: "once",
-    cadence: "once",
-  },
-};
-
-function formatThresholdDisplay(amount: bigint, decimals: number, symbol: string): string {
-  if (symbol === "SOL" && amount > 0n && amount < 10_000n) {
-    return `${amount.toString()} lamport${amount === 1n ? "" : "s"}`;
-  }
-  return `${formatTokenAmount(amount, decimals, decimals)} ${symbol}`;
-}
-
 const INPUT_STYLE = {
   padding: "9px 11px",
   border: "1px solid var(--rule)",
@@ -169,8 +81,6 @@ const INPUT_STYLE = {
   fontSize: 13.5,
   width: "100%",
 } as const;
-
-const U64_MAX = (1n << 64n) - 1n;
 
 function safeSampleAtomic(preferredWhole: bigint, decimals: number): bigint {
   const safeMax = U64_MAX / 2n;
@@ -204,7 +114,6 @@ export function DemoPermissionsView(props: {
   onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
-  balancePreview: BalanceExample | null;
 }) {
   const {
     cluster,
@@ -228,7 +137,6 @@ export function DemoPermissionsView(props: {
     onSaveRecoveredOutgoing,
     onSwitchCluster,
     initialSample,
-    balancePreview,
   } = props;
   const preset = initialSample && initialSample in SAMPLE_PRESETS ? SAMPLE_PRESETS[initialSample] : null;
 
@@ -254,7 +162,6 @@ export function DemoPermissionsView(props: {
 
   const usdcMint = cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
   const activeAsset = useMemo(() => {
-    if (balancePreview) return null;
     const found = assetOptions.find((a) => a.assetKey === selectedAssetKey);
     if (found) return found;
     if (preset?.preferAsset === "usdc") {
@@ -265,7 +172,7 @@ export function DemoPermissionsView(props: {
       if (sol) return sol;
     }
     return assetOptions[0] ?? null;
-  }, [assetOptions, selectedAssetKey, preset, usdcMint, balancePreview]);
+  }, [assetOptions, selectedAssetKey, preset, usdcMint]);
 
   // Before RPC discovery finishes, keep the offline example in its named
   // currency. Never add a sample token or balance to the live asset list.
@@ -274,10 +181,6 @@ export function DemoPermissionsView(props: {
     : undefined;
   const sampleSymbol = offlineToken?.symbol ?? (preset?.preferAsset === "sol" ? "SOL" : undefined);
   function trySample() {
-    if (balancePreview === "otc-usdc" && !offlineToken) {
-      setError("The USDC example is unavailable on this network.");
-      return;
-    }
     void runApproveAndVerify({ ...offlineToken, forceSynthetic: true });
   }
 
@@ -318,16 +221,6 @@ export function DemoPermissionsView(props: {
 
   const sampleAction = useRef<HTMLButtonElement>(null);
   const sampleReport = useRef<HTMLDivElement>(null);
-  const sampleError = useRef<HTMLParagraphElement>(null);
-  useEffect(() => {
-    const alert = sampleError.current;
-    const action = sampleAction.current;
-    if (!error || !alert || !action) return;
-    const bounds = action.getBoundingClientRect();
-    if (bounds.bottom > 0 && bounds.top < window.innerHeight && alert.getBoundingClientRect().bottom > window.innerHeight) {
-      action.scrollIntoView({ block: "center" });
-    }
-  }, [error]);
   useEffect(() => {
     if (activeResult?.sourceLabel !== "synthetic_fixture" || activeResult.revoked) return;
     const report = sampleReport.current;
@@ -424,7 +317,6 @@ export function DemoPermissionsView(props: {
     setBusy(true);
     setError(null);
     setReceiptResult(null);
-    if (balancePreview) setActiveResult(null);
     await yieldToPaint();
     try {
       const prover = await loadVerifiedProver().catch((cause) => {
@@ -457,36 +349,11 @@ export function DemoPermissionsView(props: {
       const purp = (overrideOpts?.purposeLabel ?? purpose).trim() || "Balance verification";
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const validFromSec = durationPreset === "scheduled" ? nowSec + 86_400 : nowSec - 10;
-      const validUntilSec =
-        durationPreset === "once"
-          ? nowSec + 3600
-          : durationPreset === "24h"
-            ? nowSec + 86_400
-            : durationPreset === "7d"
-              ? nowSec + 7 * 86_400
-              : durationPreset === "30d"
-                ? nowSec + 30 * 86_400
-                : durationPreset === "scheduled"
-                  ? nowSec + 8 * 86_400
-                  : null;
-      const cadenceSec = effectiveCadencePreset === "daily" ? 86_400 : 0;
-      const maxUses = durationPreset === "once" || effectiveCadencePreset === "once" ? 1 : effectiveCadencePreset === "max3" ? 3 : null;
-      const proofTtlSec = ttlPreset === "60s" ? 60 : ttlPreset === "5m" ? 300 : 3600;
 
       // When proving live holdings, refresh ledger state and chain slot together so roots,
       // IMT shards, and slot come from one consistent live snapshot.
       const aid = assetIdForToken(targetAsset.mint, targetAsset.isNativeSol);
-      let sourceLabel: "live_vault" | "synthetic_fixture" = "synthetic_fixture";
-      let sourceDetail = "";
-      let forestRoots: DigestKb[];
-      let forestBasePos: Uint32Array;
-      let imt: ImtClient;
-      let in1: AudrenInputWitness;
-      let in2: AudrenInputWitness | undefined;
-      let slot = 480_000_000n;
-      let forestSeq = 1;
-
+      let source: PermissionSource;
       if (!overrideOpts?.forceSynthetic && wallet && ledger) {
         const [freshLedger, liveSlot] = await Promise.all([
           syncLedgerAboveFloor(rpc, { storage: getVaultStorage(), cluster, programId: AUDREN.programId }),
@@ -501,19 +368,18 @@ export function DemoPermissionsView(props: {
               : `Your live Vault holds less than ${formatThresholdDisplay(minAmount, targetAsset.decimals, targetAsset.symbol)}. Lower the threshold or click "Try sample proof" instead.`,
           );
         }
-        slot = BigInt(liveSlot);
-        sourceLabel = "live_vault";
-        sourceDetail = `Backed by ${liveSel.selected.length} live unspent note(s) in your freshly synced Epoch 0 Shielded Vault at slot #${slot.toString()} (${formatThresholdDisplay(liveSel.totalSelected, targetAsset.decimals, targetAsset.symbol)} held — exact balance hidden).`;
-        forestRoots = freshLedger.forest.forestRoots();
-        forestBasePos = freshLedger.forest.forestBasePos();
-        forestSeq = freshLedger.forest.nextSeq;
+        const slot = BigInt(liveSlot);
+        const sourceDetail = `Backed by ${liveSel.selected.length} live unspent note(s) in your freshly synced Epoch 0 Shielded Vault at slot #${slot.toString()} (${formatThresholdDisplay(liveSel.totalSelected, targetAsset.decimals, targetAsset.symbol)} held — exact balance hidden).`;
+        const forestRoots = freshLedger.forest.forestRoots();
+        const forestBasePos = freshLedger.forest.forestBasePos();
+        const forestSeq = freshLedger.forest.nextSeq;
         // Clone IMT so our post-spend simulation check never mutates the live synced ledger!
-        imt = new ImtClient();
+        const imt = new ImtClient();
         for (const nf of freshLedger.spentNullifiers) {
           imt.insert(nf);
         }
         const n1 = liveSel.selected[0];
-        in1 = freshLedger.forest.witnessFor(
+        const in1 = freshLedger.forest.witnessFor(
           n1.ephemSpendSk ?? wallet.spendSk,
           n1.ephemNk ?? wallet.nk,
           n1.rho,
@@ -521,6 +387,7 @@ export function DemoPermissionsView(props: {
           n1.assetId,
           n1.globalPos,
         );
+        let in2: AudrenInputWitness | undefined;
         if (liveSel.selected.length === 2) {
           const n2 = liveSel.selected[1];
           in2 = freshLedger.forest.witnessFor(
@@ -532,312 +399,15 @@ export function DemoPermissionsView(props: {
             n2.globalPos,
           );
         }
+        source = { sourceLabel: "live_vault", sourceDetail, forestRoots, forestBasePos, forestSeq, imt, in1, in2, slot };
       } else {
-        // Explicit offline synthetic fixture (never confused with real wallet funds!)
-        const syntheticWallet = AudrenWallet.fromSeed(randomBytes(32));
-        const bonus = minAmount / 2n > 0n ? minAmount / 2n : 1n;
-        const syntheticAmt = minAmount + bonus <= U64_MAX ? minAmount + bonus : U64_MAX;
-        const rho = digestFromSeed("AUDR-PERM-DEMO-RHO|", randomBytes(32));
-        const cm = hashNoteU64(syntheticWallet.ownerPk, rho, syntheticAmt, aid);
-        const f = new RedundantForestClient();
-        const pos = f.append(cm);
-        forestRoots = f.forestRoots();
-        forestBasePos = f.forestBasePos();
-        forestSeq = f.nextSeq;
-        imt = new ImtClient();
-        in1 = f.witnessFor(syntheticWallet.spendSk, syntheticWallet.nk, rho, syntheticAmt, aid, pos);
-        slot = 1n; // Offline synthetic fixture slot
-        sourceLabel = "synthetic_fixture";
-        sourceDetail = `This example uses ${formatThresholdDisplay(syntheticAmt, targetAsset.decimals, targetAsset.symbol)} in sample funds. It does not check your live balance.`;
+        source = sampleSource(targetAsset, minAmount, aid);
       }
 
-      const nf1Pos = in1.basePos + in1.localPath;
-      const nf1 = digestToBytes(hashNullifier(in1.nk, in1.rho, nf1Pos));
-      const shardIds = new Set<number>([nf1[0]]);
-      if (in2) {
-        const nf2Pos = in2.basePos + in2.localPath;
-        shardIds.add(digestToBytes(hashNullifier(in2.nk, in2.rho, nf2Pos))[0]);
-      }
-      const makeSnapshot = (curImt: ImtClient, snapSlot: bigint): PermissionSnapshot => ({
-        slot: snapSlot,
-        epoch: 0,
-        forestSeq,
-        forestHash: computeForestSnapshotHash(forestRoots, forestBasePos),
-        imtShards: Array.from(shardIds).map((sid) => ({
-          shardId: sid,
-          nextIdx: curImt.shards[sid].nextIdx(),
-          root: curImt.shards[sid].root(),
-        })),
-      });
-
-      const snapshot = makeSnapshot(imt, slot);
-      const grantMintParam = targetAsset.isNativeSol ? "11111111111111111111111111111111" : targetAsset.mint;
-      const controller = new WalletPermissionController();
-      const verifier = new PermissionProofVerifier();
-
-      const grant = controller.approveGrant({
-        cluster,
-        programId: AUDREN.programId,
-        epoch: 0,
-        recipient: rec,
-        purpose: purp,
-        mint: grantMintParam,
-        minAmount,
-        validFromSec,
-        validUntilSec,
-        cadenceSec,
-        maxUses,
-        proofTtlSec,
-        snapshotKind,
-        historicalSnapshot: snapshotKind === "historical" ? snapshot : undefined,
-        singleUse: true,
-      });
-      // The relying party's own terms: a grant that names any other program, pool, token, threshold or
-      // recipient is refused at registration, before a single proof is looked at.
-      const liveTerms = {
-        cluster,
-        programId: AUDREN.programId,
-        epoch: 0,
-        mint: grantMintParam,
-        minAmount,
-        recipient: rec,
-        purpose: purp,
-      };
-      // A relying party accepts a proof about a past snapshot only when it asked for exactly that snapshot.
-      const grantTerms =
-        snapshotKind === "historical"
-          ? { ...liveTerms, snapshotKind: "historical" as const, historicalSnapshot: snapshot }
-          : liveTerms;
-      verifier.registerGrant(grant, grantTerms);
-
-      const evalNowSec = durationPreset === "scheduled" ? validFromSec + 60 : nowSec;
-      const req = verifier.issueRequest({
-        grantId: grant.grantId,
-        nowSec: evalNowSec,
-        snapshot,
-      });
-
-      const answered = controller.answerRequest({
-        grantId: grant.grantId,
-        request: req,
-        nowSec: evalNowSec,
-        prover,
-        forestRoots,
-        forestBasePos,
-        imt,
-        in1,
-        in2,
-        expiresAtSlot: slot + BigInt(proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC,
-        currentSnapshot: snapshot,
-      });
-      if (!answered.ok) {
-        throw new Error(`Wallet declined proof request: ${answered.reason}`);
-      }
-
-      const pres = answered.presentation;
-      const checks: EnforcementCheck[] = [];
-
-      // 1. Valid verification
-      const okVerdict = verifier.verifyPresentation({
-        presentation: pres,
-        prover,
-        forestRoots,
-        forestBasePos,
-        expectedRecipient: rec,
-        expectedPurpose: purp,
-        nowSec: evalNowSec,
-        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
-      });
-      checks.push({
-        label:
-          durationPreset === "scheduled"
-            ? "Scheduled balance proof accepted (simulated future time: tomorrow + 1 min)"
-            : "Valid balance proof accepted",
-        passed: okVerdict.ok,
-        detail: okVerdict.ok ? "Proof, threshold, unspent state, recipient & purpose verified." : `${okVerdict.code}: ${okVerdict.reason}`,
-      });
-
-      // 2. Single-use replay rejected
-      const replayVerdict = verifier.verifyPresentation({
-        presentation: pres,
-        prover,
-        forestRoots,
-        forestBasePos,
-        expectedRecipient: rec,
-        expectedPurpose: purp,
-        nowSec: evalNowSec,
-        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
-      });
-      checks.push({
-        label: "Second use (replay) rejected",
-        passed: !replayVerdict.ok && replayVerdict.code === "already_used",
-        detail: `Rejected (${replayVerdict.code}): ${replayVerdict.reason ?? ""}`,
-      });
-
-      // 3. Wrong recipient rejected (fresh verifier instance)
-      const freshVerifier = new PermissionProofVerifier();
-      freshVerifier.registerGrant(grant, grantTerms);
-      freshVerifier.registerIssuedRequest(req);
-      const wrongRec = freshVerifier.verifyPresentation({
-        presentation: pres,
-        prover,
-        forestRoots,
-        forestBasePos,
-        expectedRecipient: `${rec} (Unauthorized Third Party)`,
-        expectedPurpose: purp,
-        nowSec: evalNowSec,
-        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
-      });
-      checks.push({
-        label: "Wrong recipient rejected",
-        passed: !wrongRec.ok && wrongRec.code === "recipient_mismatch",
-        detail: `Rejected (${wrongRec.code}): ${wrongRec.reason ?? ""}`,
-      });
-
-      // 4. Expired proof rejected
-      const expiredVerdict = freshVerifier.verifyPresentation({
-        presentation: pres,
-        prover,
-        forestRoots,
-        forestBasePos,
-        expectedRecipient: rec,
-        expectedPurpose: purp,
-        nowSec: req.expiresAtSec + 5,
-        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
-      });
-      checks.push({
-        label: "Expired proof rejected",
-        passed: !expiredVerdict.ok,
-        detail: `Rejected (${expiredVerdict.code}): ${expiredVerdict.reason ?? ""}`,
-      });
-
-      // 5. Post-spend state check (simulate spending note #1 into IMT shard!)
-      const spentImt = new ImtClient();
-      for (const sid of shardIds) {
-        for (const leaf of imt.shards[sid].leaves) {
-          if (leaf.val.some((b) => b !== 0)) spentImt.insert(leaf.val);
-        }
-      }
-      spentImt.insert(nf1);
-      const postSpendSnap = makeSnapshot(spentImt, slot + 1n);
-      if (snapshotKind === "live") {
-        const postSpendVerdict = freshVerifier.verifyPresentation({
-          presentation: pres,
-          prover,
-          forestRoots,
-          forestBasePos,
-          expectedRecipient: rec,
-          expectedPurpose: purp,
-          nowSec: evalNowSec,
-          trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot,
-        });
-        checks.push({
-          label: "Post-spend replay rejected",
-          passed: !postSpendVerdict.ok,
-          detail: `Rejected (${postSpendVerdict.code}): ${postSpendVerdict.reason ?? ""}`,
-        });
-      } else {
-        // Historical mode: MUST still verify against its pinned historical snapshot AND fail against post-spend live IMT!
-        const histVerifier = new PermissionProofVerifier();
-        histVerifier.registerGrant(grant, grantTerms);
-        histVerifier.registerIssuedRequest(req);
-        const histVerdict = histVerifier.verifyPresentation({
-          presentation: pres,
-          prover,
-          forestRoots,
-          forestBasePos,
-          expectedRecipient: rec,
-          expectedPurpose: purp,
-          nowSec: evalNowSec,
-          trustedSnapshot: snapshot, latestSlot: snapshot.slot,
-        });
-        const liveVerifierAfterSpend = new PermissionProofVerifier();
-        liveVerifierAfterSpend.registerGrant({ ...grant, snapshotKind: "live", historicalSnapshot: undefined }, liveTerms);
-        liveVerifierAfterSpend.registerIssuedRequest(req);
-        const postSpendLiveVerdict = liveVerifierAfterSpend.verifyPresentation({
-          presentation: pres,
-          prover,
-          forestRoots,
-          forestBasePos,
-          expectedRecipient: rec,
-          expectedPurpose: purp,
-          nowSec: evalNowSec,
-          trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot,
-        });
-        checks.push({
-          label: "Historical snapshot pinned independently of later spends",
-          passed: histVerdict.ok && !postSpendLiveVerdict.ok,
-          detail:
-            histVerdict.ok && !postSpendLiveVerdict.ok
-              ? `Verified against pinned slot #${slot.toString()} while rejected (${postSpendLiveVerdict.code}) against post-spend slot #${(slot + 1n).toString()}.`
-              : `Unexpected historical check result (hist=${histVerdict.ok}, postSpendRejected=${!postSpendLiveVerdict.ok}).`,
-        });
-      }
-
-      // 6. Revocation enforcement check on an isolated controller copy (keeps the user's active grant unrevoked!)
-      const revokeTestController = new WalletPermissionController();
-      const revokeTestGrant = revokeTestController.approveGrant({
-        cluster,
-        programId: AUDREN.programId,
-        epoch: 0,
-        recipient: rec,
-        purpose: purp,
-        mint: grantMintParam,
-        minAmount,
-        validFromSec,
-        validUntilSec,
-        cadenceSec,
-        maxUses,
-        proofTtlSec,
-        snapshotKind,
-        historicalSnapshot: snapshotKind === "historical" ? snapshot : undefined,
-        singleUse: true,
-      });
-      const revokeTestVerifier = new PermissionProofVerifier();
-      revokeTestVerifier.registerGrant(revokeTestGrant, grantTerms);
-      revokeTestController.revokeGrant(revokeTestGrant.grantId, evalNowSec + 1);
-      const afterRevoke = revokeTestController.answerRequest({
-        grantId: revokeTestGrant.grantId,
-        request: revokeTestVerifier.issueRequest({ grantId: revokeTestGrant.grantId, nowSec: evalNowSec + 2, snapshot }),
-        nowSec: evalNowSec + 2,
-        prover,
-        forestRoots,
-        forestBasePos,
-        imt,
-        in1,
-        in2,
-        expiresAtSlot: slot + BigInt(proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC,
-        currentSnapshot: snapshot,
-      });
-      checks.push({
-        label: "Revoked permission stops future proofs (simulated copy)",
-        passed: !afterRevoke.ok && afterRevoke.code === "revoked",
-        detail: !afterRevoke.ok ? `Rejected (${afterRevoke.code}): ${afterRevoke.reason}` : "Unexpectedly issued",
-      });
-
-      setActiveResult({
-        grant,
-        presentation: pres,
-        verifiedOk: okVerdict.ok,
-        sourceLabel,
-        sourceDetail,
-        assetSymbol: targetAsset.symbol,
-        decimals: targetAsset.decimals,
-        proveMs: pres.proof.proveMs ?? 0,
-        proofBytesLen: pres.proof.proofBytes.length,
-        checks,
-        revoked: false,
-        controller,
-        verifier,
-        snapshot,
-        evalNowSec,
-        forestRoots,
-        forestBasePos,
-        imt,
-        in1,
-        in2,
-        slot,
-      });
+      setActiveResult(checkPermission({
+        prover, cluster, targetAsset, minAmount, rec, purp, nowSec,
+        durationPreset, effectiveCadencePreset, ttlPreset, snapshotKind,
+      }, source));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1138,48 +708,6 @@ export function DemoPermissionsView(props: {
     } finally {
       setBusy(false);
     }
-  }
-
-  if (balancePreview) {
-    const example = BALANCE_EXAMPLES[balancePreview];
-    const verified = activeResult?.sourceLabel === "synthetic_fixture" && activeResult.verifiedOk;
-    return (
-      <section className={previewStyles.preview} aria-labelledby="balance-question">
-        <div>
-          <h2 id="balance-question">Do I meet the <span>{example.minimum}</span> minimum?</h2>
-          <dl>
-            <div><dt>Sample balance</dt><dd>{example.balance}</dd></div>
-            <div><dt>Example verifier</dt><dd>{example.audience}</dd></div>
-            <div><dt>Allowed checks</dt><dd>{balancePreview === "vip-sol" ? "Once" : "Daily for 30 days"}</dd></div>
-          </dl>
-          <button ref={sampleAction} type="button" className="btn-primary" disabled={busy} onClick={trySample} aria-describedby="sample-download">
-            {busy ? "Checking sample…" : verified ? "Run again" : activeResult || error ? "Try again" : "Try sample proof"}
-          </button>
-          {error && <p ref={sampleError} role="alert">{error}</p>}
-          <p id="sample-download" className={previewStyles.note}>The first check downloads a proof tool. It runs on this device.</p>
-        </div>
-        <div className={previewStyles.outcome} ref={sampleReport} tabIndex={-1} role="status" aria-atomic="true">
-          <strong>{verified ? "Sample verified locally" : "What the verifier sees"}</strong>
-          <h3>{verified ? <>At least <span>{example.minimum}</span></> : activeResult ? "Proof check failed" : "Just the minimum."}</h3>
-          <p>
-            {verified
-              ? "The proof confirms eligibility without revealing the exact balance. Only sample funds were used. Nothing was sent."
-              : "The proof can confirm you meet the minimum. Your exact balance, address and payment history stay private."}
-          </p>
-          {activeResult && (
-            <details>
-              <summary>Local proof checks</summary>
-              <ul>
-                {activeResult.checks.map((check) => (
-                  <li key={check.label}>{check.label} · {check.passed ? "Passed" : "Failed"}</li>
-                ))}
-              </ul>
-            </details>
-          )}
-          <Link href={balanceHref(balancePreview)} prefetch={false}>Set up a proof with my vault</Link>
-        </div>
-      </section>
-    );
   }
 
   return (

@@ -641,7 +641,7 @@ export function LandingExperience() {
           <div className={`container ${styles.assetBandInner}`}>
             <div>
               <h2 id="getting-started" tabIndex={-1}>How do I start?</h2>
-              <p>Save your vault’s recovery seed offline. Deposit SOL, SPL tokens or compatible Token-2022 assets from a Solana wallet. Pay Bob’s Audren address. If he has no wallet, send him a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
+              <p>Save your vault’s recovery seed offline. Deposit SOL, SPL tokens or compatible Token-2022 assets from a Solana wallet. Ask Bob for his Audren address. If he doesn’t have one, send him a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
             </div>
             <div>
               <h2>What does it cost?</h2>
@@ -650,7 +650,7 @@ export function LandingExperience() {
                   ? "With full sponsorship, Alice spends 30 USDC and Bob gets 30 USDC. Check the gateway quote to see if sponsorship is available."
                   : feeRoute.id === "direct"
                     ? `Alice sends 30 USDC and pays Solana in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. Multiple transactions, priority fees and rent can add to the cost.`
-                    : `Pay directly in SOL or use a gateway. On ${GATEWAY_EXAMPLE.date}, one gateway quoted about ${GATEWAY_EXAMPLE.firstFee} USDC for a first send and ${GATEWAY_EXAMPLE.repeatFee} USDC for a repeat.`}{" "}
+                    : `Pay directly in SOL or use a gateway. On ${GATEWAY_EXAMPLE.date}, one gateway quoted about ${GATEWAY_EXAMPLE.firstFee} USDC to pay Bob the first time and ${GATEWAY_EXAMPLE.repeatFee} USDC to pay him again.`}{" "}
                 <Link prefetch={false} href={feeRoute.feesHref}>How fees work</Link>
               </p>
             </div>
@@ -748,10 +748,10 @@ export function LandingExperience() {
         <section className={styles.holdingsSection} aria-labelledby="prove-holdings">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2 id="prove-holdings" tabIndex={-1}>Share just the receipt you need.</h2>
+              <h2 id="prove-holdings" tabIndex={-1}>Choose what to share.</h2>
               <p>
-                Your accountant can verify one payment without seeing the rest of your vault. Choose what to share.
-                The check requires no Solana transaction.
+                Show an accountant one receipt or prove you meet a minimum balance. Neither check reveals
+                the rest of your vault or requires a Solana transaction.
               </p>
             </div>
 

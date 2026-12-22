@@ -1,6 +1,8 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { balanceHref } from "@/lib/balance-example";
 import {
   AlertCircle,
   AlertTriangle,
@@ -1220,7 +1222,7 @@ export function AuditorVerifierPanel(props: {
       <div role="status">
         <strong>Offline sample.</strong>{" "}
         {fromSandbox
-          ? "This is what Alice can share with her accountant."
+          ? "Alice can share this receipt with her accountant."
           : result?.kind === "single_tx" && result.symbol === "USDC"
             ? "In this example, Alice pays Bob and shares one receipt with her accountant."
             : "Your browser checked simulated data."}{" "}
@@ -1253,6 +1255,15 @@ export function AuditorVerifierPanel(props: {
       >
         {fromSandbox ? "Check another receipt" : "Clear sample"}
       </button>
+      {fromSandbox && (
+        <Link
+          href={balanceHref("vip-sol", true)}
+          prefetch={false}
+          style={{ display: "inline-block", padding: "10px 12px", color: "var(--vault)", textDecoration: "underline", textUnderlineOffset: 3 }}
+        >
+          Try a balance proof
+        </Link>
+      )}
     </div>
   );
 
@@ -1433,10 +1444,10 @@ export function AuditorVerifierPanel(props: {
           background: "var(--sheet)",
           border: "1px solid var(--rule)",
           borderRadius: 6,
-          padding: 24,
+          padding: fromSandbox ? "clamp(12px, 3.5vw, 24px)" : 24,
           display: "flex",
           flexDirection: "column",
-          gap: 14,
+          gap: fromSandbox ? 10 : 14,
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>

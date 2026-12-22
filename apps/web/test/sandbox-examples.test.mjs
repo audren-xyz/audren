@@ -72,3 +72,20 @@ test("Sandbox links can select only a built-in sample and default to the private
     assert.equal(sampleIndexFor(id), 0);
   }
 });
+
+test("Balance previews verify both named examples and return only their check outcomes", async () => {
+  const { checkBalanceExample } = await loadLib("permission-checks");
+  const wasm = await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url));
+  const prover = await AudrenWasmProver.fromBytes(wasm);
+  for (const [id, cluster] of [["vip-sol", "mainnet-beta"], ["otc-usdc", "devnet"]]) {
+    const report = checkBalanceExample({ id, cluster }, prover);
+    assert.deepEqual(Object.keys(report).sort(), ["checks", "verifiedOk"]);
+    assert.equal(report.verifiedOk, true);
+    assert.equal(report.checks.length, 6);
+    for (const row of report.checks) {
+      assert.deepEqual(Object.keys(row).sort(), ["label", "passed"]);
+      assert.equal(row.passed, true, row.label);
+    }
+  }
+  assert.throws(() => checkBalanceExample({ id: "unknown", cluster: "mainnet-beta" }, prover));
+});

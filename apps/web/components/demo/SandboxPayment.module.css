@@ -90,9 +90,10 @@
   gap: 4px 18px;
   margin-inline-start: 12px;
 }
-.guides a {
+.guides :is(a, button) {
   display: inline-flex;
   align-items: center;
+  cursor: pointer;
   min-height: 40px;
   color: var(--vault);
   font-size: 14px;
@@ -136,7 +137,7 @@
   .action { gap: 8px; justify-content: center; }
   .action > span { width: 100%; text-align: center; }
   .guides { width: 100%; margin: 0; gap: 4px 10px; }
-  .guides a { font-size: 13px; }
+  .guides :is(a, button) { font-size: 13px; }
   .action:has(.guides) + details { margin-top: 6px; }
   .panel summary { min-height: 44px; }
 }
@@ -151,17 +152,17 @@
   .panel dl { font-size: 14px; }
   .success { padding: 12px; }
   .action > :is(button, a) { padding-inline: 9px; gap: 5px; }
-  .action:has(.guides) > button svg { display: none; }
+  .action:has(.guides) > a svg { display: none; }
   .panel dl > div { padding-block: 6px; column-gap: 6px; }
 }
 
 @media (max-width: 440px) {
-  .guides:has(a:nth-child(3)) {
+  .guides {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
-  .guides a { text-align: center; text-wrap: balance; line-height: 1.35; justify-content: center; }
+  .guides :is(a, button) { text-align: center; text-wrap: balance; line-height: 1.35; justify-content: center; }
 }
 
 @media (max-width: 340px) {

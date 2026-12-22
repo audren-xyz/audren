@@ -10,14 +10,18 @@ import { sampleIndexFor, SAMPLES } from "@/lib/sandbox-examples";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash } from "@/lib/protocol";
-import { loadVerifiedProver, yieldToPaint } from "./demo-types";
+import { useSampleWorker } from "./useSampleWorker";
 import type { SandboxReply, SandboxRun } from "./sandbox.worker";
 import s from "./SandboxPayment.module.css";
 
 // Keep only the most recent built-in sample in this tab's memory. A history
 // marker lets Back restore its receipt, while new visits start unverified.
-type SampleReceipt = { id: string; sampleIndex: number; runs: number; result: SandboxReply };
+type SampleReceipt = { id: string; sampleIndex: number; runs: number; result: SandboxReply; returnLink: number };
 let lastReceipt: SampleReceipt | undefined;
+
+function createPaymentWorker() {
+  return new Worker(new URL("./sandbox.worker.ts", import.meta.url));
+}
 
 function returningReceipt() {
   if (typeof window !== "undefined" && lastReceipt?.id === window.history.state?.audrenSample) {
@@ -52,30 +56,16 @@ export function SandboxPayment() {
   const [reply, setReply] = useState<Pick<SampleReceipt, "sampleIndex" | "result"> | null>(previous ?? null);
   const result = reply?.sampleIndex === sampleIndex ? reply.result : null;
   const [runs, setRuns] = useState(previous?.runs ?? 0);
-  const worker = useRef<Worker | null>(null);
+  const checkSample = useSampleWorker<SandboxRun, SandboxReply>(
+    createPaymentWorker,
+    (input, prover) => prover.runSandboxSuite(input.suite, input.hasBob),
+    (error) => ({ error: error instanceof Error ? error.message : "Could not run the sample proof." }),
+  );
   const receipt = useRef<HTMLDivElement>(null);
   const failure = useRef<HTMLParagraphElement>(null);
   const actions = useRef<HTMLDivElement>(null);
   const sample = SAMPLES[sampleIndex];
   const verified = result && !("error" in result) && result.verified;
-
-  useEffect(() => {
-    // Start the isolated prover while the visitor reads the sample, never on the landing page.
-    try {
-      const task = new Worker(new URL("./sandbox.worker.ts", import.meta.url));
-      worker.current = task;
-      task.onerror = () => {
-        task.terminate();
-        worker.current = null;
-      };
-    } catch {
-      // Browsers without Worker support use the SDK directly on demand.
-    }
-    return () => {
-      worker.current?.terminate();
-      worker.current = null;
-    };
-  }, []);
 
   useEffect(() => {
     const feedback = verified ? receipt.current : failure.current;
@@ -87,17 +77,27 @@ export function SandboxPayment() {
     if (top < 68 || bottom > window.innerHeight) {
       feedback.scrollIntoView({ block: "start" });
     }
-    if (document.activeElement === document.body || actions.current.contains(document.activeElement)) {
+    const returnLink = previous?.result === result && previous.returnLink >= 0
+      ? actions.current.querySelectorAll("a")[previous.returnLink]
+      : undefined;
+    if (returnLink) {
+      returnLink.focus();
+      returnLink.scrollIntoView({ block: "nearest", behavior: "instant" });
+    } else if (document.activeElement === document.body || actions.current.contains(document.activeElement)) {
       feedback.focus({ preventScroll: true });
     }
     return keepVisibleOnRotation([feedback]);
-  }, [result, verified]);
+  }, [result, verified, previous]);
 
   function rememberReceipt() {
     if (!verified || !result || !crypto.randomUUID) return;
     const id = crypto.randomUUID();
     window.history.replaceState({ ...window.history.state, audrenSample: id }, "");
-    lastReceipt = { id, sampleIndex, runs, result };
+    const link = document.activeElement;
+    const returnLink = actions.current && link instanceof HTMLAnchorElement && link.matches(":focus-visible")
+      ? Array.from(actions.current.querySelectorAll("a")).indexOf(link)
+      : -1;
+    lastReceipt = { id, sampleIndex, runs, result, returnLink };
   }
 
   function run() {
@@ -105,33 +105,11 @@ export function SandboxPayment() {
     lastReceipt = undefined;
     setRunning(true);
     setReply(null);
-    const finish = (data: SandboxReply) => {
+    checkSample({ suite: sample.suite, hasBob: sample.hasBob }, (data) => {
       setReply({ sampleIndex, result: data });
       setRunning(false);
       if (!("error" in data)) setRuns((n) => n + 1);
-    };
-    const runLocally = async () => {
-      worker.current?.terminate();
-      worker.current = null;
-      try {
-        await yieldToPaint();
-        const prover = await loadVerifiedProver();
-        if (receipt.current) finish(prover.runSandboxSuite(sample.suite, sample.hasBob));
-      } catch (error) {
-        finish({ error: error instanceof Error ? error.message : "Could not run the sample proof." });
-      }
-    };
-
-    const task = worker.current;
-    if (!task) return void runLocally();
-    task.onmessage = ({ data }: MessageEvent<SandboxReply>) => finish(data);
-    task.onerror = runLocally;
-    task.onmessageerror = runLocally;
-    try {
-      task.postMessage({ suite: sample.suite, hasBob: sample.hasBob } satisfies SandboxRun);
-    } catch {
-      void runLocally();
-    }
+    });
   }
 
   return (
@@ -203,7 +181,7 @@ export function SandboxPayment() {
                 <>
                   With the {GATEWAY_EXAMPLE.date} gateway fees, Alice would spend about{" "}
                   <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> the first time or{" "}
-                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> on repeat.
+                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> to pay Bob again.
                 </>
               ) : (
                 "Using two notes can change the gateway fee. Private Send shows the quote before you confirm."
@@ -219,40 +197,47 @@ export function SandboxPayment() {
         </p>
       )}
       <div className={s.action} ref={actions}>
-        {verified && <Link href="/demo/" className="btn-primary">Open live wallet <ArrowRight size={15} aria-hidden="true" /></Link>}
-        <button type="button" className={verified ? "btn-secondary" : "btn-primary"} disabled={running} onClick={run}>
-          {running ? <Loader2 size={16} className="motion-safe:animate-spin" /> : <ShieldCheck size={16} />}
-          {running ? <ProofProgress /> : result ? "Run again" : sample.hasBob ? "Run sample payment" : "Run sample withdrawal"}
-        </button>
         {verified ? (
-          <div className={s.guides}>
-            <Link
-              prefetch={false}
-              href={route.id === "token" ? "/#security" : `/?fee=${route.id}#security`}
-              onNavigate={rememberReceipt}
-            >
-              Before you deposit
-            </Link>
-            <Link
-              prefetch={false}
-              href={sample.hasBob ? route.feesHref : "/faq/#costs"}
-              onNavigate={rememberReceipt}
-            >
-              Payment fees
-            </Link>
+          <>
             {sample.id === "payment" && (
-              <Link prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={rememberReceipt}>
-                Check receipt
+              <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={rememberReceipt}>
+                Check receipt <ArrowRight size={15} aria-hidden="true" />
               </Link>
             )}
-          </div>
+            <Link href="/demo/" className={sample.id === "payment" ? "btn-secondary" : "btn-primary"} onNavigate={rememberReceipt}>
+              Open live wallet
+            </Link>
+            <div className={s.guides}>
+              <button type="button" onClick={run}>Run again</button>
+              <Link
+                prefetch={false}
+                href={route.id === "token" ? "/#security" : `/?fee=${route.id}#security`}
+                onNavigate={rememberReceipt}
+              >
+                Before you deposit
+              </Link>
+              <Link
+                prefetch={false}
+                href={sample.hasBob ? route.feesHref : "/faq/#costs"}
+                onNavigate={rememberReceipt}
+              >
+                Payment fees
+              </Link>
+            </div>
+          </>
         ) : (
-          <span>
-            Sample funds only.{" "}
-            {sample.hasBob && route.id === "sponsored" ? "A sponsor covers the fee."
-              : sample.hasBob && route.id === "direct" ? "Direct SOL fees excluded."
-                : "Fees excluded."}
-          </span>
+          <>
+            <button type="button" className="btn-primary" disabled={running} onClick={run}>
+              {running ? <Loader2 size={16} className="motion-safe:animate-spin" /> : <ShieldCheck size={16} />}
+              {running ? <ProofProgress /> : result ? "Run again" : sample.hasBob ? "Run sample payment" : "Run sample withdrawal"}
+            </button>
+            <span>
+              Sample funds only.{" "}
+              {sample.hasBob && route.id === "sponsored" ? "A sponsor covers the fee."
+                : sample.hasBob && route.id === "direct" ? "Direct SOL fees excluded."
+                  : "Fees excluded."}
+            </span>
+          </>
         )}
       </div>
       <details>

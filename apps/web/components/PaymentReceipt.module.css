@@ -219,6 +219,36 @@
   .route select { padding-inline-start: 6px; }
 }
 
+@media (max-width: 520px) and (max-height: 740px) {
+  .note { padding-block: 12px; }
+  .note strong { margin: 5px 0 3px; font-size: 46px; }
+  .ledger { padding-top: 5px; }
+  .receipt .heading h2 { font-size: 18px; }
+  .heading button { min-height: 36px; }
+  .ledger thead th { padding-block: 4px; }
+}
+
+@media (max-width: 520px) and (max-height: 622px) {
+  .note {
+    display: grid;
+    grid-template-columns: max-content auto;
+    align-items: center;
+    gap: 0 10px;
+    padding-block: 9px;
+    background-position: right -12px center;
+    background-size: auto 88%;
+  }
+  .note > span:first-child { font-size: 12px; }
+  .note strong { grid-column: 1 / -1; grid-row: 2; margin: 3px 0 0; font-size: 40px; }
+  .people { gap: 4px; font-size: 13px; }
+  .ledger tbody tr { height: 34px; }
+}
+
+@media (min-width: 640px) and (max-width: 900px) and (min-height: 551px) and (max-height: 900px) {
+  .note { padding-block: 16px; }
+  .note strong { margin: 7px 0 4px; font-size: 60px; }
+}
+
 @media (prefers-reduced-motion: reduce), (scripting: none) {
   .heading button { display: none; }
 }

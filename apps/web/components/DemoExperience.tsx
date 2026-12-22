@@ -231,6 +231,7 @@ import { largestTwoNotes, largestTwoTotal, selectionOf } from "@/lib/note-quotes
 import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { exampleRoute, sampleHref } from "@/lib/payment-example";
+import { BalancePreview } from "@/components/demo/BalancePreview";
 import { balancePreviewFor } from "@/lib/balance-example";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
@@ -7503,46 +7504,49 @@ export function DemoExperience() {
             </div>
           ) : mode === "permissions" ? (
             <div id="mode-panel-permissions" role="tabpanel" aria-labelledby="mode-tab-permissions">
-              <DemoPermissionsView
-                key={`${cluster}:${urlSampleParam ?? "default"}:${balancePreview ? "sample" : "builder"}`}
-                balancePreview={balancePreview}
-                cluster={cluster}
-                rpc={rpc}
-                wallet={wallet}
-                ledger={ledger}
-                shieldedNotes={recoveredNotes}
-                allVaultNotes={allVaultNotes}
-                outgoingReceipts={outgoingReceipts}
-                contactBook={contactBook}
-                discoveredAssets={discoveredAssets}
-                subView={permissionsSubView}
-                onSubViewChange={(nextView) => {
-                  setPermissionsSubViewOverride(nextView);
-                  const params = new URLSearchParams(searchParams.toString());
-                  params.set("mode", "permissions");
-                  params.set("view", nextView);
-                  router.replace(`/demo/?${params.toString()}`, { scroll: false });
-                }}
-                auditorDraftInput={auditorDraftInput}
-                onAuditorDraftInputChange={setAuditorDraftInput}
-                auditorDraftRecipient={auditorDraftRecipient}
-                onAuditorDraftRecipientChange={setAuditorDraftRecipient}
-                auditorAutoVerifyNonce={auditorAutoVerifyNonce}
-                onInspectInVerifier={(payload) => {
-                  setAuditorDraftInput(payload);
-                  setAuditorAutoVerifyNonce((n) => n + 1);
-                  setPermissionsSubViewOverride("verify");
-                }}
-                initialSample={searchParams.get("sample")}
-                onAddCustomMint={handleAddCustomMint}
-                onSaveRecoveredOutgoing={(recs) => {
-                  const merged = [...loadOutgoingReceipts(walletStore(), cluster), ...recs];
-                  const res = saveOutgoingReceipts(walletStore(), cluster, merged);
-                  setOutgoingReceipts(res.saved);
-                  return { persisted: res.persisted, error: res.error };
-                }}
-                onSwitchCluster={setCluster}
-              />
+              {balancePreview ? (
+                <BalancePreview key={`${cluster}:${balancePreview}`} id={balancePreview} cluster={cluster} />
+              ) : (
+                <DemoPermissionsView
+                  key={`${cluster}:${urlSampleParam ?? "default"}`}
+                  cluster={cluster}
+                  rpc={rpc}
+                  wallet={wallet}
+                  ledger={ledger}
+                  shieldedNotes={recoveredNotes}
+                  allVaultNotes={allVaultNotes}
+                  outgoingReceipts={outgoingReceipts}
+                  contactBook={contactBook}
+                  discoveredAssets={discoveredAssets}
+                  subView={permissionsSubView}
+                  onSubViewChange={(nextView) => {
+                    setPermissionsSubViewOverride(nextView);
+                    const params = new URLSearchParams(searchParams.toString());
+                    params.set("mode", "permissions");
+                    params.set("view", nextView);
+                    router.replace(`/demo/?${params.toString()}`, { scroll: false });
+                  }}
+                  auditorDraftInput={auditorDraftInput}
+                  onAuditorDraftInputChange={setAuditorDraftInput}
+                  auditorDraftRecipient={auditorDraftRecipient}
+                  onAuditorDraftRecipientChange={setAuditorDraftRecipient}
+                  auditorAutoVerifyNonce={auditorAutoVerifyNonce}
+                  onInspectInVerifier={(payload) => {
+                    setAuditorDraftInput(payload);
+                    setAuditorAutoVerifyNonce((n) => n + 1);
+                    setPermissionsSubViewOverride("verify");
+                  }}
+                  initialSample={searchParams.get("sample")}
+                  onAddCustomMint={handleAddCustomMint}
+                  onSaveRecoveredOutgoing={(recs) => {
+                    const merged = [...loadOutgoingReceipts(walletStore(), cluster), ...recs];
+                    const res = saveOutgoingReceipts(walletStore(), cluster, merged);
+                    setOutgoingReceipts(res.saved);
+                    return { persisted: res.persisted, error: res.error };
+                  }}
+                  onSwitchCluster={setCluster}
+                />
+              )}
             </div>
           ) : mode === "sandbox" ? (
             <div id="mode-panel-sandbox" role="tabpanel" aria-labelledby="mode-tab-sandbox">
