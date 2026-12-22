@@ -24,6 +24,8 @@ import {
   RedundantForestClient,
   SolanaRpcClient,
   SYSTEM_PROGRAM_ID,
+  USDC_MINT,
+  USDC_MINT_DEVNET,
   WSOL_MINT,
   base58Decode,
   base58Encode,
@@ -56,10 +58,12 @@ import {
   type PortfolioKnownAsset,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
+import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
 import { tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
 import { solscanAccountUrl, solscanTxUrl } from "@/lib/explorer";
 import { AUDREN } from "@/lib/protocol";
+import { SAMPLES } from "@/lib/sandbox-examples";
 import {
   assetIdForToken,
   buildAuditorVerifyUrl,
@@ -1046,13 +1050,16 @@ export function AuditorVerifierPanel(props: {
   }
 
   // Keep simulated data out of the live form and preserve any in-progress draft.
-  function runOfflineSingleTxSample(button: HTMLButtonElement) {
+  function runOfflineSingleTxSample(button: HTMLButtonElement, symbol: "USDC" | "SOL") {
     sampleButton.current = button;
     verifySeqRef.current += 1;
     setVerifying(false);
     const sampleW = AudrenWallet.fromSeed(randomBytes(32));
-    const aid = assetIdForToken(WSOL_MINT, true);
-    const amt = parseTokenAmount("1.25", 9);
+    const isNativeSol = symbol === "SOL";
+    const mint = isNativeSol ? SYSTEM_PROGRAM_ID : cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
+    const decimals = isNativeSol ? 9 : 6;
+    const aid = assetIdForToken(mint, isNativeSol);
+    const amt = parseTokenAmount(isNativeSol ? "1.25" : SAMPLES[0].amount, decimals);
     const rho = digestFromSeed("AUDR-SAMPLE-TX-VIEW|", randomBytes(32));
     const cm = hashNoteU64(sampleW.ownerPk, rho, amt, aid);
     const f = new RedundantForestClient();
@@ -1065,7 +1072,7 @@ export function AuditorVerifierPanel(props: {
       ownerPk: sampleW.ownerPk,
       rho,
       amount: amt,
-      mint: SYSTEM_PROGRAM_ID,
+      mint,
       invRef: "INV-2026-42",
     });
     const key = encodeTxViewKey(receipt);
@@ -1080,13 +1087,13 @@ export function AuditorVerifierPanel(props: {
         txViewKey: key,
         leafPageId: 0,
         localSlot: pos,
-        isNativeSol: true,
+        isNativeSol,
         isWrappedSol: false,
         verifiedToken: true,
         metadataAvailable: true,
-        symbol: "SOL",
-        decimals: 9,
-        formattedAmount: "1.25",
+        symbol,
+        decimals,
+        formattedAmount: formatTokenAmount(amt, decimals, decimals),
         invRefUtf8: "INV-2026-42",
       },
       offlineSample: key,
@@ -1187,6 +1194,7 @@ export function AuditorVerifierPanel(props: {
     const { top, bottom } = panel.getBoundingClientRect();
     if (top < 68 || bottom > window.innerHeight) panel.scrollIntoView({ block: "start" });
     panel.focus({ preventScroll: true });
+    return keepVisibleOnRotation([panel]);
   }, [activeReport]);
 
   return (
@@ -1228,7 +1236,10 @@ export function AuditorVerifierPanel(props: {
         <div style={{ borderBottom: "1px solid var(--rule)", paddingBottom: 14 }}>
           <strong style={{ fontSize: 14 }}>Try an offline sample</strong>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget)}>
+            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget, "USDC")}>
+              Alice pays Bob · {SAMPLES[0].amount} USDC
+            </button>
+            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget, "SOL")}>
               1 payment · 1.25 SOL
             </button>
             <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineBundleSample(e.currentTarget)}>
@@ -1442,7 +1453,6 @@ export function AuditorVerifierPanel(props: {
           </div>
         ) : result.kind === "single_tx" && result.receipt ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-
             <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
                 <CheckCircle2 size={17} /> {offline ? "Sample receipt checked locally" : "Single Transaction Verified on Solana"}

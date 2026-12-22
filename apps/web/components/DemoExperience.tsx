@@ -7027,6 +7027,7 @@ export function DemoExperience() {
     setOpSuccess(null);
     const params = new URLSearchParams(searchParams.toString());
     if (next !== "sandbox") params.delete("sampleFee");
+    if (mode === "sandbox") params.delete("sample");
     if (next === "wallet") {
       params.delete("mode");
       params.delete("sample");

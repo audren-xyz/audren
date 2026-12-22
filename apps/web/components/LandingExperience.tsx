@@ -14,9 +14,10 @@ import {
   ArrowDown,
   ShieldCheck,
 } from "lucide-react";
+import { keepVisibleOnRotation } from "./keepVisibleOnRotation";
 import { selectTabWithKey } from "./tabKeys";
 import { PaymentReceipt } from "./PaymentReceipt";
-import { exampleRoute, sampleHref, type FeeRoute } from "@/lib/payment-example";
+import { exampleRoute, GATEWAY_EXAMPLE, sampleHref, type FeeRoute } from "@/lib/payment-example";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { EscrowRail } from "@/components/motion/EscrowRail";
@@ -30,7 +31,9 @@ import styles from "./LandingExperience.module.css";
 function linkedSection() {
   const id = window.location.hash.slice(1);
   if (id === "main") return document.getElementById("promise");
-  return id === "getting-started" || id === "use-cases" || id === "security" ? document.getElementById(id) : null;
+  return ["getting-started", "use-cases", "prove-holdings", "security"].includes(id)
+    ? document.getElementById(id)
+    : null;
 }
 
 function focusSection(id: "getting-started" | "use-cases" | "security") {
@@ -68,19 +71,9 @@ function Link({ onNavigate = keepReturnPosition, ...props }: ComponentProps<type
   );
 }
 
-// Keep an in-view section link in place when the hero switches between one
-// and two columns. WebKit reports the change before it finishes layout.
 function useSectionPosition() {
   useEffect(() => {
-    const visible = new Set<Element>();
-    const observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) visible.add(entry.target);
-        else visible.delete(entry.target);
-      }
-    });
-    document.querySelectorAll("main h2[id]").forEach((heading) => observer.observe(heading));
-    const orientation = window.matchMedia("(orientation: landscape)");
+    const stopFollowing = keepVisibleOnRotation(Array.from(document.querySelectorAll("main h2[id]")), linkedSection);
     let frame = 0;
 
     // A shared link initially renders the default example. WebKit keeps the
@@ -96,14 +89,6 @@ function useSectionPosition() {
       }
     }
 
-    function reposition() {
-      const target = linkedSection();
-      if (!target || !visible.has(target)) return;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        frame = requestAnimationFrame(() => target.scrollIntoView({ behavior: "instant" }));
-      });
-    }
     // Back can restore the scroll offset while leaving focus on the page we left.
     // Wait for the selected walkthrough to render before looking up the keyboard link.
     let focusFrame = 0;
@@ -122,12 +107,10 @@ function useSectionPosition() {
     }
     restoreFocus();
     window.addEventListener("popstate", restoreFocus);
-    orientation.addEventListener("change", reposition);
     return () => {
-      observer.disconnect();
+      stopFollowing();
       window.removeEventListener("popstate", restoreFocus);
       cancelAnimationFrame(focusFrame);
-      orientation.removeEventListener("change", reposition);
       cancelAnimationFrame(frame);
     };
   }, []);
@@ -545,9 +528,11 @@ function subscribeToHistory(update: () => void) {
   };
 }
 
-function chooseExample(param: string, id: string) {
+function chooseExample(param: "example" | "disclosure" | "fee", id: string) {
   const url = new URL(window.location.href);
   url.searchParams.set(param, id);
+  // A shared URL should open on the example the visitor just chose.
+  url.hash = param === "example" ? "use-cases" : param === "disclosure" ? "prove-holdings" : "";
   const audrenStep = param === "example" ? null : window.history.state?.audrenStep;
   window.history.replaceState({ audrenStep }, "", url);
   window.dispatchEvent(new Event("audren:example"));
@@ -624,7 +609,7 @@ export function LandingExperience() {
             </div>
             <div>
               <h2>What does it cost?</h2>
-              <p>Pay directly in SOL or use a gateway. On Dec 22, 2026, one gateway quoted about 0.22 USDC for a first send and 0.04 USDC for a repeat. <Link prefetch={false} href="/faq/#costs">How fees work</Link></p>
+              <p>Pay directly in SOL or use a gateway. On {GATEWAY_EXAMPLE.date}, one gateway quoted about {GATEWAY_EXAMPLE.firstFee} USDC for a first send and {GATEWAY_EXAMPLE.repeatFee} USDC for a repeat. <Link prefetch={false} href="/faq/#costs">How fees work</Link></p>
             </div>
             <div>
               <h2>What stays public?</h2>
@@ -712,10 +697,10 @@ export function LandingExperience() {
         </section>
 
         {/* PROVE & AUDIT SPOTLIGHT */}
-        <section className={styles.holdingsSection} id="prove-holdings">
+        <section className={styles.holdingsSection} aria-labelledby="prove-holdings">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>Share just the receipt you need.</h2>
+              <h2 id="prove-holdings" tabIndex={-1}>Share just the receipt you need.</h2>
               <p>
                 Your accountant can verify one payment without seeing the rest of your vault. Choose what to share.
                 The check requires no Solana transaction.
@@ -784,21 +769,21 @@ export function LandingExperience() {
             <div>
               <h2 id="security" tabIndex={-1}>Before you use real funds.</h2>
               <p>
-                Audren has not yet had an independent audit. Try the sample first.
-                If you open a live vault, save your recovery seed offline before depositing.
+                Audren has not yet had an independent audit. Before depositing, save your vault’s recovery seed
+                offline. Never share it.
               </p>
               <div className={styles.actions}>
-                <Link href={sandboxHref} className="btn-ink">
+                <Link href="/demo/" className="btn-ink">Open live wallet <ArrowRight size={15} /></Link>
+                <Link href={sandboxHref} className={styles.textLink}>
                   <SamplePaymentLabel />
                 </Link>
-                <Link href="/demo/" className={styles.textLink}>Open live wallet <ArrowRight size={15} /></Link>
               </div>
             </div>
             <div className={styles.fundingNotes}>
               <h3>From wallet to vault</h3>
               <p>
-                Use Shield to deposit. The deposit is public. Once it settles, use Private Send with the recipient’s
-                Audren address. <Link href="/faq/#recovery">Recovery guide</Link>
+                Use Shield to make a public deposit. Once it settles, pay Bob’s Audren address with Private Send.
+                If he has no wallet, send him a Claim Link privately. <Link href="/faq/#recovery">Recovery guide</Link>
               </p>
               <h3>Withdrawal limits</h3>
               <p>

@@ -1,3 +1,5 @@
+import { BASE_FEE_SOL, GATEWAY_EXAMPLE } from "./payment-example";
+
 export interface FaqEntry {
   id: string;
   category: string;
@@ -16,9 +18,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "costs",
     category: "Costs",
     q: "How much does a payment actually cost?",
-    // Mainnet gateway.audren.xyz, 2026-12-22 12:24 UTC. USDC, one input, two outputs,
-    // no new shards or page-opening rent. First and repeat quotes in micro-USDC: 215690 and 37344.
-    a: "On Dec 22, 2026, gateway.audren.xyz quoted about 0.22 USDC for a first payment and 0.04 USDC for a repeat. To send Bob 30 USDC, Alice would have spent about 30.22 USDC or 30.04 USDC in total.\n\nBoth quotes assumed that Alice spends one private note and gets change back. A first payment sets up an encrypted connection. Reusing it can cost less. Neither quote included rent to open a new page. A different gateway, extra notes or a new page can change the fee. Enter the amount and recipient in Private Send to see your quote before you confirm.\n\nYou can also pay Solana directly in SOL. The base fee is 0.000005 SOL per signature. A payment can require several transactions, priority fees or rent. Unused SOL from a temporary advance is returned. A sponsor may cover fees. A Spending Card purchase uses one network transaction. Token issuers can charge extra on deposits, withdrawals and swaps.",
+    a: `On ${GATEWAY_EXAMPLE.date}, gateway.audren.xyz quoted about ${GATEWAY_EXAMPLE.firstFee} USDC for a first payment and ${GATEWAY_EXAMPLE.repeatFee} USDC for a repeat. To send Bob 30 USDC, Alice would have spent about ${GATEWAY_EXAMPLE.firstTotal} USDC or ${GATEWAY_EXAMPLE.repeatTotal} USDC in total.\n\nBoth quotes assumed that Alice spends one private note and gets change back. A first payment sets up an encrypted connection. Reusing it can cost less. Neither quote included rent to open a new page. A different gateway, extra notes or a new page can change the fee. Enter the amount and recipient in Private Send to see your quote before you confirm.\n\nYou can also pay Solana directly in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. A payment can require several transactions, priority fees or rent. Unused SOL from a temporary advance is returned. A sponsor may cover fees. A Spending Card purchase uses one network transaction. Token issuers can charge extra on deposits, withdrawals and swaps.`,
   },
   {
     id: "tx-view-keys",

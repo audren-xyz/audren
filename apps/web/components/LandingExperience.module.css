@@ -232,6 +232,12 @@
   transition: color 140ms ease, border-color 140ms ease;
 }
 
+/* Keep part of the answer visible when Tab reaches the selector. */
+.usecaseNav button:focus-visible,
+.holdingsPresets button:focus-visible {
+  scroll-margin-block-end: min(420px, 55vh);
+}
+
 .usecaseNav button:hover {
   color: var(--ink);
 }

@@ -35,3 +35,22 @@ test("Fee examples stay on the sandbox route and retain the selected public fee 
   }
   assert.equal(exampleRoute("unknown").id, "token");
 });
+
+test("The example fees and totals match the quoted micro-USDC for the first sample", async () => {
+  const { GATEWAY_EXAMPLE: quote } = await loadLib("payment-example");
+  const amount = Number(SAMPLES[0].amount);
+  // gateway.audren.xyz, Mainnet, 2026-12-22 12:24 UTC, one input with change.
+  for (const [microUSDC, fee, total] of [[215690, quote.firstFee, quote.firstTotal], [37344, quote.repeatFee, quote.repeatTotal]]) {
+    assert.equal(fee, (microUSDC / 1_000_000).toFixed(2));
+    assert.equal(total, (amount + microUSDC / 1_000_000).toFixed(2));
+  }
+});
+
+test("Sandbox links can select only a built-in sample and default to the private payment", async () => {
+  const { sampleIndexFor } = await loadLib("sandbox-examples");
+  assert.equal(sampleIndexFor("two-notes"), 1);
+  assert.equal(sampleIndexFor("withdrawal"), 2);
+  for (const id of [null, "payment", "unknown", "receipt", "vip-sol"]) {
+    assert.equal(sampleIndexFor(id), 0);
+  }
+});

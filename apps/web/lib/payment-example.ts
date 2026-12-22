@@ -1,3 +1,16 @@
+// Historical quote from gateway.audren.xyz on Mainnet at 12:24 UTC.
+// One USDC input, two outputs including change, no new shards or page-opening rent.
+export const GATEWAY_EXAMPLE = {
+  date: "Dec 22, 2026",
+  firstFee: "0.22",
+  repeatFee: "0.04",
+  firstTotal: "30.22",
+  repeatTotal: "30.04",
+} as const;
+
+// Solana base fee per signature, excluding priority fees and rent.
+export const BASE_FEE_SOL = "0.000005";
+
 // Illustrative only. A landing-page choice never changes live transaction settings.
 export const FEE_ROUTES = [
   {

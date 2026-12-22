@@ -5,8 +5,9 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { ArrowRight, CheckCircle2, Loader2, LockKeyhole, ShieldCheck } from "lucide-react";
 import { SUITE_2IN_UNION } from "@audren-xyz/sdk";
-import { exampleRoute } from "@/lib/payment-example";
-import { SAMPLES } from "@/lib/sandbox-examples";
+import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE } from "@/lib/payment-example";
+import { sampleIndexFor, SAMPLES } from "@/lib/sandbox-examples";
+import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash } from "@/lib/protocol";
 import { loadVerifiedProver, yieldToPaint } from "./demo-types";
@@ -43,11 +44,13 @@ function ProofProgress() {
 }
 
 export function SandboxPayment() {
-  const route = exampleRoute(useSearchParams().get("sampleFee"));
+  const params = useSearchParams();
+  const route = exampleRoute(params.get("sampleFee"));
+  const sampleIndex = sampleIndexFor(params.get("sample"));
   const [previous] = useState(returningReceipt);
-  const [sampleIndex, setSampleIndex] = useState(previous?.sampleIndex ?? 0);
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<SandboxReply | null>(previous?.result ?? null);
+  const [reply, setReply] = useState<Pick<SampleReceipt, "sampleIndex" | "result"> | null>(previous ?? null);
+  const result = reply?.sampleIndex === sampleIndex ? reply.result : null;
   const [runs, setRuns] = useState(previous?.runs ?? 0);
   const worker = useRef<Worker | null>(null);
   const receipt = useRef<HTMLDivElement>(null);
@@ -87,6 +90,7 @@ export function SandboxPayment() {
     if (document.activeElement === document.body || actions.current.contains(document.activeElement)) {
       feedback.focus({ preventScroll: true });
     }
+    return keepVisibleOnRotation([feedback]);
   }, [result, verified]);
 
   function rememberReceipt() {
@@ -100,9 +104,9 @@ export function SandboxPayment() {
     if (running) return;
     lastReceipt = undefined;
     setRunning(true);
-    setResult(null);
+    setReply(null);
     const finish = (data: SandboxReply) => {
-      setResult(data);
+      setReply({ sampleIndex, result: data });
       setRunning(false);
       if (!("error" in data)) setRuns((n) => n + 1);
     };
@@ -133,7 +137,7 @@ export function SandboxPayment() {
   return (
     <section className={s.panel} aria-labelledby="sample-title">
       <div className={s.options} role="group" aria-label="Choose a sample">
-        {SAMPLES.map(({ name }, index) => (
+        {SAMPLES.map(({ id, name }, index) => (
           <button
             type="button"
             key={name}
@@ -142,8 +146,12 @@ export function SandboxPayment() {
             onClick={() => {
               if (index !== sampleIndex) {
                 lastReceipt = undefined;
-                setSampleIndex(index);
-                setResult(null);
+                setReply(null);
+                // A shared URL chooses a built-in example. It never carries a proof or verification state.
+                const url = new URL(window.location.href);
+                if (index === 0) url.searchParams.delete("sample");
+                else url.searchParams.set("sample", id);
+                window.history.replaceState(null, "", url);
               }
             }}
           >
@@ -161,7 +169,7 @@ export function SandboxPayment() {
           {verified ? (
             <dl>
               <div><dt>{sample.hasBob ? "Bob sees" : "Public payout"}</dt><dd>{sample.amount} USDC</dd></div>
-              <div><dt>Alice keeps</dt><dd>{sample.change} USDC</dd></div>
+              <div><dt>Alice keeps before fees</dt><dd>{sample.change} USDC</dd></div>
               {sample.hasBob ? (
                 <>
                   <div><dt>Hidden on Solana</dt><dd className={s.hidden}><LockKeyhole size={14} aria-hidden="true" /> Bob &amp; amount</dd></div>
@@ -177,6 +185,25 @@ export function SandboxPayment() {
               <div><dt>{sample.hasBob ? "Bob receives" : "Public payout"}</dt><dd>{sample.amount} USDC</dd></div>
               <div><dt>Alice keeps</dt><dd>{sample.change} USDC</dd></div>
             </dl>
+          )}
+          {verified && sample.hasBob && route.id === "direct" && (
+            <p className={s.quote}>
+              Alice pays a base fee of <strong>{BASE_FEE_SOL}&nbsp;SOL</strong> per signature. A payment can require
+              several transactions, priority fees or rent.
+            </p>
+          )}
+          {verified && sample.hasBob && route.id === "token" && (
+            <p className={s.quote}>
+              {sample.id === "payment" ? (
+                <>
+                  With the {GATEWAY_EXAMPLE.date} gateway fees, Alice would spend about{" "}
+                  <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> the first time or{" "}
+                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> on repeat.
+                </>
+              ) : (
+                "Using two notes can change the gateway fee. Private Send shows the quote before you confirm."
+              )}
+            </p>
           )}
         </div>
         {running && <span className="sr-only">Generating and verifying the proof on this device…</span>}

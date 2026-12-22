@@ -56,6 +56,14 @@
   max-width: 50ch;
 }
 
+.body .quote {
+  grid-column: 1 / -1;
+  max-width: none;
+  font-size: 14px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
 .panel dl > div {
   display: flex;
   justify-content: space-between;
@@ -139,9 +147,16 @@
 }
 
 @media (max-width: 380px) {
+  .panel { padding-inline: 12px; }
+  .panel dl { font-size: 14px; }
+  .success { padding: 12px; }
   .action > :is(button, a) { padding-inline: 9px; gap: 5px; }
   .action:has(.guides) > button svg { display: none; }
-  .panel dl > div { padding-block: 6px; }
+  .panel dl > div { padding-block: 6px; column-gap: 6px; }
+}
+
+@media (max-width: 340px) {
+  .panel dd { font-size: 13px; }
 }
 
 @media (max-width: 480px) and (max-height: 680px) {
