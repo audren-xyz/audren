@@ -6,6 +6,8 @@ export const GATEWAY_EXAMPLE = {
   repeatFee: "0.04",
   firstTotal: "30.22",
   repeatTotal: "30.04",
+  firstChange: "19.78",
+  repeatChange: "19.96",
 } as const;
 
 // Solana base fee per signature, excluding priority fees and rent.

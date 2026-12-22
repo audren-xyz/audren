@@ -67,13 +67,17 @@ test("Sample payment, receipt and setup links agree on who pays the fee", async 
   assert.equal(exampleRoute("unknown").id, "token");
 });
 
-test("The example fees and totals match the quoted micro-USDC for the first sample", async () => {
+test("Gateway fees, totals and change match the quoted micro-USDC for the first sample", async () => {
   const { GATEWAY_EXAMPLE: quote } = await loadLib("payment-example");
   const amount = Number(SAMPLES[0].amount);
   // gateway.audren.xyz, Mainnet, 2026-12-22 12:24 UTC, one input with change.
-  for (const [microUSDC, fee, total] of [[215690, quote.firstFee, quote.firstTotal], [37344, quote.repeatFee, quote.repeatTotal]]) {
+  for (const [microUSDC, fee, total, change] of [
+    [215690, quote.firstFee, quote.firstTotal, quote.firstChange],
+    [37344, quote.repeatFee, quote.repeatTotal, quote.repeatChange],
+  ]) {
     assert.equal(fee, (microUSDC / 1_000_000).toFixed(2));
     assert.equal(total, (amount + microUSDC / 1_000_000).toFixed(2));
+    assert.equal(change, (Number(SAMPLES[0].start) - amount - microUSDC / 1_000_000).toFixed(2));
   }
 });
 

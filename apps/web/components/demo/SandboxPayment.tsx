@@ -72,6 +72,38 @@ function ProofProgress() {
   );
 }
 
+function GatewayEstimate() {
+  return (
+    <div className={s.estimate}>
+      <p className={s.quote}>
+        <span>Alice pays less when she reuses her encrypted connection with Bob.</span>
+        {GATEWAY_EXAMPLE.date} estimate, storage extra.
+      </p>
+      <table aria-label="Estimated payment totals and remaining balances with gateway fees in USDC">
+        <thead>
+          <tr>
+            <th scope="col">USDC with fees</th>
+            <th scope="col">Alice pays</th>
+            <th scope="col">Alice keeps</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">First payment</th>
+            <td>{GATEWAY_EXAMPLE.firstTotal}</td>
+            <td>{GATEWAY_EXAMPLE.firstChange}</td>
+          </tr>
+          <tr>
+            <th scope="row">Reuse connection</th>
+            <td>{GATEWAY_EXAMPLE.repeatTotal}</td>
+            <td>{GATEWAY_EXAMPLE.repeatChange}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function SandboxPayment() {
   const params = useSearchParams();
   const route = exampleRoute(params.get("sampleFee"));
@@ -211,18 +243,9 @@ export function SandboxPayment() {
               A sponsor covers the fee in this example. Check the gateway quote before you send. Sponsorship depends on availability.
             </p>
           )}
-          {verified && sample.hasBob && route.id === "token" && (
-            <p className={s.quote}>
-              {sample.id === "payment" ? (
-                <>
-                  Alice pays <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> with gateway fees or{" "}
-                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> if she reuses her encrypted connection
-                  with Bob. {GATEWAY_EXAMPLE.date} estimate, before extra rent.
-                </>
-              ) : (
-                "Alice pays the gateway in USDC. Two notes can change the fee. Private Send shows the quote before you confirm."
-              )}
-            </p>
+          {verified && route.id === "token" && sample.id === "payment" && <GatewayEstimate />}
+          {verified && route.id === "token" && sample.id === "two-notes" && (
+            <p className={s.quote}>Alice pays the gateway in USDC. Two notes can change the fee. Private Send shows the quote before you confirm.</p>
           )}
         </div>
         {running && <span className="sr-only">Generating and verifying the proof on this device…</span>}
