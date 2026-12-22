@@ -42,6 +42,30 @@ function returnToMenuButton() {
   document.querySelector<HTMLButtonElement>('[popoverTarget="site-menu"]')?.focus({ preventScroll: true });
 }
 
+function focusMain() {
+  const main = document.getElementById("main");
+  main?.focus({ preventScroll: true });
+  if (window.location.hash === "#main") main?.scrollIntoView({ behavior: "instant" });
+}
+
+export function SiteBrand({ home }: { home: boolean }) {
+  return (
+    <Link
+      className="brand-mark"
+      href={home ? "#main" : "/"}
+      aria-label="Audren home"
+      onNavigate={home ? focusMain : undefined}
+    >
+      <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <rect width="28" height="28" rx="2" fill="#121210" />
+        <path d="M14 5.5L21 21.5H17.3L14 13.7L10.7 21.5H7L14 5.5Z" fill="#F4F1EA" />
+        <rect x="11.5" y="19.2" width="5" height="2" fill="#B8332A" />
+      </svg>
+      <span className="brand-name">Audren</span>
+    </Link>
+  );
+}
+
 function NavigationLinks({ current }: { current: NavSection }) {
   return (
     <>
@@ -85,20 +109,13 @@ export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: Sit
           className="skip-link"
           href="#main"
           prefetch={false}
-          onNavigate={() => document.getElementById("main")?.focus({ preventScroll: true })}
+          onNavigate={focusMain}
         >
           Skip to content
         </Link>
       )}
       <div className="container header-inner">
-        <Link className="brand-mark" href="/" aria-label="Audren home">
-          <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-            <rect width="28" height="28" rx="2" fill="#121210" />
-            <path d="M14 5.5L21 21.5H17.3L14 13.7L10.7 21.5H7L14 5.5Z" fill="#F4F1EA" />
-            <rect x="11.5" y="19.2" width="5" height="2" fill="#B8332A" />
-          </svg>
-          <span className="brand-name">Audren</span>
-        </Link>
+        <SiteBrand home={current === "home"} />
 
         <nav className="header-nav" aria-label="Primary navigation">
           <NavigationLinks current={current} />

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
-import type { SiteNavProps } from "@/components/SiteHeader";
+import { SiteBrand, type SiteNavProps } from "@/components/SiteHeader";
 import { sampleHref } from "@/lib/payment-example";
 
 export function SiteFooter({ current, sandboxHref = sampleHref() }: SiteNavProps) {
@@ -10,14 +10,7 @@ export function SiteFooter({ current, sandboxHref = sampleHref() }: SiteNavProps
     <footer className="site-footer">
       <div className="container footer-grid">
         <div className="footer-brand-col">
-          <Link className="brand-mark" href="/" aria-label="Audren home">
-            <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-              <rect width="28" height="28" rx="2" fill="#121210" />
-              <path d="M14 5.5L21 21.5H17.3L14 13.7L10.7 21.5H7L14 5.5Z" fill="#F4F1EA" />
-              <rect x="11.5" y="19.2" width="5" height="2" fill="#B8332A" />
-            </svg>
-            <span className="brand-name">Audren</span>
-          </Link>
+          <SiteBrand home={current === "home"} />
           <p className="footer-tagline">
             Open-source private payments, Claim Links, Spending Cards, composable DeFi, and scoped balance proofs on Solana.
           </p>

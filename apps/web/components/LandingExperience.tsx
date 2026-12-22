@@ -29,6 +29,7 @@ import styles from "./LandingExperience.module.css";
 
 function linkedSection() {
   const id = window.location.hash.slice(1);
+  if (id === "main") return document.getElementById("promise");
   return id === "getting-started" || id === "use-cases" || id === "security" ? document.getElementById(id) : null;
 }
 
@@ -45,12 +46,26 @@ function keepReturnPosition() {
   if (!heading) return;
   const { top, bottom } = heading.getBoundingClientRect();
   if (bottom < 0 || top > window.innerHeight) {
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    window.history.replaceState({ audrenStep: window.history.state?.audrenStep }, "", window.location.pathname + window.location.search);
   }
 }
 
-function Link(props: ComponentProps<typeof NextLink>) {
-  return <NextLink onNavigate={keepReturnPosition} {...props} />;
+function Link({ onNavigate = keepReturnPosition, ...props }: ComponentProps<typeof NextLink>) {
+  return (
+    <NextLink
+      {...props}
+      onNavigate={(event) => {
+        const origin = document.activeElement;
+        const index = origin instanceof HTMLAnchorElement && origin.matches(":focus-visible")
+          ? Array.from(document.querySelectorAll("main a")).indexOf(origin)
+          : -1;
+        onNavigate(event);
+        if (index >= 0 || window.history.state?.audrenLink != null) {
+          window.history.replaceState({ ...window.history.state, audrenLink: index }, "");
+        }
+      }}
+    />
+  );
 }
 
 // Keep an in-view section link in place when the hero switches between one
@@ -89,9 +104,29 @@ function useSectionPosition() {
         frame = requestAnimationFrame(() => target.scrollIntoView({ behavior: "instant" }));
       });
     }
+    // Back can restore the scroll offset while leaving focus on the page we left.
+    // Wait for the selected walkthrough to render before looking up the keyboard link.
+    let focusFrame = 0;
+    function restoreFocus() {
+      const index = window.history.state?.audrenLink;
+      cancelAnimationFrame(focusFrame);
+      focusFrame = requestAnimationFrame(() => {
+        if (Number.isInteger(index) && index >= 0) {
+          const link = document.querySelectorAll<HTMLAnchorElement>("main a")[index];
+          link?.focus({ preventScroll: true });
+        } else if (document.activeElement?.id === "main") {
+          // Back from the logo can leave the tab order at the top of the page.
+          linkedSection()?.focus({ preventScroll: true });
+        }
+      });
+    }
+    restoreFocus();
+    window.addEventListener("popstate", restoreFocus);
     orientation.addEventListener("change", reposition);
     return () => {
       observer.disconnect();
+      window.removeEventListener("popstate", restoreFocus);
+      cancelAnimationFrame(focusFrame);
       orientation.removeEventListener("change", reposition);
       cancelAnimationFrame(frame);
     };
@@ -182,7 +217,7 @@ const HOLDINGS_SCENARIOS = [
     claim: "Incoming payments or vault history",
     detail:
       "Choose an incoming-only key for checkout or a full viewing key for vault history. Neither can spend. Swap outputs and refunds appear as hints, excluded from the balance.",
-    ctaHref: "/demo/?mode=permissions&view=verify",
+    ctaHref: "/demo/?mode=permissions&view=verify#receipt-check",
     ctaLabel: "Open the verifier",
   },
 ] as const;
@@ -291,7 +326,7 @@ const POOL_CASES: readonly PoolCase[] = [
 function paymentExample(item: PoolCase, route: FeeRoute): PoolCase {
   return {
     ...item,
-    stageMeta: `Example · ${route.label}`,
+    stageMeta: `Select a step · ${route.label}`,
     txHref: sampleHref(route),
     publicLabel: `${item.publicLabel} ${route.note}`,
     steps: route.id === "token"
@@ -303,6 +338,7 @@ function paymentExample(item: PoolCase, route: FeeRoute): PoolCase {
   };
 }
 
+const PAYMENT_STEP_MS = [4700, 5600, 6600] as const;
 const TRACE_STEP_MS = [8400, 8800, 9600] as const;
 
 function ProtocolTracePanel({
@@ -315,10 +351,23 @@ function ProtocolTracePanel({
   const [ref, inView] = useInView<HTMLDivElement>();
   const stepper = useAutoStepper({
     count: 3,
-    durations: TRACE_STEP_MS,
+    durations: activeCase.id === "pay" ? PAYMENT_STEP_MS : TRACE_STEP_MS,
     active: inView,
     resetKey: activeCase.id,
   });
+  const selectStep = stepper.select;
+  useEffect(() => {
+    const saved = window.history.state?.audrenStep;
+    if (saved?.example === activeCase.id && Number.isInteger(saved.index) && saved.index >= 0 && saved.index < 3) {
+      selectStep(saved.index);
+    }
+  }, [activeCase.id, selectStep]);
+
+  function rememberStep(index: number | null) {
+    const audrenStep = index === null ? null : { example: activeCase.id, index };
+    window.history.replaceState({ ...window.history.state, audrenStep }, "");
+  }
+
   const toneClass =
     activeCase.tone === "exit"
       ? styles.traceExit
@@ -333,7 +382,10 @@ function ProtocolTracePanel({
         <button
           type="button"
           className={m.playBtn}
-          onClick={stepper.togglePlay}
+          onClick={() => {
+            rememberStep(stepper.playing ? stepper.step : null);
+            stepper.togglePlay();
+          }}
           aria-label={stepper.playing ? "Pause walkthrough" : "Play walkthrough"}
         >
           {stepper.playing ? <Pause size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
@@ -351,7 +403,10 @@ function ProtocolTracePanel({
               running={stepper.running}
               duration={stepper.duration}
               cycle={stepper.cycle}
-              onSelect={stepper.select}
+              onSelect={(index) => {
+                rememberStep(index);
+                selectStep(index);
+              }}
               className={styles.traceStepBtn}
             >
               <span className={styles.tracePhase}>
@@ -493,7 +548,8 @@ function subscribeToHistory(update: () => void) {
 function chooseExample(param: string, id: string) {
   const url = new URL(window.location.href);
   url.searchParams.set(param, id);
-  window.history.replaceState(null, "", url);
+  const audrenStep = param === "example" ? null : window.history.state?.audrenStep;
+  window.history.replaceState({ audrenStep }, "", url);
   window.dispatchEvent(new Event("audren:example"));
 }
 
@@ -539,7 +595,13 @@ export function LandingExperience() {
               </div>
               <span className={styles.sandboxNote}>Sample funds only. No wallet needed.</span>
               <p className={styles.heroBoundary}>
-                Open source
+                <Link
+                  prefetch={false}
+                  href={`${search}#getting-started`}
+                  onNavigate={() => focusSection("getting-started")}
+                >
+                  Setup &amp; fees
+                </Link>
                 <Link
                   prefetch={false}
                   href={`${search}#security`}
@@ -558,7 +620,7 @@ export function LandingExperience() {
           <div className={`container ${styles.assetBandInner}`}>
             <div>
               <h2 id="getting-started" tabIndex={-1}>How do I start?</h2>
-              <p>Deposit SOL, SPL tokens or compatible Token-2022 assets into your vault. Pay an Audren address. If Bob has no wallet yet, send him a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
+              <p>Save your vault’s recovery seed offline. Deposit SOL, SPL tokens or compatible Token-2022 assets from a Solana wallet. Pay Bob’s Audren address. If he has no wallet, send him a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
             </div>
             <div>
               <h2>What does it cost?</h2>
@@ -577,7 +639,7 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2 id="use-cases" tabIndex={-1}>Inside a private payment.</h2>
               <p>
-                Your vault stores funds as private notes. Select a step to follow the payment.
+                Your vault stores funds as private notes. Each note can be spent once.
               </p>
             </div>
 
@@ -706,7 +768,7 @@ export function LandingExperience() {
                 {scenario.ctaLabel} <ArrowRight size={15} />
               </Link>
               {scenario.id !== "watch-only" && (
-                <Link href="/demo/?mode=permissions&view=verify" className={styles.holdingsDarkLink}>
+                <Link href="/demo/?mode=permissions&view=verify#receipt-check" className={styles.holdingsDarkLink}>
                   Verify without a wallet
                 </Link>
               )}

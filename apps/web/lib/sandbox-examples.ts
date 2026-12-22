@@ -21,7 +21,7 @@ export const SAMPLES = [
     start: "50 + 18.50",
     amount: "30",
     change: "38.50",
-    description: "Alice pays Bob 30 USDC and combines her change into one private note.",
+    description: "The 50 USDC note covers Bob’s payment. Alice uses both to leave just one note in her vault.",
   },
   {
     name: "Public withdrawal",

@@ -869,9 +869,8 @@ export function ShareTxAuditPanel(props: {
 
 interface ActiveVerificationReport {
   verification: AudrenDisclosureVerification;
-  isOfflineSample: boolean;
-  offlineSampleNotice?: string;
-  elapsedMs: number;
+  offlineSample?: string;
+  elapsedMs?: number;
   submittedInput: string;
   submittedRecipient: string;
   submittedCluster: ClusterId;
@@ -904,6 +903,8 @@ export function AuditorVerifierPanel(props: {
 
   const [verifying, setVerifying] = useState(false);
   const [report, setReport] = useState<ActiveVerificationReport | null>(null);
+  const reportPanel = useRef<HTMLDivElement>(null);
+  const sampleButton = useRef<HTMLButtonElement>(null);
   const verifySeqRef = useRef(0);
   const lastAutoNonceRef = useRef<number>(0);
 
@@ -968,7 +969,6 @@ export function AuditorVerifierPanel(props: {
             ok: false,
             reason: "Paste an audtx1… TX view key, #verify= link, receipt/bundle JSON, or audivk1…/audfvk1… viewing key.",
           },
-          isOfflineSample: false,
           elapsedMs: 0,
           submittedInput: text,
           submittedRecipient: recAddr,
@@ -989,7 +989,6 @@ export function AuditorVerifierPanel(props: {
         if (seq !== verifySeqRef.current) return;
         setReport({
           verification: res,
-          isOfflineSample: false,
           elapsedMs: performance.now() - t0,
           submittedInput: text,
           submittedRecipient: recAddr,
@@ -1003,7 +1002,6 @@ export function AuditorVerifierPanel(props: {
             ok: false,
             reason: e instanceof Error ? e.message : String(e),
           },
-          isOfflineSample: false,
           elapsedMs: performance.now() - t0,
           submittedInput: text,
           submittedRecipient: recAddr,
@@ -1047,7 +1045,9 @@ export function AuditorVerifierPanel(props: {
     onDraftRecipientChange(next);
   }
 
-  function runOfflineSingleTxSample() {
+  // Keep simulated data out of the live form and preserve any in-progress draft.
+  function runOfflineSingleTxSample(button: HTMLButtonElement) {
+    sampleButton.current = button;
     verifySeqRef.current += 1;
     setVerifying(false);
     const sampleW = AudrenWallet.fromSeed(randomBytes(32));
@@ -1070,8 +1070,6 @@ export function AuditorVerifierPanel(props: {
     });
     const key = encodeTxViewKey(receipt);
     const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm) });
-    onDraftInputChange(key);
-    onDraftRecipientChange("");
     setReport({
       verification: {
         kind: "single_tx",
@@ -1091,17 +1089,15 @@ export function AuditorVerifierPanel(props: {
         formattedAmount: "1.25",
         invRefUtf8: "INV-2026-42",
       },
-      isOfflineSample: true,
-      offlineSampleNotice:
-        "Offline synthetic sample verified locally (this sample note is not on Solana—paste a real audtx1… key from Share TX to verify against live Solana consensus).",
-      elapsedMs: 0.4,
-      submittedInput: key,
-      submittedRecipient: "",
+      offlineSample: key,
+      submittedInput: draftInput.trim(),
+      submittedRecipient: draftRecipient.trim(),
       submittedCluster: cluster,
     });
   }
 
-  function runOfflineBundleSample() {
+  function runOfflineBundleSample(button: HTMLButtonElement) {
+    sampleButton.current = button;
     verifySeqRef.current += 1;
     setVerifying(false);
     const sampleW = AudrenWallet.fromSeed(randomBytes(32));
@@ -1131,8 +1127,6 @@ export function AuditorVerifierPanel(props: {
     const synthLedger = { epoch: 0, leaves, memos: [], mails: [] } as unknown as AudrenLedgerState;
     const verified = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger });
     const json = JSON.stringify(bundle, null, 2);
-    onDraftInputChange(json);
-    onDraftRecipientChange("");
     setReport({
       verification: {
         kind: "bundle",
@@ -1169,22 +1163,40 @@ export function AuditorVerifierPanel(props: {
           },
         ],
       },
-      isOfflineSample: true,
-      offlineSampleNotice:
-        "Offline synthetic 3-invoice bundle verified locally (not on Solana—paste a real exported Audit Bundle JSON to verify directly against Solana LeafPages).",
-      elapsedMs: 0.9,
-      submittedInput: json,
-      submittedRecipient: "",
+      offlineSample: json,
+      submittedInput: draftInput.trim(),
+      submittedRecipient: draftRecipient.trim(),
       submittedCluster: cluster,
     });
   }
 
   const result = activeReport?.verification ?? null;
+  const offline = activeReport?.offlineSample !== undefined;
+
+  useEffect(() => {
+    // The verification form mounts after the initial fragment navigation.
+    if (window.location.hash !== "#receipt-check" || document.querySelector('main [role="alert"]')) return;
+    const form = document.getElementById("receipt-check");
+    form?.focus({ preventScroll: true });
+    form?.scrollIntoView({ block: "start" });
+  }, []);
+
+  useEffect(() => {
+    const panel = reportPanel.current;
+    if (!panel || !activeReport?.offlineSample) return;
+    const { top, bottom } = panel.getBoundingClientRect();
+    if (top < 68 || bottom > window.innerHeight) panel.scrollIntoView({ block: "start" });
+    panel.focus({ preventScroll: true });
+  }, [activeReport]);
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start" }}>
       {/* LEFT: Universal Verifier Input */}
       <div
+        id="receipt-check"
+        tabIndex={-1}
+        role="region"
+        aria-labelledby="receipt-check-title"
         style={{
           background: "var(--sheet)",
           border: "1px solid var(--rule)",
@@ -1195,8 +1207,8 @@ export function AuditorVerifierPanel(props: {
           gap: 14,
         }}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
-          <strong style={{ fontSize: 15 }}>Verify any view key or audit bundle</strong>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
+          <strong id="receipt-check-title" style={{ fontSize: 15 }}>Verify a receipt or viewing key</strong>
           <span
             style={{
               fontFamily: "var(--font-mono)",
@@ -1209,14 +1221,25 @@ export function AuditorVerifierPanel(props: {
               whiteSpace: "nowrap",
             }}
           >
-            No wallet · No Gateway
+            No wallet needed
           </span>
         </div>
 
+        <div style={{ borderBottom: "1px solid var(--rule)", paddingBottom: 14 }}>
+          <strong style={{ fontSize: 14 }}>Try an offline sample</strong>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget)}>
+              1 payment · 1.25 SOL
+            </button>
+            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineBundleSample(e.currentTarget)}>
+              3 invoices · 2.5 SOL
+            </button>
+          </div>
+        </div>
+
         <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
-          Paste a Scoped Transaction View Key (<code>audtx1…</code>), a shareable <code>#verify=…</code> link, a Payment Receipt
-          or Audit Bundle JSON, or a Read-Only Viewing Key (<code>audivk1…</code> / <code>audfvk1…</code>). Your browser checks it
-          directly against Solana via direct RPC reads (your RPC provider sees the queried LeafPage and mint, never any spending keys).
+          For a live check, paste a view key, verification link, payment receipt or Audit Bundle. Your browser reads Solana
+          directly. The RPC provider sees which pages and tokens you check. No spending key is needed.
         </p>
 
         <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
@@ -1240,7 +1263,7 @@ export function AuditorVerifierPanel(props: {
               <button
                 type="button"
                 className="btn-secondary"
-                style={{ fontSize: 11, padding: "3px 8px" }}
+                style={{ fontSize: 13, minHeight: 36, padding: "5px 10px" }}
                 onClick={() => handleRecipientChange(wallet.fullAddress())}
               >
                 Use my Vault address
@@ -1327,22 +1350,14 @@ export function AuditorVerifierPanel(props: {
             </button>
           )}
         </div>
-
-        <div style={{ borderTop: "1px solid var(--rule)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>Don&apos;t have a key handy? Try an offline sample:</span>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 11px" }} onClick={runOfflineSingleTxSample}>
-              Sample 1-TX key (audtx1…)
-            </button>
-            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 11px" }} onClick={runOfflineBundleSample}>
-              Sample 3-invoice Audit Bundle
-            </button>
-          </div>
-        </div>
       </div>
 
       {/* RIGHT: Verified Disclosure Result */}
       <div
+        ref={reportPanel}
+        tabIndex={-1}
+        role="region"
+        aria-labelledby="verification-report-title"
         style={{
           background: "var(--sheet)",
           border: "1px solid var(--rule)",
@@ -1354,13 +1369,42 @@ export function AuditorVerifierPanel(props: {
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
-          <strong style={{ fontSize: 15 }}>Verification report</strong>
-          {activeReport && !verifying && (
+          <strong id="verification-report-title" style={{ fontSize: 15 }}>Verification report</strong>
+          {activeReport?.elapsedMs !== undefined && !verifying && (
             <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
               {activeReport.elapsedMs.toFixed(0)} ms
             </span>
           )}
         </div>
+
+        {activeReport?.offlineSample && (
+          <div style={{ padding: "10px 12px", borderRadius: 4, background: "var(--bone)", fontSize: 14, lineHeight: 1.5 }}>
+            <div role="status">
+              <strong>Offline sample.</strong> Your browser checked simulated data. No real payment or recipient was verified on Solana.
+            </div>
+            <details key={result?.kind} style={{ marginTop: 8 }}>
+              <summary style={{ cursor: "pointer", minHeight: 30 }}>Inspect sample {result?.kind === "bundle" ? "JSON" : "view key"}</summary>
+              <textarea
+                aria-label="Simulated sample data"
+                readOnly
+                rows={4}
+                value={activeReport.offlineSample}
+                style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12, resize: "vertical" }}
+              />
+            </details>
+            <button
+              className="btn-secondary"
+              type="button"
+              onClick={() => {
+                setReport(null);
+                sampleButton.current?.focus();
+              }}
+              style={{ fontSize: 13, minHeight: 36, padding: "5px 10px" }}
+            >
+              Clear sample
+            </button>
+          </div>
+        )}
 
         {verifying ? (
           <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", display: "flex", alignItems: "center", gap: 8 }}>
@@ -1368,7 +1412,7 @@ export function AuditorVerifierPanel(props: {
           </div>
         ) : !result ? (
           <div style={{ padding: 16, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-            Paste any Audren view key or Audit Bundle on the left and click <strong>Verify directly on Solana</strong>.
+            Paste an Audren view key or Audit Bundle and select <strong>Verify directly on Solana</strong>.
             <ul style={{ margin: "10px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 4 }}>
               <li><code>audtx1…</code> checks its single <code>8,256 B</code> Solana <code>LeafPage</code> plus token metadata—no full-pool sync needed.</li>
               <li><strong>Audit Bundles</strong> batch-verify only the unique pages referenced and reject duplicate receipts.</li>
@@ -1393,20 +1437,15 @@ export function AuditorVerifierPanel(props: {
             <XCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
             <div>
               <strong>Verification failed</strong>
-              <div style={{ marginTop: 4 }}>{result.reason ?? "Disclosure did not match on-chain Solana state."}</div>
+              <div style={{ marginTop: 4 }}>{result.reason ?? (offline ? "The local sample check failed." : "Disclosure did not match on-chain Solana state.")}</div>
             </div>
           </div>
         ) : result.kind === "single_tx" && result.receipt ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {activeReport?.isOfflineSample && activeReport.offlineSampleNotice && (
-              <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--bone)", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-                <strong>Offline sample:</strong> {activeReport.offlineSampleNotice}
-              </div>
-            )}
 
             <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
-                <CheckCircle2 size={17} /> Single Transaction Verified {activeReport?.isOfflineSample ? "(Offline Sample)" : "on Solana"}
+                <CheckCircle2 size={17} /> {offline ? "Sample receipt checked locally" : "Single Transaction Verified on Solana"}
               </div>
               <div style={{ fontSize: 21, fontWeight: 700, fontFamily: "var(--font-mono)", marginTop: 8, color: "var(--ink)", wordBreak: "break-word" }}>
                 {result.formattedAmount}{" "}
@@ -1427,7 +1466,7 @@ export function AuditorVerifierPanel(props: {
                 </div>
               )}
               <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
-                Privacy scope: <strong>1 transaction only</strong> — zero other payments, zero Vault balance, read-only (cannot spend or track future spends).
+                <strong>Only this payment is visible.</strong> Your vault balance and other payments stay private. This key cannot spend funds.
               </div>
             </div>
 
@@ -1451,7 +1490,7 @@ export function AuditorVerifierPanel(props: {
               </div>
             )}
 
-            {!result.recipientChecked && (
+            {!offline && !result.recipientChecked && (
               <div
                 style={{
                   padding: "9px 12px",
@@ -1473,11 +1512,15 @@ export function AuditorVerifierPanel(props: {
               </div>
             )}
 
-            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "135px 1fr", gap: "8px 12px", fontSize: 12.5 }}>
-              <dt style={{ color: "var(--muted)" }}>Cluster / Epoch</dt>
-              <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{result.receipt.cluster} · Epoch {result.receipt.epoch}</dd>
-              <dt style={{ color: "var(--muted)" }}>Forest Position</dt>
-              <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>#{result.receipt.globalPos} (LeafPage #{result.leafPageId ?? 0}, slot #{result.localSlot ?? 0})</dd>
+            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "min(135px, 38%) minmax(0, 1fr)", gap: "8px 12px", fontSize: 12.5 }}>
+              {!offline && (
+                <>
+                  <dt style={{ color: "var(--muted)" }}>Cluster / Epoch</dt>
+                  <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{result.receipt.cluster} · Epoch {result.receipt.epoch}</dd>
+                  <dt style={{ color: "var(--muted)" }}>Forest Position</dt>
+                  <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>#{result.receipt.globalPos} (LeafPage #{result.leafPageId ?? 0}, slot #{result.localSlot ?? 0})</dd>
+                </>
+              )}
               <dt style={{ color: "var(--muted)" }}>Commitment</dt>
               <dd style={{ margin: 0 }}>
                 <CopyableId
@@ -1516,11 +1559,15 @@ export function AuditorVerifierPanel(props: {
                   ? result.recipientMatches
                     ? "Matched expected recipient"
                     : "Mismatch"
-                  : "Not checked (enter recipient above)"}
+                  : offline ? "Offline example" : "Not checked (enter recipient above)"}
               </dd>
-              <dt style={{ color: "var(--muted)" }}>Survives spending</dt>
-              <dd style={{ margin: 0 }}>Yes — LeafPage commitment is permanent even after the note is spent.</dd>
-              {result.leafPageAddress && !activeReport?.isOfflineSample && (
+              {!offline && (
+                <>
+                  <dt style={{ color: "var(--muted)" }}>Survives spending</dt>
+                  <dd style={{ margin: 0 }}>Yes — LeafPage commitment is permanent even after the note is spent.</dd>
+                </>
+              )}
+              {result.leafPageAddress && !offline && (
                 <>
                   <dt style={{ color: "var(--muted)" }}>Verified PDA</dt>
                   <dd style={{ margin: 0 }}>
@@ -1534,7 +1581,7 @@ export function AuditorVerifierPanel(props: {
                   </dd>
                 </>
               )}
-              {typeof result.receipt.txSignature === "string" && result.receipt.txSignature !== "" && !activeReport?.isOfflineSample && (
+              {typeof result.receipt.txSignature === "string" && result.receipt.txSignature !== "" && !offline && (
                 <>
                   <dt style={{ color: "var(--muted)" }}>Claimed TX (unverified)</dt>
                   <dd style={{ margin: 0 }}>
@@ -1555,14 +1602,9 @@ export function AuditorVerifierPanel(props: {
           </div>
         ) : result.kind === "bundle" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {activeReport?.isOfflineSample && activeReport.offlineSampleNotice && (
-              <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--bone)", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-                <strong>Offline sample:</strong> {activeReport.offlineSampleNotice}
-              </div>
-            )}
             <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
-                <CheckCircle2 size={17} /> Audit Bundle Verified {activeReport?.isOfflineSample ? "(Offline Sample)" : "on Solana"} ({result.verifiedCount} receipt{result.verifiedCount === 1 ? "" : "s"})
+                <CheckCircle2 size={17} /> {offline ? "Sample bundle checked locally" : "Audit Bundle Verified on Solana"} ({result.verifiedCount} receipt{result.verifiedCount === 1 ? "" : "s"})
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
                 {result.totalsSummary.map((t) => (
@@ -1600,7 +1642,7 @@ export function AuditorVerifierPanel(props: {
                 ))}
               </div>
               <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
-                Privacy scope: <strong>Only these {result.verifiedCount} selected transaction(s)</strong> · Duplicate-receipt inflation rejected · Read-only.
+                <strong>Only the selected payments are visible.</strong> This bundle cannot spend funds. Duplicate receipts are rejected.
               </div>
             </div>
 
@@ -1611,7 +1653,7 @@ export function AuditorVerifierPanel(props: {
               </div>
             )}
 
-            {!result.recipientChecked && (
+            {!offline && !result.recipientChecked && (
               <div
                 style={{
                   padding: "9px 12px",
@@ -1632,7 +1674,7 @@ export function AuditorVerifierPanel(props: {
                 </span>
               </div>
             )}
-            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "135px 1fr", gap: "8px 12px", fontSize: 12.5 }}>
+            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "min(135px, 38%) minmax(0, 1fr)", gap: "8px 12px", fontSize: 12.5 }}>
               <dt style={{ color: "var(--muted)" }}>Recipient check</dt>
               <dd
                 style={{
@@ -1645,7 +1687,7 @@ export function AuditorVerifierPanel(props: {
                   ? result.recipientMatches
                     ? "Every receipt matched the expected recipient"
                     : "Mismatch"
-                  : "Not checked (enter recipient above)"}
+                  : offline ? "Offline example" : "Not checked (enter recipient above)"}
               </dd>
             </dl>
 
@@ -1684,9 +1726,11 @@ export function AuditorVerifierPanel(props: {
                       </span>
                     )}
                   </div>
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)" }}>
-                    Pos #{item.receipt.globalPos}
-                  </span>
+                  {!offline && (
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)" }}>
+                      Pos #{item.receipt.globalPos}
+                    </span>
+                  )}
                 </div>
               ))}
             </div>

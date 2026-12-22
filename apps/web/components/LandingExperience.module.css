@@ -175,6 +175,7 @@
 }
 
 .assetBand p {
+  text-wrap: pretty;
   margin-top: 10px;
   color: var(--ink-muted);
   font-size: var(--text-card);

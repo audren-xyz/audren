@@ -1036,6 +1036,11 @@ export function DemoExperience() {
         ? "verify"
         : "balance";
   const permissionsSubView: PermissionsSubView = permissionsSubViewOverride ?? defaultPermissionsSubView;
+  // Looking up a receipt needs only the public RPC. Keep the local vault and
+  // wallet extensions idle until requested, or until a wallet-backed tab opens.
+  const [loadVerifierVault, setLoadVerifierVault] = useState(false);
+  const standaloneVerifier = mode === "permissions" && permissionsSubView === "verify" &&
+    !loadVerifierVault && vaultStorageStatus === "opening";
 
   // Clear manual tab/view override whenever URL params change externally
   const lastUrlTabRef = useRef<string | null>(`${urlModeParam ?? ""}|${urlTabParam ?? ""}|${urlViewParam ?? ""}|${urlSampleParam ?? ""}`);
@@ -1072,11 +1077,11 @@ export function DemoExperience() {
     () =>
       watchVaultIdentity({
         mode,
-        target: typeof window === "undefined" ? null : window,
+        target: standaloneVerifier || typeof window === "undefined" ? null : window,
         loadedSeedHex: () => loadedSeedRef.current,
         onReplaced: () => window.location.reload(),
       }),
-    [mode],
+    [mode, standaloneVerifier],
   );
 
   async function handleUnlockVault() {
@@ -1147,16 +1152,6 @@ export function DemoExperience() {
       if (!active) return;
       setHydrated(true);
       if (mode === "sandbox" || walletInitDoneRef.current) return;
-      walletInitDoneRef.current = true;
-
-      // Wallet state is read only through the sealed vault. Until it opens (and whenever it cannot), the wallet
-      // has no seed on disk: a new seed lives in memory and deposits wait for a backup acknowledgement.
-      void openVaultStorage().then((vault) => {
-        setVaultStorageStatus(vault.status);
-        // A vault locked with a passphrase holds the seed: nothing is loaded or created until it is unlocked.
-        if (vault.status !== "passphrase_required") void hydrateWalletFromVault();
-      });
-
       // Check URL #claim= or #verify= fragment (fragments never leave the browser! Consume each #verify= once)
       if (typeof window !== "undefined" && window.location.hash) {
         const foundVerify = extractTxViewKeyFromUrl(window.location.hash);
@@ -1179,6 +1174,17 @@ export function DemoExperience() {
           setWalletTabOverride("links");
         }
       }
+
+      if (standaloneVerifier) return;
+      walletInitDoneRef.current = true;
+
+      // Wallet state is read only through the sealed vault. Until it opens (and whenever it cannot), the wallet
+      // has no seed on disk: a new seed lives in memory and deposits wait for a backup acknowledgement.
+      void openVaultStorage().then((vault) => {
+        setVaultStorageStatus(vault.status);
+        // A vault locked with a passphrase holds the seed: nothing is loaded or created until it is unlocked.
+        if (vault.status !== "passphrase_required") void hydrateWalletFromVault();
+      });
 
       // Check if Phantom/Solflare is already eagerly authorized (or silently reconnect trusted session)
       const inj = getInjectedWallet();
@@ -1205,7 +1211,7 @@ export function DemoExperience() {
     return () => {
       active = false;
     };
-  }, [mode, router, hydrateWalletFromVault]);
+  }, [mode, router, hydrateWalletFromVault, standaloneVerifier]);
 
   // Listen for hashchange to capture #claim=audb1… and #verify=audtx1… links dynamically
   useEffect(() => {
@@ -1237,7 +1243,7 @@ export function DemoExperience() {
 
   // Reconcile extension account switching & disconnect events so connectedPubkey and auto-populated exitRecipient never go stale
   useEffect(() => {
-    if (!hydrated || mode === "sandbox") return;
+    if (!hydrated || mode === "sandbox" || standaloneVerifier) return;
     const inj = getInjectedWallet();
     const provider = inj?.provider;
     if (!provider?.on) return;
@@ -1266,7 +1272,7 @@ export function DemoExperience() {
       provider.removeListener?.("accountChanged", onAccountChanged);
       provider.removeListener?.("disconnect", onDisconnect);
     };
-  }, [hydrated, mode]);
+  }, [hydrated, mode, standaloneVerifier]);
 
   const wallet = useMemo(() => {
     if (!/^[0-9a-f]{64}$/i.test(seedHex)) return null;
@@ -7269,45 +7275,56 @@ export function DemoExperience() {
                 )}
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                <span style={{ fontSize: 12, color: "var(--muted)", fontFamily: "var(--font-mono)" }}>
-                  {syncing
-                    ? syncSlow
-                      ? "Syncing… still reading the pool from Solana RPC. On a public RPC this can take a minute or more; nothing is stuck."
-                      : "Syncing…"
-                    : syncError
-                      ? "Sync failed"
-                      : ledger
-                        ? `Synced · ${ledger.pool.nextSeq.toLocaleString("en-US")} pool notes · ${recoveredNotes.length} unspent in your vault`
-                        : "Ready"}
-                  {lastSyncedAt && !syncing && !syncError ? ` · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
-                </span>
+              {standaloneVerifier ? (
                 <button
                   type="button"
                   className="btn-secondary"
-                  style={{ padding: "6px 9px", fontSize: 12 }}
-                  onClick={() => void syncAll({ force: true })}
-                  disabled={syncing || Boolean(opBusy)}
-                  title="Refresh on-chain state"
-                  aria-label="Refresh on-chain state"
+                  style={{ padding: "8px 14px", minHeight: 44, fontSize: 14 }}
+                  onClick={() => setLoadVerifierVault(true)}
                 >
-                  <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
+                  Load my vault
                 </button>
-                {connectedPubkey ? (
-                  <CopyableId
-                    prefix={`${walletLabel ?? "Wallet"}:`}
-                    value={connectedPubkey}
-                    display={shortMintLabel(connectedPubkey)}
-                    href={solscanAccountUrl(connectedPubkey, cluster) ?? undefined}
-                    copyLabel="Copy connected Solana wallet address"
-                    className="connected-wallet-chip"
-                  />
-                ) : (
-                  <button type="button" className="btn-primary" style={{ padding: "8px 14px", minHeight: 44, fontSize: 14 }} onClick={() => void handleConnectWallet(true)}>
-                    <Wallet size={13} /> Connect Solana wallet
+              ) : (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                  <span style={{ fontSize: 12, color: "var(--muted)", fontFamily: "var(--font-mono)" }}>
+                    {syncing
+                      ? syncSlow
+                        ? "Syncing… still reading the pool from Solana RPC. On a public RPC this can take a minute or more; nothing is stuck."
+                        : "Syncing…"
+                      : syncError
+                        ? "Sync failed"
+                        : ledger
+                          ? `Synced · ${ledger.pool.nextSeq.toLocaleString("en-US")} pool notes · ${recoveredNotes.length} unspent in your vault`
+                          : "Ready"}
+                    {lastSyncedAt && !syncing && !syncError ? ` · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: "6px 9px", fontSize: 12 }}
+                    onClick={() => void syncAll({ force: true })}
+                    disabled={syncing || Boolean(opBusy)}
+                    title="Refresh on-chain state"
+                    aria-label="Refresh on-chain state"
+                  >
+                    <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
                   </button>
-                )}
-              </div>
+                  {connectedPubkey ? (
+                    <CopyableId
+                      prefix={`${walletLabel ?? "Wallet"}:`}
+                      value={connectedPubkey}
+                      display={shortMintLabel(connectedPubkey)}
+                      href={solscanAccountUrl(connectedPubkey, cluster) ?? undefined}
+                      copyLabel="Copy connected Solana wallet address"
+                      className="connected-wallet-chip"
+                    />
+                  ) : (
+                    <button type="button" className="btn-primary" style={{ padding: "8px 14px", minHeight: 44, fontSize: 14 }} onClick={() => void handleConnectWallet(true)}>
+                      <Wallet size={13} /> Connect Solana wallet
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
