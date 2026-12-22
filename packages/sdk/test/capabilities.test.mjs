@@ -456,6 +456,9 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
   );
   const dec = await decryptVaultBackup(JSON.stringify(enc), "strong-test-passphrase-2026");
   assert.equal(dec.cardNextTap.card0, 3);
+  const byDefault = await encryptVaultBackup({ seedHex: "11".repeat(32), contacts: [], cardNextTap: {}, pendingOps: [], history: [] }, "strong-test-passphrase-2026");
+  assert.equal(byDefault.iterations, 600_000, "a backup file is made with the full work factor unless the caller chooses another");
+  assert.equal((await decryptVaultBackup(byDefault, "strong-test-passphrase-2026")).seedHex, "11".repeat(32));
   assert.match(describeAudrenError(AUDREN_ERROR.DoubleSpend), /already spent/i);
   assert.match(describeAudrenError("Custom(7140)"), /SUITE_1IN_UNION/i);
   assert.match(describeAudrenError(AUDREN_ERROR.VaultTvlCapExceeded), /TVL/i);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { encryptVaultBackup } from "@audren-xyz/sdk";
 import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
 const {
@@ -80,6 +81,12 @@ test("Encrypting the same value twice gives different ciphertext", () => {
   const first = backing.getItem(sealed.storedKeyFor("k"));
   sealed.setItem("k", "v");
   assert.notEqual(backing.getItem(sealed.storedKeyFor("k")), first);
+});
+
+test("A backup file costs at least as much to guess as the wallet's own passphrase lock", async () => {
+  const backup = await encryptVaultBackup({ seedHex: SEED, contacts: [], cardNextTap: {}, pendingOps: [], history: [] }, "correct horse battery");
+  assert.ok(backup.iterations >= VAULT_PASSPHRASE_KDF.iterations, `${backup.iterations} iterations`);
+  assert.equal(JSON.stringify(backup).includes(SEED), false);
 });
 
 test("Tampered, swapped, plaintext or foreign-key entries read as absent", () => {

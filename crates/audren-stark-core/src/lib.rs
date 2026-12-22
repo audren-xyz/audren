@@ -1104,7 +1104,7 @@ mod tests {
             let bad_vt = [vt[0] ^ 1, vt[1], vt[2]];
             assert!(bob_ch.open_payment(CH_DIR_INIT_TO_RESP, &bad_vt, &memo, Some(&cmc)).is_none());
         }
-        // Forward-secure rotation across 5 epochs: unrotated `open_payment` rejects, while `open_payment_any_epoch`
+        // Rotation across 5 epochs: unrotated `open_payment` rejects, while `open_payment_any_epoch`
         // cold-recovers directly from the initial X-Wing handshake (`rot_epoch = 0 -> 5`)!
         for _ in 0..5 {
             alice_ch.rotate();

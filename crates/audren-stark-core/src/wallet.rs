@@ -1668,7 +1668,7 @@ pub mod pq_wallet {
 
     /// Seed-recoverable rotatable Contact Channel derived from a Hybrid X-Wing handshake!
     /// Uses 96-bit CSPRNG random nonces, 24-bit view tags, 88-bit encrypted invoice ref (`inv_ref[11]`),
-    /// and `open_payment_any_epoch` cold scan across forward-secure rotations!
+    /// and `open_payment_any_epoch` cold scan across rotations!
     pub struct ContactChannel {
         pub peer_owner_pk: Digest,
         pub rot_epoch: u32,
@@ -1685,7 +1685,7 @@ pub mod pq_wallet {
             Self { peer_owner_pk, rot_epoch: 0, ch_key }
         }
 
-        /// Forward-secure one-way symmetric ratchet (`rot_epoch += 1`).
+        /// One-way ratchet (`rot_epoch += 1`): a leaked key does not reveal earlier keys, but every later key follows from it.
         pub fn rotate(&mut self) {
             let next = HostSha256.hash_slices(&[
                 b"AUDR-CH-ROTATE|",

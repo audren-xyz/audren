@@ -2,7 +2,7 @@
  * Encrypted Vault Backup (`audren-vault-backup/v1`), Durable Pending Operation Journal,
  * Monotonic WOTS+ Card Tap Tracker, and Restart Reconciliation.
  *
- * Uses standard Web Crypto (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`) with zero
+ * Uses standard Web Crypto (`PBKDF2-SHA256` 600,000 iterations + `AES-256-GCM`) with zero
  * external dependencies — runs identically in browsers and Node 22+.
  */
 
@@ -14,6 +14,8 @@ import { parseCardState, type ImtClient } from "./trees.js";
 
 export const VAULT_BACKUP_VERSION = "audren-vault-backup/v1" as const;
 export const MAX_VAULT_BACKUP_BYTES = 2 * 1024 * 1024;
+/** Default work factor of a backup file: whoever obtains the file can guess passphrases offline. */
+export const VAULT_BACKUP_KDF_ITERATIONS = 600_000;
 
 export type PendingOpKind =
   | "deposit"
@@ -160,7 +162,7 @@ export function createOperationId(prefix = "op"): string {
 export async function encryptVaultBackup(
   payload: Omit<VaultBackupPayload, "version" | "createdAtMs"> & { createdAtMs?: number },
   passphrase: string,
-  iterations = 210_000,
+  iterations = VAULT_BACKUP_KDF_ITERATIONS,
 ): Promise<EncryptedVaultBackupEnvelope> {
   if (!/^[0-9a-f]{64}$/i.test(payload.seedHex)) {
     throw new Error("seedHex must be exactly 64 hexadecimal characters (32 bytes).");
