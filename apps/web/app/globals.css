@@ -485,6 +485,17 @@ pre,
 
 #sample-receipt .copyable-id-link { min-height: 28px; }
 
+/* Keep each sample identifier and its copy button on the same row. */
+#sample-receipt details dl { align-items: center; }
+#sample-receipt details .copyable-id {
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+#sample-receipt details .copyable-id-btn { width: 40px; height: 40px; }
+#sample-receipt details summary { min-height: 44px; padding-block: 10px; cursor: pointer; }
+
 /* Keep the permissions tabs visible above a linked receipt on desktop. */
 @media (min-width: 1051px) {
   #sample-receipt, #receipt-check { scroll-margin-top: 64px; }

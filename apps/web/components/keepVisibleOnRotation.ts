@@ -3,6 +3,7 @@
 export function keepVisibleOnRotation(
   targets: readonly Element[],
   current: (visible: ReadonlySet<Element>) => Element | null = () => targets[0],
+  block: ScrollLogicalPosition = "start",
 ) {
   const visible = new Set<Element>();
   const observer = new IntersectionObserver((entries) => {
@@ -20,7 +21,7 @@ export function keepVisibleOnRotation(
     // WebKit fires the orientation event before the new layout settles.
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => target.scrollIntoView({ block: "start", behavior: "instant" }));
+      frame = requestAnimationFrame(() => target.scrollIntoView({ block, behavior: "instant" }));
     });
   }
   orientation.addEventListener("change", reposition);

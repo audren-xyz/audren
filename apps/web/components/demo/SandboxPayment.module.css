@@ -152,11 +152,12 @@
   .panel dl { font-size: 14px; }
   .success { padding: 12px; }
   .action > :is(button, a) { padding-inline: 9px; gap: 5px; }
-  .action:has(.guides) > a svg { display: none; }
   .panel dl > div { padding-block: 6px; column-gap: 6px; }
 }
 
 @media (max-width: 440px) {
+  .action > a { flex: 1 1 0; text-wrap: balance; text-align: center; padding-block: 5px; }
+  .action > a svg { display: none; }
   .guides {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));

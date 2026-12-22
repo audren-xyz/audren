@@ -477,6 +477,9 @@
   font-weight: 500;
 }
 
+.hero.compareIntro { padding-block: clamp(24px, 4vw, 44px); }
+.compareIntro + .section { padding-top: 36px; }
+
 .comparePicker,
 .compareName { display: none; }
 
@@ -518,6 +521,7 @@
 
 /* Keep Audren beside the selected alternative when the full matrix won't fit. */
 @media (max-width: 960px) {
+  .compareIntro + .section { padding-top: 10px; }
   .comparePicker {
     display: flex;
     align-items: center;

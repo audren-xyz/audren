@@ -26,6 +26,18 @@ export function BalancePreview({ id, cluster }: PreviewRequest) {
   const [error, setError] = useState(false);
   const verified = !busy && report?.verifiedOk;
 
+  // Enter the example at its question. Keep the sample explanation on screen
+  // and leave focus alone if the visitor already moved or a warning appeared.
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement !== document.body || document.querySelector('main [role="alert"]')) return;
+      const heading = document.getElementById("balance-question");
+      if (heading && heading.getBoundingClientRect().top < 68) window.scrollTo(0, 0);
+      heading?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
   useEffect(() => {
     const button = action.current;
     const card = panel.current;
@@ -63,7 +75,7 @@ export function BalancePreview({ id, cluster }: PreviewRequest) {
   return (
     <section className={styles.preview} ref={panel} aria-labelledby="balance-question">
       <div>
-        <h2 id="balance-question">Do I meet the <span>{example.minimum}</span> minimum?</h2>
+        <h2 id="balance-question" tabIndex={-1}>Do I meet the <span>{example.minimum}</span> minimum?</h2>
         <dl>
           <div><dt>Sample balance</dt><dd>{example.balance}</dd></div>
           <div><dt>Example verifier</dt><dd>{example.audience}</dd></div>

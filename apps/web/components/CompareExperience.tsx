@@ -1,10 +1,12 @@
 "use client";
 
 import Link from "next/link";
+import { useEffect, useRef } from "react";
 import { ArrowLeft, ArrowRight, ChevronDown } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { chooseExample, useExampleSearch } from "./useExampleSearch";
+import { keepVisibleOnRotation } from "./keepVisibleOnRotation";
 import { BASE_FEE_SOL, GATEWAY_EXAMPLE, sampleHref } from "@/lib/payment-example";
 import s from "./SubpageShell.module.css";
 
@@ -40,7 +42,7 @@ const COMPARE_ROWS = [
         <>
           About {GATEWAY_EXAMPLE.firstFee} USDC to pay Bob the first time or {GATEWAY_EXAMPLE.repeatFee} USDC to pay him again, quoted {GATEWAY_EXAMPLE.date}. Fees vary. You can also pay directly in SOL.
           <br />
-          <Link href={sampleHref()} prefetch={false} className={s.textLink}>Try the 30 USDC payment <ArrowRight size={14} aria-hidden="true" /></Link>
+          <Link href={sampleHref()} prefetch={false} className={s.textLink}>Try a sample payment <ArrowRight size={14} aria-hidden="true" /></Link>
         </>
       ),
     },
@@ -76,7 +78,7 @@ const COMPARE_ROWS = [
   {
     feature: "If you lose your device",
     publicSol: { label: "Wallet backup", tone: "hidden" as const, note: "Restore access with your wallet’s recovery method." },
-    cex: { label: "Account login", tone: "public" as const, note: "Custodial risk" },
+    cex: { label: "Account recovery", tone: "partial" as const, note: "Sign in on a new device. If you lost your second factor, follow the exchange’s recovery process." },
     curvePool: { label: "Often uses indexer", tone: "partial" as const, note: "Large history scans without compact pages" },
     starkOnly: { label: "Often uses indexer", tone: "partial" as const, note: "Large proof and state scans" },
     audren: {
@@ -165,12 +167,33 @@ export function CompareExperience() {
   const selected = new URLSearchParams(useExampleSearch()).get("with");
   const alternative = ALTERNATIVES.find(({ id }) => id === selected)?.id ?? "publicSol";
   const isOther = (id: string) => id !== "audren" && id !== alternative;
+  const body = useRef<HTMLTableSectionElement>(null);
+
+  useEffect(() => {
+    // On phones the alternatives stack in portrait and sit side by side in
+    // landscape. Remember the row under the reader before the table reflows.
+    if (!body.current) return;
+    let row: Element | null = null;
+    function rememberRow() {
+      const { innerWidth, innerHeight, scrollY } = window;
+      row = scrollY > 0 && Math.min(innerWidth, innerHeight) <= 520
+        ? document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest("tr") ?? null
+        : null;
+    }
+    const stop = keepVisibleOnRotation(Array.from(body.current.rows), () => row, "center");
+    rememberRow();
+    window.addEventListener("scroll", rememberRow, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", rememberRow);
+      stop();
+    };
+  }, []);
 
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="compare" />
       <main>
-        <section className={s.hero}>
+        <section className={`${s.hero} ${s.compareIntro}`}>
           <div className="container">
             <div className={s.heroSingle}>
               <Link href="/" className={s.backLink}>
@@ -178,8 +201,7 @@ export function CompareExperience() {
               </Link>
               <h1>Compare payments on Solana.</h1>
               <p className={s.heroLead}>
-                Compare who can see your payment, what you pay in fees and how to recover funds if you lose a device.
-                Audren lets you pay privately from a Vault or use a separate Spending Card for public purchases.
+                See what a 30 USDC payment reveals, what it costs and how to recover access.
               </p>
             </div>
           </div>
@@ -206,7 +228,7 @@ export function CompareExperience() {
                     ))}
                   </tr>
                 </thead>
-                <tbody>
+                <tbody ref={body}>
                   {COMPARE_ROWS.map((row) => (
                     <tr key={row.feature}>
                       <th scope="row" className={s.tableLead}>{row.feature}</th>

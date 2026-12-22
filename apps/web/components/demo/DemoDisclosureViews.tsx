@@ -2,7 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { balanceHref } from "@/lib/balance-example";
+import { BALANCE_EXAMPLES, balanceHref } from "@/lib/balance-example";
 import {
   AlertCircle,
   AlertTriangle,
@@ -1220,14 +1220,14 @@ export function AuditorVerifierPanel(props: {
   const sampleControls = activeReport?.offlineSample && (
     <div style={{ padding: "10px 12px", borderRadius: 4, background: "var(--bone)", fontSize: 14, lineHeight: 1.5 }}>
       <div role="status">
-        <strong>Offline sample.</strong>{" "}
+        <strong>{fromSandbox ? "Each visit creates a new sample." : "Offline sample."}</strong>{" "}
         {!fromSandbox && (result?.kind === "single_tx" && result.symbol === "USDC"
             ? "In this example, Alice pays Bob and shares one receipt with her accountant."
             : "Your browser checked simulated data.")}{" "}
         No real payment or recipient was verified on Solana.
       </div>
-      <details key={result?.kind} style={{ marginTop: 8 }}>
-        <summary style={{ cursor: "pointer", minHeight: 30 }}>Inspect sample {result?.kind === "bundle" ? "JSON" : "view key"}</summary>
+      <details key={result?.kind}>
+        <summary>Inspect sample {result?.kind === "bundle" ? "JSON" : "view key"}</summary>
         <textarea
           aria-label="Simulated sample data"
           readOnly
@@ -1259,7 +1259,7 @@ export function AuditorVerifierPanel(props: {
           prefetch={false}
           style={{ display: "inline-block", padding: "10px 12px", color: "var(--vault)", textDecoration: "underline", textUnderlineOffset: 3 }}
         >
-          Try a balance proof
+          Try a {BALANCE_EXAMPLES["vip-sol"].minimum} balance proof
         </Link>
       )}
     </div>
@@ -1580,7 +1580,7 @@ export function AuditorVerifierPanel(props: {
             )}
 
             <ReceiptDetails>
-              {offline && <summary style={{ fontSize: 14, paddingBlock: 10, cursor: "pointer" }}>Receipt details</summary>}
+              {offline && <summary style={{ fontSize: 14 }}>Receipt details</summary>}
               <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "min(135px, 38%) minmax(0, 1fr)", gap: "8px 12px", fontSize: 12.5 }}>
                 {!offline && (
                   <>

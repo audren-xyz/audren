@@ -201,7 +201,7 @@ export function SandboxPayment() {
           <>
             {sample.hasBob && (
               <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={rememberReceipt}>
-                Check receipt <ArrowRight size={15} aria-hidden="true" />
+                Check a sample receipt <ArrowRight size={15} aria-hidden="true" />
               </Link>
             )}
             <Link href="/demo/" className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={rememberReceipt}>
