@@ -1379,6 +1379,11 @@ function assetHeaders(assetResponse: Response, url: URL): Headers {
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
     headers.set(k, v);
   }
+  // The static export and the inline script hashes both use UTF-8. Tell the
+  // browser up front, even when the asset binding returns a bare media type.
+  if (headers.get("content-type")?.toLowerCase() === "text/html") {
+    headers.set("content-type", "text/html; charset=utf-8");
+  }
   if (assetResponse.ok && url.pathname.startsWith("/wasm/")) {
     headers.set("cache-control", "public, max-age=31536000, immutable");
     if (url.pathname.endsWith(".wasm")) {

@@ -15,7 +15,7 @@ export const BASE_FEE_SOL = "0.000005";
 export const FEE_ROUTES = [
   {
     id: "token",
-    receipt: "Gateway · USDC fee",
+    receipt: "Gateway",
     label: "Gateway · token fee",
     feesHref: "/faq/#costs",
     payer: "Gateway",

@@ -101,6 +101,7 @@
 .hidden { display: inline-flex; align-items: center; gap: 6px; color: var(--vault); }
 .panel details p + p { margin-top: 10px; }
 .action { font-size: 14px; color: var(--muted); }
+.receiptHint { width: 100%; font-size: 14px; line-height: 1.4; color: var(--ink); text-wrap: pretty; }
 .action [role="timer"] { font-variant-numeric: tabular-nums; }
 .action > :is(button, a) { min-height: 46px; font-size: 15px; padding-inline: 20px; }
 .guides {

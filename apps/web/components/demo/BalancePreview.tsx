@@ -85,7 +85,11 @@ export function BalancePreview({ id, cluster }: PreviewRequest) {
           {busy ? "Checking sample…" : verified ? "Run again" : report || error ? "Try again" : "Try sample proof"}
         </button>
         {error && <p role="alert" ref={warning}>The proof check couldn’t finish. Check your connection and try again. No funds moved.</p>}
-        <p id="sample-download" className={styles.note}>The first check downloads a proof tool. It runs on this device.</p>
+        <p id="sample-download" className={styles.note}>
+          {verified
+            ? "Each run creates a new sample proof. No one gets access to your vault."
+            : "The first check downloads a proof tool. It runs on this device."}
+        </p>
       </div>
       <div className={styles.outcome} ref={outcome} tabIndex={-1} role="status" aria-atomic="true">
         <strong>{busy ? "Checking on this device…" : verified ? "Sample verified locally" : "What the verifier sees"}</strong>

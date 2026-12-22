@@ -1173,6 +1173,16 @@ function assetsOf(pages, { log = [], notFound, typeOn304 = false } = {}) {
   };
 }
 
+test("Static HTML declares UTF-8 on first load, cached loads and HEAD without changing the exported bytes", async () => {
+  const body = htmlDocument('self.label = "Alice → Bob";');
+  const env = baseEnv({ ASSETS: assetsOf({ "/payment/": { body, type: "text/html", etag: '"payment-v1"' } }) });
+  for (const method of ["GET", "GET", "HEAD"]) {
+    const response = await worker.fetch(new Request(`${ORIGIN}/payment/`, { method }), env);
+    assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(await response.text(), method === "HEAD" ? "" : body);
+  }
+});
+
 test("Every response carries the security headers, and an HTML document's script-src lists exactly the hashes of its own inline scripts", async () => {
   const inlineA = `(self.__next_f=self.__next_f||[]).push([0])`;
   const inlineB = `self.__next_f.push([1,"1:\\"$Sreact.fragment\\"\\n"])`;

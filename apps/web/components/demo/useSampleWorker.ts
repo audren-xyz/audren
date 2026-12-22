@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import { loadVerifiedProver, yieldToPaint } from "./demo-types";
 
@@ -10,12 +10,14 @@ export function useSampleWorker<Input, Output>(
   create: () => Worker,
   evaluate: (input: Input, prover: AudrenWasmProver) => Output,
   failure: (error: unknown) => Output,
+  prewarm = true,
 ) {
-  const worker = useRef<Worker | null>(null);
+  // Undefined means not started. Null selects the fallback for this mount.
+  const worker = useRef<Worker | null | undefined>(undefined);
   const mounted = useRef(false);
 
-  useEffect(() => {
-    mounted.current = true;
+  const getWorker = useCallback(() => {
+    if (worker.current !== undefined) return worker.current;
     try {
       const task = create();
       worker.current = task;
@@ -24,17 +26,23 @@ export function useSampleWorker<Input, Output>(
         worker.current = null;
       };
     } catch {
-      // Use the local fallback when the visitor requests a check.
+      worker.current = null;
     }
+    return worker.current;
+  }, [create]);
+
+  useEffect(() => {
+    mounted.current = true;
+    if (prewarm) getWorker();
     return () => {
       mounted.current = false;
       worker.current?.terminate();
-      worker.current = null;
+      worker.current = undefined;
     };
-  }, [create]);
+  }, [getWorker, prewarm]);
 
   return (input: Input, finish: (data: Output) => void) => {
-    const task = worker.current;
+    const task = getWorker();
     const fallback = async () => {
       task?.terminate();
       worker.current = null;

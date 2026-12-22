@@ -84,6 +84,8 @@ export function SandboxPayment() {
     createPaymentWorker,
     (input, prover) => prover.runSandboxSuite(input.suite, input.hasBob),
     (error) => ({ error: error instanceof Error ? error.message : "Could not run the sample proof." }),
+    // Back displays a completed sample. Wait for a new run to load the prover.
+    !previous,
   );
   const receipt = useRef<HTMLDivElement>(null);
   const failure = useRef<HTMLParagraphElement>(null);
@@ -174,7 +176,7 @@ export function SandboxPayment() {
           <div className={verified ? s.success : undefined}>
             {verified && <strong><CheckCircle2 size={17} aria-hidden="true" /> Verified locally</strong>}
             <h2 id="sample-title">{sample.title}</h2>
-            <p>{verified ? "No money moved. This local sample excludes fees." : sample.description}</p>
+            <p>{verified ? "No money moved. Fees excluded." : sample.description}</p>
           </div>
           {verified ? (
             <dl>
@@ -209,14 +211,15 @@ export function SandboxPayment() {
           )}
           {verified && sample.hasBob && route.id === "token" && (
             <p className={s.quote}>
+              Alice pays the gateway in USDC. It pays Solana in SOL.{" "}
               {sample.id === "payment" ? (
                 <>
-                  The first payment sets up an encrypted connection. With the {GATEWAY_EXAMPLE.date} gateway quote,
-                  Alice would spend about <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> the first time or{" "}
-                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> to pay Bob again.
+                  With the {GATEWAY_EXAMPLE.date} quote, she’d spend about{" "}
+                  <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> with setup or{" "}
+                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> next time.
                 </>
               ) : (
-                "Using two notes can change the gateway fee. Private Send shows the quote before you confirm."
+                "Two notes can change the fee. Private Send shows the quote before you confirm."
               )}
             </p>
           )}
@@ -232,9 +235,12 @@ export function SandboxPayment() {
         {verified ? (
           <>
             {sample.hasBob && (
-              <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={() => rememberReceipt(true)}>
-                Check a sample receipt <ArrowRight size={15} aria-hidden="true" />
-              </Link>
+              <>
+                <p className={s.receiptHint}>An accountant can check one receipt without seeing Alice’s balance.</p>
+                <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={() => rememberReceipt(true)}>
+                  Check a sample receipt <ArrowRight size={15} aria-hidden="true" />
+                </Link>
+              </>
             )}
             <Link href="/demo/" className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={() => rememberReceipt()}>
               Open live wallet
