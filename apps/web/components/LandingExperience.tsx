@@ -158,7 +158,7 @@ const POOL_CASES: readonly PoolCase[] = [
       { phase: "Return", headline: "Receive JitoSOL", detail: "Fresh private note" },
     ],
     resultText:
-      "On single-step swaps, slippage reverts atomically; on complex multi-hop ticket swaps, an expired or failed settle can be refunded privately after timeout.",
+      "On single-step swaps, slippage reverts atomically; a two-step swap that does not complete expires, and its funds return to your Vault.",
     hiddenLabel: "Cryptographically hides which Vault note funded the swap and who controls the new output note (subject to timing/amount side channels)",
     publicLabel: "One-time escrow account, DeFi router, tokens, traded amounts, timing, fee payer, and any relay fee",
     txHref: "/how-it-works/#defi",

@@ -3659,6 +3659,122 @@ fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
     );
 }
 
+/// T15b: an expired swap can be refunded by anyone, and pays only its owner.
+///
+/// A stranger with their own token accounts, and with a second expired swap in the pool to borrow
+/// accounts from, tries to redirect the funds through every account and through the instruction's data.
+/// Each attempt is refused and moves nothing.
+/// The one refund that is accepted puts the whole amount in a note only the owner can open; the
+/// stranger gets the closed accounts' rent and no tokens.
+#[test]
+fn litesvm_expired_swap_refund_sent_by_a_stranger_pays_only_the_owner() {
+    const NOTE: u64 = 30_000_000;
+    let mut env = SweepEnv::new(UsdcVaultPolicy::default());
+    for tag in 1u8..=2 {
+        env.deposit_usdc(NOTE, tag).expect("USDC deposit");
+    }
+    let expiry = env.cur_slot + 50;
+    let ticket = env.open_ticket(0, 0x91, 0x30, expiry, 5_101);
+    let other = env.open_ticket(1, 0x92, 0x40, expiry, 5_102);
+
+    let stranger = Keypair::new();
+    env.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let stranger_usdc = Address::new_from_array([0xF1u8; 32]);
+    let stranger_t22 = Address::new_from_array([0xF2u8; 32]);
+    create_token_account(&mut env.svm, stranger_usdc, env.spl_id, env.usdc_mint, stranger.pubkey(), 0, false);
+    create_token_account(&mut env.svm, stranger_t22, env.t22_id, env.t22_mint, stranger.pubkey(), 0, true);
+
+    let by_stranger = |env: &SweepEnv, t: &SweepTicket, execute: bool| {
+        let mut ix = env.settle_ix(t, 0, execute);
+        ix.accounts[0].pubkey = stranger.pubkey();
+        ix
+    };
+    let state = |env: &SweepEnv| {
+        (
+            token_amount_or_zero(&env.svm, &ticket.esc_src),
+            token_amount_or_zero(&env.svm, &other.esc_src),
+            read_token_amount(&env.svm, &env.usdc_vault_ata),
+            read_token_amount(&env.svm, &stranger_usdc),
+            read_token_amount(&env.svm, &stranger_t22),
+            env.next_seq(),
+        )
+    };
+    let untouched = state(&env);
+    assert_eq!(untouched, (NOTE, NOTE, 0, 0, 0, 2));
+
+    // Up to and including the expiry slot only the swap itself can use the ticket.
+    let early = by_stranger(&env, &ticket, false);
+    assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![early.clone()]), 7136, "refund of a live ticket");
+    env.warp(50);
+    assert_eq!(env.cur_slot, expiry);
+    assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![early]), 7136, "refund at the expiry slot itself");
+    env.warp(1);
+    // One slot later the swap is over for good, so a refund and a swap can never both happen.
+    let late_swap = by_stranger(&env, &ticket, true);
+    assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![late_swap]), 7136, "swap after expiry");
+
+    let refund = by_stranger(&env, &ticket, false);
+    let other_refund = by_stranger(&env, &other, false);
+    let mut attempts: Vec<(String, Instruction)> = Vec::new();
+    let mut with = |label: &str, idx: usize, key: Address| {
+        let mut ix = refund.clone();
+        ix.accounts[idx].pubkey = key;
+        attempts.push((format!("{label} (account {idx})"), ix));
+    };
+    // Every account of the instruction, replaced by each account the stranger controls or could point at.
+    for idx in 1..refund.accounts.len() {
+        for (label, key) in [
+            ("stranger's USDC account", stranger_usdc),
+            ("stranger's T22 account", stranger_t22),
+            ("stranger's wallet", stranger.pubkey()),
+            ("the other mint's vault", env.t22_vault_ata),
+        ] {
+            if refund.accounts[idx].pubkey != key {
+                with(label, idx, key);
+            }
+        }
+        // The same account of another expired swap.
+        if refund.accounts[idx].pubkey != other_refund.accounts[idx].pubkey {
+            with("another swap's account", idx, other_refund.accounts[idx].pubkey);
+        }
+    }
+    for (label, data) in [
+        ("extra data byte", vec![0x0E, 1, 0]),
+        ("unknown mode", vec![0x0E, 2]),
+        ("no mode", vec![0x0E]),
+        ("the stranger's key as data", [vec![0x0E, 1], stranger.pubkey().to_bytes().to_vec()].concat()),
+    ] {
+        attempts.push((label.to_string(), Instruction { data, ..refund.clone() }));
+    }
+    let tried = attempts.len();
+    assert!(tried > 70, "the whole account list was covered, not a part of it");
+    for (label, ix) in attempts {
+        assert!(send_ixs(&mut env.svm, &stranger, &[], vec![ix]).is_err(), "{label} must be refused");
+        assert_eq!(state(&env), untouched, "{label} moved something");
+    }
+
+    // The honest refund, sent by the stranger.
+    let lamports_before = env.svm.get_account(&stranger.pubkey()).unwrap().lamports;
+    send_ixs(&mut env.svm, &stranger, &[], vec![refund.clone()]).expect("anyone can send the refund");
+    assert_eq!(state(&env).2, NOTE, "the whole amount went back to the vault");
+    assert_eq!((state(&env).3, state(&env).4), (0, 0), "the sender received no tokens");
+    assert!(env.svm.get_account(&stranger.pubkey()).unwrap().lamports > lamports_before, "the sender keeps the closed accounts' rent");
+    let (_, leaves) = sync_forest(&env.svm, &env.pid, env.epoch);
+    assert_eq!(
+        leaves[2],
+        hash_note_u64(&ticket.bundle.ephem_pk, &ticket.bundle.refund_rho, NOTE, env.usdc_asset),
+        "the note belongs to the key the owner's proof committed to when the swap was opened"
+    );
+    assert_eq!(read_token_amount(&env.svm, &other.esc_src), NOTE, "the other swap is untouched");
+    env.assert_tvl_matches_custody("after the refund");
+
+    // It pays once.
+    env.svm.expire_blockhash();
+    assert!(send_ixs(&mut env.svm, &stranger, &[], vec![refund]).is_err(), "a second refund is refused");
+    assert_eq!(env.next_seq(), 3);
+    println!("[T15b] {tried} attempts to redirect an expired swap refused; its refund paid only the owner");
+}
+
 /// T16: a sweep without a note into a GOVERNED vault is an inflow like any other for the
 /// VaultGuard window, and is counted in `tracked_tvl` even past `vault_tvl_cap`.
 ///

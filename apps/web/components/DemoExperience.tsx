@@ -292,7 +292,7 @@ import {
   type SpendConfirmation,
   type SpendHandOff,
 } from "@/lib/settlement";
-import { createSlotClock } from "@/lib/slot-clock";
+import { createSlotClock, slotsToMinutes } from "@/lib/slot-clock";
 import {
   changeVaultPassphrase,
   getRecordStore,
@@ -404,6 +404,14 @@ function buildWebSwapRouter(avail: WebSwapProvidersAvailability, allowBloxPublic
     ...(avail.dflow ? { dflow: { apiUrl: "/api/dflow" } } : {}),
     ...(avail.okx ? { okx: { apiUrl: "/api/okx" } } : {}),
   });
+}
+
+/** How often the wallet looks whether the funds of an expired swap are back. */
+const EXPIRED_SWAP_LOOK_MS = 45_000;
+
+/** What to tell the owner of a swap whose escrow is gone: it paid out one way or the other. */
+function closedSwapNotice(t: PendingDefiTicketRecord): string {
+  return `Your ${t.srcSymbol} → ${t.dstSymbol} swap is closed. If it completed, the ${t.dstSymbol} is in your Vault; if not, your ${t.srcSymbol} is back there.`;
 }
 
 function currentTimestampMs(): number {
@@ -1418,6 +1426,10 @@ export function DemoExperience() {
     [rpc, cluster],
   );
   const staleRetryRef = useRef<{ attempts: number; timer: number | null }>({ attempts: 0, timer: null });
+  /** Swaps this session has seen holding funds in their escrow. */
+  const openSwapsSeenRef = useRef(new Set<string>());
+  /** Expired swaps whose escrow was seen closed. A ledger read after that has the note their funds came back in. */
+  const closedSwapsRef = useRef(new Set<string>());
   const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<unknown>) | null>(null);
 
   const syncAll = useCallback(
@@ -1426,6 +1438,7 @@ export function DemoExperience() {
       if (!opts?.force && mode === "permissions" && permissionsSubView === "verify") return null;
       const reqCluster = cluster;
       const seq = ++syncSeqRef.current;
+      const closedBefore = new Set(closedSwapsRef.current);
       // Reconcile live extension account on every refresh so silent wallet switches or disconnects update immediately
       const liveInj = getInjectedWallet();
       const liveInjPk = liveInj?.provider.publicKey?.toBase58() ?? null;
@@ -1705,12 +1718,22 @@ export function DemoExperience() {
         if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
         const liveSlot = BigInt(liveSlotNum);
         const surviving: PendingDefiTicketRecord[] = [];
+        const closed: PendingDefiTicketRecord[] = [];
+        let readAgain = false;
         const seenTicketAddrs = new Set<string>();
         for (const ticket of clusterTickets) {
           const listed = openTicketAddrs.has(ticket.ticketAddress);
+          if (listed) openSwapsSeenRef.current.add(ticket.ticketAddress);
           if (!listed && openEscrows.ok && liveSlot > BigInt(ticket.expirySlot)) {
-            await removePendingDefiTicketLocked(walletStore(), ticket.cluster, ticket.ticketAddress);
-            continue;
+            const held = ticket.status !== "prepared" || openSwapsSeenRef.current.has(ticket.ticketAddress);
+            if (!held || (syncedLedger && closedBefore.has(ticket.ticketAddress))) {
+              await removePendingDefiTicketLocked(walletStore(), ticket.cluster, ticket.ticketAddress);
+              if (held) closed.push(ticket);
+              continue;
+            }
+            // Closed, but the balance read above may be from before that: it is read once more first.
+            closedSwapsRef.current.add(ticket.ticketAddress);
+            readAgain = syncedLedger !== null;
           }
           // A swap is called open only when this refresh saw its ticket.
           surviving.push({ ...ticket, status: listed ? "open" : ticket.status === "open" ? "submitted" : ticket.status });
@@ -1751,6 +1774,10 @@ export function DemoExperience() {
           void upsertPendingDefiTicketLocked(walletStore(), recTkt).catch(() => {});
         }
         setPendingDefiTickets(surviving);
+        if (closed.length > 0) {
+          setSettlementNotice(closed.map(closedSwapNotice).join(" "));
+        }
+        if (readAgain) window.setTimeout(() => void syncAllRef.current?.({ force: true }), 0);
         return syncedLedger;
       } finally {
         if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) setSyncing(false);
@@ -1772,6 +1799,41 @@ export function DemoExperience() {
       if (found.changed || found.needsFullLedger) void syncAllRef.current?.({ force: true });
     });
   }, [walletId, cluster, mode, rpc, inDoubtTick, vaultStorageStatus, dropResolvedGuardMessage, slotClock]);
+  /** Whether the escrows of these swaps are closed, from the pool-wide listing: no request names a ticket of this wallet. */
+  const findClosedSwaps = useCallback(
+    async (tickets: readonly PendingDefiTicketRecord[]): Promise<PendingDefiTicketRecord[]> => {
+      const open = await discoverOpenDefiEscrows(tickets.map((t) => hexToBytes(t.nf1Hex)), rpc, {
+        programId: AUDREN.programId,
+        epoch: 0,
+        commitment: "confirmed",
+      });
+      const closed = tickets.filter((t) => !open.some((e) => e.ticketAddress === t.ticketAddress));
+      for (const t of closed) closedSwapsRef.current.add(t.ticketAddress);
+      return closed;
+    },
+    [rpc],
+  );
+  // A gateway returns an expired swap's funds, normally within a few minutes. While this page is open the
+  // wallet looks whether that has happened, and then refreshes the balance.
+  useEffect(() => {
+    const pending = pendingDefiTickets.filter((t) => t.cluster === cluster);
+    if (pending.length === 0 || mode === "sandbox") return;
+    let busy = false;
+    const timer = window.setInterval(async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const slot = BigInt(await rpc.getSlot("confirmed"));
+        const expired = pending.filter((t) => slot > BigInt(t.expirySlot));
+        if (expired.length > 0 && (await findClosedSwaps(expired)).length > 0) await syncAllRef.current?.({ force: true });
+      } catch {
+        // The next tick asks again.
+      } finally {
+        busy = false;
+      }
+    }, EXPIRED_SWAP_LOOK_MS);
+    return () => window.clearInterval(timer);
+  }, [pendingDefiTickets, cluster, mode, rpc, findClosedSwaps]);
   // Listing every asset, Card and open swap in the pool can take a minute or more on a public RPC. After a
   // few seconds the status line says so, instead of leaving a bare spinner that looks stuck.
   useEffect(() => {
@@ -6447,13 +6509,13 @@ export function DemoExperience() {
           if (outcome === "unknown" && opened.outcome === "unattributable") {
             // A whole-note swap leaves no note of its own, so nothing shows that its escrow took the funds.
             throw new OutcomeUnknownError(
-              `${swapLabel}: Solana shows these funds were spent, but the wallet could not read whether this swap opened or completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap that can be refunded once it expires. If this seed is also open on another device, the funds may have been spent there.`,
+              `${swapLabel}: Solana shows these funds were spent, but the wallet could not read whether this swap opened or completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap, whose funds return to your Vault once it expires. If this seed is also open on another device, the funds may have been spent there.`,
             );
           }
           throw new OutcomeUnknownError(
             outcome === "open"
-              ? `${swapLabel}: the funds moved into the swap escrow, but the swap has not completed${reason}. Nothing is lost: once the escrow expires, refund it to your Vault from the pending swap shown above.`
-              : `${swapLabel}: the funds moved into the swap escrow, and the wallet could not read from Solana whether the swap completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap that can be refunded once it expires.`,
+              ? `${swapLabel}: the funds moved into the swap escrow, but the swap has not completed${reason}. The swap expires within about ${slotsToMinutes(VALIDITY_SLOTS.swapTicket)} minutes, and its funds then return to your Vault.`
+              : `${swapLabel}: the funds moved into the swap escrow, and the wallet could not read from Solana whether the swap completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap, whose funds return to your Vault once it expires.`,
           );
         }
       }
@@ -6480,17 +6542,25 @@ export function DemoExperience() {
       setOpError(`This escrow ticket belongs to ${ticket.cluster}. Switch network to ${ticket.cluster} first.`);
       return;
     }
-    setOpBusy("Checking swap ticket expiry & building permissionless refund…");
+    setOpBusy("Checking the swap on Solana…");
     setOpError(null);
     setOpSuccess(null);
+    // A gateway sends the same refund by itself, possibly while this one waits for approval.
+    const alreadyClosed = async () => {
+      if ((await findClosedSwaps([ticket])).length === 0) return false;
+      await syncAll({ force: true });
+      if (ticket.status === "prepared") setSettlementNotice(`No funds are waiting in the escrow of this ${ticket.srcSymbol} → ${ticket.dstSymbol} swap.`);
+      return true;
+    };
+    let expired = false;
     try {
       const curSlot = BigInt(await rpc.getSlot("confirmed"));
       const exp = BigInt(ticket.expirySlot);
       if (curSlot <= exp) {
-        const remSlots = exp - curSlot;
-        const approxSec = Math.max(1, Math.ceil((Number(remSlots) * 215) / 1000));
-        throw new Error(`Swap ticket expires in ${remSlots.toString()} slots (~${approxSec}s). Click again once it expires to refund unspent escrow balance back into your Vault.`);
+        throw new Error(`This swap can still complete for up to about ${slotsToMinutes(exp - curSlot)} min. If it does not, its funds return to your Vault after that.`);
       }
+      expired = true;
+      if (await alreadyClosed()) return;
       const freshLedger = await syncLedger();
       const mp1Id = freshLedger.config.activeMemoPage;
       const lp1Id = freshLedger.pool.nextSeq >>> 8;
@@ -6540,16 +6610,17 @@ export function DemoExperience() {
           memoPage2,
         }),
       );
-      setOpBusy("Approve ticket refund in your wallet…");
+      setOpBusy("Approve the refund in your wallet…");
       const sig = await signAndSendWithExtension(refundIxs);
       setPendingDefiTickets(await removePendingDefiTicketLocked(walletStore(), ticket.cluster, ticket.ticketAddress));
       setOpSuccess({
-        title: `Refunded expired ${ticket.srcSymbol} swap escrow`,
+        title: `Your ${ticket.srcSymbol} is back in your Vault`,
         signatures: [sig],
-        detail: "Unspent escrowed input tokens were re-shielded privately back into your Vault.",
+        detail: "The swap expired without completing, and its funds were returned as a private note.",
       });
       await syncAll();
     } catch (e) {
+      if (expired && (await alreadyClosed().catch(() => false))) return;
       reportOperationError(e);
     } finally {
       setOpBusy(null);
@@ -7533,19 +7604,17 @@ export function DemoExperience() {
                   }}
                 >
                   <div>
-                    <strong>Unsettled DeFi escrow ({tkt.srcSymbol} → {tkt.dstSymbol}):</strong>{" "}
-                    Ticket{" "}
+                    <strong>Pending swap ({tkt.srcSymbol} → {tkt.dstSymbol}):</strong>{" "}
+                    Escrow{" "}
                     <CopyableId
                       value={tkt.ticketAddress}
                       display={shortMintLabel(tkt.ticketAddress)}
                       href={solscanAccountUrl(tkt.ticketAddress, cluster) ?? undefined}
                       copyLabel="Copy DeFi escrow ticket address"
                     />{" "}
-                    {tkt.status === "open" ? "is open on-chain" : "was submitted"} (expires after slot{" "}
-                    <code>{tkt.expirySlot}</code>).{" "}
-                    {tkt.status === "open"
-                      ? "Once expired, refund any unspent escrowed funds privately back into your Vault."
-                      : "If the swap did not complete, its funds can be refunded to your Vault once it has expired."}
+                    {tkt.status === "open" ? "holds its funds, and only you can receive them" : "was submitted; only you can receive its funds"}.
+                    If the swap does not complete, a gateway returns them to your Vault, normally within a few minutes of its expiry (slot{" "}
+                    <code>{tkt.expirySlot}</code>). You can also send the refund yourself then.
                   </div>
                   <button
                     type="button"
@@ -7554,7 +7623,7 @@ export function DemoExperience() {
                     onClick={() => (connectedPubkey ? void handleRefundExpiredDefiTicket(tkt) : void handleConnectWallet())}
                     disabled={Boolean(opBusy)}
                   >
-                    {connectedPubkey ? "Refund expired ticket" : "Connect wallet to refund"}
+                    {connectedPubkey ? "Refund it myself" : "Connect wallet to refund it myself"}
                   </button>
                 </div>
               ))}

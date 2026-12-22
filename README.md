@@ -9,7 +9,7 @@
 
 - **Web App & Sandbox:** [https://audren.xyz](https://audren.xyz) · [Wallet Vault](https://audren.xyz/demo/) · [Claim Links](https://audren.xyz/demo/?tab=links) · [Proof Permissions](https://audren.xyz/demo/?mode=permissions) · [Gateways](https://audren.xyz/gateways/)
 - **Program ID (Mainnet & Devnet):** `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt` ([OtterSec Verified Build](https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt))
-- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.12.1`, `@audren-xyz/gateway-conformance@1.5.0`)
+- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.13.0`, `@audren-xyz/gateway-conformance@1.5.0`)
 - **4-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin — incl. zero-SDK raw Solana integration)
 
 ---
