@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect } from "react";
 import { Pause, Play } from "lucide-react";
 import { SceneCaption } from "./SceneControls";
 import { useAutoStepper, useInView } from "./hooks";
@@ -76,9 +77,19 @@ const RAIL_FLOWS: readonly RailFlow[] = [
 const FLOW_MS = 9500;
 const PHASE_TIMES = [700, 1900, 3100] as const;
 
-export function EscrowRail() {
+export function EscrowRail({ selectedId, onSelect }: {
+  selectedId?: string | null;
+  onSelect?: (id: string) => void;
+}) {
   const [viewRef, inView] = useInView<HTMLDivElement>();
   const stepper = useAutoStepper({ count: RAIL_FLOWS.length, durations: FLOW_MS, active: inView });
+  const { select } = stepper;
+  useEffect(() => {
+    // Only a visitor's explicit choice should be shared. Auto-play stays local.
+    const index = RAIL_FLOWS.findIndex((item) => item.id === selectedId);
+    if (index >= 0) select(index);
+  }, [selectedId, select]);
+
   const flow = RAIL_FLOWS[stepper.step] ?? RAIL_FLOWS[0];
   const phase = usePhase(`${flow.id}-${stepper.cycle}`, !stepper.running, PHASE_TIMES);
   const stageRef = useDocks<HTMLDivElement>(`${flow.id}-${phase}`);
@@ -102,7 +113,10 @@ export function EscrowRail() {
               aria-pressed={idx === stepper.step}
               className={r.tab}
               data-selected={idx === stepper.step ? "true" : "false"}
-              onClick={() => stepper.select(idx)}
+              onClick={() => {
+                select(idx);
+                onSelect?.(f.id);
+              }}
             >
               {f.tab}
             </button>

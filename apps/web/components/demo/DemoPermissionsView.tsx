@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import {
   AlertCircle,
   Check,
@@ -34,6 +35,7 @@ import {
   hashNoteU64,
   hashNullifier,
   hashPk,
+  lookupWellKnownToken,
   selectSpendableNotes,
   sha256Slices,
   shortMintLabel,
@@ -245,19 +247,29 @@ export function DemoPermissionsView(props: {
   const [customMintInput, setCustomMintInput] = useState("");
   const [addingMint, setAddingMint] = useState(false);
 
+  const usdcMint = cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
   const activeAsset = useMemo(() => {
     const found = assetOptions.find((a) => a.assetKey === selectedAssetKey);
     if (found) return found;
     if (preset?.preferAsset === "usdc") {
       // Matched by mint address: a symbol is text a token's creator chose.
-      const usdc = assetOptions.find((a) => !a.isNativeSol && (a.mint === USDC_MINT || a.mint === USDC_MINT_DEVNET));
-      if (usdc) return usdc;
+      return assetOptions.find((a) => !a.isNativeSol && a.mint === usdcMint) ?? null;
     } else if (preset?.preferAsset === "sol") {
       const sol = assetOptions.find((a) => a.assetKey === NATIVE_SOL_ASSET_KEY);
       if (sol) return sol;
     }
     return assetOptions[0] ?? null;
-  }, [assetOptions, selectedAssetKey, preset]);
+  }, [assetOptions, selectedAssetKey, preset, usdcMint]);
+
+  // Before RPC discovery finishes, keep the offline example in its named
+  // currency. Never add a sample token or balance to the live asset list.
+  const offlineToken = !activeAsset && preset?.preferAsset === "usdc"
+    ? lookupWellKnownToken(usdcMint, cluster)
+    : undefined;
+  const sampleSymbol = offlineToken?.symbol ?? (preset?.preferAsset === "sol" ? "SOL" : undefined);
+  function trySample() {
+    void runApproveAndVerify({ ...offlineToken, forceSynthetic: true });
+  }
 
   const ownedAssets = useMemo(
     () =>
@@ -293,6 +305,23 @@ export function DemoPermissionsView(props: {
   const [error, setError] = useState<string | null>(null);
   const [activeResult, setActiveResult] = useState<ActivePermissionDemo | null>(null);
   const [receiptResult, setReceiptResult] = useState<{ ok: boolean; detail: string } | null>(null);
+
+  const sampleAction = useRef<HTMLButtonElement>(null);
+  const sampleReport = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (activeResult?.sourceLabel !== "synthetic_fixture" || activeResult.revoked) return;
+    const report = sampleReport.current;
+    const button = sampleAction.current;
+    if (!report || !button) return;
+    const { top, bottom } = button.getBoundingClientRect();
+    if (bottom <= 0 || top >= window.innerHeight) return;
+    const bounds = report.getBoundingClientRect();
+    if (bounds.top < 68 || bounds.bottom > window.innerHeight) report.scrollIntoView({ block: "start" });
+    if (document.activeElement === button || document.activeElement === document.body) {
+      report.focus({ preventScroll: true });
+    }
+    return keepVisibleOnRotation([report]);
+  }, [activeResult]);
 
   // Default to the maximum currently 2-note provable amount (not total across 3+ notes)
   // so 3-note vaults never fail immediately or fall back silently to a synthetic sample.
@@ -1290,6 +1319,8 @@ export function DemoPermissionsView(props: {
           </strong>{" "}
           {isLiveBacked
             ? `Backed by your shielded ${tokenLabel(activeAsset!)} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — exact balance stays hidden).`
+            : !activeAsset && sampleSymbol
+              ? `Use sample ${sampleSymbol} while wallet data is unavailable. This check does not use a live balance.`
             : needsNoteConsolidation && activeAsset
               ? `Your ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} spans 3+ notes (max 2-note proof right now: ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}). Lower the threshold to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)}, combine notes in Private Send, or try an offline sample.`
               : activeAsset && activeAsset.shieldedBalance > 0n
@@ -1353,8 +1384,8 @@ export function DemoPermissionsView(props: {
               }}
               style={{ ...INPUT_STYLE, flex: "1 1 200px", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
             >
-              {assetOptions.length === 0 && (
-                <option value="">Loading wallet &amp; cluster assets…</option>
+              {!activeAsset && (
+                <option value="">{sampleSymbol ? `${sampleSymbol} · sample only` : "Loading wallet & cluster assets…"}</option>
               )}
               {ownedAssets.length > 0 && (
                 <optgroup label="Your Wallet & Shielded Vault">
@@ -1417,7 +1448,7 @@ export function DemoPermissionsView(props: {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12, alignItems: "end" }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
             <span style={{ color: "var(--muted)" }}>
-              Minimum {activeAsset ? tokenLabel(activeAsset) : "asset"} threshold (exact balance hidden)
+              Minimum {activeAsset ? tokenLabel(activeAsset) : sampleSymbol ?? "asset"} threshold (exact balance hidden)
             </span>
             <input
               name="permissionMinThreshold"
@@ -1553,7 +1584,8 @@ export function DemoPermissionsView(props: {
                 type="button"
                 className="btn-secondary"
                 disabled={busy}
-                onClick={() => void runApproveAndVerify({ forceSynthetic: true })}
+                ref={sampleAction}
+                onClick={trySample}
                 style={{ padding: "12px 14px", fontSize: 13 }}
               >
                 Try sample
@@ -1564,7 +1596,8 @@ export function DemoPermissionsView(props: {
               type="button"
               className="btn-primary"
               disabled={busy}
-              onClick={() => void runApproveAndVerify({ forceSynthetic: true })}
+              ref={sampleAction}
+              onClick={trySample}
               style={{ width: "100%", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
             >
               {busy ? (
@@ -1634,6 +1667,8 @@ export function DemoPermissionsView(props: {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div
+              ref={sampleReport}
+              tabIndex={-1}
               style={{
                 padding: "11px 13px",
                 borderRadius: 4,

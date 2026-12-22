@@ -219,7 +219,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       caption:
         "Your device proves you meet the 20 SOL minimum. The proof names a recipient, purpose and expiry.",
       packets: [{ id: "rcpt", from: "device", to: "outB", label: "Proof ≥ 20 SOL", tone: "proof" }],
-      device: { note: "42.8 SOL", detail: "Proving minimum" },
+      device: { note: "30 SOL", detail: "Proving minimum" },
       outB: { title: "Verifier", body: "Waiting for proof", settled: "Proof received", tone: "private" },
     },
     {
@@ -227,14 +227,14 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
         "The verifier checks Solana’s pool and clock to confirm the funds are unspent and the proof is still valid.",
       packets: [{ id: "hash", from: "outB", to: "pool", label: "Checks Solana", tone: "proof" }],
       pulse: true,
-      device: { note: "42.8 SOL", detail: "Balance hidden" },
+      device: { note: "30 SOL", detail: "Balance hidden" },
       outB: { title: "Verifier", body: "Checking Solana…", settled: "Minimum met", tone: "private" },
     },
     {
       caption:
         "The verifier sees that you meet the 20 SOL minimum. Your address, history and exact balance stay private.",
       packets: [],
-      device: { note: "42.8 SOL", detail: "Balance hidden" },
+      device: { note: "30 SOL", detail: "Balance hidden" },
       outB: { title: "Verifier", body: "Verified ≥ 20 SOL · 0 spend rights", tone: "private" },
     },
   ],

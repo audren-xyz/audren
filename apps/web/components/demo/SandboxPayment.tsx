@@ -229,6 +229,11 @@ export function SandboxPayment() {
               Before you deposit
             </Link>
             <Link prefetch={false} href="/faq/#costs" onNavigate={rememberReceipt}>Payment fees</Link>
+            {sample.id === "payment" && (
+              <Link prefetch={false} href="/demo/?mode=permissions&view=verify#receipt-check" onNavigate={rememberReceipt}>
+                Receipt checker
+              </Link>
+            )}
           </div>
         ) : (
           <span>Sample funds only. Fees excluded.</span>

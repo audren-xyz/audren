@@ -135,7 +135,7 @@
   .action > :is(button, a) { flex-grow: 1; font-size: 14px; padding-inline: 12px; }
   .action { gap: 8px; justify-content: center; }
   .action > span { width: 100%; text-align: center; }
-  .guides { width: 100%; margin: 0; gap: 4px 14px; }
+  .guides { width: 100%; margin: 0; gap: 4px 10px; }
   .guides a { font-size: 13px; }
   .action:has(.guides) + details { margin-top: 6px; }
   .panel summary { min-height: 44px; }

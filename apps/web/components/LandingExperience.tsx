@@ -31,7 +31,7 @@ import styles from "./LandingExperience.module.css";
 function linkedSection() {
   const id = window.location.hash.slice(1);
   if (id === "main") return document.getElementById("promise");
-  return ["getting-started", "use-cases", "prove-holdings", "security"].includes(id)
+  return ["getting-started", "use-cases", "prove-holdings", "defi-primitives", "security"].includes(id)
     ? document.getElementById(id)
     : null;
 }
@@ -173,7 +173,7 @@ const HOLDINGS_SCENARIOS = [
   {
     id: "vip-sol",
     chip: "20 SOL minimum",
-    vault: "42.8 SOL",
+    vault: "30 SOL",
     question: "Do I meet the 20 SOL minimum for this group?",
     claim: "At least 20 SOL (unspent)",
     detail:
@@ -184,7 +184,7 @@ const HOLDINGS_SCENARIOS = [
   {
     id: "otc-usdc",
     chip: "10k USDC minimum",
-    vault: "18,400 USDC",
+    vault: "15,000 USDC",
     question: "Can a trading desk check my minimum once a day for a month?",
     claim: "At least 10,000 USDC (daily for 30 days)",
     detail:
@@ -528,11 +528,18 @@ function subscribeToHistory(update: () => void) {
   };
 }
 
-function chooseExample(param: "example" | "disclosure" | "fee", id: string) {
+const exampleSections = {
+  example: "use-cases",
+  disclosure: "prove-holdings",
+  swap: "defi-primitives",
+  fee: "",
+} as const;
+
+function chooseExample(param: keyof typeof exampleSections, id: string) {
   const url = new URL(window.location.href);
   url.searchParams.set(param, id);
   // A shared URL should open on the example the visitor just chose.
-  url.hash = param === "example" ? "use-cases" : param === "disclosure" ? "prove-holdings" : "";
+  url.hash = exampleSections[param];
   const audrenStep = param === "example" ? null : window.history.state?.audrenStep;
   window.history.replaceState({ audrenStep }, "", url);
   window.dispatchEvent(new Event("audren:example"));
@@ -752,7 +759,7 @@ export function LandingExperience() {
               <Link href={scenario.ctaHref} className="btn-paper">
                 {scenario.ctaLabel} <ArrowRight size={15} />
               </Link>
-              {scenario.id !== "watch-only" && (
+              {(scenario.id === "receipt" || scenario.id === "bundle") && (
                 <Link href="/demo/?mode=permissions&view=verify#receipt-check" className={styles.holdingsDarkLink}>
                   Verify without a wallet
                 </Link>
@@ -810,16 +817,16 @@ export function LandingExperience() {
         </section>
 
         {/* SOLANA DEFI */}
-        <section className={styles.defiSection} id="defi-primitives">
+        <section className={styles.defiSection} aria-labelledby="defi-primitives">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>What’s public in a swap?</h2>
+              <h2 id="defi-primitives" tabIndex={-1}>What’s public in a swap?</h2>
               <p>
                 A vault swap uses a temporary account for the public trade, then returns the proceeds to a private note.
                 A Spending Card swap has a public output.
               </p>
             </div>
-            <EscrowRail />
+            <EscrowRail selectedId={params.get("swap")} onSelect={(id) => chooseExample("swap", id)} />
             <p className={styles.editorialNote}>
               The router, token amounts, time and fee payer are public. Timing and unusual amounts can suggest a link to your vault.{" "}
               <Link href="/how-it-works/#defi">How swaps work</Link>
