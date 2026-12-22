@@ -712,7 +712,6 @@ export function DemoPermissionsView(props: {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      {/* Clean 3-tab disclosure workbench switcher */}
       <div
         role="tablist"
         aria-label="Selective disclosure & auditor verification tools"
@@ -730,20 +729,20 @@ export function DemoPermissionsView(props: {
           [
             {
               id: "share" as const,
-              label: "Share TX / Audit",
-              hint: "1-TX view key (audtx1…) & bundles",
+              label: "Share receipts",
+              hint: "Choose one payment or several",
               icon: <KeyRound size={14} aria-hidden="true" />,
             },
             {
               id: "verify" as const,
-              label: "Verify (Auditor)",
-              hint: "Check any key directly on Solana",
+              label: "Check a receipt",
+              hint: "Try a sample or check a view key",
               icon: <SearchCheck size={14} aria-hidden="true" />,
             },
             {
               id: "balance" as const,
-              label: "Prove Balance",
-              hint: "Zero-TX threshold permissions",
+              label: "Prove a balance",
+              hint: "Show you meet a minimum",
               icon: <ShieldCheck size={14} aria-hidden="true" />,
             },
           ]

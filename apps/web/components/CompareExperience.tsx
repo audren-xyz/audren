@@ -1,10 +1,10 @@
 "use client";
 
-import { useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ArrowRight, ChevronDown } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { chooseExample, useExampleSearch } from "./useExampleSearch";
 import { BASE_FEE_SOL, GATEWAY_EXAMPLE, sampleHref } from "@/lib/payment-example";
 import s from "./SubpageShell.module.css";
 
@@ -15,6 +15,8 @@ const OPTIONS = [
   { id: "curvePool", label: "Classical curve pool" },
   { id: "starkOnly", label: "Multi-tx STARK pool" },
 ] as const;
+
+const ALTERNATIVES = OPTIONS.slice(1);
 
 const COMPARE_ROWS = [
   {
@@ -160,7 +162,8 @@ function pillClass(tone: "hidden" | "partial" | "public") {
 }
 
 export function CompareExperience() {
-  const [alternative, setAlternative] = useState("publicSol");
+  const selected = new URLSearchParams(useExampleSearch()).get("with");
+  const alternative = ALTERNATIVES.find(({ id }) => id === selected)?.id ?? "publicSol";
   const isOther = (id: string) => id !== "audren" && id !== alternative;
 
   return (
@@ -187,8 +190,8 @@ export function CompareExperience() {
             <label className={s.comparePicker}>
               Compare Audren with
               <span>
-                <select value={alternative} onChange={(event) => setAlternative(event.target.value)}>
-                  {OPTIONS.slice(1).map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+                <select value={alternative} onChange={(event) => chooseExample("with", event.target.value)}>
+                  {ALTERNATIVES.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
                 </select>
                 <ChevronDown size={16} aria-hidden="true" />
               </span>

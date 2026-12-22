@@ -587,7 +587,7 @@ export function ShareTxAuditPanel(props: {
           </strong>{" "}
           use a custom SPL/Token-2022 mint that is not loaded yet (positions{" "}
           <code>{unresolvedVaultNotes.slice(0, 4).map((n) => `#${n.globalPos}`).join(", ")}</code>
-          {unresolvedVaultNotes.length > 4 ? ", …" : ""}). Add that mint address in Wallet or Prove Balance to generate their{" "}
+          {unresolvedVaultNotes.length > 4 ? ", …" : ""}). Add that mint address in Wallet or Prove a balance to generate their{" "}
           <code>audtx1…</code> receipts.
         </div>
       )}
@@ -724,7 +724,7 @@ export function ShareTxAuditPanel(props: {
           <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
             <strong style={{ color: "var(--ink)" }}>No synced Vault transactions on {cluster === "devnet" ? "Devnet" : "Mainnet"} yet.</strong>{" "}
             Shield funds or send a private payment in the <strong>Wallet</strong> tab (or restore an existing recovery seed) to generate
-            real <code>audtx1…</code> transaction view keys and Audit Bundles—or switch to <strong>Verify (Auditor)</strong> to test with a sample receipt right now.
+            real <code>audtx1…</code> transaction view keys and Audit Bundles. To try a sample, choose <strong>Check a receipt</strong>.
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1221,11 +1221,9 @@ export function AuditorVerifierPanel(props: {
     <div style={{ padding: "10px 12px", borderRadius: 4, background: "var(--bone)", fontSize: 14, lineHeight: 1.5 }}>
       <div role="status">
         <strong>Offline sample.</strong>{" "}
-        {fromSandbox
-          ? "Alice can share this receipt with her accountant."
-          : result?.kind === "single_tx" && result.symbol === "USDC"
+        {!fromSandbox && (result?.kind === "single_tx" && result.symbol === "USDC"
             ? "In this example, Alice pays Bob and shares one receipt with her accountant."
-            : "Your browser checked simulated data."}{" "}
+            : "Your browser checked simulated data.")}{" "}
         No real payment or recipient was verified on Solana.
       </div>
       <details key={result?.kind} style={{ marginTop: 8 }}>
@@ -1469,12 +1467,15 @@ export function AuditorVerifierPanel(props: {
           </div>
         ) : !result ? (
           <div style={{ padding: 16, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-            Paste an Audren view key or Audit Bundle and select <strong>Verify directly on Solana</strong>.
-            <ul style={{ margin: "10px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 4 }}>
-              <li><code>audtx1…</code> checks its single <code>8,256 B</code> Solana <code>LeafPage</code> plus token metadata—no full-pool sync needed.</li>
-              <li><strong>Audit Bundles</strong> batch-verify only the unique pages referenced and reject duplicate receipts.</li>
-              <li><code>audivk1…</code> / <code>audfvk1…</code> inspect continuous read-only history with <strong>zero spend capability</strong>.</li>
-            </ul>
+            Choose a sample to see what a shared receipt reveals. For a real payment, paste a view key or Audit Bundle and select <strong>Verify directly on Solana</strong>.
+            <details style={{ marginTop: 8 }}>
+              <summary style={{ cursor: "pointer", paddingBlock: 8 }}>What can I check?</summary>
+              <ul style={{ paddingLeft: 18, display: "flex", flexDirection: "column", gap: 6 }}>
+                <li>A receipt (<code>audtx1…</code>) shows one payment. The check reads one Solana page and token details.</li>
+                <li>An Audit Bundle covers selected payments. The check rejects duplicate receipts.</li>
+                <li>Continuous view keys show incoming payments (<code>audivk1…</code>) or vault history (<code>audfvk1…</code>). Neither lets you spend funds.</li>
+              </ul>
+            </details>
           </div>
         ) : !result.ok ? (
           <div
@@ -1522,8 +1523,17 @@ export function AuditorVerifierPanel(props: {
                 </div>
               )}
               <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
-                <strong>Only this payment is visible.</strong>{" "}
-                {offline && result.symbol === "USDC" ? "Alice’s" : "Your"} vault balance and other payments stay private. This key cannot spend funds.
+                {fromSandbox ? (
+                  <>
+                    <strong>Alice can share this receipt with her accountant.</strong>{" "}
+                    It shows just this payment. Her balance stays private and the receipt can’t be used to spend funds.
+                  </>
+                ) : (
+                  <>
+                    <strong>Only this payment is visible.</strong>{" "}
+                    {offline && result.symbol === "USDC" ? "Alice’s" : "Your"} vault balance and other payments stay private. This view key cannot spend funds.
+                  </>
+                )}
               </div>
             </div>
 

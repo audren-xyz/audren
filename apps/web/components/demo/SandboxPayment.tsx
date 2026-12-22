@@ -199,12 +199,12 @@ export function SandboxPayment() {
       <div className={s.action} ref={actions}>
         {verified ? (
           <>
-            {sample.id === "payment" && (
+            {sample.hasBob && (
               <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={rememberReceipt}>
                 Check receipt <ArrowRight size={15} aria-hidden="true" />
               </Link>
             )}
-            <Link href="/demo/" className={sample.id === "payment" ? "btn-secondary" : "btn-primary"} onNavigate={rememberReceipt}>
+            <Link href="/demo/" className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={rememberReceipt}>
               Open live wallet
             </Link>
             <div className={s.guides}>

@@ -1,6 +1,6 @@
 "use client";
 
-import { type ComponentProps, useEffect, useRef, useSyncExternalStore } from "react";
+import { type ComponentProps, useEffect, useRef } from "react";
 import NextLink, { useLinkStatus } from "next/link";
 import {
   ArrowRight,
@@ -15,6 +15,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { keepVisibleOnRotation } from "./keepVisibleOnRotation";
+import { chooseExample, useExampleSearch } from "./useExampleSearch";
 import { selectTabWithKey } from "./tabKeys";
 import { PaymentReceipt } from "./PaymentReceipt";
 import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, sampleHref, type FeeRoute } from "@/lib/payment-example";
@@ -546,37 +547,9 @@ function ProofHandoff({ sandboxHref }: { sandboxHref: string }) {
   );
 }
 
-// Keep the selected examples in this history entry. Returning from the app restores
-// the visitor’s place without persisting any preferences in browser storage.
-function subscribeToHistory(update: () => void) {
-  window.addEventListener("popstate", update);
-  window.addEventListener("audren:example", update);
-  return () => {
-    window.removeEventListener("popstate", update);
-    window.removeEventListener("audren:example", update);
-  };
-}
-
-const exampleSections = {
-  example: "use-cases",
-  disclosure: "prove-holdings",
-  swap: "defi-primitives",
-  fee: "",
-} as const;
-
-function chooseExample(param: keyof typeof exampleSections, id: string) {
-  const url = new URL(window.location.href);
-  url.searchParams.set(param, id);
-  // A shared URL should open on the example the visitor just chose.
-  url.hash = exampleSections[param];
-  const audrenStep = param === "example" ? null : window.history.state?.audrenStep;
-  window.history.replaceState({ audrenStep }, "", url);
-  window.dispatchEvent(new Event("audren:example"));
-}
-
 export function LandingExperience() {
   useSectionPosition();
-  const search = useSyncExternalStore(subscribeToHistory, () => window.location.search, () => "");
+  const search = useExampleSearch();
   const params = new URLSearchParams(search);
   const activeIdx = Math.max(0, POOL_CASES.findIndex(({ id }) => id === params.get("example")));
   const scenarioIdx = Math.max(0, HOLDINGS_SCENARIOS.findIndex(({ id }) => id === params.get("disclosure")));
