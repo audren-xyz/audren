@@ -16,7 +16,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "costs",
     category: "Costs",
     q: "How much does a payment actually cost?",
-    a: "Spending Card taps settle in a single Solana transaction for fractions of a cent (Solana's base network fee, or $0 when sponsored by a gateway). Private Vault transfers and exits cost a few cents in Solana network and storage fees, or can be paid directly in SOL with no gateway fee. Sending to a brand-new recipient costs a bit more once to set up a private encrypted connection; repeat payments to that same person reuse the connection and drop to a fraction of that cost. Token-2022 assets with mint-level transfer fees still apply their issuer fee on deposits, exits, and swaps.",
+    a: "There is no flat fee. With a gateway, enter the token, amount and recipient in Private Send to see the current quote before you confirm. For example, sending 30 USDC costs 30 USDC plus the quoted fee. A first payment opens an encrypted channel. Reusing a saved channel can lower the fee. A sponsor may cover it. With direct self-pay, Solana’s base fee is 0.000005 SOL per signature. Priority fees and storage costs such as rent for a new ledger page can raise the total. The wallet can also request a temporary SOL advance and return the unused portion. A Spending Card payment uses one network transaction. Token issuers can charge additional fees on deposits, withdrawals and swaps.",
   },
   {
     id: "tx-view-keys",
@@ -34,7 +34,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "recovery",
     category: "Recovery",
     q: "If I lose my phone or close my browser, can I recover my money?",
-    a: "Yes. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, unclaimed seed-derived Claim Links, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels, legacy random bearer links, and local Spending Card counters so repeat transfers stay cheap and cards resume seamlessly.",
+    a: "Before adding funds, open Seed & backup in your wallet. Store your recovery seed securely offline. Never share it. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, unclaimed seed-derived Claim Links, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels, legacy random bearer links, and local Spending Card counters so repeat transfers stay cheap and cards resume seamlessly.",
   },
   {
     id: "gateways",

@@ -1,28 +1,41 @@
 "use client";
 
-import { useState, type CSSProperties } from "react";
-import Link from "next/link";
+import { useSyncExternalStore } from "react";
+import Link, { useLinkStatus } from "next/link";
 import {
   ArrowRight,
   ArrowUpRight,
   Check,
   KeyRound,
   Lock,
+  Loader2,
   Pause,
   Play,
-  RotateCcw,
+  ArrowDown,
   ShieldCheck,
 } from "lucide-react";
 import { selectTabWithKey } from "./tabKeys";
+import { PaymentReceipt } from "./PaymentReceipt";
+import { exampleRoute, sampleHref, type FeeRoute } from "@/lib/payment-example";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { EscrowRail } from "@/components/motion/EscrowRail";
 import { PoolScene, poolSceneCaption, type PoolCaseId } from "@/components/motion/PoolScene";
 import { SceneCaption, StepButton } from "@/components/motion/SceneControls";
-import { useAutoStepper, useHydrated, useInView } from "@/components/motion/hooks";
+import { useAutoStepper, useInView } from "@/components/motion/hooks";
 import m from "@/components/motion/motion.module.css";
 import { AUDREN } from "@/lib/protocol";
 import styles from "./LandingExperience.module.css";
+
+function SamplePaymentLabel() {
+  const { pending } = useLinkStatus();
+  return (
+    <>
+      Try a payment
+      {pending ? <Loader2 size={16} className="motion-safe:animate-spin" aria-label="Opening sample" /> : <ArrowRight size={16} aria-hidden="true" />}
+    </>
+  );
+}
 
 interface ProtocolStep {
   phase: string;
@@ -37,7 +50,7 @@ interface PoolCase {
   title: string;
   detail: string;
   steps: readonly [ProtocolStep, ProtocolStep, ProtocolStep];
-  resultText: string;
+  resultText?: string;
   hiddenLabel: string;
   publicLabel: string;
   txHref: string;
@@ -48,14 +61,14 @@ interface PoolCase {
 const HOLDINGS_SCENARIOS = [
   {
     id: "receipt",
-    chip: "One payment (audtx1…)",
-    vault: "420 USDC paid + 9 other transfers",
+    chip: "One payment",
+    vault: "30 USDC paid + 9 other transfers",
     question: "Can my accountant verify one payment without seeing my other transactions?",
-    claim: "One verified 420 USDC payment",
+    claim: "One verified 30 USDC payment",
     detail:
-      "A scoped transaction view key (audtx1…) proves the asset, amount, and on-chain match for a single payment directly against Solana—hiding every other transaction, your Vault balance, and when funds move next.",
+      "A single-payment view key lets your accountant check the token and amount against Solana. Your other nine transfers and vault balance stay private.",
     ctaHref: "/demo/?mode=permissions&view=share",
-    ctaLabel: "Share a TX view key",
+    ctaLabel: "Share a payment receipt",
   },
   {
     id: "bundle",
@@ -64,9 +77,9 @@ const HOLDINGS_SCENARIOS = [
     question: "Can I prove only the payments from one client or tax quarter?",
     claim: "3 verified receipts & exact total",
     detail:
-      "Select just the transactions an auditor needs and export one verifiable bundle. Unrelated notes stay sealed, duplicate-receipt inflation is rejected automatically, and verification runs directly on Solana.",
+      "Choose the three payments to include. The auditor checks each receipt against Solana and can confirm the total without seeing the other 37 transfers.",
     ctaHref: "/demo/?mode=permissions&view=share",
-    ctaLabel: "Build an Audit Bundle",
+    ctaLabel: "Create an audit bundle",
   },
   {
     id: "vip-sol",
@@ -75,31 +88,31 @@ const HOLDINGS_SCENARIOS = [
     question: "Do I meet the 20 SOL minimum for this group?",
     claim: "At least 20 SOL (unspent)",
     detail:
-      "The group verifies the minimum right now in zero Solana transactions without receiving your wallet address or your exact balance.",
+      "The group can check the minimum without learning your wallet address or your exact balance. You keep the funds.",
     ctaHref: "/demo/?mode=permissions&view=balance&sample=vip-sol",
-    ctaLabel: "Configure Proof Permissions",
+    ctaLabel: "Set up a balance proof",
   },
   {
     id: "otc-usdc",
     chip: "10k USDC minimum",
     vault: "18,400 USDC",
-    question: "Can I show a trading desk I hold enough USDC for 5 minutes?",
-    claim: "At least 10,000 USDC (5-min proof)",
+    question: "Can a trading desk check my minimum once a day for a month?",
+    claim: "At least 10,000 USDC (daily for 30 days)",
     detail:
-      "Bound to one recipient, purpose, cadence, and short expiration window—so you never hand out a permanent viewing key for a temporary check.",
+      "Choose a recipient, purpose and time limit for the check. The verifier must enforce the expiry. A saved proof can still show what you held then.",
     ctaHref: "/demo/?mode=permissions&view=balance&sample=otc-usdc",
-    ctaLabel: "Configure Proof Permissions",
+    ctaLabel: "Set up a balance proof",
   },
   {
     id: "watch-only",
     chip: "Watch-only keys",
-    vault: "Merchant POS or continuous treasury",
-    question: "What if a checkout system or auditor truly needs ongoing visibility?",
-    claim: "Incoming-only (audivk1…) or Vault history (audfvk1…)",
+    vault: "Incoming sales and vault history",
+    question: "Can a checkout system see new payments without being able to spend?",
+    claim: "Incoming payments or vault history",
     detail:
-      "Optional continuous viewing keys track incoming payments for merchants or Vault history for accountants, with zero spending authority. Swap outputs and refunds appear as hints and are not counted in the balance.",
+      "Choose an incoming-only key for checkout or a full viewing key for vault history. Neither can spend. Swap outputs and refunds appear as hints, excluded from the balance.",
     ctaHref: "/demo/?mode=permissions&view=verify",
-    ctaLabel: "Open Auditor Verifier",
+    ctaLabel: "Open the verifier",
   },
 ] as const;
 
@@ -107,41 +120,38 @@ const POOL_CASES: readonly PoolCase[] = [
   {
     id: "pay",
     tab: "Pay someone",
-    stageMeta: "Private vault transfer · 420 USDC (illustrative)",
-    title: "Send 420 USDC to Bob.",
+    stageMeta: "Example · Private payment",
+    title: "Send Bob 30 USDC.",
     detail:
-      "Bob shares one Audren address. Your browser builds a private proof locally in about a second on desktop—with no setup file to download. Your first send sets up an encrypted connection; repeat payments reuse it for pennies (or $0 when sponsored).",
+      "Alice starts with 50 USDC in her vault. She enters Bob’s Audren address and the amount.",
     steps: [
-      { phase: "Select", headline: "800 USDC", detail: "One private note" },
+      { phase: "Select", headline: "50 USDC", detail: "One private note" },
       { phase: "Prove", headline: "Local proof", detail: "Generated on device" },
-      { phase: "Settle", headline: "Bob gets 420", detail: "Keep 380 USDC privately" },
+      { phase: "Settle", headline: "Bob gets 30", detail: "20 USDC in change" },
     ],
-    resultText:
-      "Your recovery seed restores spendable Vault balances directly from Solana; an encrypted backup also saves outgoing contact channels and local Spending Card counters.",
-    hiddenLabel: "Input note, recipient, transfer amount, private change, and encrypted memo contents",
-    publicLabel:
-      "Fee payer, timing, spent marks, and sealed commitments — plus fee token and fee amount when paying a gateway relay fee in a token",
+    hiddenLabel: "Bob’s address, the payment amount, Alice’s change and the memo",
+    publicLabel: "A spent marker and two sealed notes.",
     txHref: "/demo/?mode=sandbox",
-    txLabel: "Generate a local proof in the sandbox",
+    txLabel: "Try this sample payment",
     tone: "pool",
   },
   {
     id: "card",
     tab: "Spending Card",
-    stageMeta: "Everyday Spending Card · $5.00 coffee (illustrative)",
-    title: "Pay $5 for coffee in one tap.",
+    stageMeta: "Example · 5 USDC at checkout",
+    title: "Buy a coffee with a Spending Card.",
     detail:
-      "Load an Everyday Spending Card once from your private Vault—like moving pocket money onto a prepaid debit card. Each tap settles in a single Solana transaction for fractions of a cent across SOL, SPL, and Token-2022 assets.",
+      "Set aside 50 USDC from your vault. Pay a participating shop 5 USDC in a single Solana transaction. The card balance and purchase are public.",
     steps: [
-      { phase: "Load", headline: "$50 USDC", detail: "Funded from Vault" },
-      { phase: "Tap", headline: "Single-tx pay", detail: "Fractions of a cent" },
-      { phase: "Recover", headline: "Lost-phone safe", detail: "Reclaim anytime" },
+      { phase: "Load", headline: "50 USDC", detail: "Funded from Vault" },
+      { phase: "Tap", headline: "Pay 5 USDC", detail: "One transaction" },
+      { phase: "Recover", headline: "45 USDC left", detail: "Reclaim with seed" },
     ],
     resultText:
-      "Your main Vault balance stays separate on-chain, and a single cold-seed reclaim lets your recovery seed sweep unused Card funds and excess rent back to your wallet if you lose your phone.",
-    hiddenLabel: "Your main Vault balance, deposit source, and other private notes (subject to funding timing/amount correlation)",
-    publicLabel: "The Card’s public checkout payment, merchant address, token, $5 amount, network fee, and the wallet its leftover funds return to",
-    txHref: "/demo/?tab=card",
+      "If you lose the device, use your recovery seed to reclaim the remaining funds and excess rent.",
+    hiddenLabel: "Your vault balance and other private notes",
+    publicLabel: "The card balance, merchant, amount, token, fee and return wallet",
+    txHref: "/demo/?tab=card#actions",
     txLabel: "Open Spending Card in app",
     tone: "pool",
   },
@@ -151,18 +161,18 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: "Escrow swap · Private WSOL to Private JitoSOL",
     title: "Swap through an isolated escrow.",
     detail:
-      "Set your minimum output. Audren routes your trade through a temporary one-time escrow into any compatible Solana DEX aggregator or protocol (with live multi-aggregator routing in the app)—handling Token-2022 transfer fees and partial fills automatically—and shields the proceeds straight back into a private note.",
+      "Choose a minimum amount to receive. A temporary account trades just the tokens you set aside. The proceeds return to your vault.",
     steps: [
       { phase: "Fund", headline: "Move 1 WSOL", detail: "Into one-time escrow" },
       { phase: "Trade", headline: "Swap publicly", detail: "Strict min output" },
       { phase: "Return", headline: "Receive JitoSOL", detail: "Fresh private note" },
     ],
     resultText:
-      "On single-step swaps, slippage reverts atomically; a two-step swap that does not complete expires, and its funds return to your Vault.",
-    hiddenLabel: "Cryptographically hides which Vault note funded the swap and who controls the new output note (subject to timing/amount side channels)",
+      "A single-step swap cancels if the price misses your minimum. If a two-step swap expires, a refund returns the funds to your vault.",
+    hiddenLabel: "The source note and who controls the new note",
     publicLabel: "One-time escrow account, DeFi router, tokens, traded amounts, timing, fee payer, and any relay fee",
     txHref: "/how-it-works/#defi",
-    txLabel: "See how one-time escrows protect DeFi",
+    txLabel: "Explore the swap process",
     tone: "pool",
   },
   {
@@ -171,18 +181,18 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: "Full exit · Native SOL (illustrative 1.25 SOL)",
     title: "Send SOL to a fresh wallet.",
     detail:
-      "Exit privately into a brand-new wallet with zero prior SOL. An optional gateway can front the Solana network fee and deduct its quoted fee transparently, or you can sign and pay directly in SOL.",
+      "Withdraw to a Solana address, even a new wallet with no SOL. Pay the network fee yourself or use a gateway that charges a quoted fee.",
     steps: [
       { phase: "Prove", headline: "Spend 1.25 SOL", detail: "Full note balance" },
       { phase: "Settle", headline: "Unwrap & pay", detail: "Direct or relayed" },
       { phase: "Receive", headline: "Native SOL", detail: "Public payout" },
     ],
     resultText:
-      "Full exits emit zero private change and stay open during a soft pause within each mint’s caps. A hard pause by the pool authority stops all pool spends.",
-    hiddenLabel: "Which prior deposit or private note funded the withdrawal (subject to timing and exact-amount correlation)",
+      "A full withdrawal spends the entire note. Withdrawal limits and emergency pauses can restrict access.",
+    hiddenLabel: "The link to the private note you spent",
     publicLabel: "Destination wallet, token, amount, fee payer, and any gateway fee",
-    txHref: "/demo/?mode=sandbox",
-    txLabel: "Explore proofs in the sandbox",
+    txHref: "/demo/?tab=exit#actions",
+    txLabel: "Open withdrawals",
     tone: "exit",
   },
   {
@@ -191,131 +201,45 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: "Offline balance proof · 20 SOL minimum (illustrative)",
     title: "Prove a minimum balance.",
     detail:
-      "Share a scoped balance proof with a venue, trading desk, or app. They verify your minimum directly against Solana (no gateway needed)—without connecting your wallet or revealing your exact balance.",
+      "Show a group you hold at least 20 SOL. The group can check the proof against Solana without learning your full balance.",
     steps: [
       { phase: "Choose", headline: "At least 20 SOL", detail: "Recipient & expiry bound" },
       { phase: "Check", headline: "Read Solana", detail: "Live pool & clock" },
       { phase: "Result", headline: "Minimum met", detail: "Zero on-chain tx" },
     ],
     resultText:
-      "Zero funds move, zero Solana transaction is broadcast, and the verifier receives zero spending rights. Expiry and single-use are enforced by cooperating verifiers; copied proofs remain verifiable offline against their historical snapshot.",
+      "No funds move. Verifiers must enforce expiry and single use. A saved copy can still prove what you held at that time.",
     hiddenLabel: "Spending key, wallet address, exact balance, and unrelated notes",
     publicLabel: "Asset, minimum threshold, bound recipient/purpose/expiry, and live unspent status",
-    txHref: "/demo/?mode=permissions",
-    txLabel: "Configure Proof Permissions",
+    txHref: "/demo/?mode=permissions&view=balance&sample=vip-sol",
+    txLabel: "Set up a balance proof",
     tone: "receipt",
   },
 ];
 
-function at(seconds: number): CSSProperties {
-  return { "--d": `${seconds}s` } as CSSProperties;
-}
-
-function PrivacyComparisonCard() {
-  const [ref, inView] = useInView<HTMLElement>();
-  const hydrated = useHydrated();
-  const [started, setStarted] = useState(false);
-  const [run, setRun] = useState(0);
-  if (inView && !started) setStarted(true);
-
-  return (
-    <figure
-      ref={ref}
-      className={styles.comparison}
-      data-play={!hydrated ? "static" : started ? "on" : "off"}
-      aria-label="Public fields for a regular transfer, a direct self-paid private send, a token-fee gateway send, and a sponsored gateway send"
-    >
-      <figcaption className={styles.figureHeader}>
-        <div>
-          <h3>What shows up on Solana?</h3>
-          <span className={styles.figureSub}>Alice pays Bob 420 USDC — four routes compared</span>
-        </div>
-        <button
-          type="button"
-          className={styles.replayBtn}
-          onClick={() => {
-            setStarted(true);
-            setRun((n) => n + 1);
-          }}
-        >
-          <RotateCcw size={12} aria-hidden="true" /> Replay
-        </button>
-      </figcaption>
-
-      <div className={styles.columnLabels} aria-hidden="true">
-        <span>Payment</span>
-        <span>Public fee payer</span>
-        <span>Recipient</span>
-        <span>Amount / token</span>
-      </div>
-      <div key={run}>
-        {[
-          { name: "Solana", route: "Public transfer", payer: "Alice", recipientHidden: false, amountText: "420 USDC", amountHidden: false },
-          { name: "Audren", route: "Direct self-pay (SOL)", payer: "Alice", recipientHidden: true, amountText: "Hidden", amountHidden: true },
-          { name: "Audren", route: "Gateway (token fee)", payer: "Gateway", recipientHidden: true, amountText: "Amt hidden*", amountHidden: false },
-          { name: "Audren", route: "Gateway (sponsored)", payer: "Gateway", recipientHidden: true, amountText: "Hidden", amountHidden: true },
-        ].map(({ name, route, payer, recipientHidden, amountText, amountHidden }, idx) => (
-          <div
-            key={route}
-            className={`${styles.comparisonRow} ${idx >= 2 ? styles.audrenRow : ""}`}
-            style={at(idx * 0.56)}
-          >
-            <div className={styles.rowName}>
-              <span className={styles.rowTitle}>{name}</span>
-              <span className={styles.rowMeta}>{route}</span>
-            </div>
-            <span className={styles.payer}>
-              <span className={styles.visuallyHidden}>Public fee payer </span>
-              {payer}
-            </span>
-            <span className={styles.value}>
-              <span className={styles.visuallyHidden}>Recipient </span>
-              {!recipientHidden ? (
-                "Bob"
-              ) : (
-                <>
-                  <span className={styles.swap} style={at(idx * 0.56)} aria-hidden="true">
-                    <span className={styles.swapTo}>Hidden</span>
-                  </span>
-                  <span className={styles.visuallyHidden}>Hidden</span>
-                </>
-              )}
-            </span>
-            <span className={styles.value}>
-              <span className={styles.visuallyHidden}>Token and amount </span>
-              {!amountHidden ? (
-                amountText
-              ) : (
-                <>
-                  <span className={styles.swap} style={at(idx * 0.56 + 0.18)} aria-hidden="true">
-                    <span className={styles.swapTo}>Hidden</span>
-                  </span>
-                  <span className={styles.visuallyHidden}>Hidden</span>
-                </>
-              )}
-            </span>
-          </div>
-        ))}
-      </div>
-      <p className={styles.hiddenSummary}>
-        *All three Audren sends hide Bob and the 420 USDC transfer amount. Direct self-pay (SOL fee) and sponsored (0 fee)
-        gateways also hide the token mint; when a gateway deducts a token relay fee on-chain, the fee mint (USDC), fee
-        amount, and gateway fee account are public on Solana.
-      </p>
-      <p className={styles.figureNote}>
-        Timing remains public, and deposits, exits, Spending Card taps, and DeFi trade amounts are public.{" "}
-        <Link href="/compare/">Compare privacy options</Link>
-      </p>
-    </figure>
-  );
+function paymentExample(item: PoolCase, route: FeeRoute): PoolCase {
+  return {
+    ...item,
+    stageMeta: `Example · ${route.label}`,
+    txHref: sampleHref(route),
+    publicLabel: `${item.publicLabel} ${route.note}`,
+    steps: route.id === "token"
+      ? [item.steps[0], item.steps[1], { ...item.steps[2], detail: "20 USDC before fees" }]
+      : item.steps,
+    resultText: route.id === "token"
+      ? "Bob gets 30 USDC. Alice keeps 20 USDC minus the gateway’s quoted fee."
+      : "Bob gets 30 USDC. Alice keeps 20 USDC in her vault.",
+  };
 }
 
 const TRACE_STEP_MS = [8400, 8800, 9600] as const;
 
 function ProtocolTracePanel({
   activeCase,
+  paysTokenFee,
 }: {
   activeCase: PoolCase;
+  paysTokenFee: boolean;
 }) {
   const [ref, inView] = useInView<HTMLDivElement>();
   const stepper = useAutoStepper({
@@ -345,21 +269,6 @@ function ProtocolTracePanel({
         </button>
       </div>
 
-      <PoolScene
-        caseId={activeCase.id}
-        step={stepper.step}
-        cycle={stepper.cycle}
-        reduced={!stepper.running}
-      />
-
-      <SceneCaption
-        key={activeCase.id}
-        className={styles.traceCaption}
-        texts={[0, 1, 2].map((idx) => poolSceneCaption(activeCase.id, idx))}
-        index={stepper.step}
-        live={!stepper.playing}
-      />
-
       <ol className={styles.traceSteps} aria-label="Steps in this flow">
         {activeCase.steps.map((step, index) => (
           <li key={step.phase} className={styles.traceStep}>
@@ -383,6 +292,22 @@ function ProtocolTracePanel({
           </li>
         ))}
       </ol>
+
+      <PoolScene
+        caseId={activeCase.id}
+        paysTokenFee={paysTokenFee}
+        step={stepper.step}
+        cycle={stepper.cycle}
+        reduced={!stepper.running}
+      />
+
+      <SceneCaption
+        key={activeCase.id}
+        className={styles.traceCaption}
+        texts={[0, 1, 2].map((idx) => poolSceneCaption(activeCase.id, idx))}
+        index={stepper.step}
+        live={!stepper.playing}
+      />
     </div>
   );
 }
@@ -390,12 +315,12 @@ function ProtocolTracePanel({
 const HANDOFF_STEPS = ["Prove", "Send", "Membership", "Conservation", "Nullifier", "Accepted"] as const;
 const HANDOFF_MS = [1700, 1300, 950, 950, 950, 3200] as const;
 const CHAIN_CHECKS = [
-  "Verifies membership against an accepted pool root",
-  "Confirms inputs cover outputs and fees exactly",
-  "Marks the note spent on-chain and rejects replays",
+  "Checks that the note belongs to the pool",
+  "Checks that payments, change and fees add up",
+  "Records the spend so the note cannot be reused",
 ] as const;
 
-function ProofHandoff() {
+function ProofHandoff({ sandboxHref }: { sandboxHref: string }) {
   const [ref, inView] = useInView<HTMLDivElement>();
   const stepper = useAutoStepper({ count: HANDOFF_STEPS.length, durations: HANDOFF_MS, active: inView });
   const step = stepper.reduced ? HANDOFF_STEPS.length - 1 : stepper.step;
@@ -405,9 +330,7 @@ function ProofHandoff() {
       <article className={styles.device}>
         <h3>On your device</h3>
         <p>
-          Your wallet syncs directly from Solana with no indexer, skips unrelated messages automatically, and creates a
-          private proof locally in about a second on desktop (longer on mobile or busy tabs). Your spending key never
-          leaves your device.
+          Your wallet reads the pool directly from Solana and builds a proof locally. Your spending key stays on your device.
         </p>
         <div className={styles.deviceWork} aria-hidden="true">
           <span className={`${m.chip} ${styles.deviceKey}`} data-tone="key">
@@ -473,11 +396,11 @@ function ProofHandoff() {
           </button>
         </div>
         <div className={styles.vaultLinks}>
-          <Link href="/demo/?mode=sandbox">
-            Run a live browser proof now <ArrowRight size={13} />
+          <Link href={sandboxHref}>
+            Try a sample proof <ArrowRight size={13} />
           </Link>
           <Link href="/architecture/">
-            Read the full technical spec <ArrowRight size={13} />
+            Read the specification <ArrowRight size={13} />
           </Link>
         </div>
       </article>
@@ -485,76 +408,98 @@ function ProofHandoff() {
   );
 }
 
+// Keep the selected examples in this history entry. Returning from the app restores
+// the visitor’s place without persisting any preferences in browser storage.
+function subscribeToHistory(update: () => void) {
+  window.addEventListener("popstate", update);
+  window.addEventListener("audren:example", update);
+  return () => {
+    window.removeEventListener("popstate", update);
+    window.removeEventListener("audren:example", update);
+  };
+}
+
+function chooseExample(param: string, id: string) {
+  const url = new URL(window.location.href);
+  url.searchParams.set(param, id);
+  window.history.replaceState(null, "", url);
+  window.dispatchEvent(new Event("audren:example"));
+}
+
 export function LandingExperience() {
-  const [activeIdx, setActiveIdx] = useState(0);
-  const [scenarioIdx, setScenarioIdx] = useState(0);
-  const current = POOL_CASES[activeIdx];
+  const search = useSyncExternalStore(subscribeToHistory, () => window.location.search, () => "");
+  const params = new URLSearchParams(search);
+  const activeIdx = Math.max(0, POOL_CASES.findIndex(({ id }) => id === params.get("example")));
+  const scenarioIdx = Math.max(0, HOLDINGS_SCENARIOS.findIndex(({ id }) => id === params.get("disclosure")));
+  const feeRoute = exampleRoute(params.get("fee"));
+  const sandboxHref = sampleHref(feeRoute);
+  const selectedCase = POOL_CASES[activeIdx];
+  const current = selectedCase.id === "pay" ? paymentExample(selectedCase, feeRoute) : selectedCase;
   const scenario = HOLDINGS_SCENARIOS[scenarioIdx];
 
   return (
     <div className={`page-shell ${styles.page}`}>
       <SiteHeader current="home" />
-      <main>
-        {/* HERO */}
-        <section>
+      <main id="main" tabIndex={-1}>
+        <section aria-labelledby="promise">
           <div className={`container ${styles.hero}`}>
             <div className={styles.heroCopy}>
-              <h1>Private payments on Solana.</h1>
-              <p>
-                Keep savings in a private pool, send privately or share Claim Links, load a Spending Card for everyday
-                purchases, connect to Solana DeFi, and prove balances on your terms—open-source and built to stay secure
-                long-term.
-              </p>
+              <h1 id="promise">Private payments on Solana.</h1>
+              <p>Send SOL or tokens from your Audren vault. Keep the recipient’s address and the amount private.</p>
               <div className={styles.actions}>
-                <Link href="/demo/" className="btn-ink">
-                  Open App <ArrowRight size={15} />
+                <Link href={sandboxHref} className="btn-ink" prefetch={false}>
+                  <SamplePaymentLabel />
                 </Link>
-                <Link href="/demo/?mode=sandbox" className={styles.textLink}>
-                  Try browser sandbox
+                <Link
+                  prefetch={false}
+                  href={`${search}#use-cases`}
+                  className={styles.textLink}
+                  onNavigate={() => document.getElementById("use-cases")?.focus({ preventScroll: true })}
+                >
+                  See the steps <ArrowDown size={15} aria-hidden="true" />
                 </Link>
               </div>
-              <span className={styles.sandboxNote}>No indexer · No setup download · Zero SDK or gateway lock-in</span>
+              <span className={styles.sandboxNote}>Sample funds only. No wallet needed.</span>
+              <p className={styles.heroBoundary}>
+                Open source
+                <Link
+                  prefetch={false}
+                  href={`${search}#security`}
+                  onNavigate={() => document.getElementById("security")?.focus({ preventScroll: true })}
+                >
+                  Not yet audited
+                </Link>
+                <Link prefetch={false} href="/faq/#recovery">Recovery guide</Link>
+              </p>
             </div>
-
-            <PrivacyComparisonCard />
-
-            <p className={styles.heroBoundary}>
-              Open-source and pre-audit. Always save your recovery seed before using real funds (and export an encrypted
-              backup to preserve outgoing contact channels and Card counters).{" "}
-              <Link href="/faq/#recovery">How recovery works</Link>
-            </p>
+            <PaymentReceipt route={feeRoute} onChange={(id) => chooseExample("fee", id)} />
           </div>
         </section>
 
-        {/* COST & ASSET STRIP */}
-        <section className={styles.assetBand} aria-label="Everyday cost overview and supported Solana assets">
+        <section className={styles.assetBand} aria-label="Using Audren">
           <div className={`container ${styles.assetBandInner}`}>
-            <div className={styles.assetLead}>
-              <p className={styles.assetHeading}>Built for both everyday coffee and institutional treasuries.</p>
-              <p className={styles.assetNote}>
-                Pay for everyday purchases from a Spending Card in a single Solana transaction for fractions of a cent.
-                Keep savings in your private Vault, share Claim Links with anyone, send to repeat contacts for a few
-                cents (or $0 when sponsored), and pay directly in SOL or through any optional Gateway—right inside
-                Solana instead of bridging to an isolated privacy chain.{" "}
-                <Link href="/faq/#costs">How fees work</Link>
-              </p>
+            <div>
+              <h2>How do I start?</h2>
+              <p>Deposit SOL, SPL tokens or compatible Token-2022 assets into your vault. Pay an Audren address or share a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
             </div>
-            <div className={styles.assetTypes}>
-              <span>Native SOL</span>
-              <span>SPL tokens</span>
-              <span>Compatible Token-2022</span>
+            <div>
+              <h2>What does it cost?</h2>
+              <p>A gateway quotes its fee in your token before you confirm. It’s optional. You can pay Solana directly in SOL. <Link prefetch={false} href="/faq/#costs">How fees work</Link></p>
+            </div>
+            <div>
+              <h2>What stays public?</h2>
+              <p>Deposits, withdrawals, card payments and trades are public. Timing and matching amounts can link activity. <Link prefetch={false} href="/compare/">Compare privacy tools</Link></p>
             </div>
           </div>
         </section>
 
         {/* FIVE THINGS YOU CAN DO */}
-        <section id="use-cases">
+        <section aria-labelledby="use-cases">
           <div className={`container ${styles.lifeSection}`}>
             <div className={styles.sectionIntro}>
-              <h2>Follow a payment through the pool.</h2>
+              <h2 id="use-cases" tabIndex={-1}>Inside a private payment.</h2>
               <p>
-                A note is a private record of funds only you can spend. Choose an everyday scenario below, or click any
-                step to pause and inspect what changes on Solana.
+                Your vault stores funds as private notes. Select a step to follow the payment.
               </p>
             </div>
 
@@ -568,7 +513,7 @@ export function LandingExperience() {
                   aria-selected={activeIdx === idx}
                   aria-controls="ring-tabpanel"
                   tabIndex={activeIdx === idx ? 0 : -1}
-                  onClick={() => setActiveIdx(idx)}
+                  onClick={() => chooseExample("example", item.id)}
                   onKeyDown={selectTabWithKey}
                   className={activeIdx === idx ? styles.selected : ""}
                 >
@@ -593,7 +538,7 @@ export function LandingExperience() {
                 </div>
               </div>
 
-              <ProtocolTracePanel activeCase={current} />
+              <ProtocolTracePanel activeCase={current} paysTokenFee={feeRoute.id === "token"} />
               <div className={styles.traceFooter}>
                 <p className={styles.traceResult}>{current.resultText}</p>
                 <dl className={styles.boundaryLedger}>
@@ -611,8 +556,7 @@ export function LandingExperience() {
 
             <p className={styles.editorialNote}>
               <span className={styles.noteLead}>Timing still matters.</span>{" "}
-              Depositing and withdrawing identical amounts seconds apart can suggest a link. Keep everyday pocket money
-              on a Spending Card and leave savings in the Vault.
+              Depositing and withdrawing the same amount seconds apart can suggest a link. An RPC provider may also see your IP address or a recipient lookup. <Link href="/privacy/">Privacy details</Link>
             </p>
           </div>
         </section>
@@ -621,11 +565,10 @@ export function LandingExperience() {
         <section className={styles.holdingsSection} id="prove-holdings">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>Show an auditor one payment—never your whole wallet.</h2>
+              <h2>Share just the receipt you need.</h2>
               <p>
-                Share a scoped single-transaction view key (<code>audtx1…</code>) for one payment, an audit bundle for a
-                chosen subset, or a short-lived balance proof. Verifies directly against Solana in zero transactions—no
-                Gateway and no permanent viewing key required.
+                Your accountant can verify one payment without seeing the rest of your vault. Choose what to share.
+                The check requires no Solana transaction.
               </p>
             </div>
 
@@ -640,7 +583,7 @@ export function LandingExperience() {
                   aria-controls="holdings-tabpanel"
                   tabIndex={scenarioIdx === idx ? 0 : -1}
                   className={styles.holdingsPresetBtn}
-                  onClick={() => setScenarioIdx(idx)}
+                  onClick={() => chooseExample("disclosure", item.id)}
                   onKeyDown={selectTabWithKey}
                 >
                   {item.chip}
@@ -674,16 +617,45 @@ export function LandingExperience() {
               <Link href={scenario.ctaHref} className="btn-paper">
                 {scenario.ctaLabel} <ArrowRight size={15} />
               </Link>
-              <Link href="/demo/?mode=permissions&view=verify" className={styles.holdingsDarkLink}>
-                Verify a view key directly on Solana (no wallet needed)
-              </Link>
+              {scenario.id !== "watch-only" && (
+                <Link href="/demo/?mode=permissions&view=verify" className={styles.holdingsDarkLink}>
+                  Verify without a wallet
+                </Link>
+              )}
             </div>
             <p className={styles.holdingsNote}>
-              Start with least privilege: share one transaction (<code>audtx1…</code>), a chosen Audit Bundle, or a
-              recipient- and expiry-bound balance proof. Only share continuous watch-only keys (<code>audivk1…</code>{" "}
-              incoming-only or <code>audfvk1…</code> Vault history) when an auditor or POS terminal genuinely needs
-              ongoing access.
+              For a one-time check, share a receipt or a time-limited proof. Watch-only keys give ongoing access.
             </p>
+          </div>
+        </section>
+
+        <section aria-labelledby="security">
+          <div className={`container ${styles.fundingGrid}`}>
+            <div>
+              <h2 id="security" tabIndex={-1}>Before you use real funds.</h2>
+              <p>
+                Audren has not yet had an independent audit. Try the sample first.
+                If you open a live vault, save your recovery seed offline before depositing.
+              </p>
+              <div className={styles.actions}>
+                <Link href={sandboxHref} className="btn-ink">
+                  <SamplePaymentLabel />
+                </Link>
+                <Link href="/demo/" className={styles.textLink}>Open live wallet <ArrowRight size={15} /></Link>
+              </div>
+            </div>
+            <div className={styles.fundingNotes}>
+              <h3>From wallet to vault</h3>
+              <p>
+                Use Shield to deposit. The deposit is public. Once it settles, use Private Send with the recipient’s
+                Audren address. <Link href="/faq/#recovery">Recovery guide</Link>
+              </p>
+              <h3>Withdrawal limits</h3>
+              <p>
+                A soft pause limits withdrawals to whole notes within each token’s cap. A hard pause stops pool
+                spends. Token issuers may freeze assets. <Link href="/faq/#pause">How pauses work</Link>
+              </p>
+            </div>
           </div>
         </section>
 
@@ -691,23 +663,16 @@ export function LandingExperience() {
         <section className={styles.defiSection} id="defi-primitives">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>The trade is public. The new note is private.</h2>
+              <h2>Where does a swap happen?</h2>
               <p>
-                Audren is an unopinionated Solana primitive: route shielded funds through a temporary one-time escrow
-                into any compatible Solana protocol—DEX aggregators, lending markets, yield vaults, or custom programs—and
-                shield the proceeds (plus any partial fill) back into your pool. The live app and SDK demonstrate
-                multi-aggregator optionality (Jupiter live by default, selectable bloXroute public testing, plus Titan,
-                DFlow, OKX, Bedrock, or any custom adapter) alongside Kamino and Jupiter Lend SDK integration
-                examples—never locking you into a single venue. Spending Cards can also swap small amounts directly in
-                one transaction.
+                A vault swap uses a temporary account for the public trade, then returns the proceeds to a private note.
+                A Spending Card swap has a public output.
               </p>
             </div>
             <EscrowRail />
             <p className={styles.editorialNote}>
-              On Solana, observers see the one-time escrow PDA, DeFi router, tokens, traded amounts, timing, and fee
-              payer. Cryptographically, the pool does not reveal which shielded note funded the trade or owns the newly
-              minted output note—though timing, unique trade sizes, and fee-payer metadata can still create correlation
-              risks.
+              The router, token amounts, time and fee payer are public. Timing and unusual amounts can suggest a link to your vault.{" "}
+              <Link href="/how-it-works/#defi">How swaps work</Link>
             </p>
           </div>
         </section>
@@ -716,90 +681,54 @@ export function LandingExperience() {
         <section className={styles.mechanismSection} id="how-it-works">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>How Solana checks a private spend.</h2>
+              <h2>How Solana checks a payment.</h2>
               <p>
-                No proving-key download and no trusted setup ceremony. Your browser generates the proof locally in about
-                a second on desktop (longer on mobile or busy devices), and Solana verifies every rule on-chain.
+                Your device proves the payment is valid. Solana checks the proof without needing to see who received the funds
+                or how much they received.
               </p>
             </div>
 
-            <ProofHandoff />
-
-            <div className={styles.gatewayBanner}>
-              <div>
-                <h3>Neutral protocol. Optional gateways. Zero lock-in.</h3>
-                <p>
-                  Submit directly with your own Solana wallet, build raw transactions against our published IDLs without
-                  any SDK, or relay through any independent Gateway. Anyone can deploy a Gateway on
-                  Cloudflare Workers in minutes—and no one has to use ours.
-                </p>
-              </div>
-              <div className={styles.gatewayBannerActions}>
-                <a
-                  href={AUDREN.cloudflareDeployGatewayUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn-ink"
-                >
-                  Deploy to Cloudflare Workers <ArrowUpRight size={15} />
-                </a>
-                <Link href="/gateways/" className={styles.textLink}>
-                  Policy builder &amp; setup <ArrowRight size={15} />
-                </Link>
-              </div>
-            </div>
+            <ProofHandoff sandboxHref={sandboxHref} />
           </div>
         </section>
 
-        {/* RADICAL HONESTY & POST-QUANTUM FOUNDATION */}
-        <section id="security">
+        {/* SOURCE & INTEGRATIONS */}
+        <section>
           <div className={`container ${styles.proofSection}`}>
             <div>
-              <h2>Inspect every line and byte.</h2>
+              <h2>Explore the open source code.</h2>
               <p>
-                Audren is open-source Apache-2.0 across its Solana program, local browser prover, four optional SDKs
-                (Rust, TypeScript, Swift, Kotlin), and Gateway.
+                Compare the program deployed on Solana with its source. The program, browser prover, gateway and
+                SDKs for Rust, TypeScript, Swift and Kotlin use the Apache 2.0 license.
               </p>
 
               <div className={styles.linkGroups}>
                 <div className={styles.linkGroup}>
-                  <span className={styles.linkGroupLabel}>Try live in your browser</span>
+                  <span className={styles.linkGroupLabel}>Solana program</span>
                   <div className={styles.proofLinks}>
-                    <Link href="/demo/?mode=sandbox">
-                      Browser Sandbox <ArrowRight size={13} />
-                    </Link>
-                    <Link href="/demo/?tab=links">
-                      Claim Links <ArrowRight size={13} />
-                    </Link>
-                    <Link href="/demo/?tab=card">
-                      Everyday Spending Card <ArrowRight size={13} />
-                    </Link>
-                    <Link href="/demo/?tab=defi">
-                      Private DeFi <ArrowRight size={13} />
-                    </Link>
-                    <Link href="/demo/?mode=permissions">
-                      Proof Permissions <ArrowRight size={13} />
-                    </Link>
+                    <a href={AUDREN.explorerVerifiedBuildUrl} target="_blank" rel="noreferrer">
+                      Check the deployed build <ArrowUpRight size={13} />
+                    </a>
+                    <a href={AUDREN.githubCore} target="_blank" rel="noreferrer">
+                      Protocol source <ArrowUpRight size={13} />
+                    </a>
                   </div>
                 </div>
 
                 <div className={styles.linkGroup}>
                   <span className={styles.linkGroupLabel}>Open-source &amp; specifications</span>
                   <div className={styles.proofLinks}>
-                    <a href={AUDREN.githubCore} target="_blank" rel="noreferrer">
-                      Protocol source <ArrowUpRight size={13} />
-                    </a>
                     <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer">
                       Cloudflare Gateway <ArrowUpRight size={13} />
                     </a>
                     <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
-                      4-Language Examples <ArrowUpRight size={13} />
+                      SDK examples <ArrowUpRight size={13} />
                     </a>
                     <Link href="/architecture/">
-                      Protocol Spec &amp; Opcodes <ArrowRight size={13} />
+                      Program specification <ArrowRight size={13} />
                     </Link>
                     <Link href="/developers/">
-                      SDK Docs &amp; Program CPI <ArrowRight size={13} />
+                      Developer guides <ArrowRight size={13} />
                     </Link>
                   </div>
                 </div>
@@ -807,36 +736,35 @@ export function LandingExperience() {
             </div>
 
             <div className={styles.asideStack}>
-              <aside className={styles.trustAside}>
-                <h3>What is post-quantum today?</h3>
+              <article className={styles.trustAside}>
+                <h3>What protects the payment?</h3>
                 <p>
-                  Note ownership, shielded spend proofs, Everyday Spending Cards, and repeat contact channels are 100%
-                  hash-based with zero elliptic curves and zero trusted setup. First-contact handshakes use hybrid
-                  post-quantum X-Wing. Solana’s outer transaction envelope still uses Ed25519 today until the base chain
-                  activates native PQ signers.
+                  Audren uses hash-based ownership, spend proofs, Spending Cards and repeat payment channels. First contact uses hybrid
+                  X-Wing encryption. The proofs require no trusted setup. Solana still uses Ed25519 signatures for the outer transaction.
                 </p>
                 <div className={styles.trustAsideLinks}>
                   <Link href="/architecture/#quantum-readiness">
-                    Primitive readiness matrix <ArrowRight size={14} />
+                    Cryptography details <ArrowRight size={14} />
                   </Link>
                   <Link href="/faq/">
                     Plain-language FAQ <ArrowRight size={14} />
                   </Link>
                 </div>
-              </aside>
+              </article>
 
-              <aside className={styles.trustAside}>
-                <h3>Before using real funds</h3>
+              <article className={styles.trustAside}>
+                <h3>Build with or without a gateway</h3>
                 <p>
-                  Audren is open-source and pre-audit. Always back up your recovery seed. Per-mint safety guards cap
-                  outflows, and whole-note exits remain available during a soft pause within those per-mint caps. A note above
-                  its mint’s per-withdrawal cap cannot exit whole until the soft pause ends, and a hard pause by the pool
-                  authority stops all pool spends. Token issuers retain their underlying mint freeze controls.
+                  Apps can use the published instructions without an SDK. Submit directly, use an independent gateway
+                  to pay network fees or run your own.
                 </p>
-                <Link href="/architecture/">
-                  Read the security model &amp; spec <ArrowRight size={14} />
-                </Link>
-              </aside>
+                <div className={styles.trustAsideLinks}>
+                  <Link href="/gateways/">Policy builder &amp; setup <ArrowRight size={14} /></Link>
+                  <a href={AUDREN.cloudflareDeployGatewayUrl} target="_blank" rel="noreferrer">
+                    Deploy to Cloudflare Workers <ArrowUpRight size={14} />
+                  </a>
+                </div>
+              </article>
             </div>
           </div>
         </section>
@@ -845,21 +773,20 @@ export function LandingExperience() {
         <section className={styles.closing}>
           <div className={`container ${styles.closingInner}`}>
             <div>
-              <h2>Use the app, adopt an SDK, or talk straight to Solana.</h2>
+              <h2>Try your first private payment.</h2>
               <p>
-                Audren is an open, neutral protocol—use the browser wallet, any of our four optional SDKs, your own
-                gateway, or raw Solana instructions from the published IDLs.
+                Run a sample with test funds in your browser. You can see the result without connecting a wallet.
               </p>
             </div>
             <div className={styles.actions}>
-              <Link href="/demo/" className="btn-paper">
-                Open App
+              <Link href={sandboxHref} className="btn-paper">
+                <SamplePaymentLabel />
+              </Link>
+              <Link href="/demo/" className={styles.buildLink}>
+                Open App <ArrowRight size={15} />
               </Link>
               <Link href="/developers/" className={styles.buildLink}>
-                Developer docs &amp; SDKs <ArrowRight size={15} />
-              </Link>
-              <Link href="/gateways/" className={styles.buildLink}>
-                Deploy a Gateway <ArrowRight size={15} />
+                Developer docs <ArrowRight size={15} />
               </Link>
             </div>
           </div>

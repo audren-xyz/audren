@@ -1,0 +1,117 @@
+.panel {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 0 clamp(16px, 3vw, 36px);
+}
+
+.options, .action, .version, .success strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.options {
+  border-bottom: 1px solid var(--rule);
+  gap: 0 24px;
+}
+
+.options button {
+  padding-block: 16px;
+  font-size: 15px;
+  line-height: 1.35;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.options button[aria-pressed=true] {
+  color: var(--vault);
+  border-color: currentColor;
+  font-weight: 600;
+}
+
+.options button:hover {
+  color: var(--ink);
+}
+
+.body {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 6%;
+  align-items: center;
+  margin-block: 26px;
+}
+
+.body h2 {
+  font: 400 clamp(28px, 3vw, 38px)/1.1 var(--font-serif), Georgia, serif;
+  letter-spacing: -.025em;
+  margin-bottom: 10px;
+}
+
+.body p {
+  font-size: 16px;
+  color: var(--ink-secondary);
+  max-width: 50ch;
+}
+
+.panel dl > div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding-block: 8px;
+  color: var(--ink-secondary);
+}
+
+.panel dl > div + div { border-top: 1px solid var(--rule); }
+.panel dl > div:nth-child(2), .success { color: var(--vault); }
+.panel dd { font: 500 17px var(--font-mono), monospace; }
+.hidden { display: inline-flex; align-items: center; gap: 6px; color: var(--vault); }
+.panel details p + p { margin-top: 10px; }
+.action { font-size: 14px; color: var(--muted); }
+.action :is(button, a) { min-height: 46px; font-size: 15px; padding-inline: 20px; }
+.failure { padding: 14px 16px; font-size: 15px; margin-bottom: 16px; background: var(--vermilion-tint); color: var(--vermilion); }
+.success {
+  background: var(--vault) url("/engraving.svg") right -18% center / 45% auto no-repeat;
+  border-radius: 5px;
+  padding: 20px 33% 20px 22px;
+  color: var(--paper);
+}
+.success strong { font-size: 14px; gap: 7px; margin-bottom: 10px; }
+.success h2 { font-size: clamp(26px, 2.1vw, 32px); text-wrap: balance; }
+.success p { font-size: 14px; color: var(--paper); }
+.version { font: 13px/1.5 var(--font-mono), monospace; }
+@media (prefers-reduced-motion: no-preference) {
+  .success { animation: printReceipt .28s ease-out; }
+  @keyframes printReceipt {
+    from { opacity: .65; transform: translateY(-4px); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+.panel details { margin-top: 20px; border-top: 1px solid var(--rule); color: var(--ink-secondary); font-size: 14px; }
+.panel summary { padding-block: 14px; cursor: pointer; font-weight: 500; }
+.panel details p { max-width: 80ch; }
+.version { padding-block: 10px 18px; gap: 6px; }
+
+@media (max-width: 700px) {
+  .body { grid-template-columns: 1fr; margin-block: 16px; gap: 10px; }
+  .body p, .panel dl { font-size: 15px; }
+  .panel dd { font-size: 15px; }
+  .options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+  .options button { font-size: 14px; padding-block: 12px; text-wrap: balance; }
+  .action { font-size: 13px; }
+  .success { padding: 15px 33% 15px 16px; }
+  .action :is(button, a) { flex-grow: 1; font-size: 14px; padding-inline: 12px; }
+  .action { gap: 8px; justify-content: center; }
+  .action span { width: 100%; text-align: center; }
+  .panel summary { min-height: 44px; }
+}
+
+@media (min-width: 701px) and (max-width: 1000px), (max-width: 380px) {
+  .success { background-image: none; padding: 16px; }
+  .panel dd { font-size: 14px; }
+}

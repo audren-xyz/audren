@@ -1,0 +1,224 @@
+.receipt {
+  --inset: clamp(20px, 2.2vw, 34px);
+  width: 100%;
+  max-width: 550px;
+  min-width: 0;
+  margin: 0;
+  background: var(--sheet);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px #241c0f12, 0 12px 25px -18px #241c0f38, inset 0 0 0 1px #33290e24;
+  container-type: inline-size;
+}
+
+.note {
+  background: #143f31 url("/engraving.svg") right -26px center / auto 100% no-repeat;
+  color: var(--paper);
+  padding: 24px var(--inset);
+  border-radius: 8px 8px 0 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  position: relative;
+  line-height: 1.15;
+}
+
+.note::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  border-bottom: 2px dashed #143f31;
+}
+
+.note > span:first-child {
+  color: #d0e0d4;
+  font-size: 14px;
+}
+
+.note strong {
+  font: 400 clamp(52px, 14cqi, 72px)/1 var(--font-serif), Georgia, serif;
+  letter-spacing: -0.04em;
+  margin: 12px 0 6px;
+}
+
+.note strong span {
+  font-size: 0.58em;
+  letter-spacing: -0.025em;
+}
+
+.people {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 500;
+  font-size: 18px;
+}
+
+.ledger {
+  padding: 18px var(--inset) 24px;
+}
+
+.heading,
+.route,
+.route span,
+.heading button,
+.mask {
+  display: flex;
+  align-items: center;
+}
+
+.heading,
+.route {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.receipt .heading h2 {
+  font: 500 clamp(20px, 5.3cqi, 26px)/1.14 var(--font-serif), Georgia, serif;
+  letter-spacing: -0.02em;
+}
+
+.heading button {
+  flex-shrink: 0;
+  gap: 6px;
+  min-height: 44px;
+  color: var(--ink-muted);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.heading button:hover {
+  color: var(--vault);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ledger table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  text-align: left;
+  font-size: 16px;
+}
+
+.ledger th {
+  font-weight: 400;
+  color: var(--ink-muted);
+  font-size: 15px;
+}
+
+.ledger thead th {
+  padding-block: 10px;
+}
+
+.ledger tr {
+  border-bottom: 1px solid var(--rule);
+}
+
+.ledger tr > :last-child {
+  text-align: right;
+  color: var(--vault);
+  font-weight: 600;
+}
+
+.ledger tbody tr {
+  height: 42px;
+}
+
+.mask {
+  gap: 6px;
+  justify-content: center;
+  width: fit-content;
+  margin-inline-start: auto;
+  background: var(--vault);
+  color: var(--sheet);
+  border-radius: 2px;
+  padding: 4px 12px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.route {
+  margin-block: 14px 10px;
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+.route span {
+  position: relative;
+  color: var(--vault);
+  flex-shrink: 0;
+}
+
+.route select {
+  appearance: none;
+  cursor: pointer;
+  padding: 6px 26px 6px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background-color: var(--sheet);
+  min-height: 44px;
+  font-weight: 600;
+  text-align: right;
+  text-align-last: right;
+}
+
+.route svg {
+  pointer-events: none;
+  position: absolute;
+  right: 7px;
+}
+
+.ledger p {
+  color: var(--ink-muted);
+  font-size: 14px;
+  line-height: 1.48;
+  min-height: 3lh;
+  text-wrap: pretty;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mask {
+    animation: cover .48s cubic-bezier(.22,.7,.34,1) both;
+  }
+
+  tr:nth-child(2) .mask { animation-delay: .11s; }
+
+  @keyframes cover {
+    0% { clip-path: inset(0 100% 0 0); }
+    100% { clip-path: inset(0); }
+  }
+}
+
+@container (max-width: 420px) {
+  .note {
+    padding-block: 18px;
+    background-position: right -26px center;
+    background-size: auto 90%;
+  }
+
+  .note strong { margin: 8px 0 3px; }
+  .people { font-size: 16px; }
+  .ledger { padding-block: 10px 18px; }
+  .ledger thead th { padding: 6px 0; }
+  .ledger tbody tr { height: 38px; }
+  .ledger table { font-size: 15px; }
+  .ledger th, .route, .heading button, .mask { font-size: 13px; }
+  .mask { padding-inline: 8px; }
+  .route { margin-block: 10px 8px; }
+  .ledger p { min-height: 4lh; }
+}
+
+@container (max-width: 330px) {
+  .note, .ledger { padding-inline: 14px; }
+  .note { background-size: auto 78%; }
+  .receipt .heading h2 { font-size: 18px; }
+  .heading button { font-size: 0; gap: 0; width: 38px; justify-content: center; }
+  .ledger table { font-size: 14px; }
+  .ledger tr > :first-child { width: 36%; }
+  .route { flex-wrap: wrap; gap: 0; }
+  .route select { padding-inline-start: 6px; }
+}
+
+@media (prefers-reduced-motion: reduce), (scripting: none) {
+  .heading button { display: none; }
+}

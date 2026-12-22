@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ChevronDown } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
@@ -11,12 +11,14 @@ import s from "./SubpageShell.module.css";
 export function FaqExperience() {
   const [openId, setOpenId] = useState<string>("what-is-audren");
 
+  const anchor = useRef("");
+
   useEffect(() => {
-    if (typeof window === "undefined") return;
     const validIds = new Set(FAQ_ENTRIES.map((f) => f.id));
     const syncHash = () => {
       const hash = window.location.hash.replace(/^#/, "");
       if (hash && validIds.has(hash)) {
+        anchor.current = hash;
         setOpenId(hash);
       }
     };
@@ -24,6 +26,16 @@ export function FaqExperience() {
     window.addEventListener("hashchange", syncHash);
     return () => window.removeEventListener("hashchange", syncHash);
   }, []);
+
+  // Closing the previous answer moves the target after Next's initial hash scroll.
+  useEffect(() => {
+    if (!openId || anchor.current !== openId) return;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById(openId)?.scrollIntoView({ block: "start" });
+      anchor.current = "";
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [openId]);
 
   return (
     <div className={`page-shell ${s.page}`}>

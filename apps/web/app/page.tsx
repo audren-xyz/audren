@@ -4,7 +4,7 @@ import { buildPageMetadata } from "@/lib/metadata";
 export const metadata = buildPageMetadata({
   absoluteTitle: "Audren — Private Payments on Solana",
   description:
-    "Send SOL, SPL, and Token-2022 assets privately on Solana, pay for everyday purchases with a Spending Card, swap through DeFi without exposing your vault, and share scoped balance proofs.",
+    "Send SOL or tokens between Audren vaults while keeping the recipient and amount private on Solana. Try a sample payment in your browser without a wallet.",
   path: "/",
 });
 

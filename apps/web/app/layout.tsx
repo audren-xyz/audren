@@ -8,7 +8,6 @@ import "./globals.css";
 const newsreader = Newsreader({
   subsets: ["latin"],
   weight: ["400", "500", "600"],
-  style: ["normal", "italic"],
   variable: "--font-serif",
   display: "swap",
 });
@@ -24,6 +23,7 @@ const ibmPlexMono = IBM_Plex_Mono({
   subsets: ["latin"],
   weight: ["400", "500", "600"],
   variable: "--font-mono",
+  preload: false,
   display: "swap",
 });
 

@@ -815,6 +815,29 @@ export function DemoExperience() {
   const [vaultStorageStatus, setVaultStorageStatus] = useState<VaultStorageStatus | "opening">("opening");
   const [lens, setLens] = useState<PerspectiveLens>("owner");
   const modeResolved = hydrated;
+  const previousMode = useRef(mode);
+
+  // Next preserves scroll when just the query changes. A sandbox visitor opening
+  // the live wallet must land above the backup warning and cluster selector.
+  useEffect(() => {
+    const openingWallet = previousMode.current === "sandbox" && mode === "wallet";
+    previousMode.current = mode;
+    if (!openingWallet || urlTabParam) return;
+    window.scrollTo(0, 0);
+    if (document.activeElement?.getAttribute("role") !== "tab") {
+      document.getElementById("workspace-title")?.focus({ preventScroll: true });
+    }
+  }, [mode, urlTabParam]);
+
+  // Deep links arrive before the client-only workspace exists. Focus the requested
+  // action once it mounts, without skipping any warnings above the workbench.
+  useEffect(() => {
+    if (!modeResolved || mode !== "wallet" || !urlTabParam || window.location.hash !== "#actions") return;
+    const action = document.getElementById(`wallet-tab-${urlDefaultTab}`);
+    if (!action || document.querySelector('main [role="alert"]')) return;
+    action.focus({ preventScroll: true });
+    document.getElementById("actions")?.scrollIntoView({ block: "start" });
+  }, [modeResolved, mode, urlTabParam, urlDefaultTab]);
 
   // Seed & Wallet
   const [seedHex, setSeedHex] = useState<string>("");
@@ -948,6 +971,7 @@ export function DemoExperience() {
 
   // Operation Feedback
   const [opBusy, setOpBusy] = useState<string | null>(null);
+  const [connectError, setConnectError] = useState<string | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
   const [opSuccess, setOpSuccess] = useState<{
     title: string;
@@ -2562,11 +2586,14 @@ export function DemoExperience() {
   // Wallet Connection & Transaction Signing Helpers
   // =========================================================================
 
-  async function handleConnectWallet() {
-    setOpError(null);
+  async function handleConnectWallet(fromToolbar = false) {
+    // Keep a connection error beside the button that initiated it.
+    const reportError = fromToolbar ? setConnectError : setOpError;
+    setConnectError(null);
+    if (!fromToolbar) setOpError(null);
     const inj = getInjectedWallet();
     if (!inj) {
-      setOpError("No supported Solana browser wallet detected. Install Phantom or Solflare (or use Sandbox / Permissions without a wallet).");
+      reportError("No supported Solana wallet detected. Open this page in Phantom or Solflare.");
       return;
     }
     try {
@@ -2579,7 +2606,7 @@ export function DemoExperience() {
         setExitRecipient(pk);
       }
     } catch (e) {
-      setOpError(explainOperationError(e));
+      reportError(explainOperationError(e));
     }
   }
 
@@ -5838,6 +5865,7 @@ export function DemoExperience() {
   }
 
   useEffect(() => {
+    if (mode !== "wallet") return;
     let cancelled = false;
     void fetchBounded(fetch.bind(globalThis), "/api/swap/providers", { method: "GET" }, {
       label: "Swap provider list",
@@ -5873,7 +5901,7 @@ export function DemoExperience() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [mode]);
 
   async function handleQuotePrivateSwap() {
     if (!activeAsset) return;
@@ -6986,9 +7014,11 @@ export function DemoExperience() {
   }
 
   function switchMode(next: AppMode, permView?: PermissionsSubView) {
+    setConnectError(null);
     setOpError(null);
     setOpSuccess(null);
     const params = new URLSearchParams(searchParams.toString());
+    if (next !== "sandbox") params.delete("sampleFee");
     if (next === "wallet") {
       params.delete("mode");
       params.delete("sample");
@@ -7092,12 +7122,12 @@ export function DemoExperience() {
   return (
     <div className="page-shell demo-page">
       <SiteHeader current={mode === "permissions" ? "permissions" : "demo"} />
-      <main>
+      <main id="main" tabIndex={-1}>
         <div className="container">
           {/* Top Header & Swiss Mode Switcher */}
           <div className="demo-header">
             <div>
-              <h1>
+              <h1 id="workspace-title" tabIndex={-1}>
                 {!modeResolved
                   ? "Audren App"
                   : mode === "permissions"
@@ -7112,8 +7142,17 @@ export function DemoExperience() {
                   : mode === "permissions"
                     ? "Share a scoped single-transaction view key (audtx1…), export a selected Audit Bundle, verify directly on Solana with no wallet, or issue short-lived balance proofs."
                     : mode === "sandbox"
-                      ? "Try real local browser proofs, isolated Spending Card taps, and encrypted contact channels with no wallet required."
-                      : "Shield compatible SOL, SPL, or Token-2022 assets, send privately, share Claim Links, pay with a Spending Card, or use Private DeFi—with or without a gateway."}
+                      ? "Try a payment and verify its proof in your browser. No wallet or real funds needed."
+                      : (
+                        <>
+                          Start with <button
+                            type="button"
+                            className="backup-jump"
+                            onClick={() => document.getElementById("seed-backup-toggle")?.focus()}
+                          >Seed &amp; backup</button> to save your recovery seed. Use Shield to add funds, then Private Send
+                          to pay an Audren address. This app has not yet had an independent audit.
+                        </>
+                      )}
               </p>
             </div>
 
@@ -7180,11 +7219,11 @@ export function DemoExperience() {
                       aria-label="Transaction submission route"
                       value={submissionMode}
                       onChange={(e) => setSubmissionMode(e.target.value as SubmissionMode)}
-                      style={{ ...INPUT_STYLE, width: "auto", maxWidth: "100%", minWidth: 0, padding: "6px 10px", fontSize: 12.5 }}
+                      style={{ ...INPUT_STYLE, width: "auto", maxWidth: "100%", minWidth: 0, minHeight: 44, padding: "6px 10px", fontSize: 14 }}
                     >
-                      <option value="gateway">Route: Audren Gateway (pay fee in token)</option>
-                      <option value="custom">Route: Custom Gateway URL</option>
-                      <option value="direct">Route: Direct Self-Pay (SOL, no gateway)</option>
+                      <option value="gateway">Audren Gateway · token fee</option>
+                      <option value="custom">Custom gateway URL</option>
+                      <option value="direct">Direct self-pay · SOL</option>
                     </select>
 
                     {submissionMode === "custom" && (
@@ -7237,7 +7276,7 @@ export function DemoExperience() {
                     : syncError
                       ? "Sync failed"
                       : ledger
-                        ? `Synced · ${ledger.pool.nextSeq.toLocaleString("en-US")} notes · ${recoveredNotes.length} unspent`
+                        ? `Synced · ${ledger.pool.nextSeq.toLocaleString("en-US")} pool notes · ${recoveredNotes.length} unspent in your vault`
                         : "Ready"}
                   {lastSyncedAt && !syncing && !syncError ? ` · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
                 </span>
@@ -7262,7 +7301,7 @@ export function DemoExperience() {
                     className="connected-wallet-chip"
                   />
                 ) : (
-                  <button type="button" className="btn-primary" style={{ padding: "7px 13px", fontSize: 12.5 }} onClick={handleConnectWallet}>
+                  <button type="button" className="btn-primary" style={{ padding: "8px 14px", minHeight: 44, fontSize: 14 }} onClick={() => void handleConnectWallet(true)}>
                     <Wallet size={13} /> Connect Solana wallet
                   </button>
                 )}
@@ -7270,8 +7309,17 @@ export function DemoExperience() {
             </div>
           )}
 
+          {modeResolved && mode !== "sandbox" && !connectedPubkey && connectError && (
+            <div className="wallet-connect-error" role="alert">
+              <span>{connectError}</span>
+              <Link href="/demo/?mode=sandbox">Try a payment without a wallet</Link>
+            </div>
+          )}
+
           {modeResolved && mode !== "sandbox" && syncError && (
             <div
+              id="wallet-sync-error"
+              tabIndex={-1}
               role="alert"
               style={{
                 marginBottom: 16,
@@ -7962,6 +8010,8 @@ export function DemoExperience() {
                       type="button"
                       className="btn-secondary"
                       style={{ padding: "5px 10px", fontSize: 12 }}
+                      id="seed-backup-toggle"
+                      aria-expanded={showSeedTools}
                       onClick={() => setShowSeedTools((v) => !v)}
                     >
                       <KeyRound size={12} /> {showSeedTools ? "Hide backup" : "Seed & backup"}
@@ -8250,6 +8300,7 @@ export function DemoExperience() {
               {/* Action Workbench (6 First-Class Tabs) */}
               <div style={{ background: "var(--sheet)", border: "1px solid var(--rule)", borderRadius: 6, padding: 24 }}>
                 <div
+                  id="actions"
                   role="tablist"
                   aria-label="Vault actions"
                   style={{ display: "flex", flexWrap: "wrap", gap: 6, borderBottom: "1px solid var(--rule)", paddingBottom: 14, marginBottom: 18 }}
@@ -8270,7 +8321,7 @@ export function DemoExperience() {
                       type="button"
                       role="tab"
                       aria-selected={walletTab === id}
-                      aria-controls={walletTab === id && (id === "card" ? Boolean(activeCardAsset) : Boolean(activeAsset)) ? `wallet-panel-${id}` : undefined}
+                      aria-controls={walletTab === id ? `wallet-panel-${id}` : undefined}
                       tabIndex={walletTab === id ? 0 : -1}
                       className={walletTab === id ? "btn-primary" : "btn-secondary"}
                       style={{ padding: "8px 13px", fontSize: 13 }}
@@ -8392,6 +8443,21 @@ export function DemoExperience() {
                         </button>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {!(walletTab === "card" ? activeCardAsset : activeAsset) && (
+                  <div id={`wallet-panel-${walletTab}`} role="tabpanel" aria-labelledby={`wallet-tab-${walletTab}`}>
+                    <div role="status" className="wallet-asset-status">
+                      {syncError ? (
+                        <>
+                          Assets unavailable.{" "}
+                          <button type="button" onClick={() => document.getElementById("wallet-sync-error")?.focus()}>
+                            Review the sync error
+                          </button>
+                        </>
+                      ) : "Loading wallet assets…"}
+                    </div>
                   </div>
                 )}
 

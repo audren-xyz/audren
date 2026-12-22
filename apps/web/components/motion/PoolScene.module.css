@@ -57,7 +57,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.3;
   color: var(--ink-secondary);
@@ -73,7 +73,7 @@
   background: #f1dfbd;
   color: #5b3d17;
   font-family: var(--font-mono), ui-monospace, monospace;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1.6;
 }
@@ -82,15 +82,11 @@
 
 .keyChip {
   position: relative;
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .keyLock {
   opacity: 0.75;
-}
-
-.keyStamp {
-  margin-top: -2px;
 }
 
 .noteCard {
@@ -105,13 +101,13 @@
 }
 
 .noteLabel {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted);
 }
 
 .noteValue {
   font-family: var(--font-mono), ui-monospace, monospace;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--ink);
   overflow-wrap: anywhere;
@@ -119,7 +115,7 @@
 }
 
 .noteDetail {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--vault);
   animation: flipIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -191,7 +187,7 @@
 }
 
 .spentLabel {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -389,7 +385,6 @@
 
   .zoneLabel { font-size: 12px; }
   .packet { transition: opacity 0.2s ease; }
-  .zoneDevice .keyStamp { grid-column: 2; grid-row: 3; }
   .zoneDevice .noteCard { grid-column: 2; grid-row: 2; }
 
   .dockRow {

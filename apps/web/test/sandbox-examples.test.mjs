@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { SUITE_1IN_UNION, SUITE_2IN_UNION } from "@audren-xyz/sdk";
+import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
+import { loadLib } from "./helpers/load-lib.mjs";
+
+const { SAMPLES } = await loadLib("sandbox-examples");
+
+test("The public sandbox verifies each displayed example with the shipped browser prover", async () => {
+  const wasm = await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url));
+  const prover = await AudrenWasmProver.fromBytes(wasm);
+  // Fixed fixtures from wasm_prove_suite. The first is also the landing page example.
+  assert.deepEqual(SAMPLES.map(({ suite, hasBob, start, amount, change }) => [suite, hasBob, start, amount, change]), [
+    [SUITE_1IN_UNION, true, "50", "30", "20"],
+    [SUITE_2IN_UNION, true, "50 + 18.50", "30", "38.50"],
+    [SUITE_1IN_UNION, false, "50", "4.76", "45.24"],
+  ]);
+  for (const { suite, hasBob, name } of SAMPLES) {
+    const result = prover.runSandboxSuite(suite, hasBob);
+    assert.equal(result.verified, true, name);
+    assert.ok(result.proofLen > 0, name);
+  }
+});
+
+test("Fee examples stay on the sandbox route and retain the selected public fee payer", async () => {
+  const { exampleRoute, sampleHref } = await loadLib("payment-example");
+  for (const [id, payer] of [["token", "Gateway"], ["direct", "Alice"], ["sponsored", "Gateway"]]) {
+    const href = new URL(sampleHref(exampleRoute(id)), "https://audren.xyz/");
+    assert.equal(href.pathname, "/demo/");
+    assert.equal(href.searchParams.get("mode"), "sandbox");
+    const selected = exampleRoute(href.searchParams.get("sampleFee"));
+    assert.equal(selected.id, id);
+    assert.equal(selected.payer, payer);
+  }
+  assert.equal(exampleRoute("unknown").id, "token");
+});

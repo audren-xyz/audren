@@ -32,13 +32,14 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         </div>
 
         <div className="footer-links-group">
-          <h4>Product</h4>
+          <h2>Product</h2>
           <Link href="/demo/" aria-current={current === "demo" ? "page" : undefined}>
-            Open App &amp; Sandbox
+            Open App
           </Link>
-          <Link href="/demo/?tab=links">Claim Links</Link>
-          <Link href="/demo/?tab=card">Everyday Spending Card</Link>
-          <Link href="/demo/?tab=defi">Private DeFi</Link>
+          <Link href="/demo/?mode=sandbox">Try a payment</Link>
+          <Link href="/demo/?tab=links#actions">Claim Links</Link>
+          <Link href="/demo/?tab=card#actions">Everyday Spending Card</Link>
+          <Link href="/demo/?tab=defi#actions">Private DeFi</Link>
           <Link href="/demo/?mode=permissions" aria-current={current === "permissions" ? "page" : undefined}>
             Proof Permissions
           </Link>
@@ -54,7 +55,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         </div>
 
         <div className="footer-links-group">
-          <h4>Developers</h4>
+          <h2>Developers</h2>
           <Link href="/developers/" aria-current={current === "developers" ? "page" : undefined}>
             Start building (4 SDKs)
           </Link>
@@ -78,7 +79,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         </div>
 
         <div className="footer-links-group">
-          <h4>SDKs &amp; Runtime</h4>
+          <h2>SDKs &amp; Runtime</h2>
           <Link href="/developers/#typescript">TypeScript (@audren-xyz/sdk)</Link>
           <Link href="/developers/#rust">Rust &amp; Program CPI</Link>
           <Link href="/developers/#swift">Swift (iOS / macOS)</Link>
@@ -89,7 +90,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         </div>
 
         <div className="footer-links-group">
-          <h4>Trust &amp; Legal</h4>
+          <h2>Trust &amp; Legal</h2>
           <Link href="/privacy/" aria-current={current === "privacy" ? "page" : undefined}>
             Privacy
           </Link>

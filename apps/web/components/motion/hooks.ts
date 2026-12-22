@@ -40,21 +40,6 @@ function usePageVisible(): boolean {
   )
 }
 
-const noopSubscribe = () => () => {}
-
-/**
- * False in the static HTML and during hydration, true afterwards. Scenes use
- * it to ship their finished state to crawlers, link previews and no-JS
- * visitors, and only "arm" the opening animation once scripts are running.
- */
-export function useHydrated(): boolean {
-  return useSyncExternalStore(
-    noopSubscribe,
-    () => true,
-    () => false,
-  )
-}
-
 interface InViewOptions {
   /**
    * Viewport band the element has to reach, as an IntersectionObserver

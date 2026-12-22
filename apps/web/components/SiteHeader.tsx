@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight, Menu, X } from "lucide-react";
 import { AUDREN } from "@/lib/protocol";
@@ -30,11 +31,17 @@ function closeMenu() {
   document.getElementById("site-menu")?.hidePopover?.();
 }
 
+function returnToMenuButton() {
+  closeMenu();
+  document.querySelector<HTMLButtonElement>('[popoverTarget="site-menu"]')?.focus({ preventScroll: true });
+}
+
 function NavigationLinks({ current }: { current: NavSection }) {
   return (
     <>
       {NAV_LINKS.map(([route, label]) => (
         <Link
+          prefetch={false}
           key={route}
           onNavigate={closeMenu}
           href={`/${route}/`}
@@ -44,6 +51,7 @@ function NavigationLinks({ current }: { current: NavSection }) {
         </Link>
       ))}
       <Link
+        prefetch={false}
         href="/demo/?mode=permissions"
         onNavigate={closeMenu}
         aria-current={current === "permissions" ? "page" : undefined}
@@ -55,8 +63,27 @@ function NavigationLinks({ current }: { current: NavSection }) {
 }
 
 export function SiteHeader({ current = "home" }: { current?: NavSection }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const wide = window.matchMedia("(min-width: 1051px)");
+    wide.addEventListener("change", closeMenu);
+    return () => wide.removeEventListener("change", closeMenu);
+  }, [menuOpen]);
+
   return (
     <header className="site-header">
+      {(current === "home" || current === "demo" || current === "permissions") && (
+        <Link
+          className="skip-link"
+          href="#main"
+          prefetch={false}
+          onNavigate={() => document.getElementById("main")?.focus({ preventScroll: true })}
+        >
+          Skip to content
+        </Link>
+      )}
       <div className="container header-inner">
         <Link className="brand-mark" href="/" aria-label="Audren home">
           <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
@@ -72,7 +99,7 @@ export function SiteHeader({ current = "home" }: { current?: NavSection }) {
         </nav>
 
         <div className="header-actions">
-          <button type="button" className="nav-toggle" popoverTarget="site-menu">
+          <button type="button" className="nav-toggle" popoverTarget="site-menu" aria-expanded={menuOpen} aria-controls="site-menu">
             <Menu size={16} aria-hidden="true" /> Menu
           </button>
           <a className="header-ghost-link" href={AUDREN.githubCore} target="_blank" rel="noreferrer">
@@ -80,6 +107,7 @@ export function SiteHeader({ current = "home" }: { current?: NavSection }) {
           </a>
           <Link
             className={`header-demo-btn ${current === "demo" ? "is-active" : ""}`}
+            prefetch={false}
             href="/demo/"
             aria-current={current === "demo" ? "page" : undefined}
           >
@@ -88,8 +116,28 @@ export function SiteHeader({ current = "home" }: { current?: NavSection }) {
         </div>
       </div>
 
-      <nav id="site-menu" popover="auto" className="mobile-subnav" aria-label="Site navigation">
-        <button className="nav-close" type="button" popoverTarget="site-menu" popoverTargetAction="hide">
+      <nav
+        id="site-menu"
+        popover="auto"
+        className="mobile-subnav"
+        aria-label="Site navigation"
+        onToggle={(event) => {
+          const open = event.currentTarget.matches(":popover-open");
+          setMenuOpen(open);
+          if (open) event.currentTarget.querySelector("button")?.focus();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" ||
+            (event.key === "Tab" && event.shiftKey && event.target === event.currentTarget.querySelector("button"))) {
+            event.preventDefault();
+            returnToMenuButton();
+          }
+        }}
+        onBlur={(event) => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeMenu();
+        }}
+      >
+        <button className="nav-close" type="button" popoverTarget="site-menu" popoverTargetAction="hide" onClick={returnToMenuButton}>
           <X size={16} aria-hidden="true" /> Close
         </button>
         <NavigationLinks current={current} />

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-150 -104 300 208" fill="none">
+  <!-- A rosette drawn from a single pair of interlaced ellipses. -->
+  <defs>
+    <g id="petal">
+      <ellipse rx="124" ry="57"/>
+      <ellipse rx="101" ry="69" transform="rotate(3)"/>
+    </g>
+    <g id="fan">
+      <use xlink:href="#petal"/>
+      <use xlink:href="#petal" transform="rotate(6)"/>
+      <use xlink:href="#petal" transform="rotate(12)"/>
+      <use xlink:href="#petal" transform="rotate(18)"/>
+      <use xlink:href="#petal" transform="rotate(24)"/>
+    </g>
+  </defs>
+  <g stroke="#c4ddbc" stroke-width=".65" opacity=".58">
+    <use xlink:href="#fan"/>
+    <use xlink:href="#fan" transform="rotate(30)"/>
+    <use xlink:href="#fan" transform="rotate(60)"/>
+    <use xlink:href="#fan" transform="rotate(90)"/>
+    <use xlink:href="#fan" transform="rotate(120)"/>
+    <use xlink:href="#fan" transform="rotate(150)"/>
+    <circle r="52"/>
+    <circle r="47" stroke-width="6" stroke-dasharray=".7 2.6"/>
+    <circle r="42"/>
+    <circle r="39"/>
+  </g>
+  <path d="M0-25 21 21H10L0-2-10 21H-21Z" fill="#f4f1ea"/>
+  <path d="M-6 14H6V21H-6Z" fill="#e9b29c"/>
+</svg>

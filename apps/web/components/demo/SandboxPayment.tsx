@@ -1,0 +1,177 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { ArrowRight, CheckCircle2, Loader2, LockKeyhole, ShieldCheck } from "lucide-react";
+import { SUITE_2IN_UNION } from "@audren-xyz/sdk";
+import { exampleRoute } from "@/lib/payment-example";
+import { SAMPLES } from "@/lib/sandbox-examples";
+import { CopyableId } from "@/components/CopyableId";
+import { AUDREN, shortHash } from "@/lib/protocol";
+import { loadVerifiedProver, yieldToPaint } from "./demo-types";
+import type { SandboxReply, SandboxRun } from "./sandbox.worker";
+import s from "./SandboxPayment.module.css";
+
+export function SandboxPayment() {
+  const route = exampleRoute(useSearchParams().get("sampleFee"));
+  const [sampleIndex, setSampleIndex] = useState(0);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState<SandboxReply | null>(null);
+  const [runs, setRuns] = useState(0);
+  const worker = useRef<Worker | null>(null);
+  const receipt = useRef<HTMLDivElement>(null);
+  const failure = useRef<HTMLParagraphElement>(null);
+  const actions = useRef<HTMLDivElement>(null);
+  const sample = SAMPLES[sampleIndex];
+  const verified = result && !("error" in result) && result.verified;
+
+  useEffect(() => {
+    // Start the isolated prover while the visitor reads the sample, never on the landing page.
+    try {
+      const task = new Worker(new URL("./sandbox.worker.ts", import.meta.url));
+      worker.current = task;
+      task.onerror = () => {
+        task.terminate();
+        worker.current = null;
+      };
+    } catch {
+      // Browsers without Worker support use the SDK directly on demand.
+    }
+    return () => {
+      worker.current?.terminate();
+      worker.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const feedback = verified ? receipt.current : failure.current;
+    if (!result || !feedback || !actions.current || !receipt.current) return;
+    const top = feedback.getBoundingClientRect().top;
+    const bottom = actions.current.getBoundingClientRect().bottom;
+    // Leave visitors who scrolled away undisturbed while the proof was running.
+    if (bottom <= 0 || receipt.current.getBoundingClientRect().top >= window.innerHeight) return;
+    if (top < 68 || bottom > window.innerHeight) {
+      feedback.scrollIntoView({ block: "start" });
+    }
+    if (document.activeElement === document.body || actions.current.contains(document.activeElement)) {
+      feedback.focus({ preventScroll: true });
+    }
+  }, [result, verified]);
+
+  function run() {
+    if (running) return;
+    setRunning(true);
+    setResult(null);
+    const finish = (data: SandboxReply) => {
+      setResult(data);
+      setRunning(false);
+      if (!("error" in data)) setRuns((n) => n + 1);
+    };
+    const runLocally = async () => {
+      worker.current?.terminate();
+      worker.current = null;
+      try {
+        await yieldToPaint();
+        const { prover } = await loadVerifiedProver();
+        if (receipt.current) finish(prover.runSandboxSuite(sample.suite, sample.hasBob));
+      } catch (error) {
+        finish({ error: error instanceof Error ? error.message : "Could not run the sample proof." });
+      }
+    };
+
+    const task = worker.current;
+    if (!task) return void runLocally();
+    task.onmessage = ({ data }: MessageEvent<SandboxReply>) => finish(data);
+    task.onerror = runLocally;
+    task.onmessageerror = runLocally;
+    try {
+      task.postMessage({ suite: sample.suite, hasBob: sample.hasBob } satisfies SandboxRun);
+    } catch {
+      void runLocally();
+    }
+  }
+
+  return (
+    <section className={s.panel} aria-labelledby="sample-title">
+      <div className={s.options} role="group" aria-label="Choose a sample">
+        {SAMPLES.map(({ name }, index) => (
+          <button
+            type="button"
+            key={name}
+            disabled={running}
+            aria-pressed={sampleIndex === index}
+            onClick={() => {
+              if (index !== sampleIndex) {
+                setSampleIndex(index);
+                setResult(null);
+              }
+            }}
+          >
+            {name}
+          </button>
+        ))}
+      </div>
+      <div role="status" aria-atomic="true">
+        <div className={s.body} ref={receipt} tabIndex={-1}>
+          <div className={verified ? s.success : undefined}>
+            {verified && <strong><CheckCircle2 size={17} aria-hidden="true" /> Verified locally</strong>}
+            <h2 id="sample-title">{sample.title}</h2>
+            <p>{verified ? "No money moved. This local sample excludes fees." : sample.description}</p>
+          </div>
+          {verified ? (
+            <dl>
+              <div><dt>{sample.hasBob ? "Bob sees" : "Public payout"}</dt><dd>{sample.amount} USDC</dd></div>
+              <div><dt>Alice keeps</dt><dd>{sample.change} USDC</dd></div>
+              {sample.hasBob ? (
+                <>
+                  <div><dt>Hidden on Solana</dt><dd className={s.hidden}><LockKeyhole size={14} aria-hidden="true" /> Bob &amp; amount</dd></div>
+                  <div><dt>Public fee payer</dt><dd>{route.receipt}</dd></div>
+                </>
+              ) : (
+                <div><dt>Public on withdrawal</dt><dd>Address &amp; amount</dd></div>
+              )}
+            </dl>
+          ) : (
+            <dl>
+              <div><dt>Alice starts with</dt><dd>{sample.start} USDC</dd></div>
+              <div><dt>{sample.hasBob ? "Bob receives" : "Public payout"}</dt><dd>{sample.amount} USDC</dd></div>
+              <div><dt>Alice keeps</dt><dd>{sample.change} USDC</dd></div>
+            </dl>
+          )}
+        </div>
+        {running && <span className="sr-only">Generating and verifying the proof on this device…</span>}
+      </div>
+      {result && ("error" in result || !result.verified) && (
+        <p role="alert" className={s.failure} tabIndex={-1} ref={failure}>
+          {"error" in result ? "The proof could not run. Check your connection and try again." : "The proof did not verify. Try again."} No funds moved.
+        </p>
+      )}
+      <div className={s.action} ref={actions}>
+        {verified && <Link href="/demo/" className="btn-primary">Open live wallet <ArrowRight size={15} aria-hidden="true" /></Link>}
+        <button type="button" className={verified ? "btn-secondary" : "btn-primary"} disabled={running} onClick={run}>
+          {running ? <Loader2 size={16} className="motion-safe:animate-spin" /> : <ShieldCheck size={16} />}
+          {running ? "Checking proof…" : result ? "Run again" : sample.hasBob ? "Run sample payment" : "Run sample withdrawal"}
+        </button>
+        {!verified && <span>Sample funds only. Fees excluded.</span>}
+      </div>
+      <details>
+        <summary>Proof details</summary>
+        {result && "error" in result && <p>{result.error}</p>}
+        {result && !("error" in result) && (
+          <span className={s.version}>Run #{runs} · {result.proveMs.toFixed(1)} ms proving · {result.proofLen.toLocaleString("en-US")} bytes</span>
+        )}
+        {sample.hasBob && <p>On a live send, the selected fee option determines what appears on Solana. {route.note}</p>}
+        <p>
+          The sandbox uses the Audren WebAssembly prover to generate and check a zero-knowledge proof with
+          {sample.suite === SUITE_2IN_UNION ? " two private inputs" : " one private input"} and simulated USDC.
+          Everything runs in your browser, separate from your vault. No proving key is needed.
+        </p>
+        <span className={s.version}>
+          WASM {(AUDREN.wasmBytes / 1024).toFixed(1)} KiB · SHA-256
+          <CopyableId value={AUDREN.wasmSha256} display={shortHash(AUDREN.wasmSha256, 10, 6)} copyLabel="Copy WASM prover SHA-256" />
+        </span>
+      </details>
+    </section>
+  );
+}

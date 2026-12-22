@@ -21,55 +21,55 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "dex",
     tab: "DEX aggregator",
     stops: ["One-time escrow", "DEX aggregator"],
-    stopNotes: ["Isolated temp account", "Multi-aggregator live · any DEX"],
+    stopNotes: ["Temporary account", "Jupiter by default"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
-      "A swap moves 100 USDC through a temporary one-time escrow into any compatible Solana DEX aggregator (live multi-aggregator routing in the app across Jupiter, bloXroute, Titan, DFlow, and OKX). Audren verifies your minimum output and returns proceeds directly to a new private note.",
+      "In this example a temporary account swaps 100 USDC for SOL. Audren checks your minimum and returns the proceeds to your vault. The app uses Jupiter by default.",
   },
   {
     id: "card-swap",
     tab: "Card swap",
     stops: ["Spending Card", "DEX aggregator"],
-    stopNotes: ["Single-tx card (public)", "~96% compute free"],
-    chips: ["card balance", "20 USDC", "WSOL ≥ min out", "output token acct"],
+    stopNotes: ["One transaction", "Public trade"],
+    chips: ["card balance", "20 USDC", "WSOL ≥ min out", "token account"],
     caption:
-      "Illustrative flow: an Everyday Spending Card swaps small SPL/Token-2022 amounts in one transaction through any compatible DEX router with ~96% of Solana’s compute budget free, delivering proceeds to your configured output token account (Card balances and swap amounts are public on Solana).",
+      "The card swaps 20 USDC in one transaction. The card balance, trade and receiving token account are all public. The proceeds go to that account.",
   },
   {
     id: "lend",
     tab: "Lending market",
     stops: ["One-time escrow", "Lending protocol"],
-    stopNotes: ["Isolated temp account", "Any lending CPI (Kamino · Jup Lend)"],
+    stopNotes: ["Temporary account", "SDK example"],
     chips: ["private note", "100 USDC", "deposit token", "private note"],
     caption:
-      "Illustrative SDK integration pattern: supply USDC to a Solana lending protocol (such as Kamino Lending via Direct Escrow CPI or Jupiter Lend Earn via disposable signer) while keeping your main Vault hidden. The supply amount and minted receipt token are public on Solana, while a fresh private note controls the output.",
+      "An app can supply 100 USDC to a lending market and return a receipt token to the vault. The supply amount and token are public. This is an SDK example.",
   },
   {
     id: "vault",
     tab: "Yield vault",
     stops: ["One-time escrow", "Yield vault"],
-    stopNotes: ["Isolated temp account", "Any share vault (Kamino · Jup Lend)"],
+    stopNotes: ["Temporary account", "SDK example"],
     chips: ["private note", "100 USDC", "vault shares", "private note"],
     caption:
-      "Illustrative SDK integration pattern: deposit into a Solana yield vault through a temporary one-time escrow and receive yield-bearing vault shares inside a shielded note.",
+      "An app can deposit 100 USDC into a yield vault through a temporary account and return the shares as a private note. This is an SDK example.",
   },
   {
     id: "stake",
     tab: "Liquid staking",
     stops: ["One-time escrow", "LST route"],
-    stopNotes: ["Isolated temp account", "Any LST (e.g. WSOL → JitoSOL)"],
+    stopNotes: ["Temporary account", "WSOL to JitoSOL"],
     chips: ["private note", "2 WSOL", "JitoSOL", "private note"],
     caption:
-      "Swap privately from wrapped SOL (WSOL) into liquid staking tokens without exposing your primary funding wallet to the router (traded amounts, tokens, and timing remain public on Solana).",
+      "Trade wrapped SOL for a liquid staking token such as JitoSOL. The amounts, tokens and timing remain public, and the output returns to the vault.",
   },
   {
     id: "custom",
     tab: "Custom program",
-    stops: ["One-time escrow", "Any Solana CPI"],
-    stopNotes: ["Isolated temp account", "Your contract or protocol"],
+    stops: ["One-time escrow", "Solana program"],
+    stopNotes: ["Temporary account", "Your contract or protocol"],
     chips: ["private note", "100 USDC", "output token", "private note"],
     caption:
-      "Audren is an unopinionated primitive: any Solana program that accepts SPL or Token-2022 tokens from an escrow account can receive shielded funds and return proceeds directly to a fresh private note (amounts, tokens, and timing remain public on Solana and can still create correlation risks).",
+      "A developer can use a compatible Solana program to exchange tokens and return the output to the vault. The trade remains public.",
   },
 ];
 
@@ -123,12 +123,12 @@ export function EscrowRail() {
           </div>
 
           {[
-            { title: flow.id === "card-swap" ? "Spending Card" : "Shared pool", note: flow.id === "card-swap" ? "Hash-locked allowance" : "Your sealed note" },
+            { title: flow.id === "card-swap" ? "Spending Card" : "Shared pool", note: flow.id === "card-swap" ? "Public balance" : "Your sealed note" },
             { title: flow.stops[0], note: flow.stopNotes[0] },
             { title: flow.stops[1], note: flow.stopNotes[1] },
             {
               title: flow.id === "card-swap" ? "Output Token Account" : "Shared pool",
-              note: flow.id === "card-swap" ? "Distinct SPL/T22 output" : "Reshielded as private note",
+              note: flow.id === "card-swap" ? "Receives tokens" : "New private note",
             },
           ].map((node, idx) => (
             <div key={idx} className={r.node} data-idx={idx} data-reached={phase >= idx ? "true" : "false"}>
