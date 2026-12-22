@@ -16,7 +16,9 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "costs",
     category: "Costs",
     q: "How much does a payment actually cost?",
-    a: "There is no flat fee. With a gateway, enter the token, amount and recipient in Private Send to see the current quote before you confirm. For example, sending 30 USDC costs 30 USDC plus the quoted fee. A first payment opens an encrypted channel. Reusing a saved channel can lower the fee. A sponsor may cover it. With direct self-pay, Solana’s base fee is 0.000005 SOL per signature. Priority fees and storage costs such as rent for a new ledger page can raise the total. The wallet can also request a temporary SOL advance and return the unused portion. A Spending Card payment uses one network transaction. Token issuers can charge additional fees on deposits, withdrawals and swaps.",
+    // Mainnet gateway.audren.xyz, 2026-12-22 12:24 UTC. USDC, one input, two outputs,
+    // no new shards or page-opening rent. First and repeat quotes in micro-USDC: 215690 and 37344.
+    a: "On Dec 22, 2026, gateway.audren.xyz quoted about 0.22 USDC for a first payment and 0.04 USDC for a repeat. To send Bob 30 USDC, Alice would have spent about 30.22 USDC or 30.04 USDC in total.\n\nBoth quotes assumed that Alice spends one private note and gets change back. A first payment sets up an encrypted connection. Reusing it can cost less. Neither quote included rent to open a new page. A different gateway, extra notes or a new page can change the fee. Enter the amount and recipient in Private Send to see your quote before you confirm.\n\nYou can also pay Solana directly in SOL. The base fee is 0.000005 SOL per signature. A payment can require several transactions, priority fees or rent. Unused SOL from a temporary advance is returned. A sponsor may cover fees. A Spending Card purchase uses one network transaction. Token issuers can charge extra on deposits, withdrawals and swaps.",
   },
   {
     id: "tx-view-keys",

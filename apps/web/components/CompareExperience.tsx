@@ -1,22 +1,31 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronDown } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import s from "./SubpageShell.module.css";
 
+const OPTIONS = [
+  { id: "audren", label: "Audren" },
+  { id: "publicSol", label: "Public Solana" },
+  { id: "cex", label: "Centralized exchange" },
+  { id: "curvePool", label: "Classical curve pool" },
+  { id: "starkOnly", label: "Multi-tx STARK pool" },
+] as const;
+
 const COMPARE_ROWS = [
   {
-    feature: "Hidden sender, recipient & amount",
+    feature: "Payment privacy",
     publicSol: { label: "Public", tone: "public" as const, note: "Visible to everyone forever" },
     cex: { label: "Custodian sees all", tone: "partial" as const, note: "Exchange tracks full history" },
     curvePool: { label: "Hidden", tone: "hidden" as const, note: "Classical elliptic-curve proofs" },
     starkOnly: { label: "Hidden", tone: "hidden" as const, note: "Heavy per-payment upload overhead" },
     audren: {
-      label: "Hidden (mode-dependent)",
+      label: "Private Vault sends",
       tone: "hidden" as const,
-      note: "Vault hides sender, recipient & amount; token relay fees expose fee token/amount (sponsored & self-pay hide mint); Card taps are public",
+      note: "The recipient and amount stay hidden. Solana shows the fee payer, either your wallet or a gateway. A token fee reveals the fee amount and token. Card purchases are public.",
     },
   },
   {
@@ -128,6 +137,9 @@ function pillClass(tone: "hidden" | "partial" | "public") {
 }
 
 export function CompareExperience() {
+  const [alternative, setAlternative] = useState("publicSol");
+  const isOther = (id: string) => id !== "audren" && id !== alternative;
+
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="compare" />
@@ -138,12 +150,10 @@ export function CompareExperience() {
               <Link href="/" className={s.backLink}>
                 <ArrowLeft size={14} aria-hidden="true" /> Overview
               </Link>
-              <h1>How Audren compares to other ways of paying on Solana.</h1>
+              <h1>Compare payments on Solana.</h1>
               <p className={s.heroLead}>
-                Every privacy approach makes trade-offs across cost, everyday speed, ecosystem composability, and
-                long-term cryptographic assumptions. Building natively inside Solana lets Audren pair post-quantum
-                shielded savings with Claim Links, Spending Cards, Solana DeFi, and offline proofs—without bridging to
-                an isolated privacy chain.
+                See who can read a payment, what checkout costs and how you get your money back if you lose a device.
+                Audren lets you pay privately from a Vault or use a separate Spending Card for public purchases.
               </p>
             </div>
           </div>
@@ -151,34 +161,34 @@ export function CompareExperience() {
 
         <section className={s.section}>
           <div className="container">
-            <p className={s.tableScrollCue} aria-hidden="true">
-              Swipe or scroll horizontally to compare all columns →
-            </p>
-            <div
-              className={s.tableWrap}
-              tabIndex={0}
-              role="region"
-              aria-label="Comparison of Solana privacy and payment options (horizontally scrollable)"
-            >
-              <table className={`${s.table} ${s.compareMatrixTable}`}>
+            <label className={s.comparePicker}>
+              Compare Audren with
+              <span>
+                <select value={alternative} onChange={(event) => setAlternative(event.target.value)}>
+                  {OPTIONS.slice(1).map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+                </select>
+                <ChevronDown size={16} aria-hidden="true" />
+              </span>
+            </label>
+            <div className={s.tableWrap}>
+              <table className={`${s.table} ${s.compareMatrixTable}`} aria-label="Payment options on Solana">
                 <thead>
                   <tr>
                     <th scope="col">Capability</th>
-                    <th scope="col">Public Solana</th>
-                    <th scope="col">Centralized Exchange</th>
-                    <th scope="col">Classical Curve Pool</th>
-                    <th scope="col">Multi-TX STARK Only</th>
-                    <th scope="col">Audren (Vault + Card)</th>
+                    {OPTIONS.map(({ id, label }) => (
+                      <th key={id} scope="col" data-other={isOther(id)}>{label}</th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
                   {COMPARE_ROWS.map((row) => (
                     <tr key={row.feature}>
                       <th scope="row" className={s.tableLead}>{row.feature}</th>
-                      {[row.publicSol, row.cex, row.curvePool, row.starkOnly, row.audren].map((cell, i) => (
-                        <td key={i}>
-                          <span className={pillClass(cell.tone)}>{cell.label}</span>
-                          <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>{cell.note}</div>
+                      {OPTIONS.map(({ id, label }) => (
+                        <td key={id} data-other={isOther(id)}>
+                          <span className={s.compareName}>{label}</span>
+                          <span className={pillClass(row[id].tone)}>{row[id].label}</span>
+                          <div className={s.compareDetail}>{row[id].note}</div>
                         </td>
                       ))}
                     </tr>

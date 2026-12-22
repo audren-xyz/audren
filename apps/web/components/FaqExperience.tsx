@@ -85,7 +85,7 @@ export function FaqExperience() {
                       className={s.faqA}
                       hidden={!isOpen}
                     >
-                      <p>{item.a}</p>
+                      {item.a.split("\n\n").map((paragraph) => <p key={paragraph}>{paragraph}</p>)}
                     </div>
                   </article>
                 );

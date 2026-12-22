@@ -160,6 +160,8 @@
   background: var(--surface-alt);
 }
 
+.assetBand a { white-space: nowrap; }
+
 .assetBandInner {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

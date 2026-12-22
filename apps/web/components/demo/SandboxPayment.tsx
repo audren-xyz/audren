@@ -13,6 +13,24 @@ import { loadVerifiedProver, yieldToPaint } from "./demo-types";
 import type { SandboxReply, SandboxRun } from "./sandbox.worker";
 import s from "./SandboxPayment.module.css";
 
+function ProofProgress() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = performance.now();
+    const timer = window.setInterval(() => {
+      setSeconds(Math.floor((performance.now() - start) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <>
+      Checking proof…
+      {seconds >= 2 && <span role="timer" aria-label="Elapsed time">{seconds} s</span>}
+    </>
+  );
+}
+
 export function SandboxPayment() {
   const route = exampleRoute(useSearchParams().get("sampleFee"));
   const [sampleIndex, setSampleIndex] = useState(0);
@@ -151,7 +169,7 @@ export function SandboxPayment() {
         {verified && <Link href="/demo/" className="btn-primary">Open live wallet <ArrowRight size={15} aria-hidden="true" /></Link>}
         <button type="button" className={verified ? "btn-secondary" : "btn-primary"} disabled={running} onClick={run}>
           {running ? <Loader2 size={16} className="motion-safe:animate-spin" /> : <ShieldCheck size={16} />}
-          {running ? "Checking proof…" : result ? "Run again" : sample.hasBob ? "Run sample payment" : "Run sample withdrawal"}
+          {running ? <ProofProgress /> : result ? "Run again" : sample.hasBob ? "Run sample payment" : "Run sample withdrawal"}
         </button>
         {!verified && <span>Sample funds only. Fees excluded.</span>}
       </div>

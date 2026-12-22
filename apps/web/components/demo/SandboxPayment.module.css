@@ -72,6 +72,7 @@
 .hidden { display: inline-flex; align-items: center; gap: 6px; color: var(--vault); }
 .panel details p + p { margin-top: 10px; }
 .action { font-size: 14px; color: var(--muted); }
+.action [role="timer"] { font-variant-numeric: tabular-nums; }
 .action :is(button, a) { min-height: 46px; font-size: 15px; padding-inline: 20px; }
 .failure { padding: 14px 16px; font-size: 15px; margin-bottom: 16px; background: var(--vermilion-tint); color: var(--vermilion); }
 .success {
@@ -107,7 +108,7 @@
   .success { padding: 15px 33% 15px 16px; }
   .action :is(button, a) { flex-grow: 1; font-size: 14px; padding-inline: 12px; }
   .action { gap: 8px; justify-content: center; }
-  .action span { width: 100%; text-align: center; }
+  .action > span { width: 100%; text-align: center; }
   .panel summary { min-height: 44px; }
 }
 

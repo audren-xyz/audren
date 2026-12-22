@@ -22,17 +22,16 @@ export function HowItWorksExperience() {
               <Link href="/" className={s.backLink}>
                 <ArrowLeft size={14} aria-hidden="true" /> Overview
               </Link>
-              <h1>How Audren keeps payments private—and fast enough for coffee.</h1>
+              <h1>What stays private when you pay?</h1>
               <p className={s.heroLead}>
-                Audren pairs a shielded Savings Vault with an optional Everyday Spending Card, both derived from one
-                recovery seed. Follow each step below to see what stays on your device, what travels across the network,
-                and what lands on Solana.
+                A private Vault payment hides the recipient’s address and the amount on Solana. A Spending Card
+                purchase is public, including the merchant and the amount. The rest of your Vault balance stays private.
               </p>
             </div>
             <div className={s.heroMetaStrip}>
               <div className={s.heroMetaCell}>
-                <span>Everyday tap (Card)</span>
-                <span>Single transaction · fractions of a cent</span>
+                <span>Spending Card</span>
+                <span>One public transaction per purchase</span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Private Vault send</span>
@@ -40,7 +39,7 @@ export function HowItWorksExperience() {
               </div>
               <div className={s.heroMetaCell}>
                 <span>Browser proving</span>
-                <span>~1 s on desktop · no setup download</span>
+                <span>Proofs run locally with no proving key</span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Device recovery</span>
@@ -65,11 +64,10 @@ export function HowItWorksExperience() {
                 <span className={s.cellIndex}>01 · Shielded Vault</span>
                 <h3>Private payments, Claim Links, DeFi &amp; savings</h3>
                 <p className={s.cellLead}>
-                  Hold SOL, SPL, and compatible Token-2022 assets inside one shared pool. Deposits moving from a public
-                  wallet into the pool are public (carrying the deposit amount and recipient owner key), while private
-                  Vault sends hide sender, recipient, and transfer amount—and hide the token mint too under Direct
-                  Self-Pay or sponsored (0-fee) relays (paying a gateway relay fee in a token exposes the fee token, fee
-                  amount, and gateway account).
+                  Deposit SOL, SPL or compatible Token-2022 assets into a shared pool. The deposit amount and owner
+                  key are public. When you send privately, Solana still shows the fee payer. Pay in SOL yourself and
+                  your wallet appears. Use a gateway and its address appears instead. Paying the gateway in tokens
+                  reveals the fee token and fee amount. Paying directly or using a sponsor keeps the payment token private.
                 </p>
                 <ul className={s.dashList}>
                   <li>Hash-based zero-knowledge proofs with no trusted setup ceremony and no proving-key download.</li>

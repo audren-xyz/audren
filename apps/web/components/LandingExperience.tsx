@@ -531,11 +531,11 @@ export function LandingExperience() {
           <div className={`container ${styles.assetBandInner}`}>
             <div>
               <h2>How do I start?</h2>
-              <p>Deposit SOL, SPL tokens or compatible Token-2022 assets into your vault. Pay an Audren address or share a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
+              <p>Deposit SOL, SPL tokens or compatible Token-2022 assets into your vault. Pay an Audren address. If Bob has no wallet yet, send him a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
             </div>
             <div>
               <h2>What does it cost?</h2>
-              <p>A gateway quotes its fee in your token before you confirm. It’s optional. You can pay Solana directly in SOL. <Link prefetch={false} href="/faq/#costs">How fees work</Link></p>
+              <p>Pay directly in SOL or use a gateway. On Dec 22, 2026, one gateway quoted about 0.22 USDC for a first send and 0.04 USDC for a repeat. <Link prefetch={false} href="/faq/#costs">How fees work</Link></p>
             </div>
             <div>
               <h2>What stays public?</h2>
