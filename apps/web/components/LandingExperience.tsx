@@ -549,7 +549,8 @@ function ProofHandoff({ sandboxHref }: { sandboxHref: string }) {
 
 export function LandingExperience() {
   useSectionPosition();
-  const search = useExampleSearch();
+  const currentSearch = useExampleSearch();
+  const search = currentSearch ?? "";
   const params = new URLSearchParams(search);
   const activeIdx = Math.max(0, POOL_CASES.findIndex(({ id }) => id === params.get("example")));
   const scenarioIdx = Math.max(0, HOLDINGS_SCENARIOS.findIndex(({ id }) => id === params.get("disclosure")));
@@ -606,7 +607,7 @@ export function LandingExperience() {
                 <Link prefetch={false} href="/faq/#recovery">Recovery guide</Link>
               </p>
             </div>
-            <PaymentReceipt route={feeRoute} onChange={(id) => chooseExample("fee", id)} />
+            <PaymentReceipt ready={currentSearch !== undefined} route={feeRoute} onChange={(id) => chooseExample("fee", id)} />
           </div>
         </section>
 
@@ -623,7 +624,7 @@ export function LandingExperience() {
                   ? "With full sponsorship, Alice spends 30 USDC and Bob gets 30 USDC. Check the gateway quote to see if sponsorship is available."
                   : feeRoute.id === "direct"
                     ? `Alice sends 30 USDC and pays Solana in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. Multiple transactions, priority fees and rent can add to the cost.`
-                    : `Pay directly in SOL or use a gateway. On ${GATEWAY_EXAMPLE.date}, one gateway quoted about ${GATEWAY_EXAMPLE.firstFee} USDC to pay Bob the first time and ${GATEWAY_EXAMPLE.repeatFee} USDC to pay him again.`}{" "}
+                    : `The first payment to Bob sets up an encrypted connection. On ${GATEWAY_EXAMPLE.date}, a gateway quoted about ${GATEWAY_EXAMPLE.firstFee} USDC for that payment and ${GATEWAY_EXAMPLE.repeatFee} USDC to pay him again.`}{" "}
                 <Link prefetch={false} href={feeRoute.feesHref}>How fees work</Link>
               </p>
             </div>

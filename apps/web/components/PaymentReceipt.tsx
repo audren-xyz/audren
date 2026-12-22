@@ -5,7 +5,8 @@ import { ArrowRight, ChevronDown, LockKeyhole, RotateCcw } from "lucide-react";
 import { FEE_ROUTES, type FeeRoute } from "@/lib/payment-example";
 import s from "./PaymentReceipt.module.css";
 
-export function PaymentReceipt({ route, onChange }: {
+export function PaymentReceipt({ ready, route, onChange }: {
+  ready: boolean;
   route: FeeRoute;
   onChange: (id: string) => void;
 }) {
@@ -22,7 +23,7 @@ export function PaymentReceipt({ route, onChange }: {
       <div className={s.ledger}>
         <div className={s.heading}>
           <h2>What the public sees</h2>
-          <button type="button" onClick={() => setReplay((n) => n + 1)} aria-label="Replay the privacy comparison">
+          <button type="button" disabled={!ready} onClick={() => setReplay((n) => n + 1)} aria-label="Replay the privacy comparison">
             <RotateCcw size={14} aria-hidden="true" /> Replay
           </button>
         </div>
@@ -60,7 +61,7 @@ export function PaymentReceipt({ route, onChange }: {
         <label className={s.route}>
           Fee option
           <span>
-            <select aria-label="Fee option for the Audren example" value={route.id} onChange={(event) => onChange(event.target.value)}>
+            <select aria-label="Fee option for the Audren example" disabled={!ready} value={route.id} onChange={(event) => onChange(event.target.value)}>
               {FEE_ROUTES.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
             </select>
             <ChevronDown size={15} aria-hidden="true" />

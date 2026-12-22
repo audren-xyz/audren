@@ -93,6 +93,7 @@ export function SandboxPayment() {
   const actions = useRef<HTMLDivElement>(null);
   const sample = SAMPLES[sampleIndex];
   const verified = result && !("error" in result) && result.verified;
+  const sponsored = sample.hasBob && route.id === "sponsored";
 
   useEffect(() => {
     const feedback = verified ? receipt.current : failure.current;
@@ -177,12 +178,12 @@ export function SandboxPayment() {
           <div className={verified ? s.success : undefined}>
             {verified && <strong><CheckCircle2 size={17} aria-hidden="true" /> Verified locally</strong>}
             <h2 id="sample-title">{sample.title}</h2>
-            <p>{verified ? "No money moved. Fees excluded." : sample.description}</p>
+            <p>{verified ? "No money moved." : sample.description}</p>
           </div>
           {verified ? (
             <dl>
               <div><dt>{sample.hasBob ? "Bob sees" : "Public payout"}</dt><dd>{sample.amount} USDC</dd></div>
-              <div><dt>Alice keeps before fees</dt><dd>{sample.change} USDC</dd></div>
+              <div><dt>{sponsored ? "Alice keeps" : "Alice keeps before fees"}</dt><dd>{sample.change} USDC</dd></div>
               {sample.hasBob ? (
                 <>
                   <div><dt>Hidden on Solana</dt><dd className={s.hidden}><LockKeyhole size={14} aria-hidden="true" /> Bob &amp; amount</dd></div>
@@ -205,22 +206,21 @@ export function SandboxPayment() {
               several transactions, priority fees or rent.
             </p>
           )}
-          {verified && sample.hasBob && route.id === "sponsored" && (
+          {verified && sponsored && (
             <p className={s.quote}>
               A sponsor covers the fee in this example. Check the gateway quote before you send. Sponsorship depends on availability.
             </p>
           )}
           {verified && sample.hasBob && route.id === "token" && (
             <p className={s.quote}>
-              Alice pays the gateway in USDC. It pays Solana in SOL.{" "}
               {sample.id === "payment" ? (
                 <>
-                  On {GATEWAY_EXAMPLE.date}, Alice would pay about{" "}
-                  <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> with setup or{" "}
-                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> to pay Bob again.
+                  Alice pays <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> with gateway fees or{" "}
+                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> if she reuses her encrypted connection
+                  with Bob. {GATEWAY_EXAMPLE.date} estimate, before extra rent.
                 </>
               ) : (
-                "Two notes can change the fee. Private Send shows the quote before you confirm."
+                "Alice pays the gateway in USDC. Two notes can change the fee. Private Send shows the quote before you confirm."
               )}
             </p>
           )}
@@ -272,7 +272,7 @@ export function SandboxPayment() {
             </button>
             <span>
               Sample funds only.{" "}
-              {sample.hasBob && route.id === "sponsored" ? "A sponsor covers the fee."
+              {sponsored ? "A sponsor covers the fee."
                 : sample.hasBob && route.id === "direct" ? "Direct SOL fees excluded."
                   : "Fees excluded."}
             </span>

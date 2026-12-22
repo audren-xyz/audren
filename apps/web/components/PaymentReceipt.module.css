@@ -86,7 +86,12 @@
   cursor: pointer;
 }
 
-.heading button:hover {
+.heading button:disabled, .route select:disabled {
+  cursor: progress;
+  opacity: .6;
+}
+
+.heading button:enabled:hover {
   color: var(--vault);
   text-decoration: underline;
   text-underline-offset: 3px;

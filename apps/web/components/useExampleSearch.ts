@@ -67,5 +67,7 @@ export function chooseExample(param: keyof typeof exampleSections, id: string) {
 }
 
 export function useExampleSearch() {
-  return useSyncExternalStore(subscribeToHistory, () => pending?.search ?? window.location.search, () => "");
+  // A static export cannot read the visitor's query. Distinguish that first
+  // render from a ready page with no parameters, whose search is "".
+  return useSyncExternalStore(subscribeToHistory, () => pending?.search ?? window.location.search, () => undefined);
 }
