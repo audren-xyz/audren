@@ -5,6 +5,27 @@
   padding: 0 clamp(16px, 3vw, 36px);
 }
 
+.receiptLinks {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px 14px;
+  margin-top: -4px;
+  border-bottom: 1px solid var(--rule);
+}
+.receiptLinks :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  font-size: 14px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--vault);
+}
+
 .options, .action, .version, .success strong {
   display: flex;
   align-items: center;

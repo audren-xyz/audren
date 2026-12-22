@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { BALANCE_EXAMPLES, balanceHref } from "@/lib/balance-example";
+import { SamplePaymentLinks } from "./SandboxPayment";
 import {
   AlertCircle,
   AlertTriangle,
@@ -1448,7 +1449,8 @@ export function AuditorVerifierPanel(props: {
           gap: fromSandbox ? 10 : 14,
         }}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
+        {fromSandbox && <SamplePaymentLinks />}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: fromSandbox ? 0 : 12, borderBottom: fromSandbox ? undefined : "1px solid var(--rule)" }}>
           <strong id="verification-report-title" style={{ fontSize: 15 }}>
             {fromSandbox ? "Sample receipt · Alice pays Bob" : "Verification report"}
           </strong>

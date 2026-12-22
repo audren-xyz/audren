@@ -21,6 +21,12 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     a: `On ${GATEWAY_EXAMPLE.date}, gateway.audren.xyz quoted about ${GATEWAY_EXAMPLE.firstFee} USDC to pay Bob the first time and ${GATEWAY_EXAMPLE.repeatFee} USDC to pay him again. To send Bob 30 USDC, Alice would have spent about ${GATEWAY_EXAMPLE.firstTotal} USDC or ${GATEWAY_EXAMPLE.repeatTotal} USDC in total.\n\nBoth quotes assumed that Alice spends one private note and gets change back. The first payment sets up an encrypted connection with Bob. Alice can pay less when she reuses it. Neither quote included rent for extra storage on Solana. A different gateway or extra notes can also change the fee. Enter the amount and recipient in Private Send to see your quote before you confirm.\n\nYou can also pay Solana directly in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. A payment can require several transactions, priority fees or rent. Unused SOL from a temporary advance is returned. A sponsor may cover fees. A Spending Card purchase uses one network transaction. Token issuers can charge extra on deposits, withdrawals and swaps.`,
   },
   {
+    id: "withdrawal-fees",
+    category: "Costs",
+    q: "What does it cost to withdraw to a public wallet?",
+    a: "In Withdraw, enter the amount and destination. Check Recipient net to see what the wallet will receive. The preview shows any gateway fee and how much change stays private. If you withdraw a whole note, the gateway fee can come out of the payout.\n\nThe quote depends on the notes you spend and whether the recipient needs a token account. If you submit directly, you pay network fees in SOL. The destination and withdrawal amount are public.",
+  },
+  {
     id: "direct-fees",
     category: "Costs",
     q: "What do I pay if I submit directly?",

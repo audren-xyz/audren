@@ -3,9 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowRight, CheckCircle2, Loader2, LockKeyhole, ShieldCheck } from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Loader2, LockKeyhole, ShieldCheck } from "lucide-react";
 import { SUITE_2IN_UNION } from "@audren-xyz/sdk";
-import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE } from "@/lib/payment-example";
+import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, sampleHref } from "@/lib/payment-example";
 import { sampleIndexFor, SAMPLES } from "@/lib/sandbox-examples";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
@@ -16,7 +16,14 @@ import s from "./SandboxPayment.module.css";
 
 // Keep only the most recent built-in sample in this tab's memory. A history
 // marker lets Back restore its receipt, while new visits start unverified.
-type SampleReceipt = { id: string; sampleIndex: number; runs: number; result: SandboxReply; returnLink: number };
+type SampleReceipt = {
+  id: string;
+  sampleIndex: number;
+  runs: number;
+  result: SandboxReply;
+  returnLink: number;
+  openedReceipt: boolean;
+};
 let lastReceipt: SampleReceipt | undefined;
 
 function createPaymentWorker() {
@@ -27,6 +34,23 @@ function returningReceipt() {
   if (typeof window !== "undefined" && lastReceipt?.id === window.history.state?.audrenSample) {
     return lastReceipt;
   }
+}
+
+// A shared receipt URL can open in a new tab with no payment to return to.
+export function SamplePaymentLinks() {
+  const [canReturn] = useState(() => lastReceipt?.openedReceipt === true);
+  return (
+    <div className={s.receiptLinks}>
+      {canReturn ? (
+        <button type="button" onClick={() => window.history.back()}>
+          <ArrowLeft size={15} aria-hidden="true" /> Back to payment
+        </button>
+      ) : (
+        <Link href={sampleHref()} prefetch={false}>Try a payment</Link>
+      )}
+      <Link href="/#getting-started" prefetch={false}>Setup &amp; fees</Link>
+    </div>
+  );
 }
 
 function ProofProgress() {
@@ -70,26 +94,34 @@ export function SandboxPayment() {
   useEffect(() => {
     const feedback = verified ? receipt.current : failure.current;
     if (!result || !feedback || !actions.current || !receipt.current) return;
-    const top = feedback.getBoundingClientRect().top;
-    const bottom = actions.current.getBoundingClientRect().bottom;
+    const controls = actions.current;
+    const returning = previous?.result === result;
     // Leave visitors who scrolled away undisturbed while the proof was running.
-    if (bottom <= 0 || receipt.current.getBoundingClientRect().top >= window.innerHeight) return;
-    if (top < 68 || bottom > window.innerHeight) {
-      feedback.scrollIntoView({ block: "start" });
-    }
-    const returnLink = previous?.result === result && previous.returnLink >= 0
-      ? actions.current.querySelectorAll("a")[previous.returnLink]
+    if (!returning && (controls.getBoundingClientRect().bottom <= 0 || receipt.current.getBoundingClientRect().top >= window.innerHeight)) return;
+    const returnLink = returning && previous.returnLink >= 0
+      ? controls.querySelectorAll("a")[previous.returnLink]
       : undefined;
-    if (returnLink) {
-      returnLink.focus();
-      returnLink.scrollIntoView({ block: "nearest", behavior: "instant" });
-    } else if (document.activeElement === document.body || actions.current.contains(document.activeElement)) {
-      feedback.focus({ preventScroll: true });
-    }
-    return keepVisibleOnRotation([feedback]);
+    // Back restores the old scroll offset after React mounts the result.
+    // Recheck the new layout after that restoration, especially on rotation.
+    const frame = requestAnimationFrame(() => {
+      if (feedback.getBoundingClientRect().top < 68 || controls.getBoundingClientRect().bottom > window.innerHeight) {
+        feedback.scrollIntoView({ block: "start", behavior: "instant" });
+      }
+      if (returnLink) {
+        returnLink.focus({ preventScroll: true });
+        returnLink.scrollIntoView({ block: "nearest", behavior: "instant" });
+      } else if (document.activeElement === document.body || controls.contains(document.activeElement)) {
+        feedback.focus({ preventScroll: true });
+      }
+    });
+    const stop = keepVisibleOnRotation([feedback]);
+    return () => {
+      cancelAnimationFrame(frame);
+      stop();
+    };
   }, [result, verified, previous]);
 
-  function rememberReceipt() {
+  function rememberReceipt(openedReceipt = false) {
     if (!verified || !result || !crypto.randomUUID) return;
     const id = crypto.randomUUID();
     window.history.replaceState({ ...window.history.state, audrenSample: id }, "");
@@ -97,7 +129,7 @@ export function SandboxPayment() {
     const returnLink = actions.current && link instanceof HTMLAnchorElement && link.matches(":focus-visible")
       ? Array.from(actions.current.querySelectorAll("a")).indexOf(link)
       : -1;
-    lastReceipt = { id, sampleIndex, runs, result, returnLink };
+    lastReceipt = { id, sampleIndex, runs, result, returnLink, openedReceipt };
   }
 
   function run() {
@@ -179,8 +211,8 @@ export function SandboxPayment() {
             <p className={s.quote}>
               {sample.id === "payment" ? (
                 <>
-                  With the {GATEWAY_EXAMPLE.date} gateway fees, Alice would spend about{" "}
-                  <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> the first time or{" "}
+                  The first payment sets up an encrypted connection. With the {GATEWAY_EXAMPLE.date} gateway quote,
+                  Alice would spend about <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> the first time or{" "}
                   <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> to pay Bob again.
                 </>
               ) : (
@@ -200,11 +232,11 @@ export function SandboxPayment() {
         {verified ? (
           <>
             {sample.hasBob && (
-              <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={rememberReceipt}>
+              <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={() => rememberReceipt(true)}>
                 Check a sample receipt <ArrowRight size={15} aria-hidden="true" />
               </Link>
             )}
-            <Link href="/demo/" className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={rememberReceipt}>
+            <Link href="/demo/" className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={() => rememberReceipt()}>
               Open live wallet
             </Link>
             <div className={s.guides}>
@@ -212,16 +244,16 @@ export function SandboxPayment() {
               <Link
                 prefetch={false}
                 href={route.id === "token" ? "/#security" : `/?fee=${route.id}#security`}
-                onNavigate={rememberReceipt}
+                onNavigate={() => rememberReceipt()}
               >
                 Before you deposit
               </Link>
               <Link
                 prefetch={false}
-                href={sample.hasBob ? route.feesHref : "/faq/#costs"}
-                onNavigate={rememberReceipt}
+                href={sample.hasBob ? route.feesHref : "/faq/#withdrawal-fees"}
+                onNavigate={() => rememberReceipt()}
               >
-                Payment fees
+                {sample.hasBob ? "Payment fees" : "Withdrawal fees"}
               </Link>
             </div>
           </>
