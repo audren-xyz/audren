@@ -222,6 +222,7 @@ import {
 } from "@/lib/withdrawal-plan";
 import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
+import { exampleRoute, sampleHref } from "@/lib/payment-example";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
 import { selectTabWithKey } from "@/components/tabKeys";
@@ -679,6 +680,7 @@ function humanizeWithdrawalRoute(route: ResolvedWithdrawalPlan["route"]): string
 export function DemoExperience() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const sandboxHref = sampleHref(exampleRoute(searchParams.get("sampleFee")));
   // Derive workspace mode directly from URL searchParams (zero flash on ?mode=sandbox or ?mode=permissions,
   // and instant switching whenever SiteHeader <Link> navigates between /demo/ and /demo/?mode=permissions!).
   const [hydrated, setHydrated] = useState(false);
@@ -7121,8 +7123,8 @@ export function DemoExperience() {
 
   return (
     <div className="page-shell demo-page">
-      <SiteHeader current={mode === "permissions" ? "permissions" : "demo"} />
-      <main id="main" tabIndex={-1}>
+      <SiteHeader current={mode === "permissions" ? "permissions" : "demo"} sandboxHref={sandboxHref} />
+      <main id="main" tabIndex={-1} data-mode={mode}>
         <div className="container">
           {/* Top Header & Swiss Mode Switcher */}
           <div className="demo-header">
@@ -7312,7 +7314,7 @@ export function DemoExperience() {
           {modeResolved && mode !== "sandbox" && !connectedPubkey && connectError && (
             <div className="wallet-connect-error" role="alert">
               <span>{connectError}</span>
-              <Link href="/demo/?mode=sandbox">Try a payment without a wallet</Link>
+              <Link href={sandboxHref}>Try a payment without a wallet</Link>
             </div>
           )}
 
@@ -9964,7 +9966,7 @@ export function DemoExperience() {
           )}
         </div>
       </main>
-      <SiteFooter current={mode === "permissions" ? "permissions" : "demo"} />
+      <SiteFooter current={mode === "permissions" ? "permissions" : "demo"} sandboxHref={sandboxHref} />
     </div>
   );
 }

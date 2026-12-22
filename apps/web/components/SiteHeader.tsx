@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight, Menu, X } from "lucide-react";
 import { AUDREN } from "@/lib/protocol";
+import { sampleHref } from "@/lib/payment-example";
 
 export type NavSection =
   | "home"
@@ -17,6 +18,11 @@ export type NavSection =
   | "faq"
   | "privacy"
   | "terms";
+
+export interface SiteNavProps {
+  current?: NavSection;
+  sandboxHref?: string;
+}
 
 const NAV_LINKS = [
   ["how-it-works", "How it works"],
@@ -62,7 +68,7 @@ function NavigationLinks({ current }: { current: NavSection }) {
   );
 }
 
-export function SiteHeader({ current = "home" }: { current?: NavSection }) {
+export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: SiteNavProps) {
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -141,7 +147,7 @@ export function SiteHeader({ current = "home" }: { current?: NavSection }) {
           <X size={16} aria-hidden="true" /> Close
         </button>
         <NavigationLinks current={current} />
-        <Link href="/demo/?mode=sandbox" onNavigate={closeMenu}>
+        <Link href={sandboxHref} onNavigate={closeMenu}>
           Browser sandbox
         </Link>
       </nav>

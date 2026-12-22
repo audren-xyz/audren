@@ -396,6 +396,32 @@
   .dockRow {
     height: 34px;
   }
+
+  /* Keep Alice, the pool and Bob in view together on small phones. */
+  .stage[data-case='pay'] {
+    gap: 14px;
+  }
+
+  .stage[data-case='pay'] .zone + .zone::before {
+    height: 14px;
+    top: -15px;
+  }
+
+  .stage[data-case='pay'] .keyChip,
+  .stage[data-case='pay'] .noteLabel,
+  .stage[data-case='pay'] .spentRow { display: none; }
+
+  .stage[data-case='pay'] .zoneDevice { gap: 4px 8px; }
+  .stage[data-case='pay'] .zoneDevice > .zoneLabel { grid-column: 1; grid-row: 1; }
+  .stage[data-case='pay'] .noteCard {
+    grid-row: 1;
+    padding: 4px 8px;
+    align-items: flex-end;
+  }
+
+  .stage[data-case='pay'] .zonePool { gap: 6px; }
+  .stage[data-case='pay'] .cell { height: 16px; aspect-ratio: auto; }
+  .stage[data-case='pay'] .dockRow { height: 30px; }
 }
 
 @container poolscene (max-width: 310px) {

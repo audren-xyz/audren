@@ -64,7 +64,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        "Solana records a spent marker and two sealed notes. Bob’s wallet can read his payment. A public observer cannot.",
+        "Bob sees 30 USDC. The public sees two sealed notes and a marker that prevents a second spend.",
       packets: [
         {
           id: "memo",
@@ -84,7 +84,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       outB: {
         title: "Bob’s device",
         body: "Scanning tags…",
-        settled: "Found and decrypted +30 USDC.",
+        settled: "Bob’s wallet opens the note.",
         tone: "private",
       },
     },
@@ -281,7 +281,7 @@ export function PoolScene({
         <div className={`${s.zone} ${s.zoneDevice}`}>
           <span className={s.zoneLabel}>{caseId === "pay" ? "Alice’s device" : "Your device"}</span>
           <span className={`${m.chip} ${s.keyChip}`} data-tone="key">
-            <KeyRound size={11} /> spend key
+            <KeyRound size={11} /> local key
             <Lock size={10} className={s.keyLock} />
           </span>
           <div className={s.noteCard}>
@@ -318,7 +318,7 @@ export function PoolScene({
             })}
           </div>
           <div className={s.spentRow}>
-            <span className={s.spentLabel}>Spent marks</span>
+            <span className={s.spentLabel}>Spends</span>
             <span className={s.ticks}>
               {Array.from({ length: spent }, (_, idx) => (
                 <span key={idx} className={s.tick} data-new={idx >= newSpentFrom ? "true" : "false"} />

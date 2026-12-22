@@ -896,3 +896,9 @@ pre,
     display: none;
   }
 }
+
+@media (max-width: 480px) and (max-height: 680px) {
+  .demo-page > main[data-mode="sandbox"] { padding-top: 15px; }
+  [data-mode="sandbox"] .demo-header { gap: 10px; margin-bottom: 10px; }
+  [data-mode="sandbox"] .demo-header p { font-size: 14px; }
+}

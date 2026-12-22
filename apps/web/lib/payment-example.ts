@@ -29,7 +29,7 @@ export function exampleRoute(id: string | null): FeeRoute {
   return FEE_ROUTES.find((route) => route.id === id) ?? FEE_ROUTES[0];
 }
 
-export function sampleHref(route: FeeRoute) {
+export function sampleHref(route: FeeRoute = FEE_ROUTES[0]) {
   const base = "/demo/?mode=sandbox";
   return route.id === "token" ? base : `${base}&sampleFee=${route.id}`;
 }

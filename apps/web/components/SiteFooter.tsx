@@ -2,9 +2,10 @@ import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
-import type { NavSection } from "@/components/SiteHeader";
+import type { SiteNavProps } from "@/components/SiteHeader";
+import { sampleHref } from "@/lib/payment-example";
 
-export function SiteFooter({ current }: { current?: NavSection }) {
+export function SiteFooter({ current, sandboxHref = sampleHref() }: SiteNavProps) {
   return (
     <footer className="site-footer">
       <div className="container footer-grid">
@@ -36,7 +37,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/demo/" aria-current={current === "demo" ? "page" : undefined}>
             Open App
           </Link>
-          <Link href="/demo/?mode=sandbox">Try a payment</Link>
+          <Link href={sandboxHref}>Try a payment</Link>
           <Link href="/demo/?tab=links#actions">Claim Links</Link>
           <Link href="/demo/?tab=card#actions">Everyday Spending Card</Link>
           <Link href="/demo/?tab=defi#actions">Private DeFi</Link>

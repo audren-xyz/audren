@@ -29,7 +29,14 @@ import styles from "./LandingExperience.module.css";
 
 function linkedSection() {
   const id = window.location.hash.slice(1);
-  return id === "use-cases" || id === "security" ? document.getElementById(id) : null;
+  return id === "getting-started" || id === "use-cases" || id === "security" ? document.getElementById(id) : null;
+}
+
+function focusSection(id: "getting-started" | "use-cases" | "security") {
+  const heading = document.getElementById(id);
+  heading?.focus({ preventScroll: true });
+  // Next only scrolls for a new fragment. Repeat visits should still reveal the heading.
+  if (window.location.hash === `#${id}`) heading?.scrollIntoView({ behavior: "instant" });
 }
 
 // A stale fragment can override the saved scroll position on Back.
@@ -48,7 +55,7 @@ function Link(props: ComponentProps<typeof NextLink>) {
 
 // Keep an in-view section link in place when the hero switches between one
 // and two columns. WebKit reports the change before it finishes layout.
-function useSectionOrientation() {
+function useSectionPosition() {
   useEffect(() => {
     const visible = new Set<Element>();
     const observer = new IntersectionObserver((entries) => {
@@ -60,6 +67,20 @@ function useSectionOrientation() {
     document.querySelectorAll("main h2[id]").forEach((heading) => observer.observe(heading));
     const orientation = window.matchMedia("(orientation: landscape)");
     let frame = 0;
+
+    // A shared link initially renders the default example. WebKit keeps the
+    // original scroll offset when the chosen example changes height on hydration.
+    const initial = linkedSection();
+    if (initial && window.location.search) {
+      const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
+      const start = window.scrollY;
+      if (Math.abs(initial.getBoundingClientRect().top - top) < 2) {
+        frame = requestAnimationFrame(() => {
+          if (window.scrollY === start) initial.scrollIntoView({ behavior: "instant" });
+        });
+      }
+    }
+
     function reposition() {
       const target = linkedSection();
       if (!target || !visible.has(target)) return;
@@ -173,7 +194,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: "Example · Private payment",
     title: "Send Bob 30 USDC.",
     detail:
-      "Alice starts with 50 USDC in her vault. She enters Bob’s Audren address and the amount.",
+      "Alice’s 50 USDC deposit is public. She pays Bob’s Audren address from her vault.",
     steps: [
       { phase: "Select", headline: "50 USDC", detail: "One private note" },
       { phase: "Prove", headline: "Local proof", detail: "Generated on device" },
@@ -181,7 +202,7 @@ const POOL_CASES: readonly PoolCase[] = [
     ],
     hiddenLabel: "Bob’s address, the payment amount, Alice’s change and the memo",
     publicLabel: "A spent marker and two sealed notes.",
-    txHref: "/demo/?mode=sandbox",
+    txHref: sampleHref(),
     txLabel: "Try this sample payment",
     tone: "pool",
   },
@@ -477,7 +498,7 @@ function chooseExample(param: string, id: string) {
 }
 
 export function LandingExperience() {
-  useSectionOrientation();
+  useSectionPosition();
   const search = useSyncExternalStore(subscribeToHistory, () => window.location.search, () => "");
   const params = new URLSearchParams(search);
   const activeIdx = Math.max(0, POOL_CASES.findIndex(({ id }) => id === params.get("example")));
@@ -487,10 +508,13 @@ export function LandingExperience() {
   const selectedCase = POOL_CASES[activeIdx];
   const current = selectedCase.id === "pay" ? paymentExample(selectedCase, feeRoute) : selectedCase;
   const scenario = HOLDINGS_SCENARIOS[scenarioIdx];
+  const stepsParams = new URLSearchParams(search);
+  if (selectedCase.id !== "pay") stepsParams.set("example", "pay");
+  const stepsHref = `${stepsParams.size ? `?${stepsParams}` : ""}#use-cases`;
 
   return (
     <div className={`page-shell ${styles.page}`}>
-      <SiteHeader current="home" />
+      <SiteHeader current="home" sandboxHref={sandboxHref} />
       <main id="main" tabIndex={-1}>
         <section aria-labelledby="promise">
           <div className={`container ${styles.hero}`}>
@@ -503,9 +527,12 @@ export function LandingExperience() {
                 </Link>
                 <Link
                   prefetch={false}
-                  href={`${search}#use-cases`}
+                  href={stepsHref}
                   className={styles.textLink}
-                  onNavigate={() => document.getElementById("use-cases")?.focus({ preventScroll: true })}
+                  onNavigate={() => {
+                    if (selectedCase.id !== "pay") chooseExample("example", "pay");
+                    focusSection("use-cases");
+                  }}
                 >
                   See the steps <ArrowDown size={15} aria-hidden="true" />
                 </Link>
@@ -516,7 +543,7 @@ export function LandingExperience() {
                 <Link
                   prefetch={false}
                   href={`${search}#security`}
-                  onNavigate={() => document.getElementById("security")?.focus({ preventScroll: true })}
+                  onNavigate={() => focusSection("security")}
                 >
                   Not yet audited
                 </Link>
@@ -530,7 +557,7 @@ export function LandingExperience() {
         <section className={styles.assetBand} aria-label="Using Audren">
           <div className={`container ${styles.assetBandInner}`}>
             <div>
-              <h2>How do I start?</h2>
+              <h2 id="getting-started" tabIndex={-1}>How do I start?</h2>
               <p>Deposit SOL, SPL tokens or compatible Token-2022 assets into your vault. Pay an Audren address. If Bob has no wallet yet, send him a <Link prefetch={false} href="/demo/?tab=links#actions">Claim Link</Link> privately.</p>
             </div>
             <div>
@@ -586,6 +613,16 @@ export function LandingExperience() {
                   <Link className={styles.txActionLink} href={current.txHref}>
                     {current.txLabel} <ArrowRight size={14} />
                   </Link>
+                  {current.id === "pay" && (
+                    <Link
+                      className={styles.txActionLink}
+                      href={`${search}#getting-started`}
+                      prefetch={false}
+                      onNavigate={() => focusSection("getting-started")}
+                    >
+                      Setup &amp; fees
+                    </Link>
+                  )}
                 </div>
               </div>
 
@@ -710,24 +747,6 @@ export function LandingExperience() {
           </div>
         </section>
 
-        {/* SOLANA DEFI */}
-        <section className={styles.defiSection} id="defi-primitives">
-          <div className="container">
-            <div className={styles.sectionIntro}>
-              <h2>Where does a swap happen?</h2>
-              <p>
-                A vault swap uses a temporary account for the public trade, then returns the proceeds to a private note.
-                A Spending Card swap has a public output.
-              </p>
-            </div>
-            <EscrowRail />
-            <p className={styles.editorialNote}>
-              The router, token amounts, time and fee payer are public. Timing and unusual amounts can suggest a link to your vault.{" "}
-              <Link href="/how-it-works/#defi">How swaps work</Link>
-            </p>
-          </div>
-        </section>
-
         {/* LOCAL PROVING & GATEWAYS */}
         <section className={styles.mechanismSection} id="how-it-works">
           <div className="container">
@@ -740,6 +759,24 @@ export function LandingExperience() {
             </div>
 
             <ProofHandoff sandboxHref={sandboxHref} />
+          </div>
+        </section>
+
+        {/* SOLANA DEFI */}
+        <section className={styles.defiSection} id="defi-primitives">
+          <div className="container">
+            <div className={styles.sectionIntro}>
+              <h2>What’s public in a swap?</h2>
+              <p>
+                A vault swap uses a temporary account for the public trade, then returns the proceeds to a private note.
+                A Spending Card swap has a public output.
+              </p>
+            </div>
+            <EscrowRail />
+            <p className={styles.editorialNote}>
+              The router, token amounts, time and fee payer are public. Timing and unusual amounts can suggest a link to your vault.{" "}
+              <Link href="/how-it-works/#defi">How swaps work</Link>
+            </p>
           </div>
         </section>
 
@@ -843,7 +880,7 @@ export function LandingExperience() {
           </div>
         </section>
       </main>
-      <SiteFooter current="home" />
+      <SiteFooter current="home" sandboxHref={sandboxHref} />
     </div>
   );
 }

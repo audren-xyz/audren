@@ -21,7 +21,7 @@ export const SAMPLES = [
     start: "50 + 18.50",
     amount: "30",
     change: "38.50",
-    description: "Alice pays Bob using two private notes. One proof covers both.",
+    description: "Alice pays Bob 30 USDC and combines her change into one private note.",
   },
   {
     name: "Public withdrawal",

@@ -13,6 +13,17 @@ import { loadVerifiedProver, yieldToPaint } from "./demo-types";
 import type { SandboxReply, SandboxRun } from "./sandbox.worker";
 import s from "./SandboxPayment.module.css";
 
+// Keep only the most recent built-in sample in this tab's memory. A history
+// marker lets Back restore its receipt, while new visits start unverified.
+type SampleReceipt = { id: string; sampleIndex: number; runs: number; result: SandboxReply };
+let lastReceipt: SampleReceipt | undefined;
+
+function returningReceipt() {
+  if (typeof window !== "undefined" && lastReceipt?.id === window.history.state?.audrenSample) {
+    return lastReceipt;
+  }
+}
+
 function ProofProgress() {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
@@ -33,10 +44,11 @@ function ProofProgress() {
 
 export function SandboxPayment() {
   const route = exampleRoute(useSearchParams().get("sampleFee"));
-  const [sampleIndex, setSampleIndex] = useState(0);
+  const [previous] = useState(returningReceipt);
+  const [sampleIndex, setSampleIndex] = useState(previous?.sampleIndex ?? 0);
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<SandboxReply | null>(null);
-  const [runs, setRuns] = useState(0);
+  const [result, setResult] = useState<SandboxReply | null>(previous?.result ?? null);
+  const [runs, setRuns] = useState(previous?.runs ?? 0);
   const worker = useRef<Worker | null>(null);
   const receipt = useRef<HTMLDivElement>(null);
   const failure = useRef<HTMLParagraphElement>(null);
@@ -77,8 +89,16 @@ export function SandboxPayment() {
     }
   }, [result, verified]);
 
+  function rememberReceipt() {
+    if (!verified || !result || !crypto.randomUUID) return;
+    const id = crypto.randomUUID();
+    window.history.replaceState({ ...window.history.state, audrenSample: id }, "");
+    lastReceipt = { id, sampleIndex, runs, result };
+  }
+
   function run() {
     if (running) return;
+    lastReceipt = undefined;
     setRunning(true);
     setResult(null);
     const finish = (data: SandboxReply) => {
@@ -121,6 +141,7 @@ export function SandboxPayment() {
             aria-pressed={sampleIndex === index}
             onClick={() => {
               if (index !== sampleIndex) {
+                lastReceipt = undefined;
                 setSampleIndex(index);
                 setResult(null);
               }
@@ -171,7 +192,20 @@ export function SandboxPayment() {
           {running ? <Loader2 size={16} className="motion-safe:animate-spin" /> : <ShieldCheck size={16} />}
           {running ? <ProofProgress /> : result ? "Run again" : sample.hasBob ? "Run sample payment" : "Run sample withdrawal"}
         </button>
-        {!verified && <span>Sample funds only. Fees excluded.</span>}
+        {verified ? (
+          <div className={s.guides}>
+            <Link
+              prefetch={false}
+              href={route.id === "token" ? "/#security" : `/?fee=${route.id}#security`}
+              onNavigate={rememberReceipt}
+            >
+              Before you deposit
+            </Link>
+            <Link prefetch={false} href="/faq/#costs" onNavigate={rememberReceipt}>Payment fees</Link>
+          </div>
+        ) : (
+          <span>Sample funds only. Fees excluded.</span>
+        )}
       </div>
       <details>
         <summary>Proof details</summary>

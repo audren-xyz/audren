@@ -73,7 +73,25 @@
 .panel details p + p { margin-top: 10px; }
 .action { font-size: 14px; color: var(--muted); }
 .action [role="timer"] { font-variant-numeric: tabular-nums; }
-.action :is(button, a) { min-height: 46px; font-size: 15px; padding-inline: 20px; }
+.action > :is(button, a) { min-height: 46px; font-size: 15px; padding-inline: 20px; }
+.guides {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 18px;
+  margin-inline-start: 12px;
+}
+.guides a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  color: var(--vault);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .failure { padding: 14px 16px; font-size: 15px; margin-bottom: 16px; background: var(--vermilion-tint); color: var(--vermilion); }
 .success {
   background: var(--vault) url("/engraving.svg") right -18% center / 45% auto no-repeat;
@@ -106,13 +124,29 @@
   .options button { font-size: 14px; padding-block: 12px; text-wrap: balance; }
   .action { font-size: 13px; }
   .success { padding: 15px 33% 15px 16px; }
-  .action :is(button, a) { flex-grow: 1; font-size: 14px; padding-inline: 12px; }
+  .action > :is(button, a) { flex-grow: 1; font-size: 14px; padding-inline: 12px; }
   .action { gap: 8px; justify-content: center; }
   .action > span { width: 100%; text-align: center; }
+  .guides { width: 100%; margin: 0; gap: 4px 14px; }
+  .guides a { font-size: 13px; }
+  .action:has(.guides) + details { margin-top: 6px; }
   .panel summary { min-height: 44px; }
 }
 
 @media (min-width: 701px) and (max-width: 1000px), (max-width: 380px) {
   .success { background-image: none; padding: 16px; }
   .panel dd { font-size: 14px; }
+}
+
+@media (max-width: 380px) {
+  .action > :is(button, a) { padding-inline: 9px; gap: 5px; }
+  .action:has(.guides) > button svg { display: none; }
+  .panel dl > div { padding-block: 6px; }
+}
+
+@media (max-width: 480px) and (max-height: 680px) {
+  .body { margin-block: 12px; gap: 6px; }
+  .body h2 { font-size: 24px; margin-bottom: 6px; }
+  .body p { font-size: 14px; }
+  .options button { padding-block: 6px; min-height: 46px; }
 }
