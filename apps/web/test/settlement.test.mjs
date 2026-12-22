@@ -345,6 +345,20 @@ test("A payment recorded while the guard was still reading stops the new one, wh
   const send = async (handOff) => { await handOff.leaving(); left = true; return { status: "confirmed", signatures: [] }; };
   await assert.rejects(relayAndSettleSpend(h.deps, spend({ ...cardLoad(NF_A), send })), (e) => e.reason === "may_still_land");
   assert.equal(left, false);
+
+  // The same holds when the note's earlier record had expired: the guard drops that one, and the other tab
+  // records a new payment from the same note.
+  const reused = harness();
+  reused.chain.asOfSlot = 800n;
+  saveInDoubtSpends(reused.storage, SCOPE, [entryOf({ ...cardLoad(NF_B), nfHex: NF_B, attempts: [attemptOf({ nullifiersHex: [NF_B] })] })]);
+  saveInDoubtTaps(reused.storage, SCOPE, [tap(4, { cardPda: CARD_2, expirySlot: "900" })]);
+  reused.deps.readCard = async () => {
+    assert.equal(loadInDoubtSpends(reused.storage, SCOPE).length, 0, "the expired record is gone by now");
+    saveInDoubtSpends(reused.storage, SCOPE, [entryOf({ ...cardLoad(NF_B), nfHex: NF_B, attempts: [attemptOf({ nullifiersHex: [NF_B], validUntilSlot: "1500" })] })]);
+    return { state: "open", nextTap: 4, asOfSlot: 800n };
+  };
+  await assert.rejects(relayAndSettleSpend(reused.deps, spend({ ...cardLoad(NF_A), validUntilSlot: 1_500n, send })), (e) => e.reason === "may_still_land");
+  assert.equal(left, false);
 });
 
 test("A repeat adds what it knows about the recipient to the record it joins", async () => {

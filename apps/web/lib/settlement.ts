@@ -1122,8 +1122,6 @@ export async function relayAndSettleSpend(
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   p.assertFeeAllowed();
   const nullifiers = p.nullifiersHex.map((h) => h.toLowerCase());
-  // What the guard judges. Anything recorded from here on was not, and stops the hand-off.
-  const knownAtGuard = liveRecordIds(deps.storage, deps.scope);
   await guardNewSpend(deps, p);
   // A payment is recorded under one note that all its attempts spend. A repeat may pair the note of an
   // earlier attempt with another one: it joins that attempt's record, and one read settles both.
@@ -1185,15 +1183,15 @@ export async function relayAndSettleSpend(
       locked(deps, () => {
         if (recorded) return;
         const list = loadInDoubtSpends(deps.storage, deps.scope);
-        // A payment another tab recorded since the guard ran is one this payment could land next to: any vault
-        // payment from other funds, a Card tap to the same recipient, or another payment from the same note.
+        // The guard lets a payment pass only when nothing it could land next to is recorded, so whatever is
+        // there now came from another tab since: any vault payment other than this one from one of its notes,
+        // or a Card tap to the same recipient.
         const existing = list.find((e) => e.nfHex === nfHex);
         const foreign = [
-          ...list.filter((e) => e.nfHex !== nfHex && !knownAtGuard.has(spendRecordId(e.nfHex))).map((e) => spendRecordId(e.nfHex)),
+          ...list.filter((e) => !nullifiers.includes(e.nfHex) || e.intentKey !== p.intentKey).map((e) => spendRecordId(e.nfHex)),
           ...loadInDoubtTaps(deps.storage, deps.scope)
-            .filter((t) => !knownAtGuard.has(tapRecordId(t.cardPda, t.leafIdx)) && overlaps(t.recipientIds, p.recipientIds))
+            .filter((t) => overlaps(t.recipientIds, p.recipientIds))
             .map((t) => tapRecordId(t.cardPda, t.leafIdx)),
-          ...(existing && existing.intentKey !== p.intentKey ? [spendRecordId(nfHex)] : []),
         ];
         if (foreign.length > 0) throw new InDoubtBlockError(STARTED_IN_ANOTHER_TAB_TEXT, "may_still_land", foreign);
         const mine: InDoubtSpend = existing
@@ -1447,7 +1445,6 @@ export async function relayAndSettleTap(
   const now = deps.now ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   p.assertFeeAllowed();
-  const knownAtGuard = liveRecordIds(deps.storage, deps.scope);
   await guardNewTap(deps, p);
 
   const left: { tap: InDoubtCardTap | null } = { tap: null };
@@ -1473,17 +1470,14 @@ export async function relayAndSettleTap(
           createdAtMs: now(),
         };
         const list = loadInDoubtTaps(deps.storage, deps.scope);
-        // A payment another tab recorded since the guard ran: a tap from this Card, or any payment to this recipient.
+        // The guard passed, so what is there now came from another tab since: a tap from this Card, or any
+        // payment to this recipient.
         const foreign = [
           ...list
-            .filter(
-              (e) =>
-                e.cardPda === p.cardPda ||
-                (!knownAtGuard.has(tapRecordId(e.cardPda, e.leafIdx)) && overlaps(e.recipientIds, p.recipientIds)),
-            )
+            .filter((e) => e.cardPda === p.cardPda || overlaps(e.recipientIds, p.recipientIds))
             .map((e) => tapRecordId(e.cardPda, e.leafIdx)),
           ...loadInDoubtSpends(deps.storage, deps.scope)
-            .filter((e) => !knownAtGuard.has(spendRecordId(e.nfHex)) && overlaps(e.recipientIds, p.recipientIds))
+            .filter((e) => overlaps(e.recipientIds, p.recipientIds))
             .map((e) => spendRecordId(e.nfHex)),
         ];
         if (foreign.length > 0) throw new InDoubtBlockError(STARTED_IN_ANOTHER_TAB_TEXT, "may_still_land", foreign);
