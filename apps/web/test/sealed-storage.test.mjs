@@ -98,7 +98,8 @@ test("Tampered, swapped, plaintext or foreign-key entries read as absent", () =>
   const kb = sealed.storedKeyFor("b");
 
   const original = backing.getItem(ka);
-  const flipped = original.slice(0, -2) + (original.endsWith("A") ? "B" : "A") + original.slice(-1);
+  const flipped = original.slice(0, -2) + (original.at(-2) === "A" ? "B" : "A") + original.slice(-1);
+  assert.notEqual(flipped, original, "the test must change the stored entry");
   backing.setItem(ka, flipped);
   assert.equal(sealed.getItem("a"), null, "edited ciphertext is rejected");
 
