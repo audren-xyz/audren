@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -874,6 +874,7 @@ export function ShareTxAuditPanel(props: {
 interface ActiveVerificationReport {
   verification: AudrenDisclosureVerification;
   offlineSample?: string;
+  fromSandbox?: boolean;
   elapsedMs?: number;
   submittedInput: string;
   submittedRecipient: string;
@@ -909,6 +910,7 @@ export function AuditorVerifierPanel(props: {
   const [report, setReport] = useState<ActiveVerificationReport | null>(null);
   const reportPanel = useRef<HTMLDivElement>(null);
   const sampleButton = useRef<HTMLButtonElement>(null);
+  const paymentButton = useRef<HTMLButtonElement>(null);
   const verifySeqRef = useRef(0);
   const lastAutoNonceRef = useRef<number>(0);
 
@@ -1050,7 +1052,7 @@ export function AuditorVerifierPanel(props: {
   }
 
   // Keep simulated data out of the live form and preserve any in-progress draft.
-  function runOfflineSingleTxSample(button: HTMLButtonElement, symbol: "USDC" | "SOL") {
+  function runOfflineSingleTxSample(button: HTMLButtonElement, symbol: "USDC" | "SOL", fromSandbox = false) {
     sampleButton.current = button;
     verifySeqRef.current += 1;
     setVerifying(false);
@@ -1073,7 +1075,7 @@ export function AuditorVerifierPanel(props: {
       rho,
       amount: amt,
       mint,
-      invRef: "INV-2026-42",
+      invRef: isNativeSol ? "INV-2026-42" : undefined,
     });
     const key = encodeTxViewKey(receipt);
     const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm) });
@@ -1094,9 +1096,10 @@ export function AuditorVerifierPanel(props: {
         symbol,
         decimals,
         formattedAmount: formatTokenAmount(amt, decimals, decimals),
-        invRefUtf8: "INV-2026-42",
+        invRefUtf8: isNativeSol ? "INV-2026-42" : undefined,
       },
       offlineSample: key,
+      fromSandbox,
       submittedInput: draftInput.trim(),
       submittedRecipient: draftRecipient.trim(),
       submittedCluster: cluster,
@@ -1179,10 +1182,25 @@ export function AuditorVerifierPanel(props: {
 
   const result = activeReport?.verification ?? null;
   const offline = activeReport?.offlineSample !== undefined;
+  const fromSandbox = offline && activeReport?.fromSandbox;
+  const ReceiptDetails = offline ? "details" : Fragment;
+
+  // The fragment names a built-in illustration only. Construct and check a
+  // fresh sample here without importing any data or verdict from the URL.
+  const openSampleReceipt = useEffectEvent(() => {
+    const button = paymentButton.current;
+    if (!button || draftInput || draftRecipient || verifying || report || autoVerifyNonce) return;
+    runOfflineSingleTxSample(button, "USDC", true);
+  });
 
   useEffect(() => {
     // The verification form mounts after the initial fragment navigation.
-    if (window.location.hash !== "#receipt-check" || document.querySelector('main [role="alert"]')) return;
+    if (document.querySelector('main [role="alert"]')) return;
+    if (window.location.hash === "#sample-receipt") {
+      const frame = requestAnimationFrame(() => openSampleReceipt());
+      return () => cancelAnimationFrame(frame);
+    }
+    if (window.location.hash !== "#receipt-check") return;
     const form = document.getElementById("receipt-check");
     form?.focus({ preventScroll: true });
     form?.scrollIntoView({ block: "start" });
@@ -1192,13 +1210,54 @@ export function AuditorVerifierPanel(props: {
     const panel = reportPanel.current;
     if (!panel || !activeReport?.offlineSample) return;
     const { top, bottom } = panel.getBoundingClientRect();
-    if (top < 68 || bottom > window.innerHeight) panel.scrollIntoView({ block: "start" });
+    if (fromSandbox || top < 68 || bottom > window.innerHeight) panel.scrollIntoView({ block: "start" });
     panel.focus({ preventScroll: true });
     return keepVisibleOnRotation([panel]);
-  }, [activeReport]);
+  }, [activeReport, fromSandbox]);
+
+  const sampleControls = activeReport?.offlineSample && (
+    <div style={{ padding: "10px 12px", borderRadius: 4, background: "var(--bone)", fontSize: 14, lineHeight: 1.5 }}>
+      <div role="status">
+        <strong>Offline sample.</strong>{" "}
+        {fromSandbox
+          ? "This is what Alice can share with her accountant."
+          : result?.kind === "single_tx" && result.symbol === "USDC"
+            ? "In this example, Alice pays Bob and shares one receipt with her accountant."
+            : "Your browser checked simulated data."}{" "}
+        No real payment or recipient was verified on Solana.
+      </div>
+      <details key={result?.kind} style={{ marginTop: 8 }}>
+        <summary style={{ cursor: "pointer", minHeight: 30 }}>Inspect sample {result?.kind === "bundle" ? "JSON" : "view key"}</summary>
+        <textarea
+          aria-label="Simulated sample data"
+          readOnly
+          rows={4}
+          value={activeReport.offlineSample}
+          style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12, resize: "vertical" }}
+        />
+      </details>
+      <button
+        className="btn-secondary"
+        type="button"
+        onClick={() => {
+          setReport(null);
+          if (fromSandbox) {
+            window.history.replaceState(window.history.state, "", "#receipt-check");
+            requestAnimationFrame(() => {
+              sampleButton.current?.focus({ preventScroll: true });
+              document.getElementById("receipt-check")?.scrollIntoView({ block: "start" });
+            });
+          } else sampleButton.current?.focus();
+        }}
+        style={{ fontSize: 13, minHeight: 36, padding: "5px 10px" }}
+      >
+        {fromSandbox ? "Check another receipt" : "Clear sample"}
+      </button>
+    </div>
+  );
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start" }}>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start", maxWidth: fromSandbox ? 600 : undefined, marginInline: fromSandbox ? "auto" : undefined }}>
       {/* LEFT: Universal Verifier Input */}
       <div
         id="receipt-check"
@@ -1210,7 +1269,7 @@ export function AuditorVerifierPanel(props: {
           border: "1px solid var(--rule)",
           borderRadius: 6,
           padding: 24,
-          display: "flex",
+          display: fromSandbox ? "none" : "flex",
           flexDirection: "column",
           gap: 14,
         }}
@@ -1236,7 +1295,7 @@ export function AuditorVerifierPanel(props: {
         <div style={{ borderBottom: "1px solid var(--rule)", paddingBottom: 14 }}>
           <strong style={{ fontSize: 14 }}>Try an offline sample</strong>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget, "USDC")}>
+            <button ref={paymentButton} type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget, "USDC")}>
               Alice pays Bob · {SAMPLES[0].amount} USDC
             </button>
             <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 42, padding: "8px 11px" }} onClick={(e) => runOfflineSingleTxSample(e.currentTarget, "SOL")}>
@@ -1287,7 +1346,7 @@ export function AuditorVerifierPanel(props: {
             type="text"
             value={draftRecipient}
             onChange={(e) => handleRecipientChange(e.target.value)}
-            placeholder="Recommended for merchants: paste your aud1… or audpq1… address"
+            placeholder="Recipient address"
             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
           />
         </div>
@@ -1365,6 +1424,7 @@ export function AuditorVerifierPanel(props: {
 
       {/* RIGHT: Verified Disclosure Result */}
       <div
+        id="sample-receipt"
         ref={reportPanel}
         tabIndex={-1}
         role="region"
@@ -1380,7 +1440,9 @@ export function AuditorVerifierPanel(props: {
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
-          <strong id="verification-report-title" style={{ fontSize: 15 }}>Verification report</strong>
+          <strong id="verification-report-title" style={{ fontSize: 15 }}>
+            {fromSandbox ? "Sample receipt · Alice pays Bob" : "Verification report"}
+          </strong>
           {activeReport?.elapsedMs !== undefined && !verifying && (
             <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
               {activeReport.elapsedMs.toFixed(0)} ms
@@ -1388,34 +1450,7 @@ export function AuditorVerifierPanel(props: {
           )}
         </div>
 
-        {activeReport?.offlineSample && (
-          <div style={{ padding: "10px 12px", borderRadius: 4, background: "var(--bone)", fontSize: 14, lineHeight: 1.5 }}>
-            <div role="status">
-              <strong>Offline sample.</strong> Your browser checked simulated data. No real payment or recipient was verified on Solana.
-            </div>
-            <details key={result?.kind} style={{ marginTop: 8 }}>
-              <summary style={{ cursor: "pointer", minHeight: 30 }}>Inspect sample {result?.kind === "bundle" ? "JSON" : "view key"}</summary>
-              <textarea
-                aria-label="Simulated sample data"
-                readOnly
-                rows={4}
-                value={activeReport.offlineSample}
-                style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12, resize: "vertical" }}
-              />
-            </details>
-            <button
-              className="btn-secondary"
-              type="button"
-              onClick={() => {
-                setReport(null);
-                sampleButton.current?.focus();
-              }}
-              style={{ fontSize: 13, minHeight: 36, padding: "5px 10px" }}
-            >
-              Clear sample
-            </button>
-          </div>
-        )}
+        {!fromSandbox && sampleControls}
 
         {verifying ? (
           <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", display: "flex", alignItems: "center", gap: 8 }}>
@@ -1476,7 +1511,8 @@ export function AuditorVerifierPanel(props: {
                 </div>
               )}
               <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
-                <strong>Only this payment is visible.</strong> Your vault balance and other payments stay private. This key cannot spend funds.
+                <strong>Only this payment is visible.</strong>{" "}
+                {offline && result.symbol === "USDC" ? "Alice’s" : "Your"} vault balance and other payments stay private. This key cannot spend funds.
               </div>
             </div>
 
@@ -1522,93 +1558,96 @@ export function AuditorVerifierPanel(props: {
               </div>
             )}
 
-            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "min(135px, 38%) minmax(0, 1fr)", gap: "8px 12px", fontSize: 12.5 }}>
-              {!offline && (
-                <>
-                  <dt style={{ color: "var(--muted)" }}>Cluster / Epoch</dt>
-                  <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{result.receipt.cluster} · Epoch {result.receipt.epoch}</dd>
-                  <dt style={{ color: "var(--muted)" }}>Forest Position</dt>
-                  <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>#{result.receipt.globalPos} (LeafPage #{result.leafPageId ?? 0}, slot #{result.localSlot ?? 0})</dd>
-                </>
-              )}
-              <dt style={{ color: "var(--muted)" }}>Commitment</dt>
-              <dd style={{ margin: 0 }}>
-                <CopyableId
-                  value={result.receipt.commitmentHex}
-                  display={shortMiddle(result.receipt.commitmentHex, 14, 10)}
-                  copyLabel="Copy note commitment hex"
-                />
-              </dd>
-              <dt style={{ color: "var(--muted)" }}>Asset Mint</dt>
-              <dd style={{ margin: 0 }}>
-                {result.isNativeSol ? (
-                  <CopyableId
-                    value={SYSTEM_PROGRAM_ID}
-                    display="Native SOL (11111111…11111111)"
-                    copyLabel="Copy Native SOL system program ID"
-                  />
-                ) : (
-                  <CopyableId
-                    value={result.receipt.mint}
-                    display={shortMiddle(result.receipt.mint, 12, 8)}
-                    href={solscanAccountUrl(result.receipt.mint, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
-                    copyLabel="Copy asset mint address"
-                    linkTitle={`Inspect ${result.receipt.mint} on Solscan`}
-                  />
+            <ReceiptDetails>
+              {offline && <summary style={{ fontSize: 14, paddingBlock: 10, cursor: "pointer" }}>Receipt details</summary>}
+              <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "min(135px, 38%) minmax(0, 1fr)", gap: "8px 12px", fontSize: 12.5 }}>
+                {!offline && (
+                  <>
+                    <dt style={{ color: "var(--muted)" }}>Cluster / Epoch</dt>
+                    <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{result.receipt.cluster} · Epoch {result.receipt.epoch}</dd>
+                    <dt style={{ color: "var(--muted)" }}>Forest Position</dt>
+                    <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>#{result.receipt.globalPos} (LeafPage #{result.leafPageId ?? 0}, slot #{result.localSlot ?? 0})</dd>
+                  </>
                 )}
-              </dd>
-              <dt style={{ color: "var(--muted)" }}>Recipient check</dt>
-              <dd
-                style={{
-                  margin: 0,
-                  color: result.recipientChecked ? (result.recipientMatches ? "var(--vault)" : "var(--vermilion)") : "#9a5b0c",
-                  fontWeight: 600,
-                }}
-              >
-                {result.recipientChecked
-                  ? result.recipientMatches
-                    ? "Matched expected recipient"
-                    : "Mismatch"
-                  : offline ? "Offline example" : "Not checked (enter recipient above)"}
-              </dd>
-              {!offline && (
-                <>
-                  <dt style={{ color: "var(--muted)" }}>Survives spending</dt>
-                  <dd style={{ margin: 0 }}>Yes — LeafPage commitment is permanent even after the note is spent.</dd>
-                </>
-              )}
-              {result.leafPageAddress && !offline && (
-                <>
-                  <dt style={{ color: "var(--muted)" }}>Verified PDA</dt>
-                  <dd style={{ margin: 0 }}>
+                <dt style={{ color: "var(--muted)" }}>Commitment</dt>
+                <dd style={{ margin: 0 }}>
+                  <CopyableId
+                    value={result.receipt.commitmentHex}
+                    display={shortMiddle(result.receipt.commitmentHex, 14, 10)}
+                    copyLabel="Copy note commitment hex"
+                  />
+                </dd>
+                <dt style={{ color: "var(--muted)" }}>Asset Mint</dt>
+                <dd style={{ margin: 0 }}>
+                  {result.isNativeSol ? (
                     <CopyableId
-                      value={result.leafPageAddress}
-                      display={shortMiddle(result.leafPageAddress, 10, 8)}
-                      href={solscanAccountUrl(result.leafPageAddress, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
-                      copyLabel="Copy verified LeafPage PDA"
-                      linkTitle={`Inspect LeafPage ${result.leafPageAddress} on Solscan`}
+                      value={SYSTEM_PROGRAM_ID}
+                      display="Native SOL (11111111…11111111)"
+                      copyLabel="Copy Native SOL system program ID"
                     />
-                  </dd>
-                </>
-              )}
-              {typeof result.receipt.txSignature === "string" && result.receipt.txSignature !== "" && !offline && (
-                <>
-                  <dt style={{ color: "var(--muted)" }}>Claimed TX (unverified)</dt>
-                  <dd style={{ margin: 0 }}>
+                  ) : (
                     <CopyableId
-                      value={result.receipt.txSignature}
-                      display={shortMiddle(result.receipt.txSignature, 10, 8)}
-                      href={solscanTxUrl(result.receipt.txSignature, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
-                      copyLabel="Copy claimed transaction signature"
-                      linkTitle={`Inspect transaction ${result.receipt.txSignature} on Solscan`}
+                      value={result.receipt.mint}
+                      display={shortMiddle(result.receipt.mint, 12, 8)}
+                      href={solscanAccountUrl(result.receipt.mint, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
+                      copyLabel="Copy asset mint address"
+                      linkTitle={`Inspect ${result.receipt.mint} on Solscan`}
                     />
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
-                      Sender-supplied reference; not cryptographically tied to the verified LeafPage commitment above.
-                    </div>
-                  </dd>
-                </>
-              )}
-            </dl>
+                  )}
+                </dd>
+                <dt style={{ color: "var(--muted)" }}>Recipient check</dt>
+                <dd
+                  style={{
+                    margin: 0,
+                    color: result.recipientChecked ? (result.recipientMatches ? "var(--vault)" : "var(--vermilion)") : "#9a5b0c",
+                    fontWeight: 600,
+                  }}
+                >
+                  {result.recipientChecked
+                    ? result.recipientMatches
+                      ? "Matched expected recipient"
+                      : "Mismatch"
+                    : offline ? "Offline example" : "Not checked (enter recipient above)"}
+                </dd>
+                {!offline && (
+                  <>
+                    <dt style={{ color: "var(--muted)" }}>Survives spending</dt>
+                    <dd style={{ margin: 0 }}>Yes — LeafPage commitment is permanent even after the note is spent.</dd>
+                  </>
+                )}
+                {result.leafPageAddress && !offline && (
+                  <>
+                    <dt style={{ color: "var(--muted)" }}>Verified PDA</dt>
+                    <dd style={{ margin: 0 }}>
+                      <CopyableId
+                        value={result.leafPageAddress}
+                        display={shortMiddle(result.leafPageAddress, 10, 8)}
+                        href={solscanAccountUrl(result.leafPageAddress, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
+                        copyLabel="Copy verified LeafPage PDA"
+                        linkTitle={`Inspect LeafPage ${result.leafPageAddress} on Solscan`}
+                      />
+                    </dd>
+                  </>
+                )}
+                {typeof result.receipt.txSignature === "string" && result.receipt.txSignature !== "" && !offline && (
+                  <>
+                    <dt style={{ color: "var(--muted)" }}>Claimed TX (unverified)</dt>
+                    <dd style={{ margin: 0 }}>
+                      <CopyableId
+                        value={result.receipt.txSignature}
+                        display={shortMiddle(result.receipt.txSignature, 10, 8)}
+                        href={solscanTxUrl(result.receipt.txSignature, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
+                        copyLabel="Copy claimed transaction signature"
+                        linkTitle={`Inspect transaction ${result.receipt.txSignature} on Solscan`}
+                      />
+                      <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+                        Sender-supplied reference; not cryptographically tied to the verified LeafPage commitment above.
+                      </div>
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </ReceiptDetails>
           </div>
         ) : result.kind === "bundle" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1859,6 +1898,7 @@ export function AuditorVerifierPanel(props: {
             <AlertCircle size={16} /> Unable to display verification result.
           </div>
         )}
+        {fromSandbox && sampleControls}
       </div>
     </div>
   );

@@ -192,6 +192,11 @@ export function SandboxPayment() {
               several transactions, priority fees or rent.
             </p>
           )}
+          {verified && sample.hasBob && route.id === "sponsored" && (
+            <p className={s.quote}>
+              A sponsor covers the fee in this example. Check the gateway quote before you send. Sponsorship depends on availability.
+            </p>
+          )}
           {verified && sample.hasBob && route.id === "token" && (
             <p className={s.quote}>
               {sample.id === "payment" ? (
@@ -228,15 +233,26 @@ export function SandboxPayment() {
             >
               Before you deposit
             </Link>
-            <Link prefetch={false} href="/faq/#costs" onNavigate={rememberReceipt}>Payment fees</Link>
+            <Link
+              prefetch={false}
+              href={sample.hasBob ? route.feesHref : "/faq/#costs"}
+              onNavigate={rememberReceipt}
+            >
+              Payment fees
+            </Link>
             {sample.id === "payment" && (
-              <Link prefetch={false} href="/demo/?mode=permissions&view=verify#receipt-check" onNavigate={rememberReceipt}>
-                Receipt checker
+              <Link prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={rememberReceipt}>
+                Check receipt
               </Link>
             )}
           </div>
         ) : (
-          <span>Sample funds only. Fees excluded.</span>
+          <span>
+            Sample funds only.{" "}
+            {sample.hasBob && route.id === "sponsored" ? "A sponsor covers the fee."
+              : sample.hasBob && route.id === "direct" ? "Direct SOL fees excluded."
+                : "Fees excluded."}
+          </span>
         )}
       </div>
       <details>

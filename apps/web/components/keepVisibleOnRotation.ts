@@ -2,7 +2,7 @@
 // different section. Only follow a target that was in view before rotation.
 export function keepVisibleOnRotation(
   targets: readonly Element[],
-  current: () => Element | null = () => targets[0],
+  current: (visible: ReadonlySet<Element>) => Element | null = () => targets[0],
 ) {
   const visible = new Set<Element>();
   const observer = new IntersectionObserver((entries) => {
@@ -15,7 +15,7 @@ export function keepVisibleOnRotation(
   const orientation = window.matchMedia("(orientation: landscape)");
   let frame = 0;
   function reposition() {
-    const target = current();
+    const target = current(visible);
     if (!target || !visible.has(target)) return;
     // WebKit fires the orientation event before the new layout settles.
     cancelAnimationFrame(frame);

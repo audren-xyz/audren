@@ -488,6 +488,23 @@
 
 .compareMatrixTable { table-layout: fixed; }
 
+/* The full comparison fits without a horizontal scroller. Keep the names
+   of all five options visible below the site header as the rows scroll. */
+@media (min-width: 961px) {
+  .tableWrap:has(> .compareMatrixTable) { overflow: visible; }
+  .compareMatrixTable thead {
+    position: sticky;
+    top: 65px;
+    z-index: 2;
+    background: var(--sheet);
+    box-shadow: 0 1px var(--divider);
+  }
+}
+
+@media (min-width: 961px) and (max-width: 1050px) {
+  .compareMatrixTable thead { top: 57px; }
+}
+
 .compareMatrixTable th {
   white-space: normal;
   vertical-align: top;

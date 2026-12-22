@@ -231,6 +231,7 @@ import { largestTwoNotes, largestTwoTotal, selectionOf } from "@/lib/note-quotes
 import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { exampleRoute, sampleHref } from "@/lib/payment-example";
+import { balancePreviewFor } from "@/lib/balance-example";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
 import { selectTabWithKey } from "@/components/tabKeys";
@@ -1040,11 +1041,12 @@ export function DemoExperience() {
         ? "verify"
         : "balance";
   const permissionsSubView: PermissionsSubView = permissionsSubViewOverride ?? defaultPermissionsSubView;
-  // Looking up a receipt needs only the public RPC. Keep the local vault and
-  // wallet extensions idle until requested, or until a wallet-backed tab opens.
+  // Both the standalone receipt checker and the guided balance proofs work
+  // before opening a vault. Only the checker offers an optional vault lookup.
   const [loadVerifierVault, setLoadVerifierVault] = useState(false);
-  const standaloneVerifier = mode === "permissions" && permissionsSubView === "verify" &&
-    !loadVerifierVault && vaultStorageStatus === "opening";
+  const balancePreview = balancePreviewFor(mode, permissionsSubView, urlSampleParam, searchParams.get("preview"));
+  const deferVault = Boolean(balancePreview) || (mode === "permissions" && permissionsSubView === "verify" &&
+    !loadVerifierVault && vaultStorageStatus === "opening");
 
   // Clear manual tab/view override whenever URL params change externally
   const lastUrlTabRef = useRef<string | null>(`${urlModeParam ?? ""}|${urlTabParam ?? ""}|${urlViewParam ?? ""}|${urlSampleParam ?? ""}`);
@@ -1081,11 +1083,11 @@ export function DemoExperience() {
     () =>
       watchVaultIdentity({
         mode,
-        target: standaloneVerifier || typeof window === "undefined" ? null : window,
+        target: deferVault || typeof window === "undefined" ? null : window,
         loadedSeedHex: () => loadedSeedRef.current,
         onReplaced: () => window.location.reload(),
       }),
-    [mode, standaloneVerifier],
+    [mode, deferVault],
   );
 
   async function handleUnlockVault() {
@@ -1179,7 +1181,7 @@ export function DemoExperience() {
         }
       }
 
-      if (standaloneVerifier) return;
+      if (deferVault) return;
       walletInitDoneRef.current = true;
 
       // Wallet state is read only through the sealed vault. Until it opens (and whenever it cannot), the wallet
@@ -1215,7 +1217,7 @@ export function DemoExperience() {
     return () => {
       active = false;
     };
-  }, [mode, router, hydrateWalletFromVault, standaloneVerifier]);
+  }, [mode, router, hydrateWalletFromVault, deferVault]);
 
   // Listen for hashchange to capture #claim=audb1… and #verify=audtx1… links dynamically
   useEffect(() => {
@@ -1247,7 +1249,7 @@ export function DemoExperience() {
 
   // Reconcile extension account switching & disconnect events so connectedPubkey and auto-populated exitRecipient never go stale
   useEffect(() => {
-    if (!hydrated || mode === "sandbox" || standaloneVerifier) return;
+    if (!hydrated || mode === "sandbox" || deferVault) return;
     const inj = getInjectedWallet();
     const provider = inj?.provider;
     if (!provider?.on) return;
@@ -1276,7 +1278,7 @@ export function DemoExperience() {
       provider.removeListener?.("accountChanged", onAccountChanged);
       provider.removeListener?.("disconnect", onDisconnect);
     };
-  }, [hydrated, mode, standaloneVerifier]);
+  }, [hydrated, mode, deferVault]);
 
   const wallet = useMemo(() => {
     if (!/^[0-9a-f]{64}$/i.test(seedHex)) return null;
@@ -1470,7 +1472,7 @@ export function DemoExperience() {
 
   const syncAll = useCallback(
     async (opts?: { extraMints?: readonly string[]; force?: boolean }) => {
-      if (!modeResolved || mode === "sandbox") return null;
+      if (!modeResolved || mode === "sandbox" || balancePreview) return null;
       if (!opts?.force && mode === "permissions" && permissionsSubView === "verify") return null;
       const reqCluster = cluster;
       const seq = ++syncSeqRef.current;
@@ -1795,7 +1797,7 @@ export function DemoExperience() {
         if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) setSyncing(false);
       }
     },
-    [modeResolved, mode, permissionsSubView, rpc, cluster, connectedPubkey, customMints, wallet, walletId, walletStore, updateRecoveredNotesIfChanged, syncLedger, dropResolvedGuardMessage, slotClock],
+    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, customMints, wallet, walletId, walletStore, updateRecoveredNotesIfChanged, syncLedger, dropResolvedGuardMessage, slotClock],
   );
 
   // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read, and refreshes
@@ -6984,6 +6986,7 @@ export function DemoExperience() {
     setOpError(null);
     setOpSuccess(null);
     const params = new URLSearchParams(searchParams.toString());
+    params.delete("preview");
     if (next !== "sandbox") params.delete("sampleFee");
     if (mode === "sandbox") params.delete("sample");
     if (next === "wallet") {
@@ -7098,7 +7101,7 @@ export function DemoExperience() {
                 {!modeResolved
                   ? "Audren App"
                   : mode === "permissions"
-                    ? "View keys & permissions"
+                    ? balancePreview ? "Sample balance proof" : "View keys & permissions"
                     : mode === "sandbox"
                       ? "Browser sandbox"
                       : "Audren Shielded Vault"}
@@ -7107,7 +7110,9 @@ export function DemoExperience() {
                 {!modeResolved
                   ? "Loading local workspace…"
                   : mode === "permissions"
-                    ? "Share a scoped single-transaction view key (audtx1…), export a selected Audit Bundle, verify directly on Solana with no wallet, or issue short-lived balance proofs."
+                    ? balancePreview
+                      ? "Prove you meet a minimum without showing your balance. Try it with sample funds and no wallet."
+                      : "Share a receipt, check a payment or prove a minimum balance without sharing your spending key."
                     : mode === "sandbox"
                       ? "Try a payment and verify its proof in your browser. No wallet or real funds needed."
                       : (
@@ -7153,7 +7158,7 @@ export function DemoExperience() {
           </div>
 
           {/* Shared Cluster, Sync & Wallet Bar for Wallet + Permissions */}
-          {modeResolved && mode !== "sandbox" && (
+          {modeResolved && mode !== "sandbox" && !balancePreview && (
             <div
               style={{
                 display: "flex",
@@ -7237,7 +7242,7 @@ export function DemoExperience() {
                 )}
               </div>
 
-              {standaloneVerifier ? (
+              {deferVault ? (
                 <button
                   type="button"
                   className="btn-secondary"
@@ -7499,7 +7504,8 @@ export function DemoExperience() {
           ) : mode === "permissions" ? (
             <div id="mode-panel-permissions" role="tabpanel" aria-labelledby="mode-tab-permissions">
               <DemoPermissionsView
-                key={`${cluster}:${searchParams.get("sample") ?? "default"}`}
+                key={`${cluster}:${urlSampleParam ?? "default"}:${balancePreview ? "sample" : "builder"}`}
+                balancePreview={balancePreview}
                 cluster={cluster}
                 rpc={rpc}
                 wallet={wallet}

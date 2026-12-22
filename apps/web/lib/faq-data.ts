@@ -21,6 +21,18 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     a: `On ${GATEWAY_EXAMPLE.date}, gateway.audren.xyz quoted about ${GATEWAY_EXAMPLE.firstFee} USDC for a first payment and ${GATEWAY_EXAMPLE.repeatFee} USDC for a repeat. To send Bob 30 USDC, Alice would have spent about ${GATEWAY_EXAMPLE.firstTotal} USDC or ${GATEWAY_EXAMPLE.repeatTotal} USDC in total.\n\nBoth quotes assumed that Alice spends one private note and gets change back. A first payment sets up an encrypted connection. Reusing it can cost less. Neither quote included rent to open a new page. A different gateway, extra notes or a new page can change the fee. Enter the amount and recipient in Private Send to see your quote before you confirm.\n\nYou can also pay Solana directly in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. A payment can require several transactions, priority fees or rent. Unused SOL from a temporary advance is returned. A sponsor may cover fees. A Spending Card purchase uses one network transaction. Token issuers can charge extra on deposits, withdrawals and swaps.`,
   },
   {
+    id: "direct-fees",
+    category: "Costs",
+    q: "What do I pay if I submit directly?",
+    a: `You pay Solana in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. One private payment can take several transactions. Priority fees and rent can add to your total. The app returns any unused SOL from a temporary advance. Check the quote before confirming.\n\nOn a direct send, your wallet appears publicly as the fee payer. The recipient and payment amount stay private.`,
+  },
+  {
+    id: "sponsored",
+    category: "Costs",
+    q: "Who pays for a sponsored payment?",
+    a: "A sponsor covers the gateway fee. If the gateway offers full sponsorship, sending Bob 30 USDC costs Alice 30 USDC. Check the quote in Private Send before confirming. A gateway may instead charge a token fee.\n\nThe gateway submits the payment. Its address and the time are public. A sponsored payment has no public token fee to reveal which asset Alice sent.",
+  },
+  {
     id: "tx-view-keys",
     category: "Permissions",
     q: "How do I show one payment to an auditor or accountant without exposing my whole wallet?",

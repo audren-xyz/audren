@@ -1,6 +1,6 @@
 "use client";
 
-import { type ComponentProps, useEffect, useSyncExternalStore } from "react";
+import { type ComponentProps, useEffect, useRef, useSyncExternalStore } from "react";
 import NextLink, { useLinkStatus } from "next/link";
 import {
   ArrowRight,
@@ -17,7 +17,8 @@ import {
 import { keepVisibleOnRotation } from "./keepVisibleOnRotation";
 import { selectTabWithKey } from "./tabKeys";
 import { PaymentReceipt } from "./PaymentReceipt";
-import { exampleRoute, GATEWAY_EXAMPLE, sampleHref, type FeeRoute } from "@/lib/payment-example";
+import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, sampleHref, type FeeRoute } from "@/lib/payment-example";
+import { BALANCE_EXAMPLES, balanceHref } from "@/lib/balance-example";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { EscrowRail } from "@/components/motion/EscrowRail";
@@ -54,17 +55,23 @@ function keepReturnPosition() {
 }
 
 function Link({ onNavigate = keepReturnPosition, ...props }: ComponentProps<typeof NextLink>) {
+  const anchor = useRef<HTMLAnchorElement>(null);
   return (
     <NextLink
       {...props}
+      ref={anchor}
       onNavigate={(event) => {
         const origin = document.activeElement;
         const index = origin instanceof HTMLAnchorElement && origin.matches(":focus-visible")
           ? Array.from(document.querySelectorAll("main a")).indexOf(origin)
           : -1;
         onNavigate(event);
-        if (index >= 0 || window.history.state?.audrenLink != null) {
-          window.history.replaceState({ ...window.history.state, audrenLink: index }, "");
+        const state = window.history.state;
+        const section = anchor.current?.closest("section[aria-labelledby]")?.getAttribute("aria-labelledby");
+        const target = section === "use-cases" ? section : section === "prove-holdings" ? "holdings-tabpanel" : null;
+        const audrenReturn = target && onNavigate === keepReturnPosition ? { target, width: window.innerWidth } : null;
+        if (index >= 0 || state?.audrenLink != null || audrenReturn || state?.audrenReturn) {
+          window.history.replaceState({ ...state, audrenLink: index, audrenReturn }, "");
         }
       }}
     />
@@ -73,7 +80,16 @@ function Link({ onNavigate = keepReturnPosition, ...props }: ComponentProps<type
 
 function useSectionPosition() {
   useEffect(() => {
-    const stopFollowing = keepVisibleOnRotation(Array.from(document.querySelectorAll("main h2[id]")), linkedSection);
+    // Back can restore the selected example below its section heading. Follow
+    // the card on rotation only if the visitor was still looking at it.
+    const targets = Array.from(document.querySelectorAll("main h2[id], #holdings-tabpanel"));
+    const stopFollowing = keepVisibleOnRotation(targets, (visible) => {
+      const heading = linkedSection();
+      if (heading && visible.has(heading)) return heading;
+      return new URLSearchParams(window.location.search).has("disclosure")
+        ? document.getElementById("holdings-tabpanel")
+        : null;
+    });
     let frame = 0;
 
     // A shared link initially renders the default example. WebKit keeps the
@@ -94,8 +110,21 @@ function useSectionPosition() {
     let focusFrame = 0;
     function restoreFocus() {
       const index = window.history.state?.audrenLink;
+      const position = window.history.state?.audrenReturn;
       cancelAnimationFrame(focusFrame);
       focusFrame = requestAnimationFrame(() => {
+        // A pixel offset from portrait no longer identifies the same content
+        // after a visitor rotates the device while trying an example.
+        if (position && position.width !== window.innerWidth) {
+          document.getElementById(position.target)?.scrollIntoView({ block: "start", behavior: "instant" });
+          if (position.target === "use-cases") {
+            const action = document.querySelector("#ring-tabpanel a");
+            if (action && action.getBoundingClientRect().bottom > window.innerHeight) {
+              document.querySelector('[aria-controls="ring-tabpanel"][aria-selected="true"]')
+                ?.scrollIntoView({ block: "start", behavior: "instant" });
+            }
+          }
+        }
         if (Number.isInteger(index) && index >= 0) {
           const link = document.querySelectorAll<HTMLAnchorElement>("main a")[index];
           link?.focus({ preventScroll: true });
@@ -173,24 +202,24 @@ const HOLDINGS_SCENARIOS = [
   {
     id: "vip-sol",
     chip: "20 SOL minimum",
-    vault: "30 SOL",
+    vault: BALANCE_EXAMPLES["vip-sol"].balance,
     question: "Do I meet the 20 SOL minimum for this group?",
     claim: "At least 20 SOL (unspent)",
     detail:
       "The group can check the minimum without learning your wallet address or your exact balance. You keep the funds.",
-    ctaHref: "/demo/?mode=permissions&view=balance&sample=vip-sol",
-    ctaLabel: "Set up a balance proof",
+    ctaHref: balanceHref("vip-sol", true),
+    ctaLabel: "Try a balance proof",
   },
   {
     id: "otc-usdc",
     chip: "10k USDC minimum",
-    vault: "15,000 USDC",
+    vault: BALANCE_EXAMPLES["otc-usdc"].balance,
     question: "Can a trading desk check my minimum once a day for a month?",
     claim: "At least 10,000 USDC (daily for 30 days)",
     detail:
       "Choose a recipient, purpose and time limit for the check. The verifier must enforce the expiry. A saved proof can still show what you held then.",
-    ctaHref: "/demo/?mode=permissions&view=balance&sample=otc-usdc",
-    ctaLabel: "Set up a balance proof",
+    ctaHref: balanceHref("otc-usdc", true),
+    ctaLabel: "Try a balance proof",
   },
   {
     id: "watch-only",
@@ -300,8 +329,8 @@ const POOL_CASES: readonly PoolCase[] = [
       "No funds move. Verifiers must enforce expiry and single use. A saved copy can still prove what you held at that time.",
     hiddenLabel: "Spending key, wallet address, exact balance, and unrelated notes",
     publicLabel: "Asset, minimum threshold, bound recipient/purpose/expiry, and live unspent status",
-    txHref: "/demo/?mode=permissions&view=balance&sample=vip-sol",
-    txLabel: "Set up a balance proof",
+    txHref: balanceHref("vip-sol", true),
+    txLabel: "20 SOL example",
     tone: "receipt",
   },
 ];
@@ -616,7 +645,14 @@ export function LandingExperience() {
             </div>
             <div>
               <h2>What does it cost?</h2>
-              <p>Pay directly in SOL or use a gateway. On {GATEWAY_EXAMPLE.date}, one gateway quoted about {GATEWAY_EXAMPLE.firstFee} USDC for a first send and {GATEWAY_EXAMPLE.repeatFee} USDC for a repeat. <Link prefetch={false} href="/faq/#costs">How fees work</Link></p>
+              <p>
+                {feeRoute.id === "sponsored"
+                  ? "With full sponsorship, Alice spends 30 USDC and Bob gets 30 USDC. Check the gateway quote to see if sponsorship is available."
+                  : feeRoute.id === "direct"
+                    ? `Alice sends 30 USDC and pays Solana in SOL. The base fee is ${BASE_FEE_SOL} SOL per signature. Multiple transactions, priority fees and rent can add to the cost.`
+                    : `Pay directly in SOL or use a gateway. On ${GATEWAY_EXAMPLE.date}, one gateway quoted about ${GATEWAY_EXAMPLE.firstFee} USDC for a first send and ${GATEWAY_EXAMPLE.repeatFee} USDC for a repeat.`}{" "}
+                <Link prefetch={false} href={feeRoute.feesHref}>How fees work</Link>
+              </p>
             </div>
             <div>
               <h2>What stays public?</h2>
@@ -667,6 +703,11 @@ export function LandingExperience() {
                   <Link className={styles.txActionLink} href={current.txHref}>
                     {current.txLabel} <ArrowRight size={14} />
                   </Link>
+                  {current.id === "receipt" && (
+                    <Link className={styles.txActionLink} href={balanceHref("otc-usdc", true)}>
+                      10k USDC example <ArrowRight size={14} />
+                    </Link>
+                  )}
                   {current.id === "pay" && (
                     <Link
                       className={styles.txActionLink}

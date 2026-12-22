@@ -277,7 +277,7 @@ export function PoolScene({
 
   return (
     <div className={s.scene}>
-      <div ref={stageRef} className={s.stage} data-case={caseId} data-static={reduced} aria-hidden="true">
+      <div ref={stageRef} className={s.stage} data-case={caseId} data-phase={phase} data-static={reduced} aria-hidden="true">
         <div className={`${s.zone} ${s.zoneDevice}`}>
           <span className={s.zoneLabel}>{caseId === "pay" ? "Alice’s device" : "Your device"}</span>
           <span className={`${m.chip} ${s.keyChip}`} data-tone="key">

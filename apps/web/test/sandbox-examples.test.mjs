@@ -7,6 +7,23 @@ import { loadLib } from "./helpers/load-lib.mjs";
 
 const { SAMPLES } = await loadLib("sandbox-examples");
 
+test("Only the linked balance examples use sample funds before opening a vault", async () => {
+  const { BALANCE_EXAMPLES, balanceHref, balancePreviewFor } = await loadLib("balance-example");
+  const from = (path) => {
+    const params = new URL(path, "https://audren.xyz").searchParams;
+    return balancePreviewFor(...["mode", "view", "sample", "preview"].map((key) => params.get(key)));
+  };
+  for (const [id, example] of Object.entries(BALANCE_EXAMPLES)) {
+    const url = balanceHref(id, true);
+    assert.equal(from(url), id);
+    assert.equal(from(balanceHref(id)), null);
+    assert.equal(from(url.replace("permissions", "wallet")), null);
+    assert.equal(from(url.replace("balance", "verify")), null);
+    assert.equal(from(url.replace(id, "unknown")), null);
+    assert.equal(Number(example.balance.replaceAll(",", "").split(" ")[0]), Number(example.threshold) * 1.5);
+  }
+});
+
 test("The public sandbox verifies each displayed example with the shipped browser prover", async () => {
   const wasm = await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url));
   const prover = await AudrenWasmProver.fromBytes(wasm);
@@ -32,6 +49,7 @@ test("Fee examples stay on the sandbox route and retain the selected public fee 
     const selected = exampleRoute(href.searchParams.get("sampleFee"));
     assert.equal(selected.id, id);
     assert.equal(selected.payer, payer);
+    assert.equal(selected.feesHref, { token: "/faq/#costs", direct: "/faq/#direct-fees", sponsored: "/faq/#sponsored" }[id]);
   }
   assert.equal(exampleRoute("unknown").id, "token");
 });

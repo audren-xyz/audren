@@ -155,6 +155,15 @@
   .panel dl > div { padding-block: 6px; column-gap: 6px; }
 }
 
+@media (max-width: 440px) {
+  .guides:has(a:nth-child(3)) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .guides a { text-align: center; text-wrap: balance; line-height: 1.35; justify-content: center; }
+}
+
 @media (max-width: 340px) {
   .panel dd { font-size: 13px; }
 }

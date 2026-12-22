@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { BALANCE_EXAMPLES, balanceHref, type BalanceExample } from "@/lib/balance-example";
+import previewStyles from "./BalancePreview.module.css";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import {
   AlertCircle,
@@ -112,7 +115,7 @@ const SAMPLE_PRESETS: Record<
   "vip-sol": {
     recipient: "Gated Community",
     purpose: "20 SOL minimum membership check",
-    threshold: "20",
+    threshold: BALANCE_EXAMPLES["vip-sol"].threshold,
     preferAsset: "sol",
     duration: "once",
     cadence: "once",
@@ -120,7 +123,7 @@ const SAMPLE_PRESETS: Record<
   "otc-usdc": {
     recipient: "Institutional Desk",
     purpose: "Trading eligibility (10,000 USDC minimum)",
-    threshold: "10000",
+    threshold: BALANCE_EXAMPLES["otc-usdc"].threshold,
     preferAsset: "usdc",
     duration: "30d",
     cadence: "daily",
@@ -201,6 +204,7 @@ export function DemoPermissionsView(props: {
   onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
+  balancePreview: BalanceExample | null;
 }) {
   const {
     cluster,
@@ -224,6 +228,7 @@ export function DemoPermissionsView(props: {
     onSaveRecoveredOutgoing,
     onSwitchCluster,
     initialSample,
+    balancePreview,
   } = props;
   const preset = initialSample && initialSample in SAMPLE_PRESETS ? SAMPLE_PRESETS[initialSample] : null;
 
@@ -249,6 +254,7 @@ export function DemoPermissionsView(props: {
 
   const usdcMint = cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
   const activeAsset = useMemo(() => {
+    if (balancePreview) return null;
     const found = assetOptions.find((a) => a.assetKey === selectedAssetKey);
     if (found) return found;
     if (preset?.preferAsset === "usdc") {
@@ -259,7 +265,7 @@ export function DemoPermissionsView(props: {
       if (sol) return sol;
     }
     return assetOptions[0] ?? null;
-  }, [assetOptions, selectedAssetKey, preset, usdcMint]);
+  }, [assetOptions, selectedAssetKey, preset, usdcMint, balancePreview]);
 
   // Before RPC discovery finishes, keep the offline example in its named
   // currency. Never add a sample token or balance to the live asset list.
@@ -268,6 +274,10 @@ export function DemoPermissionsView(props: {
     : undefined;
   const sampleSymbol = offlineToken?.symbol ?? (preset?.preferAsset === "sol" ? "SOL" : undefined);
   function trySample() {
+    if (balancePreview === "otc-usdc" && !offlineToken) {
+      setError("The USDC example is unavailable on this network.");
+      return;
+    }
     void runApproveAndVerify({ ...offlineToken, forceSynthetic: true });
   }
 
@@ -308,6 +318,16 @@ export function DemoPermissionsView(props: {
 
   const sampleAction = useRef<HTMLButtonElement>(null);
   const sampleReport = useRef<HTMLDivElement>(null);
+  const sampleError = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    const alert = sampleError.current;
+    const action = sampleAction.current;
+    if (!error || !alert || !action) return;
+    const bounds = action.getBoundingClientRect();
+    if (bounds.bottom > 0 && bounds.top < window.innerHeight && alert.getBoundingClientRect().bottom > window.innerHeight) {
+      action.scrollIntoView({ block: "center" });
+    }
+  }, [error]);
   useEffect(() => {
     if (activeResult?.sourceLabel !== "synthetic_fixture" || activeResult.revoked) return;
     const report = sampleReport.current;
@@ -404,9 +424,13 @@ export function DemoPermissionsView(props: {
     setBusy(true);
     setError(null);
     setReceiptResult(null);
+    if (balancePreview) setActiveResult(null);
     await yieldToPaint();
     try {
-      const prover = await loadVerifiedProver();
+      const prover = await loadVerifiedProver().catch((cause) => {
+        if (!overrideOpts?.forceSynthetic) throw cause;
+        throw new Error("The proof tool couldn’t load. Check your connection and try again. No funds moved.");
+      });
 
       const targetAsset = overrideOpts?.mint
         ? {
@@ -524,7 +548,7 @@ export function DemoPermissionsView(props: {
         in1 = f.witnessFor(syntheticWallet.spendSk, syntheticWallet.nk, rho, syntheticAmt, aid, pos);
         slot = 1n; // Offline synthetic fixture slot
         sourceLabel = "synthetic_fixture";
-        sourceDetail = `Offline synthetic fixture (${formatThresholdDisplay(syntheticAmt, targetAsset.decimals, targetAsset.symbol)} sample note — NOT your live wallet balance). Shield funds in Wallet to prove live holdings.`;
+        sourceDetail = `This example uses ${formatThresholdDisplay(syntheticAmt, targetAsset.decimals, targetAsset.symbol)} in sample funds. It does not check your live balance.`;
       }
 
       const nf1Pos = in1.basePos + in1.localPath;
@@ -1114,6 +1138,48 @@ export function DemoPermissionsView(props: {
     } finally {
       setBusy(false);
     }
+  }
+
+  if (balancePreview) {
+    const example = BALANCE_EXAMPLES[balancePreview];
+    const verified = activeResult?.sourceLabel === "synthetic_fixture" && activeResult.verifiedOk;
+    return (
+      <section className={previewStyles.preview} aria-labelledby="balance-question">
+        <div>
+          <h2 id="balance-question">Do I meet the <span>{example.minimum}</span> minimum?</h2>
+          <dl>
+            <div><dt>Sample balance</dt><dd>{example.balance}</dd></div>
+            <div><dt>Example verifier</dt><dd>{example.audience}</dd></div>
+            <div><dt>Allowed checks</dt><dd>{balancePreview === "vip-sol" ? "Once" : "Daily for 30 days"}</dd></div>
+          </dl>
+          <button ref={sampleAction} type="button" className="btn-primary" disabled={busy} onClick={trySample} aria-describedby="sample-download">
+            {busy ? "Checking sample…" : verified ? "Run again" : activeResult || error ? "Try again" : "Try sample proof"}
+          </button>
+          {error && <p ref={sampleError} role="alert">{error}</p>}
+          <p id="sample-download" className={previewStyles.note}>The first check downloads a proof tool. It runs on this device.</p>
+        </div>
+        <div className={previewStyles.outcome} ref={sampleReport} tabIndex={-1} role="status" aria-atomic="true">
+          <strong>{verified ? "Sample verified locally" : "What the verifier sees"}</strong>
+          <h3>{verified ? <>At least <span>{example.minimum}</span></> : activeResult ? "Proof check failed" : "Just the minimum."}</h3>
+          <p>
+            {verified
+              ? "The proof confirms eligibility without revealing the exact balance. Only sample funds were used. Nothing was sent."
+              : "The proof can confirm you meet the minimum. Your exact balance, address and payment history stay private."}
+          </p>
+          {activeResult && (
+            <details>
+              <summary>Local proof checks</summary>
+              <ul>
+                {activeResult.checks.map((check) => (
+                  <li key={check.label}>{check.label} · {check.passed ? "Passed" : "Failed"}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+          <Link href={balanceHref(balancePreview)} prefetch={false}>Set up a proof with my vault</Link>
+        </div>
+      </section>
+    );
   }
 
   return (

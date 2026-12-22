@@ -306,6 +306,12 @@
   animation: packetIn 0.3s ease both;
 }
 
+/* A new example can be shorter. Place the packet on its new starting
+   row immediately, then animate only the trip to the destination. */
+.stage[data-phase='0'] .packet {
+  transition: none;
+}
+
 .stage[data-static='true'] .packet {
   animation: none;
   transition: none;
