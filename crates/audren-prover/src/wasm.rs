@@ -584,7 +584,7 @@ pub extern "C" fn wasm_clear_secrets() -> u32 {
     1
 }
 
-/// Prove one isolated sandbox zero-conjecture Perfect-ZK suite (`suite_id ∈ {1, 3}`).
+/// Prove one isolated sandbox zero-knowledge suite (`suite_id ∈ {1, 3}`).
 #[no_mangle]
 pub extern "C" fn wasm_prove_suite(
     suite_id: u8,

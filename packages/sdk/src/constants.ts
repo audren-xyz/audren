@@ -39,7 +39,7 @@ export const HIST_OPS_CAP = 256;
 export const HIST_MERGES_CAP = 64;
 export const FOREST_UNDO_DELTA_LEN = 148;
 
-/** Supported 100% Zero-Conjecture Perfect-ZK SmallWood+GKR Proof Suites (`0 B` proving key). */
+/** Supported zero-knowledge SmallWood+GKR proof suites, without proximity-gap conjectures (`0 B` proving key). */
 export const SUITE_1IN_UNION = 1;
 export const SUITE_2IN_UNION = 3;
 

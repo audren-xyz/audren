@@ -129,7 +129,7 @@ export function openVaultStorage(): Promise<SealedVault> {
   return opening;
 }
 
-export type VaultUnlock = "opened" | "wrong_passphrase" | "unreadable";
+type VaultUnlock = "opened" | "wrong_passphrase" | "unreadable";
 
 /** Opens a passphrase-locked vault. Changes nothing unless the passphrase opens the stored data. */
 export async function unlockVaultStorage(passphrase: string): Promise<VaultUnlock> {
@@ -192,7 +192,7 @@ export function getRecordStore(): StorageLike {
 }
 
 /** Raised when a guarded write finds that this tab's vault was sealed again under another key elsewhere. */
-export class VaultReplacedError extends Error {
+class VaultReplacedError extends Error {
   constructor() {
     super(
       "Nothing was sent. This wallet's stored data was replaced in another tab (its passphrase lock was changed, or it was reset), so this tab can no longer record what it sends. Reload this page and try again.",
@@ -201,21 +201,20 @@ export class VaultReplacedError extends Error {
   }
 }
 
-const namedLock = runExclusive;
-
 /**
  * Runs a read-modify-write of a record that guards against paying twice (an unresolved payment, a Card
- * tap counter, a first-contact channel index): alone among the holders of `name`, and never while the
- * vault is being sealed again under a new key. The vault lock is held shared here and exclusive by a
- * passphrase change, so a write either precedes the change and is carried over, or follows it and is
- * refused here when this tab still holds the replaced key.
+ * tap counter, a first-contact channel index) or against losing money (the key of a temporary signer that
+ * is about to be funded): alone among the holders of `name`, and never while the vault is being sealed
+ * again under a new key. The vault lock is held shared here and exclusive by a passphrase change, so a
+ * write either precedes the change and is carried over, or follows it and is refused here when this tab
+ * still holds the replaced key.
  */
 export function guardedVaultWrite<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
   const vault = current;
-  if (vault?.status !== "ready") return namedLock(name, fn);
+  if (vault?.status !== "ready") return runExclusive(name, fn);
   const guarded = async (): Promise<T> => {
     if (!vault.storage.isCurrent()) throw new VaultReplacedError();
-    return namedLock(name, fn);
+    return runExclusive(name, fn);
   };
   if (typeof navigator !== "undefined" && navigator.locks?.request) {
     return navigator.locks.request(OPEN_LOCK_NAME, { mode: "shared" }, guarded) as Promise<T>;
@@ -235,7 +234,7 @@ export async function changeVaultPassphrase(next: string | null, currentPassphra
 }
 
 /** True when a cross-tab `storage` event concerns the sealed entry called `name`. */
-export function isVaultStorageEventFor(event: StorageEvent, name: string): boolean {
+function isVaultStorageEventFor(event: StorageEvent, name: string): boolean {
   const storage = getVaultStorage();
   return Boolean(storage && event.key !== null && event.key === storage.storedKeyFor(name));
 }

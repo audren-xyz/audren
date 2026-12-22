@@ -7,7 +7,7 @@ import {
   sanitizeRemoteText,
 } from "@audren-xyz/sdk";
 
-export type GatewayUrlCheck =
+type GatewayUrlCheck =
   | { ok: true; baseUrl: string; origin: string; host: string }
   | { ok: false; reason: string };
 
@@ -80,7 +80,7 @@ export function linkedGatewayPrompt(
   return check.ok ? { kind: "confirm", baseUrl: check.baseUrl, host: check.host } : { kind: "rejected", reason: check.reason };
 }
 
-export const GATEWAY_REPORTED_PREFIX = "Gateway reported:";
+const GATEWAY_REPORTED_PREFIX = "Gateway reported:";
 
 /** Labels text that a gateway supplied so a reader never mistakes it for the wallet's own statement. */
 export function gatewayReported(text: unknown, maxLen = 240): string {

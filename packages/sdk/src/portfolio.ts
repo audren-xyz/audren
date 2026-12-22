@@ -6,7 +6,7 @@
  *   1. Verified `AudrenLedgerState` (Vault notes, grouped balances by asset, incoming Contact Channels)
  *   2. Active Spending Cards across scanned nonces (`0..maxNonce-1`, paginated via `startNonce`) across
  *      all assets, `inactivitySlots`, and custom `reclaimDest`s (precomputed 1-hash-per-card matcher +
- *      batched balances + `< 0.5 ms` instant cold reclaim + lazy WOTS+ signer)
+ *      batched balances + cold reclaim without the WOTS+ tree + lazy WOTS+ signer)
  *   3. Deterministic outbound Bearer Claim Links (`audb1…`, both `claimable` and `claimed`, with `nextUnusedIndex`)
  *   4. Open or expired 2-TX Private DeFi Escrow Tickets (`AUDRTKT1`) matched 100% locally via privacy-preserving
  *      `AUDRTKT1` `getProgramAccounts` (ZERO spent nullifiers sent to the RPC by default!)
@@ -19,6 +19,7 @@
 import { encodeCompactAddress } from "./address.js";
 import { scanSenderBearerLinks, type DiscoveredSenderBearerLink } from "./bearer.js";
 import {
+  CARD_NUMBERS,
   PqSpendingCard,
   clusterCardNonceOffset,
   computeCardConfigHash,
@@ -470,7 +471,7 @@ export async function syncLedgerFromGateway(
 }
 
 // =============================================================================
-// Spending Card Discovery (Fast Precomputed gPA + Deterministic gMA Fallback)
+// Spending Card Discovery (one gPA scan matched locally, or opt-in per-address gMA lookup)
 // =============================================================================
 
 export interface DiscoveredSpendingCard {
@@ -495,11 +496,15 @@ export interface DiscoveredSpendingCard {
   cardId: Uint8Array;
   configHash: Uint8Array;
   recoveryRoot: Uint8Array;
+  /** The signing root the account states. Anyone can create a card that carries this wallet's `cardId` and their own root; `openSigner` tells them apart. */
   wotsRoot: Uint8Array;
   cardAccount: ParsedCardAccount;
-  /** Lazily construct the full 1,024-leaf WOTS+ signer ONLY when needed for `0x0F CardPay` or `0x12 CardSwap`. */
+  /**
+   * Builds the 1,024-leaf WOTS+ signer for `0x0F CardPay` or `0x12 CardSwap`, on first use. Throws when the card's
+   * signing key is not this wallet's, so call it before sending the card any money.
+   */
   openSigner(persistedNextTap?: number): PqSpendingCard;
-  /** Compute deterministic `576 B` `0x11 CardReclaim mode=0` signature in `< 0.5 ms` WITHOUT building the WOTS+ tree! */
+  /** The deterministic `576 B` signature of `0x11 CardReclaim mode=0`, made without building the WOTS+ tree. */
   signColdReclaim(): Uint8Array;
 }
 
@@ -575,6 +580,22 @@ function cardBalanceCoverSet(masterSeed32: Uint8Array, all: ReadonlySet<string>,
   return Array.from(new Set([...owned, ...companions])).sort();
 }
 
+/** Rent of a 288-byte card at 6,960 lamports per byte, above what Solana charges: without an answer from the RPC the balance shown can be too low, never too high. */
+const HIGHEST_CARD_RENT_LAMPORTS = 2_895_360n;
+
+/** The rent a card account keeps, which is not part of what it can spend. */
+async function readCardRent(rpc: PortfolioRpcReader, warnings: string[]): Promise<bigint> {
+  if (!rpc.getMinimumBalanceForRentExemption) return HIGHEST_CARD_RENT_LAMPORTS;
+  try {
+    return await rpc.getMinimumBalanceForRentExemption(CARD_ACCOUNT_SIZE);
+  } catch (err) {
+    warnings.push(
+      `Card rent could not be read (${err instanceof Error ? err.message : String(err)}); SOL card balances assume ${HIGHEST_CARD_RENT_LAMPORTS} lamports of rent.`,
+    );
+    return HIGHEST_CARD_RENT_LAMPORTS;
+  }
+}
+
 /**
  * Discover active Spending Cards owned by `masterSeed32` within `startNonce .. startNonce + maxNonce - 1`
  * across all assets, `inactivitySlots`, and custom `reclaimDest`s — purely from standard Solana RPC!
@@ -600,7 +621,7 @@ export async function discoverSpendingCards(
     nonceOffsets?: readonly number[];
     /** Optional `reclaimDest` filter ONLY if caller wants filtered `gPA` (unfiltered by default for privacy + custom reclaimDests). */
     filterByReclaimDests?: readonly string[];
-    /** Optional wallet owner & assets for deterministic `gMA` fallback (also used when `mode: "gma"`). */
+    /** Wallet owner and assets to derive card addresses from. Required by `mode: "gma"`, ignored by `"gpa"`. */
     ownerPubkey?: string;
     assets?: readonly PortfolioKnownAsset[];
     inactivitySlotsCandidates?: readonly bigint[];
@@ -613,7 +634,7 @@ export async function discoverSpendingCards(
   const commitment = opts?.commitment ?? "confirmed";
   const mode = opts?.mode ?? "gpa";
   const startNonce = Math.max(0, Math.trunc(opts?.startNonce ?? 0));
-  const maxNonce = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? 64)), 4096);
+  const maxNonce = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? CARD_NUMBERS)), 4096);
   const warnings: string[] = [];
 
   const buildDiscovered = (
@@ -663,7 +684,11 @@ export async function discoverSpendingCards(
       openSigner(persistedNextTap?: number): PqSpendingCard {
         const floor = Math.max(parsed.nextTap, persistedNextTap ?? 0);
         if (!cachedSigner) {
-          cachedSigner = PqSpendingCard.fromPersistedState(cardSeedCopy, recoverySeedCopy, cardIdCopy, floor);
+          const signer = PqSpendingCard.fromPersistedState(cardSeedCopy, recoverySeedCopy, cardIdCopy, floor);
+          if (!bytesEqual(signer.root, parsed.wotsRoot)) {
+            throw new Error(`Card ${address} was created with a signing key that is not this wallet's; do not fund it`);
+          }
+          cachedSigner = signer;
         } else {
           cachedSigner.advanceMinTap(floor);
         }
@@ -712,7 +737,7 @@ export async function discoverSpendingCards(
         );
       }
 
-      // Precompute per-nonce seeds ONCE across all returned cards (4× speedup!)
+      // Per-nonce seeds are the same for every card, so they are derived once.
       const precomputedSeeds = precomputeCardNonceSeeds(masterSeed32, {
         startNonce,
         maxNonce,
@@ -740,6 +765,9 @@ export async function discoverSpendingCards(
         if (state.assetKind !== ASSET_KIND.NATIVE_SOL) everyTokenCardAta.add(state.cardAtaKey);
         const matched = matchCardAccountToMasterSeed(masterSeed32, state, { precomputedSeeds });
         if (!matched) continue;
+        // The address is where the user sends money: take it only if it is the one these card parameters derive.
+        if (acc.pubkey !== cardPda(programId, state.cardId, state.configHash).address) continue;
+        if (state.assetKind !== ASSET_KIND.NATIVE_SOL && state.cardAtaKey !== cardAtaPda(programId, acc.pubkey).address) continue;
         matchedEntries.push({ address: acc.pubkey, lamports: acc.lamports, parsed: state, matched });
       }
 
@@ -752,9 +780,7 @@ export async function discoverSpendingCards(
       );
 
       const [cardRent, ataInfos] = await Promise.all([
-        rpc.getMinimumBalanceForRentExemption
-          ? rpc.getMinimumBalanceForRentExemption(CARD_ACCOUNT_SIZE).catch(() => 2_895_360n)
-          : Promise.resolve(2_895_360n),
+        readCardRent(rpc, warnings),
         tokenCardAtas.length > 0 ? readAccountsBatched(rpc, tokenCardAtas, commitment) : Promise.resolve([]),
       ]);
 
@@ -836,9 +862,7 @@ export async function discoverSpendingCards(
   const active: DiscoveredSpendingCard[] = [];
   const closed: ClosedSpendingCardRef[] = [];
   const seenPda = new Set<string>();
-  const cardRent = rpc.getMinimumBalanceForRentExemption
-    ? await rpc.getMinimumBalanceForRentExemption(CARD_ACCOUNT_SIZE).catch(() => 2_895_360n)
-    : 2_895_360n;
+  const cardRent = await readCardRent(rpc, warnings);
 
   for (const asset of opts.assets) {
     // Strictly respect explicit `isNativeSol` so SPL Wrapped SOL (`WSOL_MINT`) is NEVER misclassified as Native SOL!
@@ -913,6 +937,9 @@ export async function discoverSpendingCards(
           let state;
           try {
             state = parseCardState(acc.data);
+            if (!isSol && !state.tombstone && state.cardAtaKey !== cardAtaPda(programId, cand.address).address) {
+              throw new Error("The card names a token account that is not its own");
+            }
           } catch {
             gap += 1;
             if (explicitGapLimit !== null && gap >= explicitGapLimit) {
@@ -968,7 +995,7 @@ export async function discoverSpendingCards(
 
   if (stoppedEarly) {
     warnings.push(
-      `gMA card fallback stopped early after gmaGapLimit=${explicitGapLimit} consecutive misses; searched ${minFullySearched}/${gmaCount} nonces starting at ${startNonce}.`,
+      `gMA card lookup stopped early after gmaGapLimit=${explicitGapLimit} consecutive misses; searched ${minFullySearched}/${gmaCount} nonces starting at ${startNonce}.`,
     );
   }
   return {
@@ -1053,30 +1080,18 @@ export async function findNextUnusedCardNonce(
         closedNonces,
       };
     }
-    try {
-      const parsed = parseCardState(acc.data);
-      if (parsed.tombstone) {
-        closedNonces.push(displayCardNonce);
-        continue;
-      }
-      return {
-        displayCardNonce,
-        effectiveCardNonce,
-        status: "active",
-        address,
-        ataAddress,
-        closedNonces,
-      };
-    } catch {
-      return {
-        displayCardNonce,
-        effectiveCardNonce,
-        status: "uninitialized",
-        address,
-        ataAddress,
-        closedNonces,
-      };
+    if (parseCardState(acc.data).tombstone) {
+      closedNonces.push(displayCardNonce);
+      continue;
     }
+    return {
+      displayCardNonce,
+      effectiveCardNonce,
+      status: "active",
+      address,
+      ataAddress,
+      closedNonces,
+    };
   }
   throw new Error(`All scanned card nonces (${start}..${start + maxScan - 1}) are closed tombstones`);
 }
@@ -1342,9 +1357,9 @@ export async function recoverWalletPortfolio(
     ledger?: AudrenLedgerState;
     /** Optional community Gateway client to load public pages via `GET /v1/ledger/pages` (verified against `rpc`!). */
     gatewayClient?: Pick<AudrenGatewayClient, "ledgerPages">;
-    /** Optional connected Solana public key (checks `StealthDir` match and enables deterministic `gMA` card fallback). */
+    /** Optional connected Solana public key (checks the `StealthDir` match; `cardMode: "gma"` needs it to derive card addresses). */
     ownerPubkey?: string;
-    /** Optional additional known assets for balance symbol enrichment and `gMA` card fallback. */
+    /** Optional additional known assets for balance symbols; `cardMode: "gma"` also looks up a card for each. */
     knownAssets?: readonly PortfolioKnownAsset[];
     includeCards?: boolean;
     /** `"gpa"` (default) never reveals card addresses; `"gma"` looks this wallet's card addresses up one by one. */
@@ -1354,6 +1369,7 @@ export async function recoverWalletPortfolio(
     startCardNonce?: number;
     maxCardNonce?: number;
     includeClaimLinks?: boolean;
+    /** Defaults to `BEARER_LINK_GAP_LIMIT`. */
     claimLinkGapLimit?: number;
     claimLinkMaxScan?: number;
     includeOpenDefiEscrows?: boolean;
@@ -1416,8 +1432,9 @@ export async function recoverWalletPortfolio(
     knownAssets: opts?.knownAssets,
   });
 
-  // Automatically assemble fallback asset candidates when `ownerPubkey` is supplied so deterministic `gMA` fallback works at Rung 1!
-  const fallbackAssets: PortfolioKnownAsset[] = (() => {
+  // `cardMode: "gma"` looks a card up per asset: the caller's assets, or else SOL, the curated tokens and the
+  // tokens the vault holds whose mint is known (a note names its asset by a hash, not by its mint).
+  const cardLookupAssets: PortfolioKnownAsset[] = (() => {
     if (opts?.knownAssets && opts.knownAssets.length > 0) return [...opts.knownAssets];
     const list: PortfolioKnownAsset[] = [
       { mint: WSOL_MINT, symbol: "SOL", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID, isNativeSol: true },
@@ -1458,7 +1475,7 @@ export async function recoverWalletPortfolio(
           cluster,
           programId,
           spentNullifiers: ledger.imt,
-          gapLimit: opts?.claimLinkGapLimit ?? 20,
+          gapLimit: opts?.claimLinkGapLimit,
           maxScan: opts?.claimLinkMaxScan ?? 4096,
         });
 
@@ -1481,7 +1498,7 @@ export async function recoverWalletPortfolio(
           startNonce: opts?.startCardNonce,
           maxNonce: opts?.maxCardNonce,
           ownerPubkey: opts?.ownerPubkey,
-          assets: fallbackAssets,
+          assets: cardLookupAssets,
         }),
     opts?.includeOpenDefiEscrows === false
       ? Promise.resolve<DiscoveredDefiEscrow[]>([])
@@ -1713,10 +1730,13 @@ export type AudrenDisclosureVerification =
  * One-Front-Door Auditor & Counterparty Verifier (`verifyAudrenDisclosure`).
  *
  * Accepts ANY Audren disclosure format — auto-detecting cleanly with ZERO mode switching:
- *   1. Scoped Single-TX View Key (`audtx1…`) or `#verify=audtx1…` link -> verified in 1 RPC call (`LeafPage` PDA)
- *   2. Mode 1 `PaymentReceiptEnvelope` JSON (`audren-receipt/v2`) -> verified in 1 RPC call (`LeafPage` PDA)
- *   3. Multi-TX `SelectiveDisclosureBundle` JSON (`audren-disclosure-bundle/v1`) -> verified in 1 batched `LeafPage` call
+ *   1. Scoped Single-TX View Key (`audtx1…`) or `#verify=audtx1…` link -> checked against its `LeafPage` PDA
+ *   2. Mode 1 `PaymentReceiptEnvelope` JSON (`audren-receipt/v2`) -> checked against its `LeafPage` PDA
+ *   3. Multi-TX `SelectiveDisclosureBundle` JSON (`audren-disclosure-bundle/v1`) -> its `LeafPage` PDAs are read 100 at a time
  *   4. Read-Only Viewing Key (`audivk1…` incoming-only or `audfvk1…` full watch-only) -> verified via direct RPC sync
+ *
+ * Formats 1 to 3 also read the mint account of a token other than SOL and WSOL, for its decimals and symbol. `expectedMint`, `expectedMinAmount` and
+ * `expectedRecipientAddress` describe a payment, so they are not checked for a viewing key.
  */
 export async function verifyAudrenDisclosure(
   input: string | PaymentReceiptEnvelope | SelectiveDisclosureBundle,

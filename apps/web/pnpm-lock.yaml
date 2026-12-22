@@ -24,9 +24,6 @@ importers:
         specifier: ^19.2.8
         version: 19.3.1(react@19.3.1)
     devDependencies:
-      '@cloudflare/workers-types':
-        specifier: ^4.20250401.0
-        version: 4.20260702.1
       '@tailwindcss/postcss':
         specifier: ^4.3.3
         version: 4.3.5
@@ -174,9 +171,6 @@ packages:
     engines: {node: '>=16'}
     cpu: [x64]
     os: [win32]
-
-  '@cloudflare/workers-types@4.20260702.1':
-    resolution: {integrity: sha512-mOhf5TUEB1m2vPrxtqoIGfz0fUC9xyxRDx5gWHy5s+OCo6dcV+g7wI1R7gYCMFohhqF/2y2xeKVwMwCJjfn/WA==}
 
   '@cloudflare/workers-types@5.20261208.1':
     resolution: {integrity: sha512-ydbxtJZ76JPAYAOsziih9KRqm3V+e7/qdKwPu7hl3yaEbINqwM+QzdzT9Y1o5hhEgUEZANtF2BjCYrFJCZt38w==}
@@ -2748,8 +2742,6 @@ snapshots:
 
   '@cloudflare/workerd-windows-64@1.20261208.1':
     optional: true
-
-  '@cloudflare/workers-types@4.20260702.1': {}
 
   '@cloudflare/workers-types@5.20261208.1': {}
 

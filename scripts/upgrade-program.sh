@@ -22,6 +22,10 @@ set -euo pipefail
 #   AUDREN_PROGRAM_ID          Canonical program pubkey (default: AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt)
 #   AUDREN_PROGRAM_KEYPAIR_PATH Optional program keypair for brand-new deployments
 #   AUDREN_PRIORITY_FEE        Compute-unit price in micro-lamports (default: 100000)
+#   AUDREN_RUN_VERIFY=1        Also run verify-from-repo after a devnet deploy (mainnet always does)
+#   AUDREN_SUBMIT_REMOTE=1     Also submit devnet builds to verify.osec.io; without it `verify devnet --wait` has nothing to wait for
+#   AUDREN_WAIT_VERIFY=0       Do not wait for verify.osec.io after a mainnet deploy (default: 1)
+#   AUDREN_VERIFY_POLL_ATTEMPTS Number of 15 s polls of verify.osec.io before giving up (default: 60)
 #   ALLOW_UNVERIFIED_DEPLOY=1  Allow deploying a local non-Docker ELF on devnet only (never mainnet)
 #
 # NEVER commit operator keypairs, private RPC URLs, or secrets to git!
@@ -231,7 +235,7 @@ build_verifiable() {
 
   echo "Validating sBPFv3 ELF header, zero-curve gate, and embedded .security.txt..."
   python3 "$ROOT/scripts/build-sbf.py" --check-elf "$VERIFIABLE_SO_PATH"
-  python3 "$ROOT/idl/verify-idl.py" --skip-elf-check --require-elf "$VERIFIABLE_SO_PATH"
+  python3 "$ROOT/idl/verify-idl.py" --require-elf "$VERIFIABLE_SO_PATH"
 
   local exec_hash
   exec_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
@@ -324,7 +328,7 @@ verify_metadata_roundtrip() {
   for attempt in 1 2 3 4; do
     if npx --yes "$PROGRAM_METADATA_PKG" fetch "$seed" \
       "$PROGRAM_ID" \
-      --rpc "$rpc_url" >"$fetched" 2>/dev/null &&
+      --rpc "$rpc_url" >"$fetched" 2>"${tmp_dir}/fetch.err" &&
       python3 - "$expected_path" "$fetched" "$seed" <<'PY'
 import json, pathlib, sys
 expected = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -345,7 +349,8 @@ PY
       sleep 3
     fi
   done
-  echo "Error: on-chain Program Metadata '$seed' did not match $expected_path after 4 attempts." >&2
+  cat "${tmp_dir}/fetch.err" >&2
+  echo "Error: on-chain Program Metadata '$seed' could not be read, or does not match $expected_path (4 attempts)." >&2
   return 1
 }
 
@@ -499,6 +504,7 @@ PY
 deploy_cluster() {
   local cluster="$1" commit="$2"
   require_keypair
+  require_solana_verify
   local rpc_url version so_path
   rpc_url="$(resolve_rpc "$cluster" 0)"
   version="$(read_program_version)"
@@ -513,7 +519,7 @@ deploy_cluster() {
   fi
 
   python3 "$ROOT/scripts/build-sbf.py" --check-elf "$so_path"
-  python3 "$ROOT/idl/verify-idl.py" --skip-elf-check --require-elf "$so_path"
+  python3 "$ROOT/idl/verify-idl.py" --require-elf "$so_path"
 
   local elf_bytes current_len extra_bytes
   elf_bytes="$(wc -c < "$so_path" | tr -d '[:space:]')"
@@ -534,7 +540,7 @@ deploy_cluster() {
   fi
 
   local buf_kp buf_addr
-  buf_kp="$(mktemp "${TMPDIR:-/tmp}/audren-buf-XXXXXX.json")"
+  buf_kp="$(mktemp "${TMPDIR:-/tmp}/audren-buf-XXXXXX")"
   _CLEANUP_PATHS+=("$buf_kp")
   solana-keygen new --no-bip39-passphrase --silent --force -o "$buf_kp" >/dev/null
   buf_addr="$(solana-keygen pubkey "$buf_kp")"
@@ -581,16 +587,14 @@ deploy_cluster() {
     exit 1
   fi
 
-  if command -v solana-verify >/dev/null 2>&1; then
-    local local_hash chain_hash
-    local_hash="$(solana-verify get-executable-hash "$so_path" | tail -n 1 | tr -d '[:space:]')"
-    chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
-    if [[ "$local_hash" != "$chain_hash" ]]; then
-      echo "Error: on-chain executable hash ($chain_hash) != local ELF hash ($local_hash)!" >&2
-      exit 1
-    fi
-    echo "Confirmed live $cluster on-chain executable hash: $chain_hash"
+  local local_hash chain_hash
+  local_hash="$(solana-verify get-executable-hash "$so_path" | tail -n 1 | tr -d '[:space:]')"
+  chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
+  if [[ "$local_hash" != "$chain_hash" ]]; then
+    echo "Error: on-chain executable hash ($chain_hash) != local ELF hash ($local_hash)!" >&2
+    exit 1
   fi
+  echo "Confirmed live $cluster on-chain executable hash: $chain_hash"
 
   echo "Step 3/4: Publishing & verifying Solana Program Metadata (security + idl) on $cluster..."
   publish_security "$cluster" "$rpc_url"
@@ -650,9 +654,11 @@ if d.get("on_chain_hash") != d.get("executable_hash"):
     sys.exit(f"Error: OtterSec executable_hash mismatch: {d}")
 m_hash = re.search(r'programExecutableHash:\s*"([0-9a-f]{64})"', proto)
 m_commit = re.search(r'verifiedCommit:\s*"([0-9a-f]{40})"', proto)
-if m_hash and m_hash.group(1) != d.get("on_chain_hash"):
+if not (m_hash and m_commit):
+    sys.exit("Error: programExecutableHash and verifiedCommit must both be pinned in apps/web/lib/protocol.ts")
+if m_hash.group(1) != d.get("on_chain_hash"):
     sys.exit(f"Error: protocol.ts programExecutableHash ({m_hash.group(1)}) != OtterSec ({d.get('on_chain_hash')})")
-if m_commit and m_commit.group(1) != d.get("commit"):
+if m_commit.group(1) != d.get("commit"):
     sys.exit(f"Error: protocol.ts verifiedCommit ({m_commit.group(1)}) != OtterSec ({d.get('commit')})")
 print(f"   OtterSec Verified Build OK: hash={d['on_chain_hash']} commit={d['commit']}")
 PY

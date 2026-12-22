@@ -415,12 +415,7 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_compute_permission_challenge(RustBuf
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX
-RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
-#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
-RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustBuffer sb55_58, RustBuffer bob_ch55_58, RustBuffer bob_xwing_1166, RustBuffer bound_relayer, RustBuffer valid_until_slot, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustBuffer sb55_58, RustBuffer bob_ch55_58, RustBuffer bob_xwing_1166, RustBuffer bound_relayer, RustBuffer valid_until_slot, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
@@ -1052,12 +1047,6 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_compute_permission_challenge(voi
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_COMPUTE_SPEND_CTX
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_COMPUTE_SPEND_CTX
 uint16_t uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
-#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
-uint16_t uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry(void
     
 );
 #endif

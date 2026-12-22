@@ -11,7 +11,7 @@
 import { hkdfSha256 } from "./aead.js";
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
 import { DEFAULT_PROGRAM_ID, MEMO_FLAG, SELF_BACKUP_LEN, VIEW_TAG_LEN } from "./constants.js";
-import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, utf8 } from "./pda.js";
+import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, u16le, u32le, u64le, U64_MAX, utf8 } from "./pda.js";
 import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
 import { sealSelfBackupDeterministic, sealSelfBackupRandom } from "./xwing.js";
@@ -83,15 +83,17 @@ export function deriveSenderBearerSeed(
     throw new RangeError("scope.epoch must be a uint32 >= 0");
   }
   const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
-  if (idx < 0n || idx > 0xffff_ffff_ffff_ffffn) throw new RangeError("linkIndex must be a uint64 >= 0");
+  if (idx < 0n || idx > U64_MAX) throw new RangeError("linkIndex must be a uint64 >= 0");
   const pidBytes = resolveProgramIdBytes(scope.programId);
-  const clLenBuf = new Uint8Array(2);
-  new DataView(clLenBuf.buffer).setUint16(0, clBytes.length, true);
-  const epBuf = new Uint8Array(4);
-  new DataView(epBuf.buffer).setUint32(0, epoch, true);
-  const idxBuf = new Uint8Array(8);
-  new DataView(idxBuf.buffer).setBigUint64(0, idx, true);
-  return sha256Slices(utf8(DOM_BEARER_SENDER_SEED), pidBytes, clLenBuf, clBytes, epBuf, masterSeed32, idxBuf);
+  return sha256Slices(
+    utf8(DOM_BEARER_SENDER_SEED),
+    pidBytes,
+    u16le(clBytes.length),
+    clBytes,
+    u32le(epoch),
+    masterSeed32,
+    u64le(idx),
+  );
 }
 
 /** Creates a deterministic seed-recoverable outbound Bearer Claim Link (`audb1…`) at `linkIndex`,
@@ -107,6 +109,12 @@ export function createSenderBearerClaimLink(
   return { ...createBearerClaimLink(mint, seed), linkIndex: idx };
 }
 
+/**
+ * How many unused indices in a row end a claim link scan. A wallet skips the index of a link whose funding may still
+ * land, so one restored from its seed can meet a run of unused ones before the next funded link.
+ */
+export const BEARER_LINK_GAP_LIMIT = 100;
+
 /** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links funded via zero-KEM
  * `55 B` `SelfBackup` memos (`DEPOSIT_SB`, `SPEND_CHG_SB`, `CONTACT_CH`) using BIP-44 gap scanning,
  * scoped to `(programId, cluster, ledger.epoch)`.
@@ -121,11 +129,13 @@ export function scanSenderBearerLinks(
     spentNullifiers?: ReadonlySet<string> | ImtClient;
     startIndex?: number | bigint;
     maxScan?: number;
+    /** Defaults to `BEARER_LINK_GAP_LIMIT`. */
     gapLimit?: number;
     /**
      * Highest link index this sender has already handed out, plus one, from the sender's own durable
-     * record. Funding memos carry no on-chain commitment, so a ledger source can hide them; with this
-     * floor a hidden memo can never make `nextUnusedIndex` point at an index that was already used.
+     * record. Unused indices below it do not count towards `gapLimit`. Funding memos carry no on-chain
+     * commitment, so a ledger source can hide them; with this floor a hidden memo can never make
+     * `nextUnusedIndex` point at an index that was already used.
      */
     minNextIndex?: number | bigint;
   },
@@ -137,12 +147,13 @@ export function scanSenderBearerLinks(
   const start = BigInt(opts.startIndex ?? 0);
   if (start < 0n) throw new RangeError("startIndex must be >= 0");
   const maxScan = Math.min(Math.max(1, opts.maxScan ?? 4096), 16_384);
-  const gapLimit = Math.max(1, opts.gapLimit ?? 20);
+  const gapLimit = Math.max(1, opts.gapLimit ?? BEARER_LINK_GAP_LIMIT);
   const scope: SenderBearerScope = { cluster: opts.cluster, programId: opts.programId, epoch: ledger.epoch };
   const links: DiscoveredSenderBearerLink[] = [];
   let gap = 0;
   let hitGap = false;
   let nextUnusedIndex = start;
+  const floor = opts.minNextIndex !== undefined ? BigInt(opts.minNextIndex) : 0n;
   const spent: ReadonlySet<string> | ImtClient =
     opts.spentNullifiers ??
     (Array.isArray(ledger.spentNullifiers)
@@ -171,7 +182,7 @@ export function scanSenderBearerLinks(
       }
     }
     if (!viewTagHit) {
-      gap += 1;
+      if (linkIndex >= floor) gap += 1;
       if (gap >= gapLimit) {
         hitGap = true;
         break;
@@ -181,7 +192,7 @@ export function scanSenderBearerLinks(
     const { wallet } = deriveBearerNoteKeys(bearerSeed);
     const { notes: allNotes, unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers: spent });
     if (allNotes.length === 0) {
-      gap += 1;
+      if (linkIndex >= floor) gap += 1;
       if (gap >= gapLimit) {
         hitGap = true;
         break;
@@ -210,7 +221,6 @@ export function scanSenderBearerLinks(
       totalUnspentByAssetHex,
     });
   }
-  const floor = opts.minNextIndex !== undefined ? BigInt(opts.minNextIndex) : 0n;
   return { links, nextUnusedIndex: nextUnusedIndex > floor ? nextUnusedIndex : floor, truncated: !hitGap };
 }
 
@@ -220,7 +230,7 @@ export function deriveBearerNoteKeys(bearerSeed32: Uint8Array): {
   rho: DigestKb;
 } {
   if (bearerSeed32.length !== 32) throw new RangeError("bearerSeed must be exactly 32 bytes");
-  const idSeed = sha256Slices(utf8("AUDR-BEARER-ID|"), bearerSeed32);
+  const idSeed = sha256Slices(BEARER_ID_TAG, bearerSeed32);
   const wallet = AudrenWallet.fromSeed(idSeed);
   const rho = digestFromSeed("AUDR-BEARER-RHO|", bearerSeed32);
   return { wallet, rho };

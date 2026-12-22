@@ -32,6 +32,8 @@ import {
   AudrenSwapRouter,
   AudrenWallet,
   CARD_FLAGS,
+  CARD_NUMBERS,
+  LEAF_PAGE_SIZE,
   CH_DIR_INIT_TO_RESP,
   COMPACT_MEMO_CAP,
   CT_PAGE_SIZE,
@@ -155,6 +157,7 @@ import {
   type GatewayInfo,
   type NormalizedSwapQuote,
   type ProofSuiteId,
+  type Ed25519Signer,
   type NoteSelectionResult,
   type RecoveredNote,
   type SolanaInstruction,
@@ -162,15 +165,19 @@ import {
 } from "@audren-xyz/sdk";
 import {
   advanceDirectBurnerPreBroadcast,
-  canAutoClearOnSync,
+  directBurnerIsQuiet,
+  directPaymentLock,
   createDirectBurnerRecord,
+  DIRECT_BURNER_LOCK_NAME,
   isWalletPromptUserRejection,
   loadNormalizedDirectBurner,
   mergeDirectBurnerPostBroadcast,
-  reclaimDirectBurnerOnChain,
+  readDirectBurner,
+  recoverDirectBurner,
   removeDirectBurnerIfMatches,
   safelyClearEmptyDirectBurner,
   withDirectBurnerLock,
+  type ClearEmptyOutcome,
   type PendingDirectBurnerState,
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
@@ -182,10 +189,12 @@ import {
   computeDirectSelfPayFundingLamports,
   computeMaxSpendableWithFee,
   feeBasisLabel,
+  firstSolPaymentRefusal,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
   isSendQuoteReusable,
   lamportsPerByteFromRent1024,
+  claimLinkIsFunded,
   loadBearerLinks,
   loadPendingDefiTickets,
   mergeBearerLinkLists,
@@ -197,12 +206,9 @@ import {
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
-  largestTwoNotes,
-  largestTwoTotal,
   newImtShardsOf,
   quotedNotes,
   shownQuote,
-  selectionOf,
   quotePreview,
   vaultQuoteRequest,
   resolveSpendFeeQuote,
@@ -219,7 +225,9 @@ import {
   type SendFeePreviewRecord,
   type WithdrawalPreviewContext,
   type WithdrawalQuoteInfo,
+  gatewayAmount,
 } from "@/lib/withdrawal-plan";
+import { largestTwoNotes, largestTwoTotal, selectionOf } from "@/lib/note-quotes";
 import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { exampleRoute, sampleHref } from "@/lib/payment-example";
@@ -251,7 +259,6 @@ import {
   canApproveFee,
   WalletGateway,
   describeRejectedFee,
-  gatewayAmount,
   previewFeeWarning,
   type FeeAsset,
   type RejectedGatewayFee,
@@ -260,7 +267,8 @@ import { STALE_LEDGER_EXPLANATION, StaleLedgerError, resetLedgerFloor, syncLedge
 import { MIN_VAULT_PASSPHRASE_LENGTH, VAULT_PASSPHRASE_KDF } from "@/lib/sealed-storage";
 import { walletEntryName, walletScopedStorage, type WalletStorage } from "@/lib/wallet-scope";
 import { isCompletePayment, scheduleFeePreview } from "@/lib/fee-preview";
-import { confirmSentTransaction, signatureFromSignedWire } from "@/lib/tx-signature";
+import { holdLock, runIfFree } from "@/lib/named-lock";
+import { confirmSentTransaction, signatureFromSignedWire, wireUsesBlockhash } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
   OutcomeUnknownError,
@@ -293,7 +301,7 @@ import {
   type SpendConfirmation,
   type SpendHandOff,
 } from "@/lib/settlement";
-import { createSlotClock, slotsToMinutes } from "@/lib/slot-clock";
+import { SLOT_SECONDS, createSlotClock, slotsToMinutes } from "@/lib/slot-clock";
 import {
   changeVaultPassphrase,
   getRecordStore,
@@ -337,6 +345,12 @@ const quoteMintForAsset = (asset: { isNativeSol?: boolean; mint: string }) =>
   asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
 const utf8ByteLength = (s: string) => new TextEncoder().encode(s).length;
 const CARD_NONCE_MAP_KEY = "audren_demo_card_nonces_v2";
+
+const WALLET_CANNOT_SIGN_V1 =
+  "Your browser wallet could not sign this transaction: it needs Solana transaction version 1. Nothing was sent. Connect a wallet that signs version 1 transactions, or make a payment through a gateway.";
+/** For a wallet that signs and sends in one call: an error from it does not say whether it had already sent. */
+const walletSendOutcomeUnknown = (err: unknown, needsV1: boolean) =>
+  `Your browser wallet did not say whether it sent this transaction. Check the wallet's activity before you try again.${needsV1 ? " The transaction needs Solana transaction version 1, which not every wallet supports." : ""} The wallet reported: ${explainOperationError(err)}`;
 
 const INPUT_STYLE = {
   padding: "9px 11px",
@@ -467,6 +481,10 @@ interface VaultSpendResult {
   ownSignature: string | null;
 }
 
+/** What the wallet that funds a temporary signer keeps: the fee of that transaction and the rent of its own account. */
+const DIRECT_WALLET_RESERVE_LAMPORTS = 900_000n;
+const PAYMENT_RUNS_ELSEWHERE = "This payment is still running in another tab. What it does not use goes back to the wallet that paid it when it ends.";
+
 /** A Direct Self-Pay temporary signer, recorded for recovery before any proof names it as its submitter. */
 interface DirectBurnerSession {
   signer: ReturnType<typeof generateEd25519Signer>["signer"];
@@ -476,6 +494,8 @@ interface DirectBurnerSession {
   record: PersistedDirectBurner;
   /** True once `executeDirectSelfPay` has taken the session; from then on that call owns its cleanup. */
   started: boolean;
+  /** Lets go of the session's `directPaymentLock`. */
+  release: () => void;
 }
 
 /** Where a wallet's unresolved proofs and taps are recorded, and how Solana is read for them. */
@@ -529,15 +549,13 @@ function restoreAllCardTapFloors(
 ): {
   nonces: Record<string, number>;
   attemptedFloors: number;
-  persistedFloors: number;
   failedFloors: number;
 } {
   const nonces: Record<string, number> = {};
   let attemptedFloors = 0;
-  let persistedFloors = 0;
   let failedFloors = 0;
   if (!raw || typeof raw !== "object") {
-    return { nonces, attemptedFloors, persistedFloors, failedFloors };
+    return { nonces, attemptedFloors, failedFloors };
   }
   for (const [k, v] of Object.entries(raw)) {
     if (!Number.isInteger(v) || v < 0) continue;
@@ -550,23 +568,16 @@ function restoreAllCardTapFloors(
         continue;
       }
       const prev = readCardTapFloor(s, k);
-      if (v <= prev) {
-        persistedFloors += 1;
-        continue;
-      }
+      if (v <= prev) continue;
       try {
         s.setItem(`${CARD_TAP_FLOOR_PREFIX}${k}`, String(v));
-        if (readCardTapFloor(s, k) >= v) {
-          persistedFloors += 1;
-        } else {
-          failedFloors += 1;
-        }
+        if (readCardTapFloor(s, k) < v) failedFloors += 1;
       } catch {
         failedFloors += 1;
       }
     }
   }
-  return { nonces, attemptedFloors, persistedFloors, failedFloors };
+  return { nonces, attemptedFloors, failedFloors };
 }
 
 function summarizeBearerLinkAmount(
@@ -693,7 +704,6 @@ export function DemoExperience() {
     if (urlModeParam === "sandbox" || urlModeParam === "permissions" || urlModeParam === "wallet") {
       return urlModeParam;
     }
-    if (urlModeParam === "channel") return "sandbox";
     return "wallet";
   }, [urlModeParam]);
 
@@ -706,11 +716,7 @@ export function DemoExperience() {
     urlTabParam === "defi" ||
     urlTabParam === "exit"
       ? urlTabParam
-      : urlTabParam === "swap"
-        ? "defi"
-        : urlModeParam === "card"
-          ? "card"
-          : "deposit";
+      : "deposit";
   const walletTab: WalletTab = walletTabOverride ?? urlDefaultTab;
   function selectWalletTab(next: WalletTab) {
     setWalletTabOverride(next);
@@ -918,7 +924,6 @@ export function DemoExperience() {
   const [cardLookupError, setCardLookupError] = useState<string | null>(null);
   const [cardLiveInfo, setCardLiveInfo] = useState<{
     address: string;
-    ataAddress: string;
     reclaimDest: string;
     status: "active" | "closed" | "uninitialized";
     exists: boolean;
@@ -947,9 +952,7 @@ export function DemoExperience() {
     provider: string;
     candidates: SwapQuoteCandidate[];
     inAssetKey: string;
-    inMint: string;
     outAssetKey: string;
-    outMint: string;
     cluster: ClusterId;
     slippageBps: number;
     inAmount: bigint;
@@ -1008,7 +1011,8 @@ export function DemoExperience() {
     setConfirmCloseCard(false);
   }
   function setCardNonceForActive(next: number) {
-    const safe = Math.max(0, Math.floor(next));
+    // A card beyond the numbers a seed-only scan covers would be missing after a restore from the seed.
+    const safe = Math.min(CARD_NUMBERS - 1, Math.max(0, Math.floor(next)));
     setSelectedDiscoveredCard(null);
     resetCardSelectionState();
     setCardNonceMap((prev) => {
@@ -1565,8 +1569,6 @@ export function DemoExperience() {
                 cluster: reqCluster,
                 programId: AUDREN.programId,
                 spentNullifiers: syncedLedger.imt,
-                maxScan: 1024,
-                gapLimit: 12,
               });
               if (scannedLinks.links.length > 0) {
                 const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
@@ -1620,7 +1622,7 @@ export function DemoExperience() {
         if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
         setDiscoveredAssets(finalAssets);
 
-        // Seed-only active Spending Card discovery across ALL assets & nonces (`< 0.2 ms`/card 4-hash matcher). Cards are
+        // Seed-only active Spending Card discovery across all assets & nonces. Cards are
         // matched locally against every card account; the wallet never asks the RPC for its own card addresses.
         if (wallet) {
           void discoverSpendingCards(wallet.masterSeed, rpc, {
@@ -1679,45 +1681,23 @@ export function DemoExperience() {
           setStealthDirStatus("none");
         }
 
-        // Check pending Direct Self-Pay burner recovery (RPC errors return null, NEVER false, so auto-clear never drops a live burner!)
+        // A Direct Self-Pay session that did not finish: forget it once it is provably empty, else offer to recover it.
         const savedBurner = directFlowRunningRef.current ? null : loadNormalizedDirectBurner(getVaultStorage(), AUDREN.programId);
         if (directFlowRunningRef.current) {
           // The payment that is running owns its temporary signer's record and the recovery banner.
         } else if (savedBurner && savedBurner.cluster === cluster) {
-          const [lamports, bufRes, pstateRes] = await Promise.all([
-            rpc.getBalance(savedBurner.pubkey, "confirmed").catch(() => null),
-            rpc
-              .getAccountInfo(savedBurner.bufferAddress, "confirmed")
-              .then((info) => ({ ok: true as const, exists: info !== null }))
-              .catch(() => ({ ok: false as const, exists: null })),
-            savedBurner.proofStateAddress
-              ? rpc
-                  .getAccountInfo(savedBurner.proofStateAddress, "confirmed")
-                  .then((info) => ({ ok: true as const, exists: info !== null }))
-                  .catch(() => ({ ok: false as const, exists: null }))
-              : Promise.resolve({ ok: true as const, exists: false }),
-          ]);
+          const idle = await runIfFree(directPaymentLock(savedBurner.pubkey), async () => {
+            const out = directBurnerIsQuiet(savedBurner, Date.now())
+              ? await safelyClearEmptyDirectBurner({ rpc, entry: savedBurner, storage: getVaultStorage(), programId: AUDREN.programId })
+              : null;
+            if (out?.status === "cleared") return null;
+            if (out?.status === "still_has_funds") return { ...out.snapshot, held: out.held };
+            if (out && "replacement" in out) return { ...out.replacement, held: null };
+            return { ...savedBurner, held: await readDirectBurner(rpc, savedBurner, AUDREN.programId, savedBurner.fundedSlot).catch(() => null) };
+          });
           if (seq !== syncSeqRef.current) return;
-          const live = {
-            lamports,
-            bufferOpen: bufRes.ok ? bufRes.exists : null,
-            proofStateOpen: pstateRes.ok ? pstateRes.exists : null,
-            ticketOpen: false,
-          };
-          if (canAutoClearOnSync(savedBurner, live, { flowRunning: directFlowRunningRef.current, nowMs: Date.now() })) {
-            await withDirectBurnerLock(() =>
-              removeDirectBurnerIfMatches(getVaultStorage(), savedBurner, AUDREN.programId),
-            );
-            if (seq === syncSeqRef.current) setPendingBurner(null);
-          } else {
-            setPendingBurner({
-              ...savedBurner,
-              lamports: live.lamports,
-              bufferOpen: live.bufferOpen ?? true,
-              proofStateOpen: live.proofStateOpen ?? Boolean(savedBurner.proofStateAddress),
-              ticketOpen: false,
-            });
-          }
+          // Nothing to recover while the payment runs in another tab, which holds the lock.
+          if (!directFlowRunningRef.current) setPendingBurner(idle?.value ?? null);
         } else {
           setPendingBurner(null);
         }
@@ -1960,7 +1940,7 @@ export function DemoExperience() {
       const [cInfo, balInfo, cardRent] = await Promise.all([
         rpc.getAccountInfo(cPda, "confirmed"),
         isSol ? rpc.getBalance(cPda, "confirmed") : rpc.getAccountInfo(cAta, "confirmed"),
-        isSol ? rpc.getMinimumBalanceForRentExemption(288).catch(() => 2_895_360n) : Promise.resolve(0n),
+        isSol ? rpc.getMinimumBalanceForRentExemption(288) : Promise.resolve(0n),
       ]);
       if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
       let status: "active" | "closed" | "uninitialized" = "uninitialized";
@@ -1988,7 +1968,7 @@ export function DemoExperience() {
       }
 
       setCardLookupError(null);
-      setCardLiveInfo({ address: cPda, ataAddress: cAta, reclaimDest, status, exists, balance, nextTap });
+      setCardLiveInfo({ address: cPda, reclaimDest, status, exists, balance, nextTap });
       setDiscoveredActiveCards((prev) =>
         prev.flatMap((c) =>
           c.address !== cPda ? [c] : exists ? [{ ...c, balance, nextTap, remainingTaps: Math.max(0, CARD_MAX_TAPS - nextTap) }] : [],
@@ -2432,11 +2412,8 @@ export function DemoExperience() {
                 feeMint: q.feeMint,
                 feeDest: q.feeDest,
                 quoteId: q.quoteId,
-                ataRentLam: gatewayAmount(q.ataCreationRentLamports ?? "0", "rent amount"),
                 expiresAtMs: q.expiresAtMs,
                 quotedAtMs: Date.now(),
-                pricingMode: q.pricingMode,
-                pricingSource: q.pricingSource,
               };
             }
           : undefined,
@@ -2697,7 +2674,7 @@ export function DemoExperience() {
     const proofStateAddress = resumable ? proofStatePda(AUDREN.programId, signer.publicKey, nonce).address : undefined;
     directFlowRunningRef.current = true;
     try {
-      const created = await withDirectBurnerLock(() =>
+      const created = await guardedVaultWrite(DIRECT_BURNER_LOCK_NAME, () =>
         createDirectBurnerRecord(
           getVaultStorage(),
           {
@@ -2709,17 +2686,23 @@ export function DemoExperience() {
             bufferNonce: nonce.toString(),
             ...(proofStateAddress ? { proofStateAddress } : {}),
             fundingSubmitted: false,
-            fundingConfirmed: false,
             createdAtMs: Date.now(),
           },
           AUDREN.programId,
         ),
       );
       if (!created.ok) {
-        const otherCluster = created.existing ? (created.existing.cluster === "devnet" ? "Devnet" : "Mainnet") : "another cluster";
-        throw new Error(`Another Direct Self-Pay session is active on ${otherCluster} — recover it before starting a new one.`);
+        if (!created.existing) {
+          throw new Error(
+            "This browser does not let the page store data, so the temporary signer that holds the SOL for a self-paid transaction could not be kept safe. Nothing was sent. Allow site data for this page, or use a gateway.",
+          );
+        }
+        throw new Error(
+          `Another Direct Self-Pay session is active on ${created.existing.cluster === "devnet" ? "Devnet" : "Mainnet"} — recover it before starting a new one.`,
+        );
       }
-      const session: DirectBurnerSession = { signer, nonce, bufferAddress, proofStateAddress, record: created.saved, started: false };
+      const release = await holdLock(directPaymentLock(signer.publicKey));
+      const session: DirectBurnerSession = { signer, nonce, bufferAddress, proofStateAddress, record: created.saved, started: false, release };
       openBurnerRef.current = session;
       return session;
     } catch (err) {
@@ -2735,6 +2718,21 @@ export function DemoExperience() {
     if (!session || session.started) return;
     directFlowRunningRef.current = false;
     await withDirectBurnerLock(() => removeDirectBurnerIfMatches(getVaultStorage(), session.record, AUDREN.programId)).catch(() => {});
+    session.release();
+  }
+
+  /**
+   * Returns what a temporary signer still holds to the wallet that funded it and forgets the signer. What cannot be
+   * returned now is offered in the recovery banner; this never throws, because the payment it belongs to has its own outcome.
+   */
+  async function returnDirectBurnerSol(entry: PersistedDirectBurner, burnerSigner: Ed25519Signer, sinceSlot?: number): Promise<void> {
+    const out = await recoverDirectBurner({ rpc, entry, burnerSigner, storage: getVaultStorage(), programId: AUDREN.programId, sinceSlot }).then(
+      (res) => res.cleared,
+      () => null,
+    );
+    if (out?.status === "cleared") setPendingBurner(null);
+    else if (out && "replacement" in out) setPendingBurner({ ...out.replacement, held: null });
+    else setPendingBurner({ ...entry, held: out?.status === "still_has_funds" ? out.held : null });
   }
 
   /**
@@ -2802,8 +2800,10 @@ export function DemoExperience() {
   async function signAndSendWithExtension(
     instructions: SolanaInstruction[],
     callbacks?: {
-      onBeforeBroadcast?: (usedSignAndSendOnly: boolean, lastValidBlockHeight?: number) => Promise<void> | void;
-      onSignature?: (sig: string, lastValidBlockHeight?: number) => Promise<void> | void;
+      /** `lastValidBlockHeight` is absent when the wallet chose the blockhash, or sends by itself and may choose one. */
+      onBeforeBroadcast?: (lastValidBlockHeight?: number) => Promise<void> | void;
+      onSignature?: (sig: string) => Promise<void> | void;
+      onConfirmed?: (slot?: number) => Promise<void> | void;
       computeUnitLimit?: number;
     },
   ): Promise<string> {
@@ -2877,9 +2877,7 @@ export function DemoExperience() {
         signed = await inj.provider.signTransaction(txShim);
       } catch (signErr) {
         if (useV1 && !isWalletPromptUserRejection(signErr)) {
-          throw new Error(
-            `This transaction is ${unsignedWire.length} B (Solana Transaction v1 0x81) and your browser wallet extension rejected v1 signing. Try using the Gateway route or submitting via the SDK/CLI.`,
-          );
+          throw new Error(WALLET_CANNOT_SIGN_V1);
         }
         const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
         (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
@@ -2890,28 +2888,21 @@ export function DemoExperience() {
       // a signature has not signed, and nothing is sent.
       const expectedSignature = signatureFromSignedWire(signedBytes);
       if (!expectedSignature) throw new Error("The connected wallet returned a transaction without a signature. Nothing was sent.");
-      await callbacks?.onBeforeBroadcast?.(false, bh.lastValidBlockHeight);
+      await callbacks?.onBeforeBroadcast?.(wireUsesBlockhash(signedBytes, bh.blockhash) ? bh.lastValidBlockHeight : undefined);
       sig = await rpc.sendRawTransaction(signedBytes, { expectedSignature });
-      await callbacks?.onSignature?.(sig, bh.lastValidBlockHeight);
+      await callbacks?.onSignature?.(sig);
     } else {
-      await callbacks?.onBeforeBroadcast?.(true, bh.lastValidBlockHeight);
+      await callbacks?.onBeforeBroadcast?.();
       try {
         const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
         sig = sent.signature;
       } catch (err) {
-        if (useV1 && !isWalletPromptUserRejection(err)) {
-          throw new Error(
-            `This transaction is ${unsignedWire.length} B (Solana Transaction v1 0x81) and your browser wallet extension rejected v1 signing. Try using the Gateway route or submitting via the SDK/CLI.`,
-          );
-        }
-        if (isWalletPromptUserRejection(err)) {
-          const tagged = err instanceof Error ? err : new Error(String(err));
-          (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
-          throw tagged;
-        }
-        throw err;
+        if (!isWalletPromptUserRejection(err)) throw new Error(walletSendOutcomeUnknown(err, useV1));
+        const tagged = err instanceof Error ? err : new Error(String(err));
+        (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
+        throw tagged;
       }
-      await callbacks?.onSignature?.(sig, bh.lastValidBlockHeight);
+      await callbacks?.onSignature?.(sig);
     }
     let rebroadcastTimer: ReturnType<typeof setInterval> | null = null;
     if (signedBytes) {
@@ -2921,7 +2912,8 @@ export function DemoExperience() {
       }, 3_000);
     }
     try {
-      await confirmSentTransaction(rpc, sig);
+      const { slot } = await confirmSentTransaction(rpc, sig);
+      await callbacks?.onConfirmed?.(slot);
     } finally {
       if (rebroadcastTimer !== null) clearInterval(rebroadcastTimer);
     }
@@ -2980,16 +2972,6 @@ export function DemoExperience() {
     onSettlementBroadcast?: (tx: { lastValidBlockHeight: bigint }) => Promise<void> | void;
   }): Promise<string[]> {
     if (!connectedPubkey) throw new Error("Connect your Solana wallet first for Direct Self-Pay.");
-    const session = params.session ?? (await openDirectBurner(Boolean(params.resumable)));
-    if (session.started || Boolean(params.resumable) !== Boolean(session.proofStateAddress)) {
-      throw new Error("This temporary signer cannot be used for this payment.");
-    }
-    session.started = true;
-    directFlowRunningRef.current = true;
-    const burner = session.signer;
-    const nonce = session.nonce;
-    const bufAddr = session.bufferAddress;
-    const pstateAddr = session.proofStateAddress;
     // Chunk payload strictly <= 3,600 B with 0 B inline tail so every 0x09 V1 tx stays <= ~3,890 B (< 4,096 B)
     // and ProofBuf.total_len equals the exact buffered proof length expected by `program/src/helpers.rs`!
     const plan = params.proofBytes.length > 0
@@ -3014,10 +2996,30 @@ export function DemoExperience() {
         minBaselineLamports: baselineLamports,
       });
     }
+    const walletLamports = await rpc.getBalance(connectedPubkey).catch(() => null);
+    if (walletLamports !== null && walletLamports < fundLamports + DIRECT_WALLET_RESERVE_LAMPORTS) {
+      throw new Error(
+        `Direct Self-Pay takes ${formatCompactBalance(fundLamports, 9, 4)} SOL from your connected wallet for the length of the payment and returns what it does not use. That wallet holds ${formatCompactBalance(walletLamports, 9, 4)} SOL. Add SOL, or pay through a gateway.`,
+      );
+    }
 
+    const session = params.session ?? (await openDirectBurner(Boolean(params.resumable)));
+    if (session.started || Boolean(params.resumable) !== Boolean(session.proofStateAddress)) {
+      throw new Error("This temporary signer cannot be used for this payment.");
+    }
+    session.started = true;
+    directFlowRunningRef.current = true;
+    const burner = session.signer;
+    const nonce = session.nonce;
+    const bufAddr = session.bufferAddress;
+    const pstateAddr = session.proofStateAddress;
     let curRec: PersistedDirectBurner = session.record;
-    let settled = false;
-    let confirmedSigs: string[] = [];
+    /** Slot of the last transaction of this payment that Solana confirmed. */
+    let lastSlot: number | undefined;
+    const record = async (patch: Partial<PersistedDirectBurner>) => {
+      const merged = await withDirectBurnerLock(() => mergeDirectBurnerPostBroadcast(getVaultStorage(), { ...curRec, ...patch }, AUDREN.programId));
+      if (merged.ok) curRec = merged.saved;
+    };
     // The payment is recorded before its first proof byte is published, and this signer signs one settling
     // transaction at most (see `createSelfPayGate`).
     const gate = createSelfPayGate({ onProofPublish: params.onProofPublish, onSettlementBroadcast: params.onSettlementBroadcast });
@@ -3026,106 +3028,98 @@ export function DemoExperience() {
       const fundSig = await signAndSendWithExtension(
         [buildSystemTransferIx({ from: connectedPubkey, to: burner.publicKey, lamports: fundLamports })],
         {
-          onBeforeBroadcast: async (_used, lvbh) => {
-            const adv = await withDirectBurnerLock(() =>
+          onBeforeBroadcast: async (lastValidBlockHeight) => {
+            const adv = await guardedVaultWrite(DIRECT_BURNER_LOCK_NAME, () =>
               advanceDirectBurnerPreBroadcast(
                 getVaultStorage(),
                 curRec,
-                { fundingSubmitted: true, fundingSubmittedAtMs: Date.now(), fundingLastValidBlockHeight: lvbh },
+                { fundingSubmitted: true, fundingSubmittedAtMs: Date.now(), fundingLastValidBlockHeight: lastValidBlockHeight },
                 AUDREN.programId,
               ),
             );
-            if (!adv.ok) throw new Error("Direct Self-Pay session cleared in another tab — aborted before sending.");
+            if (!adv.ok) throw new Error("Nothing was sent: the record that keeps this payment's temporary key was removed or changed in another tab. Start the payment again.");
             curRec = adv.saved;
           },
-          onSignature: async (sig, lvbh) => {
-            const merged = await withDirectBurnerLock(() =>
-              mergeDirectBurnerPostBroadcast(
-                getVaultStorage(),
-                { ...curRec, fundingSignature: sig, fundingLastValidBlockHeight: lvbh },
-                AUDREN.programId,
-              ),
-            );
-            if (merged.ok) curRec = merged.saved;
-          },
+          // The user may have taken a while to answer the wallet's prompt: the wait for the transaction starts now.
+          onSignature: (sig) => record({ fundingSignature: sig, fundingSubmittedAtMs: Date.now() }),
+          onConfirmed: (slot) => record({ fundedSlot: slot }),
         },
       );
-      const conf = await withDirectBurnerLock(() =>
-        mergeDirectBurnerPostBroadcast(
-          getVaultStorage(),
-          { ...curRec, fundingConfirmed: true, fundingSignature: fundSig },
-          AUDREN.programId,
-        ),
-      );
-      if (conf.ok) curRec = conf.saved;
 
       const sigs: string[] = [fundSig];
+      const confirmed = (tx: { signature: string; slot: number }) => {
+        sigs.push(tx.signature);
+        lastSlot = tx.slot;
+      };
       // The settling transaction is signed here, exactly once per temporary signer, so its signature and its last
       // valid block height are known before it is sent: the hand-off is recorded first, the RPC's reply cannot
       // name another transaction, and after that block height nothing signed by this signer can settle the spend.
       const broadcastSettlement = async (
         instructions: SolanaInstruction[],
         config: Parameters<typeof buildAndSignV1Transaction>[0]["config"],
-      ): Promise<string> => {
+      ): Promise<{ signature: string; slot: number }> => {
         const latest = await rpc.getLatestBlockhash("confirmed");
         await gate.beforeSettlementSigning({ lastValidBlockHeight: BigInt(latest.lastValidBlockHeight) });
         const built = buildAndSignV1Transaction({ feePayer: burner, recentBlockhash: latest.blockhash, instructions, config });
         const signature = await rpc.sendRawTransaction(built.wireBytes, { expectedSignature: built.signature });
-        await rpc.confirmTransaction(signature, { commitment: "confirmed" });
-        return signature;
+        const { slot } = await rpc.confirmTransaction(signature, { commitment: "confirmed" });
+        return { signature, slot };
       };
       if (params.setupIxs) {
         const setups = await params.setupIxs(burner.publicKey);
         if (setups.length > 0) {
-          const s = await rpc.sendAndConfirmV1({
-            feePayer: burner,
-            instructions: setups,
-            config: { computeUnitLimit: 300_000, priorityFeeLamports: 1_000n },
-          });
-          sigs.push(s.signature);
+          confirmed(
+            await rpc.sendAndConfirmV1({
+              feePayer: burner,
+              instructions: setups,
+              config: { computeUnitLimit: 300_000, priorityFeeLamports: 1_000n },
+            }),
+          );
         }
       }
       if (plan.chunks.length > 0) await gate.beforeProofBytes();
       for (const ch of plan.chunks) {
-        const s = await rpc.sendAndConfirmV1({
-          feePayer: burner,
-          instructions: [
-            ixWriteProofChunk({
-              programId: AUDREN.programId,
-              authority: burner.publicKey,
-              nonce,
-              offset: ch.offset,
-              totalLen: bufTotalLen,
-              chunk: ch.data,
-            }),
-          ],
-          config: { computeUnitLimit: 100_000, priorityFeeLamports: 1_000n },
-        });
-        sigs.push(s.signature);
+        confirmed(
+          await rpc.sendAndConfirmV1({
+            feePayer: burner,
+            instructions: [
+              ixWriteProofChunk({
+                programId: AUDREN.programId,
+                authority: burner.publicKey,
+                nonce,
+                offset: ch.offset,
+                totalLen: bufTotalLen,
+                chunk: ch.data,
+              }),
+            ],
+            config: { computeUnitLimit: 100_000, priorityFeeLamports: 1_000n },
+          }),
+        );
       }
 
       if (params.resumable) {
         setOpBusy("Verifying 2-note proof (step 1 of 2)…");
         const { instruction: startIx, proofStateAddress } = params.resumable.buildStartIx(burner.publicKey, bufAddr, nonce);
-        const startRes = await rpc.sendAndConfirmV1({
-          feePayer: burner,
-          instructions: [startIx],
-          config: {
-            computeUnitLimit: 1_350_000,
-            priorityFeeLamports: 2_000n,
-            heapSize: 262_144,
-          },
-        });
-        sigs.push(startRes.signature);
+        confirmed(
+          await rpc.sendAndConfirmV1({
+            feePayer: burner,
+            instructions: [startIx],
+            config: {
+              computeUnitLimit: 1_350_000,
+              priorityFeeLamports: 2_000n,
+              heapSize: 262_144,
+            },
+          }),
+        );
 
         setOpBusy("Settling 2-note spend (step 2 of 2) & refunding temporary rent…");
         const finishIx = await params.resumable.buildFinishIx(burner.publicKey, bufAddr, proofStateAddress);
-        sigs.push(
+        confirmed(
           await broadcastSettlement([finishIx], { computeUnitLimit: 1_050_000, priorityFeeLamports: 2_000n, heapSize: 262_144 }),
         );
       } else if (params.buildSettlementIx) {
         const settleIx = await params.buildSettlementIx(burner.publicKey, needsBuf ? bufAddr : null, plan.inlineTail);
-        sigs.push(
+        confirmed(
           await broadcastSettlement([settleIx], {
             computeUnitLimit: params.computeUnitLimit ?? 1_400_000,
             priorityFeeLamports: 2_000n,
@@ -3138,102 +3132,38 @@ export function DemoExperience() {
         const extraSteps = await params.postSettleSteps(burner.publicKey);
         for (const step of extraSteps) {
           if (step.label) setOpBusy(step.label);
-          const stepRes = await rpc.sendAndConfirmV1({
-            feePayer: burner,
-            instructions: step.instructions,
-            config: {
-              computeUnitLimit: step.computeUnitLimit,
-              priorityFeeLamports: 2_000n,
-              heapSize: step.heapSize,
-            },
-          });
-          sigs.push(stepRes.signature);
+          confirmed(
+            await rpc.sendAndConfirmV1({
+              feePayer: burner,
+              instructions: step.instructions,
+              config: {
+                computeUnitLimit: step.computeUnitLimit,
+                priorityFeeLamports: 2_000n,
+                heapSize: step.heapSize,
+              },
+            }),
+          );
         }
       }
 
-      // Settlement has CONFIRMED on-chain! From this point onward, a transient burner-sweep RPC error MUST NOT fail the payment!
-      settled = true;
-      confirmedSigs = sigs;
-
-      try {
-        // Sweep leftover SOL (including auto-refunded ProofBuf & ProofState rent!) back to connected wallet
-        const reclaimed = await reclaimDirectBurnerOnChain({
-          rpc,
-          burnerSigner: burner,
-          dst: connectedPubkey,
-          bufferAddress: bufAddr,
-          bufferNonce: nonce,
-          proofStateAddress: pstateAddr,
-          programId: AUDREN.programId,
-        });
-        if (!reclaimed.bufferOpen && !reclaimed.proofStateOpen && reclaimed.remainingLamports <= 5_000n) {
-          await withDirectBurnerLock(() => removeDirectBurnerIfMatches(getVaultStorage(), curRec, AUDREN.programId));
-          setPendingBurner(null);
-        } else {
-          setPendingBurner({
-            ...curRec,
-            lamports: reclaimed.remainingLamports,
-            bufferOpen: reclaimed.bufferOpen,
-            proofStateOpen: reclaimed.proofStateOpen,
-            ticketOpen: false,
-          });
-        }
-      } catch {
-        // Keep recovery banner visible so user can reclaim any leftover burner SOL in 1 click, without hiding confirmed sigs!
-        setPendingBurner({
-          ...curRec,
-          lamports: null,
-          bufferOpen: false,
-          proofStateOpen: false,
-          ticketOpen: false,
-        });
-      }
-      return confirmedSigs;
+      // The payment is confirmed. What the temporary signer has left, its refunded rent included, goes back to the wallet.
+      await returnDirectBurnerSol(curRec, burner, lastSlot);
+      return sigs;
     } catch (err) {
-      if (settled) {
-        return confirmedSigs;
-      }
-      if ((err as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected) {
+      if (!curRec.fundingSubmitted || (err as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected) {
+        // No SOL was sent to this signer, so its record goes and the next payment can start.
         await withDirectBurnerLock(() => removeDirectBurnerIfMatches(getVaultStorage(), curRec, AUDREN.programId));
         setPendingBurner(null);
-      } else if (curRec.fundingConfirmed) {
-        // Auto-reclaim any open ProofState, ProofBuf & leftover burner SOL immediately on failure, or surface the recovery banner!
-        try {
-          const recRes = await reclaimDirectBurnerOnChain({
-            rpc,
-            burnerSigner: burner,
-            dst: connectedPubkey,
-            bufferAddress: bufAddr,
-            bufferNonce: nonce,
-            proofStateAddress: pstateAddr,
-            programId: AUDREN.programId,
-          });
-          if (!recRes.bufferOpen && !recRes.proofStateOpen && recRes.remainingLamports <= 5_000n) {
-            await withDirectBurnerLock(() => removeDirectBurnerIfMatches(getVaultStorage(), curRec, AUDREN.programId));
-            setPendingBurner(null);
-          } else {
-            setPendingBurner({
-              ...curRec,
-              lamports: recRes.remainingLamports,
-              bufferOpen: recRes.bufferOpen,
-              proofStateOpen: recRes.proofStateOpen,
-              ticketOpen: false,
-            });
-          }
-        } catch {
-          setPendingBurner({
-            ...curRec,
-            lamports: null,
-            bufferOpen: needsBuf,
-            proofStateOpen: Boolean(pstateAddr),
-            ticketOpen: false,
-          });
-        }
+      } else {
+        // A wallet that sent the funding itself without naming it may have done so just now, however long ago it was asked.
+        if (!curRec.fundingSignature && curRec.fundingLastValidBlockHeight === undefined) await record({ fundingSubmittedAtMs: currentTimestampMs() });
+        await returnDirectBurnerSol(curRec, burner, lastSlot);
       }
       throw err;
     } finally {
       directFlowRunningRef.current = false;
       openBurnerRef.current = null;
+      session.release();
     }
   }
 
@@ -3638,7 +3568,7 @@ export function DemoExperience() {
   }
 
   async function handleRecoverPendingBurner() {
-    if (!pendingBurner || !connectedPubkey) return;
+    if (!pendingBurner) return;
     if (pendingBurner.cluster !== cluster) {
       setOpError(`This Direct Self-Pay session belongs to ${pendingBurner.cluster}. Switch network to ${pendingBurner.cluster} before recovering.`);
       return;
@@ -3646,28 +3576,30 @@ export function DemoExperience() {
     setOpBusy("Recovering temporary Direct Self-Pay SOL & closing temporary buffers…");
     setOpError(null);
     try {
-      const sk = hexToBytes(pendingBurner.secretHex);
-      const burner = createEd25519Signer(sk);
-      const res = await reclaimDirectBurnerOnChain({
-        rpc,
-        burnerSigner: burner,
-        dst: connectedPubkey,
-        bufferAddress: pendingBurner.bufferAddress,
-        bufferNonce: pendingBurner.bufferNonce,
-        proofStateAddress: pendingBurner.proofStateAddress,
-        programId: AUDREN.programId,
-      });
-      if (!res.bufferOpen && !res.proofStateOpen && res.remainingLamports <= 5_000n) {
-        await withDirectBurnerLock(() =>
-          removeDirectBurnerIfMatches(getVaultStorage(), pendingBurner, AUDREN.programId),
-        );
-        setPendingBurner(null);
+      const done = await runIfFree(directPaymentLock(pendingBurner.pubkey), () =>
+        recoverDirectBurner({
+          rpc,
+          entry: pendingBurner,
+          burnerSigner: createEd25519Signer(hexToBytes(pendingBurner.secretHex)),
+          storage: getVaultStorage(),
+          programId: AUDREN.programId,
+        }),
+      );
+      if (!done) return setOpError(PAYMENT_RUNS_ELSEWHERE);
+      const res = done.value;
+      if (res.sweptLamports > 0n) {
+        setOpSuccess({
+          title: "Recovered temporary Direct Self-Pay SOL",
+          signatures: [],
+          detail: `Swept ${formatCompactBalance(res.sweptLamports, 9, 6)} SOL back to ${shortMintLabel(pendingBurner.owner)}, the wallet that paid it.`,
+        });
       }
-      setOpSuccess({
-        title: "Recovered temporary Direct Self-Pay SOL",
-        signatures: [],
-        detail: `Swept ${formatCompactBalance(res.sweptLamports, 9, 6)} SOL back to ${shortMintLabel(connectedPubkey)}.`,
-      });
+      if (res.sweptLamports > 0n && (res.cleared.status === "cooldown_active" || res.cleared.status === "blockhash_still_valid")) {
+        // The SOL is back. The key is kept for what could still arrive, and a later sync forgets it.
+        setPendingBurner({ ...pendingBurner, held: null });
+      } else {
+        showBurnerClearOutcome(res.cleared);
+      }
     } catch (e) {
       setOpError(explainOperationError(e));
     } finally {
@@ -3681,29 +3613,31 @@ export function DemoExperience() {
       setOpError(`This Direct Self-Pay session belongs to ${pendingBurner.cluster}. Switch network to ${pendingBurner.cluster} first.`);
       return;
     }
-    setOpError(null);
-    const out = await safelyClearEmptyDirectBurner({
-      entry: pendingBurner,
-      storage: getVaultStorage(),
-      programId: AUDREN.programId,
-      checkLive: async (snap) => {
-        const [lamports, buf, pstate] = await Promise.all([
-          rpc.getBalance(snap.pubkey, "confirmed"),
-          rpc.getAccountInfo(snap.bufferAddress, "confirmed"),
-          snap.proofStateAddress ? rpc.getAccountInfo(snap.proofStateAddress, "confirmed") : Promise.resolve(null),
-        ]);
-        return { lamports, bufferOpen: buf !== null, proofStateOpen: pstate !== null, ticketOpen: false };
-      },
-      getBlockHeight: () => rpc.getBlockHeight("confirmed"),
-    });
+    const done = await runIfFree(directPaymentLock(pendingBurner.pubkey), () =>
+      safelyClearEmptyDirectBurner({ rpc, entry: pendingBurner, storage: getVaultStorage(), programId: AUDREN.programId }),
+    );
+    setOpError(done ? null : PAYMENT_RUNS_ELSEWHERE);
+    if (done) showBurnerClearOutcome(done.value);
+  }
+
+  /** Drops the recovery banner of a session that is finished, or says why it stays. */
+  function showBurnerClearOutcome(out: ClearEmptyOutcome) {
     if (out.status === "cleared") {
       setPendingBurner(null);
-    } else if (out.status === "cooldown_active") {
-      setOpError(`Safety cooldown active (${out.waitSeconds}s remaining before clearing an unconfirmed session).`);
+    } else if (out.status === "cooldown_active" && !pendingBurner?.fundingSubmitted) {
+      setOpError(`This session was opened a moment ago, and its payment may still need it. Try again in ${out.waitSeconds} seconds.`);
+    } else if (out.status === "cooldown_active" || out.status === "blockhash_still_valid") {
+      const minutes = Math.ceil((out.status === "cooldown_active" ? out.waitSeconds : out.blocksRemaining * SLOT_SECONDS) / 60);
+      setOpError(
+        `The SOL your wallet sent to this session may still arrive in the next ${minutes === 1 ? "minute" : `${minutes} minutes`}, so its key is kept. When the SOL shows here, Recover SOL returns it.`,
+      );
     } else if (out.status === "still_has_funds") {
       setOpError("Temporary session still holds SOL or open temporary rent accounts — click Recover SOL instead.");
     } else if (out.status === "rpc_error") {
       setOpError(out.message);
+    } else {
+      setPendingBurner({ ...out.replacement, held: null });
+      setOpError("Another tab changed the temporary session, so nothing was cleared. The current session is shown now.");
     }
   }
 
@@ -4067,6 +4001,40 @@ export function DemoExperience() {
   // TAB 1: SHIELD / DEPOSIT (0x03 DepositMasp + auto 0x02 RegisterAssetVault)
   // =========================================================================
 
+  /**
+   * The accounts the next deposit writes to, and the most it can take from the connected wallet. SOL keeps 0.01
+   * for fees, and the rent of each ledger page that is still missing, because the deposit has to open it.
+   */
+  async function readDepositAccounts(from: AudrenLedgerState, asset: NonNullable<typeof activeAsset>) {
+    const leafPageId = from.pool.nextSeq >>> 8;
+    const memoPageId = from.config.activeMemoPage;
+    const [vaultInfo, lpInfo, mpInfo] = await rpc.getMultipleAccounts(
+      [
+        assetVaultPda(AUDREN.programId, 0, asset.assetId).address,
+        leafPagePda(AUDREN.programId, 0, leafPageId).address,
+        memoPagePda(AUDREN.programId, 0, memoPageId).address,
+      ],
+      "confirmed",
+    );
+    const missingPages = [lpInfo, mpInfo].filter((info) => !info).length;
+    const pageRent = missingPages > 0 ? BigInt(missingPages) * (await rpc.getMinimumBalanceForRentExemption(LEAF_PAGE_SIZE)) : 0n;
+    const reserve = asset.isNativeSol ? 10_000_000n + pageRent : 0n;
+    const maxDeposit = asset.canonicalPublicBalance > reserve ? asset.canonicalPublicBalance - reserve : 0n;
+    return { leafPageId, memoPageId, vaultInfo, lpInfo, mpInfo, pageRent, maxDeposit };
+  }
+
+  async function fillMaxDeposit() {
+    if (!activeAsset || !ledger) return;
+    setOpError(null);
+    try {
+      const { maxDeposit } = await readDepositAccounts(ledger, activeAsset);
+      if (maxDeposit > 0n) setDepositAmount(formatTokenAmount(maxDeposit, activeAsset.decimals, activeAsset.decimals));
+      else setOpError("The next deposit has to open a new ledger page, and your SOL does not cover its rent and the transaction fees.");
+    } catch (e) {
+      setOpError(explainOperationError(e));
+    }
+  }
+
   async function handleLiveDeposit() {
     if (!wallet || !connectedPubkey || !activeAsset || !ledger) return;
     if (!seedPersisted && !seedBackupAck) {
@@ -4085,16 +4053,13 @@ export function DemoExperience() {
       }
       const grossAmount = parseStrictWebAmount(depositAmount, activeAsset.decimals);
       if (grossAmount <= 0n) throw new Error("Enter an amount greater than 0.");
-      const maxShieldable = activeAsset.isNativeSol
-        ? activeAsset.canonicalPublicBalance > 10_000_000n
-          ? activeAsset.canonicalPublicBalance - 10_000_000n
-          : 0n
-        : activeAsset.canonicalPublicBalance;
-      if (grossAmount > maxShieldable) {
+      const accounts = await readDepositAccounts(ledger, activeAsset);
+      if (grossAmount > accounts.maxDeposit) {
+        const available = `${formatCompactBalance(accounts.maxDeposit, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} available`;
         throw new Error(
           activeAsset.isNativeSol
-            ? `Amount exceeds available SOL after keeping 0.01 SOL for transaction fees (${formatCompactBalance(maxShieldable, activeAsset.decimals, 6)} SOL available).`
-            : `Amount exceeds your default ${tokenLabel(activeAsset)} token account balance (${formatCompactBalance(maxShieldable, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} available).`,
+            ? `Amount exceeds the SOL you can shield after transaction fees${accounts.pageRent > 0n ? " and the rent of the new ledger page this deposit opens" : ""} (${available}).`
+            : `Amount exceeds your default ${tokenLabel(activeAsset)} token account balance (${available}).`,
         );
       }
 
@@ -4105,18 +4070,7 @@ export function DemoExperience() {
           ? ASSET_KIND.TOKEN_2022
           : ASSET_KIND.SPL_TOKEN;
 
-      // Check whether AssetVault, LeafPage, or CompactMemoPage need idempotent init
-      const vaultAddr = assetVaultPda(AUDREN.programId, 0, activeAsset.assetId).address;
-      const leafPageId = ledger.pool.nextSeq >>> 8;
-      const memoPageId = ledger.config.activeMemoPage;
-      const [vaultInfo, lpInfo, mpInfo] = await rpc.getMultipleAccounts(
-        [
-          vaultAddr,
-          leafPagePda(AUDREN.programId, 0, leafPageId).address,
-          memoPagePda(AUDREN.programId, 0, memoPageId).address,
-        ],
-        "confirmed",
-      );
+      const { leafPageId, memoPageId, vaultInfo, lpInfo, mpInfo } = accounts;
 
       const ixs: SolanaInstruction[] = [];
       let existingVault: ReturnType<typeof parseAssetVault> | null = null;
@@ -4511,7 +4465,6 @@ export function DemoExperience() {
             programId: AUDREN.programId,
             startIndex: scanStart,
             maxScan: 4096,
-            gapLimit: 12,
             minNextIndex: handedOut,
           });
           if (scanned.nextUnusedIndex > nextOnChainIdx) nextOnChainIdx = scanned.nextUnusedIndex;
@@ -5209,8 +5162,8 @@ export function DemoExperience() {
     try {
       assertSubmissionRouteReady();
       const ctx = getActiveCardContext();
-      // C1 (CRITICAL): Verify the displayed Card matches ctx.cPda AND re-verify live on-chain state is an active 288 B CardAccount
-      // (never a 16 B AUDRCDCL tombstone where Native SOL would be permanently locked!).
+      // Fund only the Card on display, and only while Solana still shows it as an active 288 B CardAccount: SOL sent
+      // to the 16 B tombstone of a closed Card is locked for good.
       if (!cardLiveInfo || cardLiveInfo.address !== ctx.cPda || cardLiveInfo.status !== "active") {
         throw new Error("This Spending Card is not active on-chain. Wait for Card status to refresh or select an active Card.");
       }
@@ -5502,12 +5455,12 @@ export function DemoExperience() {
           ? verifiedCardCredit !== null
             ? actualT22Fee > 0n
               ? `Verified on-chain Card ATA delta: Vault debited ${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} (${formatCompactBalance(actualT22Fee, activeCardAsset.decimals, 6)} Token-2022 issuer transfer fee deducted).`
-              : "Funded unlinkably from your Shielded Vault (verified on-chain)."
+              : "Funded from your Shielded Vault (verified on-chain). Solana shows the Card and the amount, not which notes paid for it."
             : t22CardEpochUnknown
               ? `Vault debited ${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)}; Token-2022 transfer-fee epoch could not be queried, so verify exact net Card credit below.`
               : t22IssuerFee > 0n
                 ? `Vault debited ${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} (est. ${formatCompactBalance(t22IssuerFee, activeCardAsset.decimals, 6)} issuer transfer fee deducted by Token-2022 mint).`
-                : "Funded unlinkably from your Shielded Vault."
+                : "Funded from your Shielded Vault. Solana shows the Card and the amount, not which notes paid for it."
           : awaitingChainDetail(viaGateway, "Card load"),
       });
       await Promise.all([syncAll(), refreshCardInfo()]);
@@ -5540,11 +5493,12 @@ export function DemoExperience() {
         : associatedTokenAddress(recipOwner, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
 
       // Refresh live on-chain CardAccount + balance + recipient state right before signing so cross-device taps NEVER reuse a WOTS+ leaf!
-      const [liveCardAcc, liveBalInfo, liveCardRent, liveRecipInfo] = await Promise.all([
+      const [liveCardAcc, liveBalInfo, liveCardRent, liveRecipInfo, emptyWalletMinimum] = await Promise.all([
         rpc.getAccountInfo(ctx.cPda, "confirmed"),
         ctx.isSol ? rpc.getBalance(ctx.cPda, "confirmed") : rpc.getAccountInfo(ctx.cAta, "confirmed"),
-        ctx.isSol ? rpc.getMinimumBalanceForRentExemption(288).catch(() => 2_895_360n) : Promise.resolve(0n),
+        ctx.isSol ? rpc.getMinimumBalanceForRentExemption(288) : Promise.resolve(0n),
         rpc.getAccountInfo(recipientDest, "confirmed"),
+        ctx.isSol ? rpc.getMinimumBalanceForRentExemption(0) : Promise.resolve(0n),
       ]);
       if (!liveCardAcc || liveCardAcc.owner !== AUDREN.programId || liveCardAcc.data.length !== 288) {
         await refreshCardInfo();
@@ -5561,9 +5515,10 @@ export function DemoExperience() {
       } else if (!ctx.isSol && liveBalInfo && typeof liveBalInfo !== "bigint" && liveBalInfo.data.length >= 72) {
         liveCardBalance = new DataView(liveBalInfo.data.buffer, liveBalInfo.data.byteOffset, liveBalInfo.data.byteLength).getBigUint64(64, true);
       }
-      if (ctx.isSol && !liveRecipInfo && amt < 890_880n) {
-        throw new Error("Recipient Solana wallet is currently empty — send at least 0.000891 SOL (rent-exempt minimum) so the transfer succeeds without burning a tap.");
-      }
+      const refusal = ctx.isSol
+        ? firstSolPaymentRefusal({ lamports: amt, recipientExists: liveRecipInfo !== null, minimum: emptyWalletMinimum })
+        : null;
+      if (refusal) throw new Error(`${refusal} No tap was used.`);
       const needsRecipientAta = !ctx.isSol && !liveRecipInfo;
 
       let payer = connectedPubkey ?? "";
@@ -5914,7 +5869,7 @@ export function DemoExperience() {
   async function handleQuotePrivateSwap() {
     if (!activeAsset) return;
     if (cluster === "devnet") {
-      setOpError("Live aggregator liquidity quoting runs on Solana Mainnet. Switch to Mainnet or use the SDK/LiteSVM mock router for Devnet testing.");
+      setOpError("Swaps run on Mainnet only. Switch the network to Mainnet to get a quote.");
       return;
     }
     if (activeAsset.isNativeSol) {
@@ -6015,9 +5970,7 @@ export function DemoExperience() {
         provider: winner.provider,
         candidates,
         inAssetKey: snapInKey,
-        inMint: snapInMint,
         outAssetKey: snapOutKey,
-        outMint: dstMint,
         cluster: snapCluster,
         slippageBps: slip,
         inAmount,
@@ -6041,7 +5994,7 @@ export function DemoExperience() {
   async function handleExecutePrivateSwap() {
     if (!wallet || !activeAsset || !swapQuote || !ledger) return;
     if (cluster === "devnet") {
-      setOpError("Live aggregator routing runs on Solana Mainnet. Switch cluster to Mainnet or use the SDK/LiteSVM mock router for Devnet testing.");
+      setOpError("Swaps run on Mainnet only. Switch the network to Mainnet to swap.");
       return;
     }
     setOpBusy("Preparing private DeFi swap…");
@@ -6067,8 +6020,8 @@ export function DemoExperience() {
         setSwapQuote(null);
         throw new Error("Swap venue, amount, pair, cluster, or slippage changed after quoting — fetch a fresh quote first.");
       }
-      // Pass-4 Astra #3: Re-verify live Token-2022 transfer-fee parameters on-chain right before execution
-      // so an epoch rollover between quoting and clicking Execute cannot mismatch escrow input or minOut!
+      // Read the Token-2022 transfer fee again right before execution: a new epoch since the quote can change it,
+      // and with it the escrow input and the minimum output.
       const checkLiveT22Fee = async (asset: typeof activeAsset): Promise<{ bps: number; max: bigint }> => {
         if (!asset.isToken2022) return { bps: 0, max: 0n };
         const [liveMintInfo, liveEpochInfo] = await Promise.all([
@@ -6561,7 +6514,7 @@ export function DemoExperience() {
       setOpSuccess({
         title: `Private DeFi Swap settled (${tokenLabel(activeAsset)} → ${tokenLabel(dstAsset)})`,
         signatures: sigs,
-        detail: "Output note re-shielded directly to an unlinkable ephemeral key recoverable from your seed.",
+        detail: "The output is a new private note in your Vault. Your recovery seed restores it.",
       });
       await syncAll();
     } catch (e) {
@@ -6792,11 +6745,8 @@ export function DemoExperience() {
                       feeMint: q.feeMint,
                       feeDest: q.feeDest,
                       quoteId: q.quoteId,
-                      ataRentLam: gatewayAmount(q.ataCreationRentLamports ?? "0", "rent amount"),
                       expiresAtMs: q.expiresAtMs,
                       quotedAtMs: Date.now(),
-                      pricingMode: q.pricingMode,
-                      pricingSource: q.pricingSource,
                     };
                   }
                 : undefined,
@@ -6820,6 +6770,14 @@ export function DemoExperience() {
 
       const plan = verdict.plan;
       if (!plan.plan.selection.ok) throw new Error(plan.summary);
+      if (isSol) {
+        const [dstInfo, emptyWalletMinimum] = await Promise.all([
+          rpc.getAccountInfo(dstOwner, "confirmed"),
+          rpc.getMinimumBalanceForRentExemption(0),
+        ]);
+        const refusal = firstSolPaymentRefusal({ lamports: plan.pubOut, recipientExists: dstInfo !== null, minimum: emptyWalletMinimum });
+        if (refusal) throw new Error(refusal);
+      }
       const exitFeeAsset = feeAssetOf(activeAsset);
       if (gatewayClient) {
         requireFeeAllowed({ feeAtomic: plan.feeAmt, feeMint: plan.quote?.feeMint, asset: exitFeeAsset, amountAtomic: plan.pubOut });
@@ -7899,18 +7857,19 @@ export function DemoExperience() {
                       href={solscanAccountUrl(pendingBurner.pubkey, cluster) ?? undefined}
                       copyLabel="Copy temporary signer address"
                     />
-                    {pendingBurner.lamports !== null ? ` holds ${formatCompactBalance(pendingBurner.lamports, 9, 5)} SOL` : ""}
-                    {pendingBurner.bufferOpen || pendingBurner.proofStateOpen ? " + open temporary buffer rent" : ""}.
+                    {pendingBurner.held ? ` holds ${formatCompactBalance(pendingBurner.held.lamports, 9, 5)} SOL` : ""}
+                    {pendingBurner.held?.buffer || pendingBurner.held?.proofState ? " + open temporary buffer rent" : ""}. What it holds goes back to{" "}
+                    {shortMintLabel(pendingBurner.owner)}, the wallet that paid it.
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
                     <button
                       type="button"
                       className="btn-primary"
                       style={{ fontSize: 12, padding: "7px 12px" }}
-                      onClick={() => (connectedPubkey ? void handleRecoverPendingBurner() : void handleConnectWallet())}
+                      onClick={() => void handleRecoverPendingBurner()}
                       disabled={Boolean(opBusy)}
                     >
-                      {connectedPubkey ? "Recover SOL & close buffer" : "Connect wallet to recover SOL"}
+                      Recover SOL & close buffer
                     </button>
                     <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={handleClearEmptyBurner} disabled={Boolean(opBusy)}>
                       Clear if empty
@@ -8264,7 +8223,7 @@ export function DemoExperience() {
                           <span>
                             Replace the active vault seed in this browser? Make sure you backed up the current seed first.
                             {vaultStorageStatus === "locked" || vaultStorageStatus === "passphrase_required"
-                              ? " The stored Vault cannot be opened, so restoring erases everything this browser stores for it: its seed, the passphrase lock, contacts, saved claim links, Card counters and the records that keep a payment from being sent twice. If a payment from that Vault may still be unresolved, wait for it before paying again."
+                              ? `${vaultStorageStatus === "locked" ? " The stored Vault cannot be opened, so restoring" : " The stored Vault is locked. Unlock it with its passphrase instead if you can: restoring"} erases everything this browser stores for it: its seed, the passphrase lock, contacts, saved claim links, Card counters and the records that keep a payment from being sent twice. If a Direct Self-Pay payment was interrupted, the only key to the SOL left in it is erased too, and no seed or backup brings it back. If a payment from that Vault may still be unresolved, wait for it before paying again.`
                               : " Records of the wallet you replace stay stored under that wallet and return if you restore its seed again."}
                           </span>
                           <div style={{ display: "flex", gap: 6 }}>
@@ -8513,14 +8472,11 @@ export function DemoExperience() {
                           ) : (
                             <button
                               type="button"
-                              onClick={() => {
-                                const reserve = activeAsset.isNativeSol ? 10_000_000n : 0n;
-                                const maxAmt = activeAsset.canonicalPublicBalance - reserve;
-                                setDepositAmount(formatTokenAmount(maxAmt, activeAsset.decimals, activeAsset.decimals));
-                              }}
+                              disabled={Boolean(opBusy)}
+                              onClick={() => void fillMaxDeposit()}
                               style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
                             >
-                              Max{activeAsset.isNativeSol ? " (keep 0.01 SOL gas)" : ""}
+                              Max{activeAsset.isNativeSol ? " (keeps SOL for fees)" : ""}
                             </button>
                           )
                         )}
@@ -8537,7 +8493,7 @@ export function DemoExperience() {
                       />
                     </label>
                     <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                      Who pays: your connected Solana wallet (1 tx) · Public on Solana: deposit amount, asset, your connected wallet address, and the deposit&apos;s recipient owner key (subsequent private Vault spends are unlinkable).
+                      Who pays: your connected Solana wallet (1 tx) · Public on Solana: deposit amount, asset, your connected wallet address, and the deposit&apos;s recipient owner key (a later private spend does not show which deposit it came from).
                     </div>
                     <div>
                       <button
@@ -8644,7 +8600,7 @@ export function DemoExperience() {
                       {submissionMode === "direct" ? (
                         <div>
                           <strong>Direct Self-Pay (no gateway):</strong> Your wallet temporarily advances{" "}
-                          <code>~0.07–0.13 SOL</code> (sized to live rent &amp; any page rollover) for a disposable signer (unused SOL &amp; proof buffer rent return automatically). Hidden: source note, recipient, and payment amount.
+                          <code>0.07 SOL</code> or more (<code>0.105 SOL</code> or more when the payment spends two notes) to a disposable signer. Unused SOL and the proof buffer&apos;s rent return automatically; the rent of a new ledger page does not. Hidden: source note, recipient, and payment amount.
                         </div>
                       ) : activeSendFeePreview ? (
                         <div>
@@ -8929,7 +8885,6 @@ export function DemoExperience() {
                                         programId: AUDREN.programId,
                                         startIndex: scanStart,
                                         maxScan: 4096,
-                                        gapLimit: 12,
                                       });
                                       discoveredLinks.push(...res.links);
                                       scanTruncated = res.truncated;
@@ -9031,12 +8986,11 @@ export function DemoExperience() {
                                 ? "Claimed"
                                 : item.status === "pending"
                                   ? "Pending"
-                                  : item.status === "failed"
-                                    ? "Unconfirmed / Failed"
-                                    : liveInsp
-                                      ? "Claimed / Empty"
-                                      : "Awaiting sync";
+                                  : liveInsp
+                                    ? "Claimed / Empty"
+                                    : "Awaiting sync";
                           const isStillClaimable = liveInsp?.status === "claimable";
+                          const isFunded = isStillClaimable || claimLinkIsFunded(item);
                           const needsArchiveConfirm = isStillClaimable || item.status === "pending" || !liveInsp;
                           return (
                             <div key={item.link} style={{ padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5 }}>
@@ -9048,11 +9002,17 @@ export function DemoExperience() {
                                   {displayStatus}
                                 </span>
                               </div>
-                              <code style={{ display: "block", wordBreak: "break-all", marginTop: 4, fontSize: 11.5 }}>{item.link}</code>
+                              {isFunded ? (
+                                <code style={{ display: "block", wordBreak: "break-all", marginTop: 4, fontSize: 11.5 }}>{item.link}</code>
+                              ) : (
+                                <div style={{ marginTop: 4, color: "var(--muted)" }}>The link appears here once its payment is on Solana.</div>
+                              )}
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-                                <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 10px" }} onClick={() => void copyText(item.link, item.link)}>
-                                  {copiedId === item.link ? <Check size={12} /> : <Copy size={12} />} Copy link
-                                </button>
+                                {isFunded && (
+                                  <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 10px" }} onClick={() => void copyText(item.link, item.link)}>
+                                    {copiedId === item.link ? <Check size={12} /> : <Copy size={12} />} Copy link
+                                  </button>
+                                )}
                                 {isStillClaimable && (
                                   <button
                                     type="button"
@@ -9121,9 +9081,11 @@ export function DemoExperience() {
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                                 <strong>{item.symbol ? `${item.amountLabel} ${item.symbol}` : item.amountLabel} · {new Date(item.createdAtMs).toLocaleDateString()}</strong>
                                 <div style={{ display: "flex", gap: 6 }}>
-                                  <button type="button" className="btn-secondary" style={{ fontSize: 11.5, padding: "4px 8px" }} onClick={() => void copyText(item.link, item.link)}>
-                                    {copiedId === item.link ? <Check size={11} /> : <Copy size={11} />} Copy
-                                  </button>
+                                  {claimLinkIsFunded(item) && (
+                                    <button type="button" className="btn-secondary" style={{ fontSize: 11.5, padding: "4px 8px" }} onClick={() => void copyText(item.link, item.link)}>
+                                      {copiedId === item.link ? <Check size={11} /> : <Copy size={11} />} Copy
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     className="btn-secondary"
@@ -9141,7 +9103,11 @@ export function DemoExperience() {
                                   </button>
                                 </div>
                               </div>
-                              <code style={{ display: "block", wordBreak: "break-all", marginTop: 4, fontSize: 11, color: "var(--muted)" }}>{item.link}</code>
+                              {claimLinkIsFunded(item) ? (
+                                <code style={{ display: "block", wordBreak: "break-all", marginTop: 4, fontSize: 11, color: "var(--muted)" }}>{item.link}</code>
+                              ) : (
+                                <div style={{ marginTop: 4, color: "var(--muted)" }}>The link appears here once its payment is on Solana.</div>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -9154,9 +9120,10 @@ export function DemoExperience() {
                 {walletTab === "card" && activeCardAsset && (
                   <div id="wallet-panel-card" role="tabpanel" aria-labelledby="wallet-tab-card" style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 680 }}>
                     <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
-                      Load a disposable <strong style={{ color: "var(--ink)" }}>Spending Card</strong> unlinkably from your private Vault (supports SOL,
-                      SPL, and compatible Token-2022). Each checkout tap settles in a single Solana transaction with zero pool
-                      ledger growth, and unused funds reclaim back to your wallet from your recovery seed.
+                      Load a disposable <strong style={{ color: "var(--ink)" }}>Spending Card</strong> from your private Vault (supports SOL,
+                      SPL, and compatible Token-2022). Each checkout tap is one Solana transaction with zero pool ledger growth (a
+                      token tap without a gateway adds one that funds a temporary signer and one that returns the rest), and unused
+                      funds reclaim back to your wallet from your recovery seed.
                     </div>
 
                     {discoveredActiveCards.length > 0 && (
@@ -9318,7 +9285,7 @@ export function DemoExperience() {
                           className="btn-secondary"
                           aria-label="Next Card number"
                           style={{ padding: "5px 9px", fontSize: 12 }}
-                          disabled={Boolean(opBusy)}
+                          disabled={cardNonce >= CARD_NUMBERS - 1 || Boolean(opBusy)}
                           onClick={() => setCardNonceForActive(cardNonce + 1)}
                         >
                           →
@@ -9390,16 +9357,21 @@ export function DemoExperience() {
                     ) : cardLiveInfo?.status === "closed" ? (
                       <div style={{ padding: "12px 14px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 13, display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                         <span>
-                          <strong>Card #{cardNonce} was permanently closed</strong> (a 16-byte tombstone prevents replay). Switch to Card #{cardNonce + 1} to create a new card.
+                          <strong>Card #{cardNonce} was permanently closed</strong> (a 16-byte tombstone prevents replay).{" "}
+                          {cardNonce < CARD_NUMBERS - 1
+                            ? `Switch to Card #${cardNonce + 1} to create a new card.`
+                            : `It was the last of ${CARD_NUMBERS} cards for ${tokenLabel(activeCardAsset)}.`}
                         </span>
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          style={{ padding: "8px 14px", fontSize: 13 }}
-                          onClick={() => setCardNonceForActive(cardNonce + 1)}
-                        >
-                          Switch to Card #{cardNonce + 1}
-                        </button>
+                        {cardNonce < CARD_NUMBERS - 1 && (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ padding: "8px 14px", fontSize: 13 }}
+                            onClick={() => setCardNonceForActive(cardNonce + 1)}
+                          >
+                            Switch to Card #{cardNonce + 1}
+                          </button>
+                        )}
                       </div>
                     ) : !cardLiveInfo?.exists ? (
                       <div>
@@ -9611,11 +9583,11 @@ export function DemoExperience() {
                           and re-shields the output—plus any partial fill—back into a private note.
                         </div>
                         <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", lineHeight: 1.5 }}>
-                          <strong>Cost &amp; visibility:</strong> Your wallet temporarily advances <code>0.095 SOL</code> (<code>0.125 SOL</code> when one-time destination vault or page setup is required) for a disposable signer—unused SOL and temporary buffer rent return automatically. Trade pair, amount, escrow address, and timing are public on Solana while funding note and output ownership stay hidden.
+                          <strong>Cost &amp; visibility:</strong> Your wallet temporarily advances <code>0.095 SOL</code> or more, depending on the accounts the swap has to open, to a disposable signer. Unused SOL and temporary buffer rent return automatically; the rent of a new token vault or ledger page does not. Trade pair, amount, escrow address, and timing are public on Solana while funding note and output ownership stay hidden.
                         </div>
                         {cluster === "devnet" && (
                           <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, color: "var(--ink-secondary)" }}>
-                            Live aggregator liquidity quoting runs on <strong>Mainnet</strong>. Switch network to Mainnet above to run a live swap, or test custom escrow CPI on Devnet/LiteSVM using the SDK.
+                            Swaps run on <strong>Mainnet</strong> only. Switch the network to Mainnet above to swap.
                           </div>
                         )}
                         {activeAsset.isNativeSol && (
@@ -9693,7 +9665,7 @@ export function DemoExperience() {
                         </div>
                         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 190px), 1fr))", gap: 10 }}>
                           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
-                            <span style={{ color: "var(--muted)" }}>Aggregator (optionality demo)</span>
+                            <span style={{ color: "var(--muted)" }}>Aggregator</span>
                             <select
                               name="swapVenue"
                               value={swapVenue}
@@ -9822,7 +9794,7 @@ export function DemoExperience() {
                         <ul style={{ margin: 0, paddingLeft: 18, color: "var(--ink-secondary)", display: "flex", flexDirection: "column", gap: 5 }}>
                           <li>
                             <strong>Kamino Lending (<code>KLend</code>) &amp; readonly-authority markets — Direct Escrow CPI (<code>0x0D</code> → <code>0x0E</code>):</strong>{" "}
-                            <code>KaminoPrivateClient</code> builds the exact 12-account <code>KLend</code> supply/redeem instruction plus permissionless <code>refreshReserve</code> targeting Audren&apos;s one-time escrow PDA (~1.33M CU free) and shields cTokens back into your Vault.
+                            <code>KaminoPrivateClient</code> builds the exact 12-account <code>KLend</code> supply/redeem instruction plus permissionless <code>refreshReserve</code> targeting Audren&apos;s one-time escrow PDA (~1.3M CU free) and shields cTokens back into your Vault.
                           </li>
                           <li>
                             <strong>Jupiter Lend Earn (<code>jlUSDC</code> / <code>jlWSOL</code>) &amp; Kamino Vaults (<code>KVault</code>) — Seed-derived 2-step disposable signer (<code>0x04</code> → protocol → sweep <code>0x03</code>):</strong>{" "}

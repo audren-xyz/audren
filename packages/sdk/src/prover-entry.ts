@@ -1,5 +1,5 @@
 /**
- * `@audren-xyz/sdk/prover` — Standalone 100% Perfect-ZK `SmallWood+GKR` WASM Prover,
+ * `@audren-xyz/sdk/prover` — Standalone zero-knowledge `SmallWood+GKR` WASM prover,
  * Verifier, Mode-3 Proof Permissions Prover/Verifier, and Isolated Sandbox (`0 B` proving key!).
  *
  * Verifies exact byte length (`636,513 B`) and SHA-256 integrity of `audren_prover.wasm` before instantiating.
@@ -16,7 +16,7 @@ import {
   type ProofSuiteId,
 } from "./constants.js";
 import { fetchBounded } from "./http.js";
-import { bytesToHex, concatBytes, pubkeyBytes } from "./pda.js";
+import { bytesToHex, concatBytes, pubkeyBytes, u16le, u32le, u64le } from "./pda.js";
 import {
   ZERO_NOTE_DIGEST,
   assetIdToBytes,
@@ -26,24 +26,6 @@ import {
   type DigestKb,
 } from "./poseidon2.js";
 import type { AudrenInputWitness } from "./trees.js";
-
-function u16le(v: number): Uint8Array {
-  const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v & 0xffff, true);
-  return b;
-}
-
-function u32le(v: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, true);
-  return b;
-}
-
-function u64le(v: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, v, true);
-  return b;
-}
 
 function serializeForestSnapshot(
   forestRoots: readonly DigestKb[],

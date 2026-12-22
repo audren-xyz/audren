@@ -597,7 +597,7 @@ export async function resetSealedVault(input: VaultInput): Promise<SealedVault> 
 export const SEED_STORAGE_KEY = "audren_demo_seed_hex";
 const SEED_HEX = /^[0-9a-f]{64}$/i;
 
-export type SeedStore = Pick<Storage, "getItem" | "setItem"> & { hasEntry?(name: string): boolean };
+type SeedStore = Pick<Storage, "getItem" | "setItem"> & { hasEntry?(name: string): boolean };
 
 /**
  * Loads the wallet seed from sealed storage, or creates and stores a new one. With no storage the seed

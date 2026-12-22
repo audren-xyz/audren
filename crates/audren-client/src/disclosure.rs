@@ -5,7 +5,7 @@
 //!   SelfBackup deposits/changes with ZERO `spend_sk` spend capability).
 //! - **Mode 3:** **Post-Quantum ZK Proof Permissions (`audren-permission/v2`)** — proves live or historical
 //!   unspent shielded holdings `>= threshold` for any SPL/T22/SOL asset WITHOUT revealing exact balance or
-//!   note secrets, using a real 100% Perfect-ZK zero-conjecture `SmallWood+GKR` proof (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`)
+//!   note secrets, using a zero-knowledge `SmallWood+GKR` proof (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`)
 //!   bound to a deterministic `challenge` PLUS Depth-30 `ImtShard` non-membership witnesses — supporting all 10
 //!   permission modes (`one-time`, `expiring`, `scheduled`, `historical`, `recurring`, `limited uses`,
 //!   `recipient-specific`, `purpose-specific`, `revocable`, `ongoing`) in **0 Solana transactions**!
@@ -27,7 +27,6 @@ use solana_address::Address;
 
 use crate::trees::{compute_forest_snapshot_hash, verify_imt_non_membership_bytes};
 
-pub const DOM_MODE1_RECEIPT: &[u8] = b"AUDR-MODE1-RECEIPT|";
 pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"AUDR-PERM-CHALLENGE-V2|";
 pub const SELECTIVE_DISCLOSURE_BUNDLE_VERSION: &str = "audren-disclosure-bundle/v1";
 pub const MAX_DISCLOSURE_BUNDLE_RECEIPTS: usize = 256;

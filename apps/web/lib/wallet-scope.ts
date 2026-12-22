@@ -7,7 +7,7 @@
  * the first seed is restored again. Record names still carry the network where they are network-specific.
  */
 
-export interface ScopeBase {
+interface ScopeBase {
   readonly length: number;
   key(index: number): string | null;
   getItem(key: string): string | null;
@@ -22,7 +22,7 @@ export interface WalletStorage extends Storage {
   storedKeyFor(name: string): string;
 }
 
-export const WALLET_SCOPE_PREFIX = "audren_wallet:";
+const WALLET_SCOPE_PREFIX = "audren_wallet:";
 
 const WALLET_ID = /^[0-9a-f]{64}$/;
 

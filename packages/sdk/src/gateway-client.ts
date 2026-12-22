@@ -4,7 +4,7 @@
  * Compatible with ANY independent community-operated Audren Gateway (`audren-xyz/gateway`),
  * supporting arbitrary Native SOL, Classic SPL, and Token-2022 quotes (zero hardcoded mints!),
  * automatic ATA & sequential page initialization, `0x09 WriteProofChunk` relay (`4 kB / 8 kB / 12 kB`),
- * `0x04`/`0x05`/`0x0D`/`0x0E` Vault/DeFi settlement, 1-TX `0x0F`/`0x11`/`0x12` Card relay, and idempotent operations.
+ * `0x04`/`0x05`/`0x0D`/`0x0E`/`0x13`/`0x14` Vault/DeFi settlement, 1-TX `0x0F`/`0x11`/`0x12` Card relay, and idempotent operations.
  */
 
 import { SYSTEM_PROGRAM_ID, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT } from "./constants.js";
@@ -19,7 +19,7 @@ import {
   sanitizeRemoteText,
   type BoundedResponse,
 } from "./http.js";
-import { base58Decode, isPubkeyString, isTxSignature, parseU64Decimal } from "./pda.js";
+import { isFeePayerSignature, isPubkeyString, parseU64Decimal } from "./pda.js";
 import { USDS_MINT_MAINNET, USDT_MINT_MAINNET } from "./tokens.js";
 
 /**
@@ -64,7 +64,6 @@ export interface GatewayInfo {
   mintPolicy?: "any" | "allowlist";
   pricingMode?: "cost-recovery" | "subsidized";
   autoCreateAtas?: boolean;
-  autoInitPages?: boolean;
   checkpointSeqs?: number[];
   maxConcurrentProofs?: number;
   availableProofSlots?: number;
@@ -73,11 +72,12 @@ export interface GatewayInfo {
   signerScheme?: string;
   nextSeq: number;
   nfCount?: number;
-  activeLeafPage?: number;
-  activeMemoPage?: number;
-  activeCtPage?: number;
+  /** The ledger pages the next notes, nullifiers, memos and mails go to. */
+  leafPageSeq?: number;
+  nfPageSeq?: number;
+  memoPageSeq?: number;
+  ctPageSeq?: number;
   zeroIndexerGma: true;
-  proofExpirySupported?: boolean;
   relayMode?: "operator-signed" | "passthrough";
 }
 
@@ -97,12 +97,13 @@ export interface GatewayHealth {
   forestRootHex?: string;
   cmRootHex?: string;
   nfRootHex?: string;
-  forestSnapshotHashHex?: string;
   nextSeq: number;
   nfCount?: number;
-  activeLeafPage?: number;
-  activeMemoPage?: number;
-  activeCtPage?: number;
+  /** The ledger pages the next notes, nullifiers, memos and mails go to. */
+  leafPageSeq?: number;
+  nfPageSeq?: number;
+  memoPageSeq?: number;
+  ctPageSeq?: number;
   /** Ledger pages the next settlements need that do not exist yet; the gateway opens them by itself. */
   ledgerPagesToOpen?: number;
 }
@@ -127,10 +128,8 @@ export interface GatewayQuoteRequest {
   hasXwing?: boolean;
   kemCount?: number;
   nOut?: 0 | 1 | 2 | 3;
-  hasCompactMemo?: boolean;
   createRecipientAta?: boolean;
   createEscrowAta?: boolean;
-  createEscrowAtas?: boolean;
   extraAtaCount?: number;
   /**
    * How many of the spend's nullifiers are the first in their shard (0 to the number of inputs), which
@@ -165,10 +164,12 @@ export interface GatewayQuoteResponse {
   totalFeeAtomic: string;
   feeDenomination?: "lamports" | "micro-usdc" | "atomic";
   feeMint: string;
-  feeDest: string;
-  feeDestExists?: boolean;
-  feeAta?: string;
+  /** Where the fee goes: the gateway's token account for `feeMint`, or its wallet for a fee in native SOL. */
+  feeAta: string;
+  /** Whether that token account exists; absent for a fee in native SOL. A missing one is created by the relay that pays into it. */
   feeAtaExists?: boolean;
+  /** The same address as `feeAta`, under the name the instruction builders take it by. */
+  feeDest: string;
   mintDecimals?: number;
   tokenProgram?: string;
   pricingMode?: "cost-recovery" | "subsidized";
@@ -326,12 +327,14 @@ export interface GatewayWitnessResponse {
   epoch: number;
   nextSeq: number;
   nfCount: number;
+  /** The ledger pages the next notes, nullifiers, memos and mails go to. */
+  leafPageSeq?: number;
+  nfPageSeq?: number;
+  memoPageSeq?: number;
+  ctPageSeq?: number;
   forestRootHex: string;
   cmRootHex: string;
   nfRootHex: string;
-  activeLeafPage?: number;
-  activeMemoPage?: number;
-  activeCtPage?: number;
   witness0Base64: string;
   witness1Base64?: string;
 }
@@ -374,25 +377,11 @@ function sanitizeDetails(v: unknown): Record<string, unknown> | undefined {
   return n > 0 ? out : undefined;
 }
 
-/** base58 length range of a 2,420-byte ML-DSA-44 signature (SIMD-0759 typed signer). */
-const ML_DSA_44_SIG_B58 = /^[1-9A-HJ-NP-Za-km-z]{3200,3320}$/;
-
-/** A transaction signature a gateway may report: 64-byte Ed25519, or 2,420-byte ML-DSA-44 from a typed-signer relayer. */
-function isReportedSignature(v: unknown): v is string {
-  if (isTxSignature(v)) return true;
-  if (typeof v !== "string" || !ML_DSA_44_SIG_B58.test(v)) return false;
-  try {
-    return base58Decode(v, 3320).length === 2_420;
-  } catch {
-    return false;
-  }
-}
-
 function normalizeSignatures(v: unknown, field: string): string[] {
   if (v === undefined) return [];
   if (!Array.isArray(v) || v.length > MAX_RELAY_SIGNATURES) throw malformed(`${field} is not a short array`);
   for (const sig of v) {
-    if (!isReportedSignature(sig)) throw malformed(`${field} holds a value that is not a transaction signature`);
+    if (!isFeePayerSignature(sig)) throw malformed(`${field} holds a value that is not a transaction signature`);
   }
   return v as string[];
 }
@@ -410,7 +399,7 @@ function normalizeRelayResponse(raw: unknown): GatewayRelayResponse {
   const status = raw.status;
   if (!RELAY_STATUSES.includes(status as (typeof RELAY_STATUSES)[number])) throw malformed("relay status");
   const signatures = normalizeSignatures(raw.signatures, "signatures");
-  if (raw.finalSignature !== undefined && !isReportedSignature(raw.finalSignature)) throw malformed("finalSignature");
+  if (raw.finalSignature !== undefined && !isFeePayerSignature(raw.finalSignature)) throw malformed("finalSignature");
   if (raw.operationId !== undefined && (typeof raw.operationId !== "string" || !GATEWAY_ID.test(raw.operationId))) {
     throw malformed("operationId");
   }
@@ -432,7 +421,7 @@ function normalizeOperationStatus(raw: unknown, operationId: string): GatewayOpe
   if (!OPERATION_STATUSES.includes(status as (typeof OPERATION_STATUSES)[number])) throw malformed("operation status");
   if (raw.operationId !== operationId) throw malformed("operationId does not match the one requested");
   const signatures = normalizeSignatures(raw.signatures, "signatures");
-  if (raw.finalSignature !== undefined && !isReportedSignature(raw.finalSignature)) throw malformed("finalSignature");
+  if (raw.finalSignature !== undefined && !isFeePayerSignature(raw.finalSignature)) throw malformed("finalSignature");
   const kind = sanitizeRemoteText(raw.kind, 32) as GatewayOperationStatus["kind"];
   const errorText = sanitizeRemoteText(raw.error, 300);
   const ms = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
@@ -496,9 +485,7 @@ function normalizeQuote(raw: unknown): GatewayQuoteResponse {
     }
   }
   if (!isPubkeyString(raw.feeMint)) throw malformed("feeMint is not a Solana address");
-  const dest = raw.feeDest ?? raw.feeAta;
-  if (!isPubkeyString(dest)) throw malformed("feeDest is not a Solana address");
-  if (raw.feeAta !== undefined && !isPubkeyString(raw.feeAta)) throw malformed("feeAta is not a Solana address");
+  if (!isPubkeyString(raw.feeAta)) throw malformed("feeAta is not a Solana address");
   if (raw.tokenProgram !== undefined && !isPubkeyString(raw.tokenProgram)) throw malformed("tokenProgram");
   if (
     raw.mintDecimals !== undefined &&
@@ -512,9 +499,7 @@ function normalizeQuote(raw: unknown): GatewayQuoteResponse {
   ) {
     throw malformed("transferFeeBps");
   }
-  for (const field of ["feeDestExists", "feeAtaExists"] as const) {
-    if (raw[field] !== undefined && typeof raw[field] !== "boolean") throw malformed(`${field} is not a boolean`);
-  }
+  if (raw.feeAtaExists !== undefined && typeof raw.feeAtaExists !== "boolean") throw malformed("feeAtaExists is not a boolean");
   const ledgerRent = parseU64Decimal(raw.amortizedLedgerRentLamports) ?? 0n;
   const kemRent = parseU64Decimal(raw.amortizedKemRentLamports) ?? 0n;
   const q = sanitizeRemoteJson(raw) as GatewayQuoteResponse;
@@ -523,9 +508,7 @@ function normalizeQuote(raw: unknown): GatewayQuoteResponse {
     ...(q.pricingSource !== undefined ? { pricingSource: sanitizeRemoteText(q.pricingSource, 32) as GatewayQuoteResponse["pricingSource"] } : {}),
     ...(q.operation !== undefined ? { operation: sanitizeRemoteText(q.operation, 32) } : {}),
     amortizedPageRentLamports: q.amortizedPageRentLamports ?? (ledgerRent + kemRent).toString(),
-    feeDest: dest as string,
-    feeAta: (raw.feeAta as string | undefined) ?? (dest as string),
-    feeDestExists: q.feeDestExists ?? q.feeAtaExists,
+    feeDest: q.feeAta,
   };
 }
 
@@ -744,7 +727,7 @@ export class AudrenGatewayClient {
     path: string,
     body: unknown,
     bounds: { timeoutMs: number; maxBytes: number },
-  ): Promise<{ status: number; json: unknown }> {
+  ): Promise<unknown> {
     const resp = await fetchBounded(
       this.fetchImpl,
       `${this.baseUrl}${path}`,
@@ -753,7 +736,7 @@ export class AudrenGatewayClient {
       { label: `Gateway ${method} ${path.split("?")[0]}`, timeoutMs: bounds.timeoutMs, maxBytes: bounds.maxBytes, redirect: "manual" },
     );
     if (!resp.ok) throw this.errorFrom(resp, method, path);
-    return { status: resp.status, json: parseBoundedJson<unknown>(resp, "Gateway") };
+    return parseBoundedJson<unknown>(resp, "Gateway");
   }
 
   private control(): { timeoutMs: number; maxBytes: number } {
@@ -761,11 +744,11 @@ export class AudrenGatewayClient {
   }
 
   async info(): Promise<GatewayInfo> {
-    return normalizeInfo((await this.req("GET", "/v1/info", undefined, this.control())).json);
+    return normalizeInfo(await this.req("GET", "/v1/info", undefined, this.control()));
   }
 
   async health(): Promise<GatewayHealth> {
-    const raw = (await this.req("GET", "/v1/health", undefined, this.control())).json;
+    const raw = await this.req("GET", "/v1/health", undefined, this.control());
     if (!isRecord(raw) || typeof raw.ok !== "boolean") throw malformed("health body");
     const blockers = Array.isArray(raw.blockers)
       ? raw.blockers.slice(0, 16).map((b) => sanitizeRemoteText(b, 200)).filter((b) => b.length > 0)
@@ -787,12 +770,10 @@ export class AudrenGatewayClient {
     if (params?.snapshotNextSeq !== undefined) q.set("snapshotNextSeq", String(Math.max(0, Math.trunc(params.snapshotNextSeq))));
     if (params?.limit !== undefined) q.set("limit", String(Math.min(100, Math.max(1, Math.trunc(params.limit)))));
     const qs = q.toString();
-    const raw = (
-      await this.req("GET", `/v1/ledger/pages${qs ? `?${qs}` : ""}`, undefined, {
-        timeoutMs: Math.max(this.timeoutMs, LEDGER_PAGES_TIMEOUT_MS),
-        maxBytes: LEDGER_PAGES_MAX_BYTES,
-      })
-    ).json;
+    const raw = await this.req("GET", `/v1/ledger/pages${qs ? `?${qs}` : ""}`, undefined, {
+      timeoutMs: Math.max(this.timeoutMs, LEDGER_PAGES_TIMEOUT_MS),
+      maxBytes: LEDGER_PAGES_MAX_BYTES,
+    });
     if (!isRecord(raw)) throw malformed("ledger pages body is not an object");
     for (const field of ["leafPages", "nfPages", "memoPages", "ctPages"] as const) {
       const pages = raw[field];
@@ -820,12 +801,9 @@ export class AudrenGatewayClient {
     const wire = {
       ...body,
       ...(body.kemCount === undefined && body.hasXwing !== undefined ? { kemCount: body.hasXwing ? 1 : 0 } : {}),
-      ...(body.createEscrowAta === undefined && body.createEscrowAtas !== undefined
-        ? { createEscrowAta: body.createEscrowAtas }
-        : {}),
     };
     const askedAtMs = Date.now();
-    const quote = normalizeQuote((await this.req("POST", "/v1/quote", wire, this.control())).json);
+    const quote = normalizeQuote(await this.req("POST", "/v1/quote", wire, this.control()));
     // The gateway issued the quote after it was asked, so counting its lifetime from the request is on the safe side.
     if (quote.issuedAtMs !== undefined) quote.expiresAtMs = askedAtMs + (quote.expiresAtMs - quote.issuedAtMs);
     // A usable quote is valid for at least a few seconds (a proof still has to be built) and at most a day.
@@ -855,7 +833,7 @@ export class AudrenGatewayClient {
    * about to be spent to the gateway; prefer witnesses built locally from a ledger synced over RPC.
    */
   async witness(nf0Hex: string, nf1Hex?: string): Promise<GatewayWitnessResponse> {
-    const raw = (await this.req("POST", "/v1/witness", { nf0Hex, ...(nf1Hex ? { nf1Hex } : {}) }, this.control())).json;
+    const raw = await this.req("POST", "/v1/witness", { nf0Hex, ...(nf1Hex ? { nf1Hex } : {}) }, this.control());
     if (!isRecord(raw) || typeof raw.witness0Base64 !== "string") throw malformed("witness body");
     return raw as unknown as GatewayWitnessResponse;
   }
@@ -866,7 +844,7 @@ export class AudrenGatewayClient {
 
   /** Relays a Vault settlement. The returned status is gateway-reported — see `GatewayRelayResponse`. */
   async relayVault(body: GatewayRelayVaultRequest): Promise<GatewayRelayResponse> {
-    return normalizeRelayResponse((await this.req("POST", "/v1/relay/vault", body, this.relayBounds())).json);
+    return normalizeRelayResponse(await this.req("POST", "/v1/relay/vault", body, this.relayBounds()));
   }
 
   /** Relays a Spending Card transaction. The returned status is gateway-reported — see `GatewayRelayResponse`. */
@@ -887,13 +865,13 @@ export class AudrenGatewayClient {
     if (hasIx && (!Array.isArray(raw.accounts) || raw.accounts.length === 0)) {
       throw new RangeError("relayCard with instructionBase64 requires a non-empty accounts[] list.");
     }
-    return normalizeRelayResponse((await this.req("POST", "/v1/relay/card", body, this.relayBounds())).json);
+    return normalizeRelayResponse(await this.req("POST", "/v1/relay/card", body, this.relayBounds()));
   }
 
   async getOperation(operationId: string): Promise<GatewayOperationStatus | null> {
     try {
       const res = await this.req("GET", `/v1/operations/${encodeURIComponent(operationId)}`, undefined, this.control());
-      return normalizeOperationStatus(res.json, operationId);
+      return normalizeOperationStatus(res, operationId);
     } catch (e) {
       if (e instanceof GatewayClientError && e.status === 404) return null;
       throw e;

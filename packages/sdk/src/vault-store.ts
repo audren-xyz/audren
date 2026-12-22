@@ -8,14 +8,18 @@
 
 import { CARD_MAX_TAPS } from "./constants.js";
 import type { AudrenGatewayClient } from "./gateway-client.js";
-import { hexToBytes } from "./pda.js";
+import { bytesToHex, hexToBytes } from "./pda.js";
 import type { SavedContactChannel } from "./planner.js";
+import { base64ToBytes, bytesToBase64 } from "./solana-tx.js";
 import { parseCardState, type ImtClient } from "./trees.js";
 
 export const VAULT_BACKUP_VERSION = "audren-vault-backup/v1" as const;
 export const MAX_VAULT_BACKUP_BYTES = 2 * 1024 * 1024;
 /** Default work factor of a backup file: whoever obtains the file can guess passphrases offline. */
 export const VAULT_BACKUP_KDF_ITERATIONS = 600_000;
+/** Work factors a backup may be made with and restored from; the upper bound keeps a hostile file from freezing the device. */
+const MIN_KDF_ITERATIONS = 100_000;
+const MAX_KDF_ITERATIONS = 2_000_000;
 
 export type PendingOpKind =
   | "deposit"
@@ -116,19 +120,6 @@ export interface EncryptedVaultBackupEnvelope {
   ciphertextBase64: string;
 }
 
-function toB64(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s);
-}
-
-function fromB64(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 function toBufferSource(u8: Uint8Array): Uint8Array<ArrayBuffer> {
   const copy = new Uint8Array(new ArrayBuffer(u8.byteLength));
   copy.set(u8);
@@ -154,9 +145,11 @@ async function deriveAesKey(passphrase: string, salt: Uint8Array, iterations: nu
 export function createOperationId(prefix = "op"): string {
   const rnd = new Uint8Array(12);
   globalThis.crypto.getRandomValues(rnd);
-  let hex = "";
-  for (let i = 0; i < rnd.length; i++) hex += rnd[i].toString(16).padStart(2, "0");
-  return `${prefix}_${Date.now().toString(36)}_${hex}`;
+  return `${prefix}_${Date.now().toString(36)}_${bytesToHex(rnd)}`;
+}
+
+function isAcceptedIterations(n: number): boolean {
+  return Number.isInteger(n) && n >= MIN_KDF_ITERATIONS && n <= MAX_KDF_ITERATIONS;
 }
 
 export async function encryptVaultBackup(
@@ -167,8 +160,8 @@ export async function encryptVaultBackup(
   if (!/^[0-9a-f]{64}$/i.test(payload.seedHex)) {
     throw new Error("seedHex must be exactly 64 hexadecimal characters (32 bytes).");
   }
-  if (!Number.isInteger(iterations) || iterations < 100_000) {
-    throw new RangeError("PBKDF2 iterations must be >= 100,000");
+  if (!isAcceptedIterations(iterations)) {
+    throw new RangeError("PBKDF2 iterations must be an integer in 100,000..=2,000,000");
   }
   const full: VaultBackupPayload = {
     version: VAULT_BACKUP_VERSION,
@@ -189,15 +182,20 @@ export async function encryptVaultBackup(
     key,
     toBufferSource(plain),
   );
-  return {
+  const envelope: EncryptedVaultBackupEnvelope = {
     format: VAULT_BACKUP_VERSION,
     kdf: "PBKDF2-SHA256",
     iterations,
     cipher: "AES-256-GCM",
-    saltBase64: toB64(salt),
-    ivBase64: toB64(iv),
-    ciphertextBase64: toB64(new Uint8Array(ctBuf)),
+    saltBase64: bytesToBase64(salt),
+    ivBase64: bytesToBase64(iv),
+    ciphertextBase64: bytesToBase64(new Uint8Array(ctBuf)),
   };
+  const fileBytes = JSON.stringify(envelope, null, 2).length;
+  if (fileBytes > MAX_VAULT_BACKUP_BYTES) {
+    throw new RangeError(`Backup would be ${fileBytes} B, more than the ${MAX_VAULT_BACKUP_BYTES} B a restore accepts.`);
+  }
+  return envelope;
 }
 
 export async function decryptVaultBackup(
@@ -223,15 +221,13 @@ export async function decryptVaultBackup(
     env.format !== VAULT_BACKUP_VERSION ||
     env.kdf !== "PBKDF2-SHA256" ||
     env.cipher !== "AES-256-GCM" ||
-    !Number.isInteger(env.iterations) ||
-    env.iterations < 100_000 ||
-    env.iterations > 2_000_000
+    !isAcceptedIterations(env.iterations)
   ) {
     throw new Error("Unsupported or malformed Audren vault backup envelope.");
   }
-  const salt = fromB64(env.saltBase64);
-  const iv = fromB64(env.ivBase64);
-  const ct = fromB64(env.ciphertextBase64);
+  const salt = base64ToBytes(env.saltBase64);
+  const iv = base64ToBytes(env.ivBase64);
+  const ct = base64ToBytes(env.ciphertextBase64);
   if (salt.length !== 16 || iv.length !== 12 || ct.length < 16) {
     throw new Error("Corrupted backup salt, IV, or ciphertext.");
   }
@@ -330,13 +326,7 @@ export async function reconcilePendingOperations(
   const nowMs = evidence.nowMs ?? Date.now();
   const asOfSlot =
     typeof evidence.asOfSlot === "number" && Number.isSafeInteger(evidence.asOfSlot) && evidence.asOfSlot >= 0 ? evidence.asOfSlot : undefined;
-  const isSpent = (hex: string): boolean => {
-    const h = normHex(hex);
-    if (spentNullifiers instanceof Set || typeof (spentNullifiers as ReadonlySet<string>).has === "function") {
-      return (spentNullifiers as ReadonlySet<string>).has(h);
-    }
-    return (spentNullifiers as ImtClient).contains(hexToBytes(h));
-  };
+  const isSpent = (nf: string): boolean => ("has" in spentNullifiers ? spentNullifiers.has(nf) : spentNullifiers.contains(hexToBytes(nf)));
   const tooLate = (op: PendingOperationRecord): boolean =>
     op.validUntilSlot !== undefined && asOfSlot !== undefined && asOfSlot > op.validUntilSlot;
   const settle = (op: PendingOperationRecord, status: "confirmed" | "failed" | "outcome_unknown", errorMessage?: string, slot?: number): PendingOperationRecord => ({
@@ -359,7 +349,10 @@ export async function reconcilePendingOperations(
 
     // 1. The operation's own effect on chain.
     if (op.nullifier1Hex) {
-      if (isSpent(op.nullifier1Hex)) {
+      const nf = normHex(op.nullifier1Hex);
+      if (!/^[0-9a-f]{64}$/.test(nf)) {
+        // Not a nullifier, so its absence from the spent set says nothing.
+      } else if (isSpent(nf)) {
         const outputs = (op.outputCommitmentsHex ?? []).map(normHex);
         const check = evidence.hasLeafCommitment;
         if (outputs.length === 0 || (check && outputs.every((cm) => check(cm)))) {

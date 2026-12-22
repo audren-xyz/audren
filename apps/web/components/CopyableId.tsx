@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { ArrowUpRight, Check, Copy } from "lucide-react";
 
-export interface CopyableIdProps {
+interface CopyableIdProps {
   /** Full address, PDA, commit SHA, or hex digest copied to clipboard. */
   value: string;
   /** Optional shortened display text (defaults to `value`). */

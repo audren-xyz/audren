@@ -9,13 +9,13 @@ import { AudrenLedgerState, StaleLedgerSnapshotError, type GmaRpcAccountReader, 
  * re-created with lower counters, or an RPC once overstated them, every honest answer afterwards looks
  * stale; `resetLedgerFloor` is the user's way out of that state.
  */
-export interface FloorStorage {
+interface FloorStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
 }
 
-export const LEDGER_FLOOR_PREFIX = "audren_ledger_floor_v1:";
+const LEDGER_FLOOR_PREFIX = "audren_ledger_floor_v1:";
 
 const sessionFloors = new Map<string, LedgerFloors>();
 const COUNTERS = ["minNextSeq", "minNfCount", "minActiveMemoPage", "minActiveCtPage"] as const;

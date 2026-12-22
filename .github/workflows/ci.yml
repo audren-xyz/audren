@@ -30,7 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32v1-none
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -44,6 +44,13 @@ jobs:
       - run: cargo clippy --manifest-path program/Cargo.toml -- -D warnings
       - run: cargo test --manifest-path program/Cargo.toml
       - run: cargo clippy --workspace --all-features --tests -- -D warnings
+      - name: Build the no_std crates for a target without a standard library
+        run: |
+          set -euo pipefail
+          cargo check --locked --target wasm32v1-none -p audren-core
+          cargo check --locked --target wasm32v1-none -p audren-stark-core --no-default-features
+          cargo check --locked --target wasm32v1-none -p audren-cpi
+          cargo check --locked --target wasm32v1-none -p audren-cpi --no-default-features
       - name: Build deterministic sBPFv3 ELF & mock programs inside pinned OtterSec Docker image
         run: |
           set -euo pipefail
@@ -84,11 +91,11 @@ jobs:
               const uLen = ex.wasm_prove_suite(1, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
               assert(uLen > 14000 && uLen < 16000, `expected ~15KB SUITE_1IN_UNION proof, got ${uLen}`);
               assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_1IN_UNION verify must return 1");
-              assert.strictEqual(ex.wasm_prove_suite(2, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88), 0, "legacy compact suite 2 must be compiled out");
+              assert.strictEqual(ex.wasm_prove_suite(2, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88), 0, "suite 2 does not exist and must be refused");
               const mLen = ex.wasm_prove_suite(3, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
               assert(mLen > 17000 && mLen < 19000, `expected ~18.3KB SUITE_2IN_UNION proof, got ${mLen}`);
               assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_2IN_UNION verify must return 1");
-              assert.strictEqual(ex.wasm_prove_suite(4, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88), 0, "legacy compact suite 4 must be compiled out");
+              assert.strictEqual(ex.wasm_prove_suite(4, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88), 0, "suite 4 does not exist and must be refused");
               return { uLen, mLen };
             };
             (async () => {
@@ -139,8 +146,9 @@ jobs:
         with:
           node-version: 22
       - run: CI=1 pnpm --dir packages/sdk install --frozen-lockfile
-      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk build && CI=1 pnpm --dir packages/sdk test
+      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk test
       - run: CI=1 pnpm --dir apps/web install --frozen-lockfile
       - run: CI=1 pnpm --dir apps/web check
+      - run: CI=1 pnpm --dir apps/web deploy:dry-run
       - run: node --check scripts/live-cluster-e2e.mjs && node --check scripts/bootstrap-cluster.mjs
       - run: python3 idl/verify-idl.py

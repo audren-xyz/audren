@@ -6,7 +6,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PAUSE_STATE, USDC_MINT, WSOL_MINT, deriveAssetId, zeroDigest } from "@audren-xyz/sdk";
 const {
-  buildSendIntentKey,
   isSendQuoteReusable,
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
@@ -26,7 +25,7 @@ function makeNote(mint, amount, globalPos) {
   };
 }
 
-test("Marketing pages never fetch live Gateway quotes or render expiring quote bars", () => {
+test("Marketing pages never ask a gateway for a quote", () => {
   const marketingFiles = [
     "../components/LandingExperience.tsx",
     "../components/HowItWorksExperience.tsx",
@@ -36,30 +35,13 @@ test("Marketing pages never fetch live Gateway quotes or render expiring quote b
   ];
   for (const rel of marketingFiles) {
     const src = fs.readFileSync(path.resolve(__dirname, rel), "utf8");
-    assert.equal(
-      /LivePricingBar|useLiveGatewayPricing|live-pricing|\/v1\/quote/.test(src),
-      false,
-      `${rel} must not fetch live marketing quotes`,
-    );
+    assert.doesNotMatch(src, /\/v1\/quote|AudrenGatewayClient|\bfetch\(/, rel);
   }
-  assert.equal(fs.existsSync(path.resolve(__dirname, "../components/LivePricingBar.tsx")), false);
-  assert.equal(fs.existsSync(path.resolve(__dirname, "../lib/live-pricing.ts")), false);
 });
 
-test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, recipient change, token change, gateway change, expiry, sponsored 0-fee, insufficient balance)", async () => {
+test("Wallet Quote Consistency: a shown quote is reused only for the same payment, and a changed or expired fee is confirmed again", async () => {
   const t0 = 2_000_000_000_000;
-  const baseIntent = {
-    mode: "wallet",
-    walletTab: "send",
-    cluster: "mainnet-beta",
-    seedHex: "11".repeat(32),
-    mint: USDC_MINT,
-    amountInput: "50",
-    recipientInput: "aud1recipientA",
-    submissionMode: "gateway",
-    gatewayUrl: "https://gateway.audren.xyz",
-  };
-  const firstIntentKey = buildSendIntentKey(baseIntent);
+  const GATEWAY = "https://gateway.audren.xyz";
 
   // (1) First contact (kemCount = 1) quote is valid while fresh
   const firstPreview = {
@@ -69,18 +51,17 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
     feeLam: 196_918n,
     feeAta: "FeeAta1111111111111111111111111111111111111",
     quoteId: "q-first",
-    pricingMode: "cost-recovery",
     quotedAtMs: t0,
     expiresAtMs: t0 + 60_000,
   };
   assert.equal(
-    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 10_000 }),
+    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: GATEWAY, nowMs: t0 + 10_000 }),
     true,
   );
 
   // (2) Repeat contact (kemCount = 0) refuses to reuse first-contact quote and accepts repeat quote
   assert.equal(
-    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 0, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 10_000 }),
+    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 0, gatewayUrl: GATEWAY, nowMs: t0 + 10_000 }),
     false,
   );
   const repeatPreview = {
@@ -90,13 +71,11 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
     quoteId: "q-repeat",
   };
   assert.equal(
-    isSendQuoteReusable({ preview: repeatPreview, mint: USDC_MINT, kemCount: 0, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 10_000 }),
+    isSendQuoteReusable({ preview: repeatPreview, mint: USDC_MINT, kemCount: 0, gatewayUrl: GATEWAY, nowMs: t0 + 10_000 }),
     true,
   );
 
-  // (3) Changed recipient invalidates intent key & fee drift forces explicit reconfirmation
-  const recipBKey = buildSendIntentKey({ ...baseIntent, recipientInput: "aud1recipientB" });
-  assert.notEqual(recipBKey, firstIntentKey);
+  // (3) A changed fee asks for confirmation again
   const driftCheck = verifySendFeeConfirmation({
     preview: repeatPreview,
     fresh: firstPreview,
@@ -105,15 +84,13 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
   assert.equal(driftCheck.status, "reconfirm");
   assert.match(driftCheck.reason, /confirm|loaded|changed/i);
 
-  // (4) Changed token invalidates quote & intent key
-  assert.notEqual(buildSendIntentKey({ ...baseIntent, mint: WSOL_MINT }), firstIntentKey);
+  // (4) A quote for another token is not reused
   assert.equal(
-    isSendQuoteReusable({ preview: firstPreview, mint: WSOL_MINT, kemCount: 1, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 10_000 }),
+    isSendQuoteReusable({ preview: firstPreview, mint: WSOL_MINT, kemCount: 1, gatewayUrl: GATEWAY, nowMs: t0 + 10_000 }),
     false,
   );
 
-  // (5) Changed Gateway invalidates quote & intent key
-  assert.notEqual(buildSendIntentKey({ ...baseIntent, gatewayUrl: "https://alt-gateway.example" }), firstIntentKey);
+  // (5) A quote from another gateway is not reused
   assert.equal(
     isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: "https://alt-gateway.example", nowMs: t0 + 10_000 }),
     false,
@@ -122,11 +99,11 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
   // (6) Expired quote rejected cleanly (both inside safety margin and past TTL)
   // AND expired preview MUST force reconfirmation even if refreshed quote has the exact same fee!
   assert.equal(
-    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 56_000 }),
+    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: GATEWAY, nowMs: t0 + 56_000 }),
     false,
   );
   assert.equal(
-    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 65_000 }),
+    isSendQuoteReusable({ preview: firstPreview, mint: USDC_MINT, kemCount: 1, gatewayUrl: GATEWAY, nowMs: t0 + 65_000 }),
     false,
   );
   const expiredSameFeeCheck = verifySendFeeConfirmation({
@@ -152,9 +129,7 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
       fetchQuote: async (op) => ({
         operation: op,
         feeAmt: 13_456n,
-        feeAta: "FeeAta1111111111111111111111111111111111111",
         quoteId: qid,
-        ataRentLam: 0n,
         expiresAtMs: expMs,
       }),
     });
@@ -174,16 +149,15 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
   const sponsoredPreview = {
     mint: USDC_MINT,
     kemCount: 0,
-    gatewayUrl: baseIntent.gatewayUrl,
+    gatewayUrl: GATEWAY,
     feeLam: 0n,
     feeAta: "",
     quoteId: "q-sponsored",
-    pricingMode: "subsidized",
     quotedAtMs: t0,
     expiresAtMs: t0 + 60_000,
   };
   assert.equal(
-    isSendQuoteReusable({ preview: sponsoredPreview, mint: USDC_MINT, kemCount: 0, gatewayUrl: baseIntent.gatewayUrl, nowMs: t0 + 10_000 }),
+    isSendQuoteReusable({ preview: sponsoredPreview, mint: USDC_MINT, kemCount: 0, gatewayUrl: GATEWAY, nowMs: t0 + 10_000 }),
     true,
   );
   assert.equal(
@@ -210,7 +184,7 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
     mint: USDC_MINT,
     targetAmt: 10_000_001n,
     notes: smallNotes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: false,
     transferFeeBps: 0,
@@ -218,9 +192,7 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
     fetchQuote: async (op) => ({
       operation: op,
       feeAmt: 27_532n,
-      feeAta: "FeeAta1111111111111111111111111111111111111",
       quoteId: `q-${op}`,
-      ataRentLam: 0n,
     }),
   });
   assert.equal(overPlan.route, "insufficient_balance");
@@ -231,7 +203,7 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
     mint: USDC_MINT,
     targetAmt: 10_000n,
     notes: dustNotes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: false,
     transferFeeBps: 0,
@@ -239,9 +211,7 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
     fetchQuote: async (op) => ({
       operation: op,
       feeAmt: 27_532n,
-      feeAta: "FeeAta1111111111111111111111111111111111111",
       quoteId: `q-${op}`,
-      ataRentLam: 0n,
     }),
   });
   assert.equal(dustPlan.route, "insufficient_balance");

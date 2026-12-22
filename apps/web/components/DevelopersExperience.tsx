@@ -171,7 +171,7 @@ fun quickstart(
 use audren_cpi::cpi::cpi_deposit_token;
 use pinocchio::{account::AccountView, cpi::Signer, error::ProgramError, Address};
 
-// Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, ~42k-72k CU)
+// Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, 42k-74k CU)
 #[allow(clippy::too_many_arguments)]
 pub fn shield_from_program(
     audren_program_id: &Address,
@@ -195,7 +195,7 @@ pub fn shield_from_program(
     label: "Raw Solana (Zero SDK)",
     install: "Zero Audren SDK & Zero Gateway — standard Solana RPC + published Anchor/Codama IDLs",
     file: "raw-solana.mjs",
-    code: `// Talk directly to Audren on Solana with ZERO Audren SDK and ZERO Gateway!
+    code: `// Talk directly to Audren on Solana without the Audren SDK or a gateway.
 // Instruction tags (0x01..=0x16), 19 PDA seeds, and 16 account layouts are published in
 // idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md;
 // canonical byte-field offsets live in crates/audren-core/src/lib.rs.
@@ -441,7 +441,7 @@ export function DevelopersExperience() {
                       <code>checkDefiSettlementTxFit</code> · <code>KaminoPrivateClient</code> ·{" "}
                       <code>JupiterLendPrivateClient</code>
                     </td>
-                    <td><code>0x05</code> · <code>0x0D</code>–<code>0x0E</code> (<code>~1.33M CU</code> free)</td>
+                    <td><code>0x05</code> · <code>0x0D</code>–<code>0x0E</code> (<code>~1.3M CU</code> free)</td>
                     <td>
                       <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/custom-escrow-cpi.mjs`} target="_blank" rel="noreferrer">
                         custom-escrow-cpi.mjs
@@ -498,7 +498,7 @@ export function DevelopersExperience() {
               <h2>Built for AI agents &amp; machine-readable integration.</h2>
               <p>
                 Point coding agents directly at our single-file technical reference, published Codama &amp; Anchor IDLs,
-                Gateway OpenAPI 3.1 schema, and cross-language test vectors—everything stays verified in CI with zero drift.
+                Gateway OpenAPI 3.1 schema, and cross-language test vectors. CI checks them against the code.
               </p>
             </div>
             <div className={s.ledger4}>
@@ -583,7 +583,7 @@ export function DevelopersExperience() {
                 <h3>Call Any Compatible Solana Program</h3>
                 <p className={s.cellLead}>
                   Route shielded funds through a temporary one-time escrow into any DEX aggregator, lending market,
-                  yield vault, or custom CPI contract with ~1.33M CU free on 2-step tickets and automatic partial-fill
+                  yield vault, or custom CPI contract with ~1.3M CU free on 2-step tickets and automatic partial-fill
                   re-shielding—or compose mutable-signer Anchor programs via a seed-derived disposable signer (noting
                   that burner address, target program, token pair, amounts, and timing remain public on Solana). Ships
                   executable adapters for Jupiter, bloXroute (Blox), Titan, DFlow, OKX, Bedrock, and custom routers

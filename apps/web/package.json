@@ -10,7 +10,7 @@
     "build": "next build",
     "lint": "node --max-old-space-size=6144 ./node_modules/eslint/bin/eslint.js .",
     "typecheck": "node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc --noEmit",
-    "test": "node -e \"require('fs').rmSync('dist/test-lib',{recursive:true,force:true})\" && node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc -p tsconfig.test.json && node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc worker/index.ts --outDir dist/test-lib/worker --module ESNext --target ES2022 --moduleResolution bundler --skipLibCheck --strict && node -e \"require('fs').writeFileSync('dist/test-lib/package.json', JSON.stringify({ type: 'module' }))\" && node --test test/*.test.mjs",
+    "test": "node -e \"require('fs').rmSync('dist/test-lib',{recursive:true,force:true})\" && node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc worker/index.ts --outDir dist/test-lib/worker --module ESNext --target ES2022 --moduleResolution bundler --skipLibCheck --strict && node -e \"require('fs').writeFileSync('dist/test-lib/package.json', JSON.stringify({ type: 'module' }))\" && node --test test/*.test.mjs",
     "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build",
     "deploy": "pnpm check && wrangler deploy",
     "deploy:dry-run": "wrangler deploy --dry-run --outdir dist-worker"
@@ -23,7 +23,6 @@
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20250401.0",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/node": "^24.19.4",
     "@types/react": "^19.3.1",

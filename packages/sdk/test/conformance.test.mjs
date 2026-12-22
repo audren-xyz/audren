@@ -73,8 +73,7 @@ import {
   maspPoolPda,
   memoPagePda,
   nfPagePda,
-  openSelfBackup,
-  openSelfBackupWithViewKey,
+  openSelfBackupWithKey,
   poolConfigPda,
   proofBufPda,
   proofStatePda,
@@ -276,7 +275,7 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   const decSbRo = aliceFvk.openSelfBackup(sb.viewTag, sb.backup55, sb.cm);
   assert.ok(decSbRo && decSbRo.amount === amount0);
   assert.equal(bytesToHex(decSbRo.invRef), vectors.self_backup_and_defi.sb_inv_ref_hex);
-  assert.ok(openSelfBackup(alice.selfBackupKey, alice.ownerPk, sb.viewTag, sb.backup55, sb.cm));
+  assert.ok(openSelfBackupWithKey(alice.selfBackupKey, alice.ownerPk, sb.viewTag, sb.backup55, sb.cm));
 
   const defiB = deriveDefiEphemeral(alice.spendSk, alice.defiViewKey, hexToBytes(vectors.self_backup_and_defi.defi_nonce_hex));
   const defiRec = encodeDefiRecBundle(defiB);
@@ -636,7 +635,7 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
       collateralMint: WSOL_MINT,
       amount: 1_000_000n,
       minCollateralOut: 950_000n,
-    }).escrowAuthorityPda,
+    }).authority,
     vectors.pdas.escrow_auth_nf0.address,
   );
   assert.equal(

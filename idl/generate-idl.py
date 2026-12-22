@@ -2,8 +2,8 @@
 """Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator for Audren (PROTOCOL_VERSION = 1).
 
 Single source of truth: parses `crates/audren-core/src/lib.rs` directly so instruction tags
-(`0x01..=0x16`), error codes (`7101..=7149`), PDA seeds (`audren_*`), and account magics
-(`AUDR*`) can never drift from the on-chain sBPFv3 binary.
+(`0x01..=0x16`), error codes (`7101..=7149`), PDA seeds (`audren_*`), account magics (`AUDR*`)
+and account sizes can never drift from the on-chain sBPFv3 binary.
 """
 
 from __future__ import annotations
@@ -16,6 +16,23 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE_RS = ROOT / "crates" / "audren-core" / "src" / "lib.rs"
 OUT_CODAMA = ROOT / "idl" / "audren.codama.json"
 OUT_ANCHOR = ROOT / "idl" / "audren.anchor.json"
+
+
+def parse_int_consts(src: str, declaration: str) -> dict[str, int | None]:
+    """The integer constants `declaration` matches (groups: name, expression), in source order.
+
+    An expression may use integer literals, `u64::MAX`, `+ - * /`, `<<`, parentheses and constants declared above it.
+    The value of anything else (a string, a type) is `None`.
+    """
+    values: dict[str, int | None] = {}
+    for name, expr in re.findall(declaration, src):
+        values[name] = None
+        expr = re.sub(r"\s+as\s+(?:const|u\w+)", "", expr).replace("u64::MAX", str(2**64 - 1)).replace("/", "//")
+        expr = re.sub(r"\b(0x[0-9a-fA-F_]+|\d[\d_]*)(?:usize|u8|u16|u32|u64|n)\b", r"\1", expr)
+        names = set(re.findall(r"\b[A-Z][A-Z0-9_]*\b", expr))
+        if re.fullmatch(r"(?:0x[0-9a-fA-F_]+|[A-Z0-9_\s+*()-]|<<|//)+", expr) and all(values.get(n) is not None for n in names):
+            values[name] = eval(expr, {"__builtins__": {}}, dict(values))
+    return values
 
 
 def parse_core_ssot():
@@ -42,7 +59,8 @@ def parse_core_ssot():
     m_jup = re.search(r"pub const JUPITER_CPI_EXCLUDED_DEXES:\s*&\[&str\]\s*=\s*&\[([^\]]+)\];", src, re.S)
     assert m_jup, "JUPITER_CPI_EXCLUDED_DEXES not found in audren-core"
     jup_dexes = re.findall(r'"([^"]+)"', m_jup.group(1))
-    return canonical_pid, ixs, errs, seeds, magics, jup_dexes
+    consts = parse_int_consts(src, r"pub const ([A-Z0-9_]+):\s*(?:usize|u8|u16|u32|u64)\s*=\s*([^;]+);")
+    return canonical_pid, ixs, errs, seeds, magics, jup_dexes, consts
 
 
 IX_SPECS: dict[str, dict] = {
@@ -265,24 +283,24 @@ IX_SPECS: dict[str, dict] = {
 }
 
 
-def account_specs():
+def account_specs(consts):
     return [
-        ("PoolConfig", "MAGIC_CFG", 256, "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."),
-        ("ImtShard", "MAGIC_IMT", 1056, "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."),
-        ("MaspPool", "MAGIC_POOL", 8432, "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
-        ("RootHistory", "MAGIC_HIST", 10048, "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
-        ("CheckpointRing", "MAGIC_CKPT", 9952, "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."),
-        ("ProofState", "MAGIC_PROOF_STATE", 4288, "Authenticated 2-stage resumable verification state PDA (payer-scoped, TTL-bounded, 100% rent-refunded on TX B or close)."),
-        ("LeafPage", "MAGIC_LEAF", 8256, "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."),
-        ("NullifierPage", "MAGIC_NF_PAGE", 8256, "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."),
-        ("CompactMemoPage", "MAGIC_CMP", 8256, "Sequential 128-entry encrypted memo page storing 55 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags and 88-bit encrypted inv_ref."),
-        ("CiphertextPage", "MAGIC_CTP", 9600, "Sequential encrypted stealth mailbox page storing 1,166 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules with 88-bit encrypted inv_ref."),
-        ("StealthDir", "MAGIC_DIR", 1296, "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."),
-        ("AssetVault", "MAGIC_VAULT", 288, "Per-asset custody metadata, optional VaultGuard (single-transaction cap + net outflow cap per window), per-asset TVL cap, and optional deposit attester."),
-        ("CardAccount", "MAGIC_CARD", 288, "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."),
-        ("CardTombstone", "MAGIC_CARD_CLOSED", 16, "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."),
-        ("DefiTicket", "MAGIC_TKT", 480, "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."),
-        ("ProofBuf", "MAGIC_PRF", 48, "Authority-scoped variable-length SmallWood+GKR proof upload buffer (48 B header + <= 32,768 B payload; auto-closed on execute)."),
+        ("PoolConfig", "MAGIC_CFG", consts["POOL_CONFIG_SIZE"], "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."),
+        ("ImtShard", "MAGIC_IMT", consts["IMT_SHARD_SIZE"], "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."),
+        ("MaspPool", "MAGIC_POOL", consts["MASP_POOL_SIZE"], "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
+        ("RootHistory", "MAGIC_HIST", consts["ROOT_HIST_SIZE"], "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
+        ("CheckpointRing", "MAGIC_CKPT", consts["CHECKPOINT_RING_SIZE"], "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."),
+        ("ProofState", "MAGIC_PROOF_STATE", consts["PROOF_STATE_SIZE"], "Authenticated 2-stage resumable verification state PDA (payer-scoped, TTL-bounded, 100% rent-refunded on TX B or close)."),
+        ("LeafPage", "MAGIC_LEAF", consts["LEAF_PAGE_SIZE"], "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."),
+        ("NullifierPage", "MAGIC_NF_PAGE", consts["NF_PAGE_SIZE"], "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."),
+        ("CompactMemoPage", "MAGIC_CMP", consts["COMPACT_MEMO_PAGE_SIZE"], "Sequential 128-entry encrypted memo page storing 55 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags and 88-bit encrypted inv_ref."),
+        ("CiphertextPage", "MAGIC_CTP", consts["CT_PAGE_SIZE"], "Sequential encrypted stealth mailbox page storing 1,166 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules with 88-bit encrypted inv_ref."),
+        ("StealthDir", "MAGIC_DIR", consts["STEALTH_DIR_SIZE"], "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."),
+        ("AssetVault", "MAGIC_VAULT", consts["ASSET_VAULT_SIZE"], "Per-asset custody metadata, optional VaultGuard (single-transaction cap + net outflow cap per window), per-asset TVL cap, and optional deposit attester."),
+        ("CardAccount", "MAGIC_CARD", consts["CARD_ACCOUNT_SIZE"], "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."),
+        ("CardTombstone", "MAGIC_CARD_CLOSED", consts["CARD_TOMBSTONE_SIZE"], "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."),
+        ("DefiTicket", "MAGIC_TKT", consts["DEFI_TICKET_SIZE"], "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."),
+        ("ProofBuf", "MAGIC_PRF", consts["PROOF_BUF_HDR"], "Authority-scoped variable-length SmallWood+GKR proof upload buffer (48 B header + <= 32,768 B payload; auto-closed on execute)."),
     ]
 
 
@@ -330,8 +348,8 @@ def to_codama_type(t):
     raise ValueError(f"Unsupported type {t!r}")
 
 
-def build_anchor(canonical_pid: str, ixs, errs, magics) -> dict:
-    acc_specs = account_specs()
+def build_anchor(canonical_pid: str, ixs, errs, magics, consts) -> dict:
+    acc_specs = account_specs(consts)
     return {
         "address": canonical_pid,
         "metadata": {
@@ -369,8 +387,8 @@ def build_anchor(canonical_pid: str, ixs, errs, magics) -> dict:
     }
 
 
-def build_codama(canonical_pid: str, ixs, errs, seeds, magics) -> dict:
-    acc_specs = account_specs()
+def build_codama(canonical_pid: str, ixs, errs, seeds, magics, consts) -> dict:
+    acc_specs = account_specs(consts)
     return {
         "kind": "rootNode",
         "standard": "codama",
@@ -487,14 +505,14 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics) -> dict:
 
 
 def main() -> None:
-    canonical_pid, ixs, errs, seeds, magics, _ = parse_core_ssot()
+    canonical_pid, ixs, errs, seeds, magics, _, consts = parse_core_ssot()
     assert len(ixs) == 22, f"Expected 22 instructions (0x01..=0x16), got {len(ixs)}"
     for name, _ in ixs:
         assert name in IX_SPECS, f"Missing IX_SPECS entry for {name}"
     for skey in seeds:
         assert skey in PDA_EXTRA_SEEDS, f"Missing PDA_EXTRA_SEEDS entry for {skey}"
-    codama_str = json.dumps(build_codama(canonical_pid, ixs, errs, seeds, magics), indent=2) + "\n"
-    anchor_str = json.dumps(build_anchor(canonical_pid, ixs, errs, magics), indent=2) + "\n"
+    codama_str = json.dumps(build_codama(canonical_pid, ixs, errs, seeds, magics, consts), indent=2) + "\n"
+    anchor_str = json.dumps(build_anchor(canonical_pid, ixs, errs, magics, consts), indent=2) + "\n"
     OUT_CODAMA.write_text(codama_str, encoding="utf-8")
     OUT_ANCHOR.write_text(anchor_str, encoding="utf-8")
     sdk_idl_dir = ROOT / "packages" / "sdk" / "idl"

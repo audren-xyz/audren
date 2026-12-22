@@ -13,7 +13,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-BUILDER_VERSION = "4.3.0"
 TOOLS_VERSION = "v1.57"
 SBF_ARCH = "v3"
 
@@ -41,7 +40,6 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--manifest-path")
     ap.add_argument("--sbf-out-dir")
-    ap.add_argument("--tools-version", default=TOOLS_VERSION)
     ap.add_argument("--features", default="")
     ap.add_argument("--check-elf", type=Path, metavar="ELF", help="Validate ELF64 sBPFv3 header and print canonical hashes")
     args = ap.parse_args()
@@ -60,7 +58,7 @@ def main() -> int:
         "--arch",
         SBF_ARCH,
         "--tools-version",
-        args.tools_version,
+        TOOLS_VERSION,
         "--sbf-out-dir",
         args.sbf_out_dir,
     ]
@@ -84,7 +82,7 @@ def main() -> int:
     for so in sorted(out_dir.glob("*.so")):
         info = check_elf(so)
         print(
-            f"Built {so} ({info['elf_bytes']} B) "
+            f"{so}: valid sBPFv3 ELF, {info['elf_bytes']} B, "
             f"SHA-256={info['elf_sha256']} executable_hash={info['executable_hash']}"
         )
     return 0
@@ -93,5 +91,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError) as exc:
         sys.exit(str(exc))

@@ -43,11 +43,11 @@ jobs:
           set -euo pipefail
           python3 scripts/build-sbf.py --check-elf program/target/deploy/audren.so > /tmp/elf-info.json
           cat /tmp/elf-info.json
-          python3 idl/verify-idl.py --skip-elf-check --require-elf program/target/deploy/audren.so
+          python3 idl/verify-idl.py --require-elf program/target/deploy/audren.so
           COMMIT="$(git rev-parse HEAD)"
           echo "BUILT_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
           python3 - "$COMMIT" /tmp/elf-info.json <<'PY'
-          import datetime, json, pathlib, re, sys
+          import datetime, json, os, pathlib, re, sys
           commit = sys.argv[1]
           info = json.loads(pathlib.Path(sys.argv[2]).read_text())
           base_image = "solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
@@ -89,15 +89,9 @@ jobs:
               f"| **`solana-verify` Executable Hash** | `{info['executable_hash']}` |\n"
               f"| **Base Image** | `{base_image}` |\n"
           )
-          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary)
           PY
-          {
-            echo "### Audren Deterministic Docker sBPFv3 Build"
-            echo ""
-            echo "\`\`\`json"
-            cat program/target/deploy/audren.verifiable.json
-            echo "\`\`\`"
-          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: audren-verifiable-sbf-${{ env.BUILT_COMMIT }}

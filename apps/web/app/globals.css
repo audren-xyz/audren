@@ -21,7 +21,6 @@
   --ink-secondary: #434039;
   --muted: #645f56;
   --ink-muted: #645f56;
-  --paper-alt: #efece3;
 
   --rule: #d5cec0;
 
@@ -33,7 +32,6 @@
   --vermilion: #b8332a;
   --vermilion-tint: #f8eae8;
 
-  --radius: 2px;
   --container: 1220px;
   --pad: clamp(18px, 3.6vw, 44px);
 }
@@ -247,8 +245,7 @@ pre,
    ============================================================================ */
 
 .btn-ink,
-.btn-paper,
-.btn-rule-light {
+.btn-paper {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -290,93 +287,12 @@ pre,
   background: #ffffff;
 }
 
-.btn-rule-light {
-  background: transparent;
-  color: var(--paper);
-  border: 1px solid #57534a;
-}
-
-.btn-rule-light:hover {
-  border-color: var(--paper);
-  background: rgba(244, 241, 234, 0.08);
-}
-
-.text-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 20px;
-  font-size: 0.9rem;
-  font-weight: 500;
-  color: var(--ink);
-  border-bottom: 1px solid var(--ink);
-  padding-bottom: 2px;
-}
-
-.text-link:hover {
-  color: var(--vault);
-  border-color: var(--vault);
-}
-
-/* ============================================================================
-   HERO — EDITORIAL MASTHEAD + PHYSICAL REDACTED LEDGER SLIP
-   ============================================================================ */
-
-.slip-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--ink-secondary);
-}
-
-.slip-link:hover {
-  color: var(--ink);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.slip-link.is-strong {
-  color: var(--ink);
-  font-weight: 500;
-}
-
 /* ============================================================================
    SECTIONS & EDITORIAL HEADERS
    ============================================================================ */
 
 .section {
   padding: clamp(56px, 7.5vw, 96px) 0;
-}
-
-.section-ruled {
-  border-top: 1px solid rgba(22, 22, 20, 0.11);
-}
-
-.section-head-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
-  gap: clamp(20px, 4vw, 56px);
-  align-items: start;
-  margin-bottom: clamp(32px, 4.5vw, 52px);
-}
-
-.section-head-split h2 {
-  margin: 0;
-  font-family: var(--font-serif), Georgia, serif;
-  font-size: clamp(25px, 2.3vw, 32px);
-  font-weight: 400;
-  font-style: normal;
-  line-height: 1.14;
-  letter-spacing: -0.014em;
-  text-wrap: balance;
-}
-
-.section-sub {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 400;
-  line-height: 1.62;
-  color: var(--ink-secondary);
 }
 
 /* ============================================================================
@@ -635,27 +551,11 @@ pre,
   color: var(--muted);
 }
 
-/* Spinner */
-
-.spin {
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* ============================================================================
    RESPONSIVE BREAKPOINTS
    ============================================================================ */
 
 @media (max-width: 1080px) {
-  .section-head-split {
-    grid-template-columns: 1fr;
-  }
-
   .footer-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 28px 20px;

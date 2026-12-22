@@ -696,8 +696,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx(
     ): Int
-    external fun uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry(
-    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_decode_bearer_link(
@@ -903,9 +901,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_compute_permission_challenge(`grant`: RustBuffer.ByValue,`request`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,`sb5558`: RustBuffer.ByValue,`bobCh5558`: RustBuffer.ByValue,`bobXwing1166`: RustBuffer.ByValue,`boundRelayer`: RustBuffer.ByValue,`validUntilSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,`sb5558`: RustBuffer.ByValue,`bobCh5558`: RustBuffer.ByValue,`bobXwing1166`: RustBuffer.ByValue,`boundRelayer`: RustBuffer.ByValue,`validUntilSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1151,7 +1147,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_derive() and 0xFFFF) != 60628) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() and 0xFFFF) != 59394) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() and 0xFFFF) != 60866) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() and 0xFFFF) != 57422) {
@@ -1178,10 +1174,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_permission_challenge() and 0xFFFF) != 52881) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() and 0xFFFF) != 54318) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry() and 0xFFFF) != 41692) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() and 0xFFFF) != 18800) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() and 0xFFFF) != 23644) {
@@ -5476,7 +5469,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     
 
         /**
-         * Instant `< 0.05 ms` deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
+         * Deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
          * without building the 1,024-leaf WOTS+ tree.
          *
          * The recovery key is one-time: sign only for the card's own canonical `card_pda`
@@ -5702,31 +5695,19 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtx`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?): kotlin.ByteArray {
+        /**
+         * The 32-byte `domain_ctx` a spend proof is bound to: everything of a `0x04 SpendMasp` or
+         * `0x13 StartResumableSpend` instruction that the program checks against the proof.
+         *
+         * Every value must be the one the instruction carries, or the program rejects the proof. The
+         * arguments with a default are parts an instruction may leave out: the encrypted memos (`3 B`
+         * view tag followed by the `55 B` memo, or the `1,166 B` X-Wing mail; for the recipient give one
+         * of the two), the only relayer allowed to submit it, and the last slot at which it is valid.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtx`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?, `sb5558`: kotlin.ByteArray? = null, `bobCh5558`: kotlin.ByteArray? = null, `bobXwing1166`: kotlin.ByteArray? = null, `boundRelayer`: kotlin.String? = null, `validUntilSlot`: kotlin.ULong? = null): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(
-    
-        
-        FfiConverterString.lower(`programId`),
-        FfiConverterUInt.lower(`epoch`),
-        FfiConverterUByte.lower(`suiteId`),
-        FfiConverterUByte.lower(`flags`),
-        FfiConverterUInt.lower(`targetSeq`),
-        FfiConverterULong.lower(`pubAmount`),
-        FfiConverterULong.lower(`relayerFee`),
-        FfiConverterOptionalString.lower(`recipient`),
-        FfiConverterOptionalString.lower(`feeDest`),
-        FfiConverterOptionalString.lower(`assetVault`),_status)
-}
-    )
-    }
-    
-
-    @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtxWithExpiry`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?, `sb5558`: kotlin.ByteArray?, `bobCh5558`: kotlin.ByteArray?, `bobXwing1166`: kotlin.ByteArray?, `boundRelayer`: kotlin.String?, `validUntilSlot`: kotlin.ULong?): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    uniffiRustCallWithError(AudrenFfiException) { _status ->
-    UniffiLib.uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(
     
         
         FfiConverterString.lower(`programId`),

@@ -1,7 +1,7 @@
 /**
  * `O(1)` `<= 1`-Hash Regular Redundant 4-ary `16 × 16` MASP Forest (`889,192,448` notes/epoch),
  * `256`-Shard Depth-30 SHA-256 Indexed Merkle Tree (`$0` permanent nullifier rent),
- * Zero-Indexer `getMultipleAccounts` (`gMA`) Parsers for all 13 Audren Accounts,
+ * parsers for Audren accounts read with `getMultipleAccounts` (`gMA`),
  * and Seed-Only Cold Wallet Recovery.
  *
  * Matches `crates/audren-stark-core/src/wallet.rs` and `crates/audren-client/src/trees.rs` byte-for-byte.
@@ -523,7 +523,7 @@ export class ImtClient {
 }
 
 // =============================================================================
-// 3. Zero-Indexer `gMA` Account Parsers (All 13 Audren On-Chain Accounts)
+// 3. Parsers for Audren accounts
 // =============================================================================
 
 function magicMatches(data: Uint8Array, expected: string): boolean {
@@ -1776,10 +1776,6 @@ export class AudrenWallet {
     return this.identity.selfBackupKey;
   }
 
-  get selfViewKey(): Uint8Array {
-    return this.identity.selfBackupKey;
-  }
-
   get defiViewKey(): Uint8Array {
     return this.identity.defiViewKey();
   }
@@ -1810,10 +1806,6 @@ export class AudrenWallet {
 
   exportIvk(): IncomingViewingKey {
     return this.identity.exportIvk();
-  }
-
-  exportReadOnlyViewKey(): FullViewingKey {
-    return this.identity.exportFvk();
   }
 
   /** Derive deterministic 1,024-tap WOTS+ Spending Card (`cardNonce`) matching Rust `AudrenWallet::derive_spending_card`. */
@@ -1928,7 +1920,11 @@ export class AudrenWallet {
   }
 }
 
-/** Watch-Only `FullViewingKey` Scanner (ZERO `spendSk`): recovers ALL notes (SelfBackups, X-Wing, ContactChannels, DeFi) AND exact live spentness via `nk`! */
+/**
+ * Watch-only scan with a `FullViewingKey` (no `spendSk`): finds the same notes the wallet finds and uses `nk` to
+ * tell which are spent. A DeFi output or refund is only a hint here, because checking its commitment needs
+ * `spendSk`: it is returned in `notes` with `commitmentAuthenticated: false` and never in `unspent`.
+ */
 export function scanLedgerWithFvk(
   fvk: FullViewingKey,
   ledger: AudrenLedgerState,
@@ -2065,13 +2061,4 @@ export function scanLedgerWithIvk(
   }
   notes.sort((a, b) => a.globalPos - b.globalPos);
   return { notes, incomingChannels };
-}
-
-/** Alias for `scanLedgerWithFvk`. */
-export function scanLedgerReadOnly(
-  viewKey: FullViewingKey,
-  ledger: AudrenLedgerState,
-  maxChannelRotations = 64,
-): { notes: RecoveredNote[]; unspent: RecoveredNote[]; incomingChannels: ContactChannel[] } {
-  return scanLedgerWithFvk(viewKey, ledger, { maxChannelRotations });
 }

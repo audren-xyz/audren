@@ -1,20 +1,20 @@
 # Audren Costs, Rent & Economics
 
-All figures below are empirically measured against `audren.so` in LiteSVM 0.18.3 (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`). Gateway quotes combine configured Solana fee/rent policy parameters with live or operator-configured asset prices; the `8 kB` and `12 kB` columns reflect planned Solana transaction-size proposals (`SIMD-0742` and follow-on `12 kB`).
+All figures below are empirically measured against `audren.so` in LiteSVM 0.18.3 (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`). Gateway quotes combine configured Solana fee/rent policy parameters with live or operator-configured asset prices; the `8 kB` column reflects `SIMD-0742`, which Solana has merged but not activated; the `12 kB` column shows what a larger limit would change, and no such proposal is accepted.
 
 ## 1. On-Chain Compute & Protocol Transaction Count
 
 The table below lists **protocol execution transactions** (as relayed by a Gateway or signed by a native keypair). When using **direct browser self-pay** without a Gateway, the web app streams proofs in `3,600 B` chunks (`0 B` inline tail so every chunk fits safely inside `4,096 B` Solana Tx v1) and adds two temporary wallet-orchestration transactions (funding a disposable session signer with a refundable temporary SOL advance—starting at `0.070 SOL` 1-in, `0.105 SOL` 2-in, or `0.095–0.125 SOL` swap and scaled automatically from live RPC rent whenever page/shard rollovers are needed—and sweeping all unused SOL back afterward) so browser wallet extensions only ask for one approval instead of multiple popups (`8` transactions total for 1-in / `10` transactions for 2-in before any one-time account setup).
 
-| Operation | Measured CU (`audren.so`) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | Planned `12 kB` (Ed25519 / `ML-DSA-44`) | Permanent Per-Op Rent |
+| Operation | Measured CU (`audren.so`) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | If `12 kB` (Ed25519 / `ML-DSA-44`) | Permanent Per-Op Rent |
 |---|---:|---:|---:|---:|---|
-| `0x03 DepositMasp` (0-hash / 1-hash `O(1)`) | `41,822` / `71,940 CU` | `1` | `1` / `1` | `1` / `1` | Amortized `LeafPage` + `CompactMemoPage` (~`0.00024 SOL`) |
-| `0x0F CardPay` (1,024-tap WOTS+) | `48,364 CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (`$0` permanent rent!) |
-| `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,231,472–1,257,516 CU` | `5` | `2` / `4` | `2` / `2` | **`$0` nullifier PDA rent**; default 1-in/2-out amortized page rent at `2,575 lpb` (`~0.00059 SOL` / `590,322` lamports repeat Contact Channel vs `~0.00355 SOL` / `3,552,859` lamports first-contact X-Wing = **`83.38%`** reduction) |
-| `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `~1,164k` · TX B `~819k–850k CU` | `7` | `5` / `7` | `4` / `5` | `~0.00067 SOL` (`674,654` lamports) repeat Contact Channel vs `~0.00364 SOL` (`3,637,191` lamports) first-contact X-Wing (`2×` `32 B` `NullifierPage` slots; `ProofBuf` + `ProofState` 100% refunded!) |
-| `0x0D` + `0x0E` Heavy-DeFi Ticket | `~1,235k–1,258k` + `66.8k–72.6k CU` (`~1.33M CU` free for router!) | `6` | `3` / `5` | `3` / `3` | `DefiTicket` (`480 B`) refunded on settle/timeout |
-| `0x11 CardReclaim` (`576 B` cold-seed) | `~45,000 CU` | `1` | `1` / `1` | `1` / `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDCL` tombstone) |
-| `0x16 PinCheckpoint` (permissionless) | `~5,363 CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (in-place ring overwrite) |
+| `0x03 DepositMasp` (at most 1 hash, `O(1)`) | `42k–74k CU` | `1` | `1` / `1` | `1` / `1` | Amortized `LeafPage` + `CompactMemoPage` (~`0.00024 SOL`) |
+| `0x0F CardPay` (1,024-tap WOTS+) | `45k–57k CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (no permanent rent) |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,222k–1,269k CU` | `5` | `2` / `4` | `2` / `2` | **`$0` nullifier PDA rent**; default 1-in/2-out amortized page rent at `2,575 lpb` (`~0.00059 SOL` / `590,322` lamports repeat Contact Channel vs `~0.00355 SOL` / `3,552,859` lamports first-contact X-Wing = **`83.38%`** reduction) |
+| `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `1,156k–1,163k` · TX B `819k–847k CU` | `7` | `5` / `7` | `4` / `5` | `~0.00067 SOL` (`674,654` lamports) repeat Contact Channel vs `~0.00364 SOL` (`3,637,191` lamports) first-contact X-Wing (`2×` `32 B` `NullifierPage` slots; `ProofBuf` + `ProofState` rent refunded) |
+| `0x0D` + `0x0E` Heavy-DeFi Ticket | `1,237k–1,241k` + `53k–99k CU` (`~1.3M CU` free for the router) | `6` | `3` / `5` | `3` / `3` | `DefiTicket` (`480 B`) refunded on settle/timeout |
+| `0x11 CardReclaim` (`576 B` cold-seed) | `48k–59k CU` | `1` | `1` / `1` | `1` / `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDCL` tombstone) |
+| `0x16 PinCheckpoint` (permissionless) | `5.4k–5.7k CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (in-place ring overwrite) |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | Off-chain (`0` on-chain CU) | **`0`** | **`0`** | **`0`** | **`0 lamports`** |
 
 ## 2. Why Nullifier Rent Is `$0` Per Spend
@@ -33,8 +33,8 @@ Deposits do not pay a share, so someone who makes many small deposits with first
 ## 3. Repeat Contact-Channel Savings (`1,166 B` -> `55 B`)
 
 - **First contact to `@bob`:** Appends `1,166 B` X-Wing mail (carrying an encrypted 88-bit `inv_ref`) into `CiphertextPage` (`9,600 B`, 8 mails/page) and establishes a symmetric Contact Channel automatically.
-- **Every subsequent payment to `@bob`:** Uses only a `55 B` memo (also carrying encrypted `inv_ref` at `$0` extra rent!) inside the fixed `64 B` slot of `CompactMemoPage` (`8,256 B`, `128` memos/page) — cutting default 1-in/2-out amortized page rent by **`~83.4%`** with the same `24-bit` view tags (`99.999994%` skip rate).
+- **Every subsequent payment to `@bob`:** Uses only a `55 B` memo (which also carries the encrypted `inv_ref`, at no extra rent) inside the fixed `64 B` slot of `CompactMemoPage` (`8,256 B`, `128` memos/page) — cutting default 1-in/2-out amortized page rent by **`~83.4%`** with the same `24-bit` view tags (`99.999994%` skip rate).
 
 ## 4. Everyday Micropayments via Spending Cards
 
-For recurring small payments (`$5` coffee, tips, point-of-sale), load a disposable `1,024`-tap Spending Card privately from the shielded vault once. Every tap thereafter settles in a single Solana transaction, costs only the Solana base transaction fee (`~0.000005 SOL` + optional priority/gateway fee, `0` permanent pool rent), signs in **`0.157 ms`** in browser/mobile WASM, and returns all remaining balance plus excess rent (above the permanent `16 B` tombstone) to your configured reclaim destination on `0x11 CardReclaim`.
+For recurring small payments (`$5` coffee, tips, point-of-sale), load a disposable `1,024`-tap Spending Card privately from the shielded vault once. Every tap thereafter settles in a single Solana transaction (without a Gateway, the web wallet adds one that funds a temporary signer for a token tap and one that returns the rest), costs only the Solana base transaction fee (`~0.000005 SOL` + optional priority/gateway fee, `0` permanent pool rent), signs in **`0.157 ms`** in browser/mobile WASM, and returns all remaining balance plus excess rent (above the permanent `16 B` tombstone) to your configured reclaim destination on `0x11 CardReclaim`.

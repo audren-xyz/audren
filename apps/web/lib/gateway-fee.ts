@@ -10,9 +10,6 @@ import {
   type GatewayQuoteRequest,
   type GatewayQuoteResponse,
 } from "@audren-xyz/sdk";
-import { gatewayAmount } from "./withdrawal-plan";
-
-export { gatewayAmount };
 
 export type RejectedGatewayFee = Extract<GatewayFeeVerdict, { ok: false }>;
 
@@ -96,7 +93,7 @@ export function judgeGatewayFee(params: {
  * One fee the user chose to pay although it breaks the policy: this gateway, network and asset, for this
  * amount, at exactly this fee. Held in memory and used for one action.
  */
-export interface FeeApproval {
+interface FeeApproval {
   gatewayUrl: string;
   cluster: string;
   mint: string;

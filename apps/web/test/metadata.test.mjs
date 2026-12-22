@@ -9,12 +9,26 @@ const webDir = path.resolve(__dirname, "..");
 const pubDir = path.join(webDir, "public");
 const repoRoot = path.resolve(webDir, "../..");
 
-test("llms.txt and llms-full.txt stay 100% synced with crates/audren-core, package versions, and all 22 opcodes / 41 errors", () => {
+test("llms.txt and llms-full.txt match crates/audren-core, the package versions, all 22 opcodes and all 41 errors", () => {
   const llms = fs.readFileSync(path.join(pubDir, "llms.txt"), "utf8");
   const llmsFull = fs.readFileSync(path.join(pubDir, "llms-full.txt"), "utf8");
   const sdkPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/sdk/package.json"), "utf8"));
   const idl = JSON.parse(fs.readFileSync(path.join(repoRoot, "idl/audren.anchor.json"), "utf8"));
   const coreSrc = fs.readFileSync(path.join(repoRoot, "crates/audren-core/src/lib.rs"), "utf8");
+
+  const gatewayPackages = (text) => [...new Set(text.match(/@audren-xyz\/gateway-(?:core|conformance)@\d+\.\d+\.\d+/g))].sort();
+  assert.equal(gatewayPackages(llmsFull).length, 2, "one version of each gateway package");
+  assert.deepEqual(gatewayPackages(llms), gatewayPackages(llmsFull), "both files name the same gateway package versions");
+  const [conformance] = gatewayPackages(llmsFull);
+  for (const file of ["README.md", "AGENTS.md", "docs/DEPLOY_YOUR_OWN_RELAY.md"]) {
+    assert.deepEqual(gatewayPackages(fs.readFileSync(path.join(repoRoot, file), "utf8")), gatewayPackages(llmsFull), file);
+  }
+  assert.deepEqual(gatewayPackages(fs.readFileSync(path.join(repoRoot, ".github/workflows/verify-production.yml"), "utf8")), [conformance]);
+  const register = fs.readFileSync(path.join(repoRoot, "docs/DEPLOYMENTS.md"), "utf8");
+  assert.deepEqual(
+    [...register.matchAll(/`(@audren-xyz\/gateway-(?:core|conformance))` \| `(\d+\.\d+\.\d+)`/g)].map((m) => `${m[1]}@${m[2]}`).sort(),
+    gatewayPackages(llmsFull),
+  );
 
   // 1. Canonical identities & published versions present in both llms.txt and llms-full.txt
   for (const [name, text] of [
@@ -99,7 +113,7 @@ test("Public metadata assets (OG image, icons, manifest, robots, security.txt) a
   assert.match(sec, /mailto:security@audren\.xyz/);
 });
 
-test("Marketing & register UI never render stale v1.0.0 badges and make rendered Program IDs copyable + clickable to Solscan", () => {
+test("Pages show no version badge, and every Program ID they show can be copied and opened on Solscan", () => {
   const uiFiles = [
     "components/SiteHeader.tsx",
     "components/SiteFooter.tsx",

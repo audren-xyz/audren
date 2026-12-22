@@ -53,7 +53,7 @@ export function createSessionRecordStore(): StorageLike {
 }
 
 /** What the user was last told about a proof. Decides how a later outcome is worded. */
-export type RelayStanding = "pending" | "accepted" | "refused";
+type RelayStanding = "pending" | "accepted" | "refused";
 
 /** One proof for a note that left this browser. */
 export interface SpendAttempt {
@@ -93,7 +93,7 @@ export interface InDoubtSpend {
   attempts: SpendAttempt[];
 }
 
-export interface InDoubtCardTap {
+interface InDoubtCardTap {
   cardPda: string;
   /** One-time leaf index the tap was signed with. */
   leafIdx: number;
@@ -106,8 +106,8 @@ export interface InDoubtCardTap {
   createdAtMs: number;
 }
 
-export const IN_DOUBT_SPENDS_PREFIX = "audren_in_doubt_spends_v1:";
-export const IN_DOUBT_TAPS_PREFIX = "audren_in_doubt_taps_v1:";
+const IN_DOUBT_SPENDS_PREFIX = "audren_in_doubt_spends_v1:";
+const IN_DOUBT_TAPS_PREFIX = "audren_in_doubt_taps_v1:";
 
 /** Records are kept per network and per wallet: another wallet's unresolved payments never block this one. */
 export function recordScope(cluster: string, walletId: string): string {
@@ -128,8 +128,8 @@ export function spendIntentKey(intent: {
   return JSON.stringify([intent.kind, intent.assetMint, intent.amountAtomic.toString(), intent.recipient, intent.memo ?? ""]);
 }
 
-export const spendRecordId = (nfHex: string): string => `spend:${nfHex}`;
-export const tapRecordId = (cardPda: string, leafIdx: number): string => `tap:${cardPda}:${leafIdx}`;
+const spendRecordId = (nfHex: string): string => `spend:${nfHex}`;
+const tapRecordId = (cardPda: string, leafIdx: number): string => `tap:${cardPda}:${leafIdx}`;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const isHexList = (v: unknown): v is string[] => Array.isArray(v) && v.every((h) => typeof h === "string" && HEX64.test(h));
@@ -254,7 +254,7 @@ export class OutcomeUnknownError extends Error {
   }
 }
 
-export type BlockReason = "may_still_land" | "different_payment" | "same_recipient" | "resolved_earlier" | "evidence_unavailable";
+type BlockReason = "may_still_land" | "different_payment" | "same_recipient" | "resolved_earlier" | "evidence_unavailable";
 
 /** Raised by the guards when an unresolved earlier proof or tap forbids sending now. The new payment was not sent. */
 export class InDoubtBlockError extends Error {
@@ -318,28 +318,28 @@ function listLabels(labels: readonly string[]): string {
   return labels.length === 1 ? `An earlier payment (${labels[0]})` : `${labels.length} earlier payments`;
 }
 
-export function describeMayStillLand(labels: readonly string[], until: LandingWindow, view: ChainView): string {
+function describeMayStillLand(labels: readonly string[], until: LandingWindow, view: ChainView): string {
   return (
     `${listLabels(labels)} may still land on Solana, so the new payment was not sent. ` +
     `You can send again in ${describeWindow(until, view)}, or sooner if Solana shows the earlier payment.`
   );
 }
 
-export function describeDifferentPayment(label: string, until: LandingWindow, view: ChainView): string {
+function describeDifferentPayment(label: string, until: LandingWindow, view: ChainView): string {
   return (
     `The new payment was not sent. The funds it would use are tied to an earlier payment (${label}) that may still land. ` +
     `Until then only that same payment can be repeated. Other payments from these funds are possible in ${describeWindow(until, view)}.`
   );
 }
 
-export function describeSameRecipient(labels: readonly string[], until: LandingWindow, view: ChainView): string {
+function describeSameRecipient(labels: readonly string[], until: LandingWindow, view: ChainView): string {
   return (
     `The new payment was not sent. ${listLabels(labels)} to the same recipient may still land, and sending again could pay them twice. ` +
     `You can pay this recipient again in ${describeWindow(until, view)}, or sooner if Solana shows the earlier payment.`
   );
 }
 
-export function describeLandedEarlier(labels: readonly string[]): string {
+function describeLandedEarlier(labels: readonly string[]): string {
   return `${listLabels(labels)} did land on Solana. Check your balance before paying again.`;
 }
 
@@ -347,7 +347,7 @@ export function describeLandedEarlier(labels: readonly string[]): string {
 const newPaymentStopped = (announcements: readonly string[]): string => `The new payment was not sent. ${announcements.join(" ")}`;
 
 /** The note is spent, and the read that showed it could not show by which transaction. */
-export function describeSpentUnsettled(label: string, reportText: string): string {
+function describeSpentUnsettled(label: string, reportText: string): string {
   return (
     `${label}: outcome not known yet. ${reportText ? `${reportText} ` : ""}Solana shows these funds as spent, ` +
     `and the wallet is checking whether by this payment. Do not pay again until the wallet says which it was.`
@@ -358,7 +358,7 @@ export function describeEarlierAttemptLanded(earlierLabel: string): string {
   return `An earlier attempt landed instead of this one: ${earlierLabel}. It used the same funds, so this attempt can no longer land and nothing was paid twice.`;
 }
 
-export function describeSpentElsewhere(label: string): string {
+function describeSpentElsewhere(label: string): string {
   return `${label} did not land. The funds it would have used were spent by a transaction this browser did not create. Check your balance before paying again.`;
 }
 
@@ -376,14 +376,14 @@ export const TAP_COUNTER_ONLY_CAVEAT =
   "Solana shows this Card's counter just past this tap. A tap from another device that uses the same seed would look the same, so if there is one, check that the recipient received the payment.";
 
 /** The same fact for a payment that had been reported as not completed, or whose outcome was not known, until then. */
-export function describeSpentNoteOnlyAfterDoubt(label: string): string {
+function describeSpentNoteOnlyAfterDoubt(label: string): string {
   return `${label} was reported as not completed, but Solana shows these funds were spent. ${NO_CHANGE_NO_PROOF}, so check that the destination received it before paying again.`;
 }
 
 const STARTED_IN_ANOTHER_TAB_TEXT =
   "The new payment was not sent. Another payment was started from this wallet in another tab and may still land. Wait for it to finish, then try again.";
 
-export const EVIDENCE_UNAVAILABLE_TEXT =
+const EVIDENCE_UNAVAILABLE_TEXT =
   "The new payment was not sent. The wallet could not read from Solana whether an earlier payment landed. Try again shortly. If the pool was re-created or the remembered chain position was reset, a notice at the top of the wallet offers to discard the earlier payment's record.";
 
 // =============================================================================
@@ -410,7 +410,7 @@ export interface SpendEvidence {
   spentInputs: ReadonlySet<string>;
 }
 
-export type LandingWindow = { kind: "slot"; slot: bigint } | { kind: "block_height"; height: bigint };
+type LandingWindow = { kind: "slot"; slot: bigint } | { kind: "block_height"; height: bigint };
 
 /**
  * Whether one proof can no longer land, judged only from the chain view of the same read that says
@@ -444,7 +444,7 @@ function latestWindow(windows: readonly LandingWindow[]): LandingWindow {
   return windows.reduce((m, w) => (windowOrder(w) > windowOrder(m) ? w : m));
 }
 
-export type SpendResolution =
+type SpendResolution =
   /** Not spent, and at least one proof can still land. */
   | { state: "alive"; until: LandingWindow }
   /** Not spent, and no proof can land any more. */
@@ -480,7 +480,7 @@ export function resolveSpend(entry: InDoubtSpend, evidence: SpendEvidence, view:
   return entry.attempts.some((a) => mayHaveSpent(a, evidence.spentInputs)) ? { state: "spent_unattributable" } : { state: "spent_elsewhere" };
 }
 
-export type SpendGuardVerdict =
+type SpendGuardVerdict =
   | { kind: "clear" }
   /** A note was settled by a proof the user was not told had succeeded, or by a foreign transaction. */
   | { kind: "resolved_earlier"; message: string }
@@ -506,7 +506,7 @@ export function guardMessageIsCurrent(
   return shown.refersTo.length > 0 && shown.refersTo.every((id) => live.has(id));
 }
 
-export interface NewSpend {
+interface NewSpend {
   nullifiersHex: readonly string[];
   intentKey: string;
   recipientIds: readonly string[];
@@ -516,7 +516,7 @@ export interface NewSpend {
  * Sorts recorded notes into settled, expired and still-alive, and decides whether a new spend may go
  * out (`spend` is `null` when only reconciling). See the rule at the top of this file.
  */
-export function judgeInDoubtSpends(params: {
+function judgeInDoubtSpends(params: {
   entries: readonly InDoubtSpend[];
   evidence: readonly SpendEvidence[];
   view: ChainView;
@@ -759,9 +759,9 @@ const overlaps = (a: readonly string[], b: readonly string[]): boolean => a.some
 // Reconciling records with Solana
 // =============================================================================
 
-export const ACCEPTED_WINDOW_MS = 45_000;
-export const REFUSED_WINDOW_MS = 12_000;
-export const SETTLEMENT_POLL_MS = 2_000;
+const ACCEPTED_WINDOW_MS = 45_000;
+const REFUSED_WINDOW_MS = 12_000;
+const SETTLEMENT_POLL_MS = 2_000;
 const SPENT_UNATTRIBUTED_READS = 3;
 
 /**
@@ -814,7 +814,7 @@ export async function reconcileInDoubtSpends(
   };
 }
 
-export type TapResolution =
+type TapResolution =
   /** The card's counter stands exactly one past this tap: this tap is the last one Solana accepted. */
   | { state: "landed" }
   /** Not consumed (or not readable) and still valid. */
@@ -839,7 +839,7 @@ export function resolveTap(tap: Pick<InDoubtCardTap, "leafIdx" | "expirySlot">, 
   return view.state === "open" ? { state: "expired" } : { state: "undetermined", why: "unreadable" };
 }
 
-export function describeUndeterminedTap(label: string, why: "overtaken" | "closed" | "unreadable"): string {
+function describeUndeterminedTap(label: string, why: "overtaken" | "closed" | "unreadable"): string {
   if (why === "unreadable") {
     return `${label}: it can no longer land, but the wallet could not read this Card's counter from Solana, so it cannot tell whether the payment landed before it expired. Check the Card's history on Solscan before paying again.`;
   }
@@ -924,7 +924,7 @@ export async function reconcileInDoubtTaps(
 
 export const UNRESOLVED_CHECK_MS = 15_000;
 
-export interface WatchTimers {
+interface WatchTimers {
   set(fn: () => void, ms: number): unknown;
   clear(handle: unknown): void;
 }
@@ -1054,7 +1054,7 @@ export async function guardNewTap(deps: SettlementDeps, tap: { cardPda: string; 
  */
 export type SpendConfirmation = "own_outputs" | "own_transaction" | "spent_note_only";
 
-export type SpendSettlement =
+type SpendSettlement =
   /** Solana shows this proof's own outputs, or the wallet's RPC confirmed the settling transaction it signed itself. */
   | { outcome: "landed"; confirmedBy: "own_outputs" | "own_transaction"; reportedSignatures: string[] }
   /** The gateway accepted the proof but Solana does not show the payment yet. */
@@ -1404,7 +1404,7 @@ export async function readSwapOutcome(p: {
 // Spending Card taps
 // =============================================================================
 
-export interface TapHandOff {
+interface TapHandOff {
   /**
    * Must be awaited immediately before the signed tap leaves the browser. Records it; rejects with
    * `RecordNotStoredError` when the record cannot be stored. The caller must not send after a rejection.
@@ -1417,7 +1417,7 @@ export interface TapHandOff {
   retract(): Promise<void>;
 }
 
-export type TapSettlement =
+type TapSettlement =
   /**
    * `own_transaction`: the wallet's RPC confirmed the transaction the wallet sent itself. `card_counter`:
    * the card's counter stands just past this tap, which a tap signed with the same seed on another

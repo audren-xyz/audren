@@ -89,7 +89,7 @@ const COMPARE_ROWS = [
     audren: {
       label: "Outbound + Inbound CPI",
       tone: "hidden" as const,
-      note: "Spend privately into any compatible Solana program via isolated escrow (~1.33M CU free on 2-step tickets, plus direct Card swaps), or deposit from your own program via #![no_std] CPI; trade pairs & amounts remain public",
+      note: "Spend privately into any compatible Solana program via isolated escrow (~1.3M CU free on 2-step tickets, plus direct Card swaps), or deposit from your own program via #![no_std] CPI; trade pairs & amounts remain public",
     },
   },
   {

@@ -8,7 +8,7 @@
  * Audren is a neutral Solana primitive — none of these adapters or protocols are privileged
  * on-chain. Any compatible Solana program works through either:
  * 1. **Direct Escrow CPI** (`0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow` -> `0x0E SettleDefiEscrow`
- *    with `~1.33M CU` free, or `0x12 CardSwap`) when the target program accepts a readonly
+ *    with `~1.3M CU` free, or `0x12 CardSwap`) when the target program accepts a readonly
  *    `escrow_auth` signer (all major DEX aggregators, Kamino `KLend`, and custom AMMs/routers).
  * 2. **Disposable Ephemeral Signer (2-step sweep for variable output)** (`0x04 SpendMasp` to a
  *    seed-derived disposable burner -> TX A executes the target protocol -> client reads exact
@@ -18,14 +18,17 @@
  */
 
 import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  COMPUTE_BUDGET_PROGRAM_ID,
   DEFAULT_PROGRAM_ID,
   JUPITER_CPI_EXCLUDED_DEXES,
   MAX_ROUTER_ACCOUNTS,
+  RESERVED_ACCOUNT_KEYS,
   SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
-  RESERVED_ACCOUNT_KEYS,
 } from "./constants.js";
 import { fetchBounded, sanitizeRemoteText } from "./http.js";
 import { hashRouterSpec, ixSettleDefiEscrow } from "./instructions.js";
@@ -36,10 +39,12 @@ import {
   escrowAuthPda,
   isPubkeyString,
   sha256Slices,
+  u64le,
+  U64_MAX,
   utf8,
   type PdaResult,
 } from "./pda.js";
-import { foldTokenLabel, resolveTokenLabel, shortMintLabel } from "./tokens.js";
+import { foldTokenLabel, resolveTokenLabel, shortMintLabel, USDT_MINT_MAINNET } from "./tokens.js";
 import {
   SOLANA_TX_V1_MAX_ACCOUNTS,
   SOLANA_TX_V1_MAX_SIZE,
@@ -48,6 +53,7 @@ import {
   compileV1Message,
   createEd25519Signer,
   type AccountMeta,
+  type CompiledV1Message,
   type Ed25519Signer,
   type SolanaInstruction,
 } from "./solana-tx.js";
@@ -68,9 +74,6 @@ export const BLOXROUTE_PRODUCTION_API_URL = "https://api.blox.ag";
 export const BLOXROUTE_PUBLIC_TESTING_API_URL = "https://api-dev.blox.ag";
 
 export const SYSVAR_INSTRUCTIONS_ID = "Sysvar1nstructions1111111111111111111111111";
-const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
-const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 
 const WRAPPER_PROGRAM_IDS = new Set<string>([
   COMPUTE_BUDGET_PROGRAM_ID,
@@ -80,11 +83,7 @@ const WRAPPER_PROGRAM_IDS = new Set<string>([
   TOKEN_2022_PROGRAM_ID,
 ]);
 
-const COMMON_BRIDGE_MINTS = [
-  WSOL_MINT,
-  USDC_MINT,
-  "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
-];
+const COMMON_BRIDGE_MINTS = [WSOL_MINT, USDC_MINT, USDT_MINT_MAINNET];
 
 export type AggregatorVenue = "jupiter" | "dflow" | "okx" | "titan" | "bedrock" | "bloxroute";
 export type AggregatorSelection = AggregatorVenue | "blox" | "auto" | (string & {});
@@ -163,23 +162,9 @@ export const BLOXROUTE_CPI_EXCLUDED_DEXES: readonly string[] = [
   "TesseraV",
 ];
 
-const VENUE_ENDPOINTS: Record<AggregatorVenue, string> = {
-  jupiter: "https://lite-api.jup.ag/swap/v1/quote",
-  dflow: "https://quote-api.dflow.net/quote",
-  okx: "https://web3.okx.com/api/v6/dex/aggregator/swap-instruction",
-  titan: "https://api.titan.exchange/api/v1/quote/swap",
-  bedrock: "https://api.bedrock.ag/v1/quote",
-  bloxroute: `${BLOXROUTE_PUBLIC_TESTING_API_URL}/v1/swap-instructions`,
-};
-
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
-
 export function normalizeAggregatorId(venue: AggregatorSelection): string {
   const v = venue.trim().toLowerCase();
-  if (v === "blox" || v === "box") return "bloxroute";
-  if (v === "okex") return "okx";
-  if (v === "dlow") return "dflow";
-  return v;
+  return v === "blox" ? "bloxroute" : v;
 }
 
 function normalizeVenueName(raw: string): string {
@@ -244,7 +229,6 @@ export function normalizeBloxrouteExcludeDexes(
 // ---------------------------------------------------------------------------
 
 export interface SwapQuoteParams {
-  venue: AggregatorVenue;
   inputMint: string;
   outputMint: string;
   amount: bigint;
@@ -935,7 +919,10 @@ function finalizeNormalizedSwapPlan(params: {
   const routerIxData = base64ToBytes(params.swapIx.data);
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, remainingAccounts);
   const outFee = params.outFeeAtomic ?? 0n;
-  const effectiveMinOut = params.quote.minOut > outFee ? params.quote.minOut - outFee : 0n;
+  if (outFee >= params.quote.minOut) {
+    throw new Error(`${params.venue} minimum output ${params.quote.minOut} does not cover the output fee ${outFee}`);
+  }
+  const effectiveMinOut = params.quote.minOut - outFee;
   const safeSetupInstructions = validateAndFilterSetupInstructions(
     params.setupInstructions ?? [],
     params.userAuthority,
@@ -978,21 +965,33 @@ function validateAnyRoutePlan(
   plan: NormalizedSwapRoutePlan,
   userAuthority: string,
   audrenProgramId: string,
-  opts?: {
+  opts: {
+    /** The quote's minimum output and the fee taken from it. */
+    minOut: bigint;
+    outFeeAtomic: bigint;
     allowedRouterPrograms?: readonly string[];
     allowUnverifiedRouter?: boolean;
     requireNoIntermediateEscrowAtas?: boolean;
   },
 ): void {
+  const { minOut, outFeeAtomic } = opts;
   if (plan.routerProgramId === SYSTEM_PROGRAM_ID || plan.routerProgramId === audrenProgramId) {
     throw new Error(`${plan.venue} cannot target SystemProgram or Audren inside escrow CPI`);
   }
   assertRouterAllowed(
     plan.routerProgramId,
     plan.venue,
-    opts?.allowedRouterPrograms,
-    opts?.allowUnverifiedRouter,
+    opts.allowedRouterPrograms,
+    opts.allowUnverifiedRouter,
   );
+  // `effectiveMinOut` is the only limit the program puts on the swap's price.
+  const leastOut = minOut - outFeeAtomic;
+  if (leastOut <= 0n) {
+    throw new Error(`${plan.venue} minimum output ${minOut} does not cover the output fee ${outFeeAtomic}`);
+  }
+  if (!(plan.effectiveMinOut >= leastOut)) {
+    throw new Error(`${plan.venue} route enforces a minimum output of ${plan.effectiveMinOut}, below the quoted ${leastOut}`);
+  }
   if (plan.remainingAccounts.length === 0 || plan.remainingAccounts.length > MAX_ROUTER_ACCOUNTS) {
     throw new Error(
       `${plan.venue} uses ${plan.remainingAccounts.length} router accounts (must be 1..=${MAX_ROUTER_ACCOUNTS})`,
@@ -1026,7 +1025,7 @@ function validateAnyRoutePlan(
       validateAndFilterSetupInstructions([c], userAuthority, `${plan.venue} cleanupInstruction`);
     }
   }
-  if (opts?.requireNoIntermediateEscrowAtas && plan.intermediateEscrowAtas.length > 0) {
+  if (opts.requireNoIntermediateEscrowAtas && plan.intermediateEscrowAtas.length > 0) {
     throw new Error(
       `${plan.venue} route requires ${plan.intermediateEscrowAtas.length} unclosable intermediate escrow ATA(s) (${plan.intermediateEscrowAtas.map((x) => x.mint).join(", ")})`,
     );
@@ -1036,7 +1035,8 @@ function validateAnyRoutePlan(
 export interface SettlementTxFitCheck {
   ok: boolean;
   uniqueAccounts: number;
-  wireBytes: number;
+  /** Absent when no transaction can be built from these instructions at all. */
+  wireBytes?: number;
   error?: string;
 }
 
@@ -1090,48 +1090,36 @@ export function checkDefiSettlementTxFit(params: {
       routerIxData: params.routerIxData,
     },
   });
-  const allInstructions = [...(params.prependInstructions ?? []), settleIx];
+  const instructions = [...(params.prependInstructions ?? []), settleIx];
+  const unique = new Set<string>([params.payer]);
+  for (const ix of instructions) {
+    unique.add(ix.programId);
+    for (const k of ix.keys) unique.add(k.pubkey);
+  }
+  const uniqueAccounts = unique.size;
+  // Compiled without size limits so that a transaction over a ceiling is measured, not refused. Every optional
+  // setting is present, as a wallet or gateway may send it.
+  let compiled: CompiledV1Message;
   try {
-    const uniqueSet = new Set<string>([params.payer]);
-    for (const ix of allInstructions) {
-      uniqueSet.add(ix.programId);
-      for (const k of ix.keys) uniqueSet.add(k.pubkey);
-    }
-    const uniqueAccounts = uniqueSet.size;
-    const compiled = compileV1Message({
+    compiled = compileV1Message({
       feePayer: params.payer,
       recentBlockhash: base58Encode(new Uint8Array(32).fill(1)),
-      instructions: allInstructions,
-      config: { computeUnitLimit: 1_400_000, priorityFeeLamports: 1_000n },
-      maxWireSize: maxBytes,
-      maxAccountLocks: SOLANA_TX_V1_MAX_ACCOUNTS,
+      instructions,
+      config: { computeUnitLimit: 1_400_000, priorityFeeLamports: 1_000n, heapSize: 262_144 },
+      maxWireSize: Infinity,
+      maxAccountLocks: Infinity,
     });
-    const wireBytes = compiled.messageBytes.byteLength + compiled.numRequiredSignatures * 64;
-    if (uniqueAccounts > SOLANA_TX_V1_MAX_ACCOUNTS) {
-      return {
-        ok: false,
-        uniqueAccounts,
-        wireBytes,
-        error: `Settlement transaction uses ${uniqueAccounts} unique accounts under page rollover (max ${SOLANA_TX_V1_MAX_ACCOUNTS}).`,
-      };
-    }
-    if (wireBytes > maxBytes) {
-      return {
-        ok: false,
-        uniqueAccounts,
-        wireBytes,
-        error: `Settlement transaction is ${wireBytes} B (exceeds ${maxBytes} B Solana Tx v1 ceiling).`,
-      };
-    }
-    return { ok: true, uniqueAccounts, wireBytes };
   } catch (err) {
-    return {
-      ok: false,
-      uniqueAccounts: SOLANA_TX_V1_MAX_ACCOUNTS + 1,
-      wireBytes: maxBytes + 1,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return { ok: false, uniqueAccounts, error: err instanceof Error ? err.message : String(err) };
   }
+  const wireBytes = compiled.messageBytes.byteLength + compiled.numRequiredSignatures * 64;
+  let error: string | undefined;
+  if (uniqueAccounts > SOLANA_TX_V1_MAX_ACCOUNTS) {
+    error = `Settlement transaction uses ${uniqueAccounts} unique accounts under page rollover (max ${SOLANA_TX_V1_MAX_ACCOUNTS}).`;
+  } else if (wireBytes > maxBytes) {
+    error = `Settlement transaction is ${wireBytes} B (exceeds the ${maxBytes} B limit).`;
+  }
+  return { ok: error === undefined, uniqueAccounts, wireBytes, ...(error !== undefined ? { error } : {}) };
 }
 
 /**
@@ -2371,41 +2359,6 @@ export class AudrenSwapRouter {
     return escrowAuthPda(this.programId, epoch, nf1);
   }
 
-  buildQuoteUrl(params: SwapQuoteParams): string {
-    const venue = normalizeAggregatorId(params.venue) as AggregatorVenue;
-    const base = VENUE_ENDPOINTS[venue] ?? VENUE_ENDPOINTS.jupiter;
-    if (venue === "okx") {
-      const q = new URLSearchParams({
-        chainIndex: OKX_CHAIN_INDEX,
-        amount: params.amount.toString(),
-        fromTokenAddress: params.inputMint,
-        toTokenAddress: params.outputMint,
-        slippagePercent: (params.slippageBps / 100).toString(),
-        userWalletAddress: params.userAuthority,
-        swapMode: "exactIn",
-      });
-      return `${base}?${q.toString()}`;
-    }
-    const q = new URLSearchParams({
-      inputMint: params.inputMint,
-      outputMint: params.outputMint,
-      amount: params.amount.toString(),
-      slippageBps: String(params.slippageBps),
-    });
-    if (venue === "jupiter") {
-      const excl = params.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
-      if (excl.length > 0) q.set("excludeDexes", excl.join(","));
-      q.set("onlyDirectRoutes", "false");
-    } else if (venue === "bloxroute") {
-      q.set("payer", params.userAuthority);
-      q.set("wrapUnwrapSol", "false");
-    } else if (venue === "titan") {
-      q.set("userPublicKey", params.userAuthority);
-      q.set("outputWsol", "true");
-    }
-    return `${base}?${q.toString()}`;
-  }
-
   static applySlippage(quotedOut: bigint, slippageBps: number): bigint {
     if (slippageBps < 0 || slippageBps >= 10_000) throw new RangeError(`Invalid slippageBps ${slippageBps}`);
     return (quotedOut * BigInt(10_000 - slippageBps)) / 10_000n;
@@ -2498,6 +2451,8 @@ export class AudrenSwapRouter {
         req.allowUnverifiedRouter ?? (isBuiltin ? this.defaultAllowUnverifiedRouter : true),
     });
     validateAnyRoutePlan(plan, req.userAuthority, this.programId, {
+      minOut: req.quote.minOut,
+      outFeeAtomic: req.outFeeAtomic ?? 0n,
       allowedRouterPrograms: req.allowedRouterPrograms ?? this.defaultAllowedRouters,
       allowUnverifiedRouter:
         req.allowUnverifiedRouter ?? (isBuiltin ? this.defaultAllowUnverifiedRouter : true),
@@ -2515,7 +2470,8 @@ export class AudrenSwapRouter {
    * The escrow address appears on chain when the swap settles, so whoever sees it beforehand can tie the
    * swap to the caller. In an `'auto'` race every aggregator therefore quotes for a throwaway address. Only
    * the one being compiled learns the escrow address, and one that binds the address into its quote is asked
-   * again: its new quote must still pay at least the minimum output of the one that won.
+   * again: its new quote must still pay at least the minimum output of the one that won, and that minimum is
+   * what the settlement then enforces, however much lower the new quote's own minimum is.
    */
   async planPrivateSwap(
     req: Omit<SwapAdapterQuoteRequest, "userAuthority"> & {
@@ -2552,6 +2508,7 @@ export class AudrenSwapRouter {
           if (candidateQuote.outAmount < rankedQuote.minOut) {
             throw new Error("the price fell below the quoted minimum output before the route was built");
           }
+          if (candidateQuote.minOut < rankedQuote.minOut) candidateQuote = { ...candidateQuote, minOut: rankedQuote.minOut };
         }
         const plan = await this.swapInstructions({
           quote: candidateQuote,
@@ -2604,7 +2561,7 @@ export class AudrenSwapRouter {
    * (preserves independent `quoteBaseUrl` and `swapInstructionsUrl` overrides verbatim).
    */
   async fetchJupiterSwapRoute(
-    params: Omit<SwapQuoteParams, "venue"> & {
+    params: SwapQuoteParams & {
       quoteBaseUrl?: string;
       swapInstructionsUrl?: string;
       apiKey?: string;
@@ -2710,7 +2667,7 @@ export function planArbitraryEscrowCpi(params: {
  */
 export function deriveDefiBurnerSigner(masterSeed32: Uint8Array, nonce: number | bigint): Ed25519Signer {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed32 must be 32 bytes");
-  const nonceBytes = writeU64Le(BigInt(nonce));
+  const nonceBytes = u64le(BigInt(nonce));
   const burnerSeed = sha256Slices(utf8("audren/defi-burner/v1|"), masterSeed32, nonceBytes);
   return createEd25519Signer(burnerSeed);
 }
@@ -2773,14 +2730,6 @@ export function planEphemeralSignerDefi(params: {
 // Optional Reference Adapter: Kamino Finance (`KLend` Direct CPI + `KVault` Planning)
 // ---------------------------------------------------------------------------
 
-function writeU64Le(v: bigint): Uint8Array {
-  if (v < 0n || v > U64_MAX) throw new RangeError(`u64 out of range: ${v}`);
-  const out = new Uint8Array(8);
-  const dv = new DataView(out.buffer);
-  dv.setBigUint64(0, v, true);
-  return out;
-}
-
 export interface KaminoActionPlan {
   kind: "kamino-lending-deposit" | "kamino-lending-withdraw" | "kamino-vault-deposit" | "kamino-vault-withdraw";
   executionLane: DefiExecutionLane;
@@ -2793,8 +2742,6 @@ export interface KaminoActionPlan {
   minOut: bigint;
   /** `escrowAuthPda` for `KLend` Direct Escrow CPI, or explicit `ephemeralSigner` for `KVault` planning metadata. */
   authority: string;
-  /** Alias for `authority`. */
-  escrowAuthorityPda: string;
 }
 
 export interface KaminoLendReserveAccounts {
@@ -2879,7 +2826,7 @@ export class KaminoPrivateClient {
     const escDstAta = associatedTokenAddress(escrow.address, params.reserveAccounts.reserveCollateralMint, collTok).address;
     const data = new Uint8Array(16);
     data.set(KaminoPrivateClient.KLEND_DEPOSIT_RESERVE_LIQUIDITY_DISC, 0);
-    data.set(writeU64Le(params.liquidityAmount), 8);
+    data.set(u64le(params.liquidityAmount), 8);
 
     const outerWritable = new Set<string>(params.outerWritablePubkeys ?? []);
     outerWritable.add(escSrcAta);
@@ -2931,7 +2878,7 @@ export class KaminoPrivateClient {
     const escDstAta = associatedTokenAddress(escrow.address, params.reserveAccounts.reserveLiquidityMint, liqTok).address;
     const data = new Uint8Array(16);
     data.set(KaminoPrivateClient.KLEND_REDEEM_RESERVE_COLLATERAL_DISC, 0);
-    data.set(writeU64Le(params.collateralAmount), 8);
+    data.set(u64le(params.collateralAmount), 8);
 
     const outerWritable = new Set<string>(params.outerWritablePubkeys ?? []);
     outerWritable.add(escSrcAta);
@@ -2990,7 +2937,6 @@ export class KaminoPrivateClient {
       amountIn: params.amount,
       minOut: params.minSharesOut,
       authority: params.ephemeralSigner,
-      escrowAuthorityPda: params.ephemeralSigner,
     };
   }
 
@@ -3020,7 +2966,6 @@ export class KaminoPrivateClient {
       amountIn: params.sharesAmount,
       minOut: params.minUnderlyingOut,
       authority: params.ephemeralSigner,
-      escrowAuthorityPda: params.ephemeralSigner,
     };
   }
 
@@ -3045,7 +2990,6 @@ export class KaminoPrivateClient {
       amountIn: params.amount,
       minOut: params.minCollateralOut,
       authority: escrow,
-      escrowAuthorityPda: escrow,
     };
   }
 
@@ -3070,7 +3014,6 @@ export class KaminoPrivateClient {
       amountIn: params.collateralAmount,
       minOut: params.minLiquidityOut,
       authority: escrow,
-      escrowAuthorityPda: escrow,
     };
   }
 }

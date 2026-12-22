@@ -3,12 +3,15 @@
  * Audren Idempotent Cluster Bootstrapper (Devnet & Mainnet).
  *
  * Ensures Epoch 0 is live and ready for zero-indexer `gMA` sync and Gateway settlement:
- *   1. `0x01 InitMaspEpoch` (PoolConfig + MaspPool + RootHistory for epoch 0)
+ *   1. `0x01 InitMaspEpoch` (PoolConfig + MaspPool + RootHistory + CheckpointRing for epoch 0)
  *   2. `0x0B InitLeafPage` (page 0)
  *   3. `0x08 InitCompactMemoPage` (page 0)
  *   4. `0x07 InitCiphertextPage` (page 0)
  *   5. `0x02 RegisterAssetVault` for Native SOL & USDC (plus any `--register-mint <mint>` flags)
  *   6. Relayer USDC ATA (idempotent) for Gateway fee settlement
+ *
+ * Flags: `--cluster <devnet|mainnet>`, `--epoch <n>`, `--timelock-slots <n>`, `--ckpt-interval-slots <n>`,
+ * `--register-mint <mint>` (repeatable).
  *
  * Credentials strictly via env vars (NEVER hardcoded):
  *   DEVNET_RPC_URL / MAINNET_RPC_URL
@@ -24,6 +27,7 @@ import {
   POOL_CONFIG_SIZE,
   SolanaRpcClient,
   SPL_TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   USDC_MINT_DEVNET,
   assetVaultPda,
@@ -53,10 +57,6 @@ import {
 function argVal(flag, fallback) {
   const i = process.argv.indexOf(flag);
   return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
-}
-
-function hasFlag(flag) {
-  return process.argv.includes(flag);
 }
 
 function argAll(flag) {
@@ -215,7 +215,7 @@ for (const mint of extraMints) {
     console.error(`ERROR: --register-mint ${mint} not found on ${cluster}.`);
     process.exit(1);
   }
-  const isT22 = mintInfo.owner === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+  const isT22 = mintInfo.owner === TOKEN_2022_PROGRAM_ID;
   const aid = deriveAssetId(mint);
   vaultTargets.push({
     label: mint,

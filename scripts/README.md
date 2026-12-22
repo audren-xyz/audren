@@ -9,7 +9,7 @@ Repeatable operator runbook for building deterministic Docker sBPFv3 artifacts, 
 | `scripts/build-sbf.py` | Local sBPFv3 compiler wrapper (`--arch v3`, platform-tools `v1.57`, stack-overflow gate) and `--check-elf <path>` ELF64 header/hash verifier. |
 | `scripts/upgrade-program.sh` | Complete repeatable operator script for Docker verifiable builds (`solana-verify`), cluster upgrades, Program Metadata (`@solana-program/program-metadata@0.11.0`), OtterSec remote attestation (`verify.osec.io`), read-only compliance audits, and GitHub Releases. |
 | `scripts/bootstrap-cluster.mjs` | Idempotent Epoch 0 cluster initializer (`0x01 InitMaspEpoch`, `0x0B`/`0x08`/`0x07` initial pages, `0x02 RegisterAssetVault` for Native SOL, USDC, and custom mints). |
-| `scripts/live-cluster-e2e.mjs` | Live Devnet/Mainnet end-to-end transaction verification suite (`0x03`, `0x16 PinCheckpoint`, `0x04` `SUITE_1IN_UNION` + `1,166 B` X-Wing + `55 B` Contact Channel + `inv_ref` + FVK/IVK watch-only check, `0x13`/`0x14` 2-stage resumable `SUITE_2IN_UNION` 2-in merge, WOTS+ Spending Card `0x0C`/`0x0F`/`0x11`, optional live Jupiter `0x0D`/`0x0E`, and Mode 3 Permission verification). |
+| `scripts/live-cluster-e2e.mjs` | Live Devnet/Mainnet end-to-end transaction verification suite (`0x03`, `0x16 PinCheckpoint`, `0x04` `SUITE_1IN_UNION` + `1,166 B` X-Wing + `55 B` Contact Channel + `inv_ref` + FVK/IVK watch-only check, `0x13`/`0x14` 2-stage resumable `SUITE_2IN_UNION` 2-in merge, WOTS+ Spending Card `0x0C`/`0x0F`/`0x11`, optional live Jupiter `0x0D`/`0x0E`, and Mode 3 Permission verification). It returns everything it moved when it ends; after a run that was cut off, `--return-funds <run id>` (the command is printed at the start) returns the rest and exits `1` while anything is left. |
 | `scripts/build-mobile-sdks.sh` | Generates Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) UniFFI bindings from `audren-ffi`. |
 
 ---
@@ -35,12 +35,17 @@ Repeatable operator runbook for building deterministic Docker sBPFv3 artifacts, 
 
 ## Repeatable 2-Commit Mainnet Release Runbook
 
-Always use the **2-Commit Release Pattern** so OtterSec `verify.osec.io` can verify a clean, immutable GitHub commit SHA while Commit 2 records the verified hashes and receipts on `main` and `audren.xyz`:
+Always use the **2-Commit Release Pattern** so OtterSec `verify.osec.io` can verify a clean, immutable GitHub commit SHA while Commit 2 records which commit was verified, and the receipts, on `main` and `audren.xyz`:
 
-### Step 1 — Push Commit 1 & Confirm Green CI
+### Step 1 — Pin the New Binary, Push Commit 1 & Confirm Green CI
+The deployed-hash checks (`check devnet`, the tag's `verifiable-build.yml`) compare against the pins in the released commit itself, so Commit 1 carries them. The binary depends only on `program/` and the crates it links, not on the files that hold the pins:
 ```bash
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
-git status # must be clean
+git commit                                   # the program change
+./scripts/upgrade-program.sh build-verifiable # prints size, SHA-256 and executable hash
+# Record them as programSizeBytes, programSha256 and programExecutableHash in apps/web/lib/protocol.ts,
+# and in docs/DEPLOYMENTS.md, AGENTS.md and apps/web/public/llms*.txt.
+git commit --amend -a --no-edit
 git push origin main
 ```
 Wait for **Audren CI** (`.github/workflows/ci.yml`) to finish `success` across all 4 jobs (which builds `audren.so` inside the exact pinned Docker image and runs all LiteSVM, cross-SDK, Swift, Kotlin, TypeScript, and Web checks).
@@ -50,7 +55,7 @@ Wait for **Audren CI** (`.github/workflows/ci.yml`) to finish `success` across a
 COMMIT_1="$(git rev-parse HEAD)"
 ./scripts/upgrade-program.sh build-verifiable
 ```
-This clones committed `HEAD` into a clean temp checkout, builds `program/target/deploy/audren.so` inside the pinned `solanafoundation/solana-verifiable-build` container, validates the sBPFv3 ELF64 header, embedded `.security.txt`, and zero-curve gate, and writes `program/target/deploy/audren.verifiable.json`.
+Run it again for the pushed commit: the manifest it writes names the commit that is deployed and attested, and its hashes must equal the ones just pinned. It clones committed `HEAD` into a clean temp checkout, builds `program/target/deploy/audren.so` inside the pinned `solanafoundation/solana-verifiable-build` container, validates the sBPFv3 ELF64 header, embedded `.security.txt`, and zero-curve gate, and writes `program/target/deploy/audren.verifiable.json`.
 
 ### Step 3 — Deploy Devnet First & Smoke-Test
 ```bash
@@ -71,8 +76,8 @@ This clones committed `HEAD` into a clean temp checkout, builds `program/target/
 ```
 Confirms OtterSec `is_verified: true` and publishes/updates the GitHub Release attaching the deterministic `audren.so`, `audren.so.sha256`, `audren_prover.wasm`, `audren.codama.json`, `audren.anchor.json`, and `security.json`.
 
-### Step 6 — Commit 2: Stamp Hashes, Update Web & Confirm Daily Production Verification
-1. Record `COMMIT_1`, `programSizeBytes`, `programSha256`, `programExecutableHash`, and `verifiedCommit` in `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `AGENTS.md`, and `apps/web/public/llms*.txt`.
+### Step 6 — Commit 2: Record the Verified Commit, Update Web & Confirm Daily Production Verification
+1. Record `COMMIT_1` as `verifiedCommit`, with the deployment receipts, in `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `AGENTS.md`, and `apps/web/public/llms*.txt`.
 2. Deploy `apps/web` (`https://audren.xyz`).
 3. Push Commit 2 and run:
    ```bash
@@ -98,4 +103,4 @@ Confirms OtterSec `is_verified: true` and publishes/updates the GitHub Release a
 - **GitHub Actions workflows:**
   - `.github/workflows/ci.yml` — builds `audren.so` + mock test programs inside the exact pinned `solanafoundation/solana-verifiable-build` Docker image on every PR/push and verifies zero stack warnings, sBPFv3 ELF64 header, embedded `.security.txt`, zero-curve hygiene, and full LiteSVM + 4-SDK parity.
   - `.github/workflows/verifiable-build.yml` — manual `workflow_dispatch` (or `v*` tag) deterministic Docker build uploading `audren.so`, `audren.so.sha256`, and `audren.verifiable.json` as verifiable build artifacts.
-  - `.github/workflows/verify-production.yml` — daily (`06:00 UTC`) + `workflow_dispatch` live verification of `audren.xyz`, WASM SHA-256 parity, live Mainnet & Devnet Gateways (`7/7` conformance), OtterSec `verify.osec.io` parity, and Mainnet/Devnet on-chain Program Metadata (`security` + `idl`) parity.
+  - `.github/workflows/verify-production.yml` — daily (`06:00 UTC`) + `workflow_dispatch` live verification of `audren.xyz`, WASM SHA-256 parity, live Mainnet & Devnet Gateways (conformance suite), OtterSec `verify.osec.io` parity, and Mainnet/Devnet on-chain Program Metadata (`security` + `idl`) parity.

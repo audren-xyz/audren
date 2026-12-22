@@ -50,7 +50,8 @@ import { NATIVE_SOL_ASSET_KEY, tokenLabel, type DiscoveredAsset } from "@/lib/as
 import { syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { AUDREN } from "@/lib/protocol";
 import { getVaultStorage } from "@/lib/vault-storage";
-import { largestTwoTotal, parseStrictWebAmount } from "@/lib/withdrawal-plan";
+import { largestTwoTotal } from "@/lib/note-quotes";
+import { parseStrictWebAmount } from "@/lib/withdrawal-plan";
 import {
   assetIdForToken,
   formatCompactBalance,
@@ -376,7 +377,7 @@ export function DemoPermissionsView(props: {
     setReceiptResult(null);
     await yieldToPaint();
     try {
-      const { prover } = await loadVerifiedProver();
+      const prover = await loadVerifiedProver();
 
       const targetAsset = overrideOpts?.mint
         ? {
@@ -793,7 +794,7 @@ export function DemoPermissionsView(props: {
 
   async function handleRevokeActiveGrant() {
     if (!activeResult || activeResult.revoked) return;
-    const { prover } = await loadVerifiedProver();
+    const prover = await loadVerifiedProver();
     const revokeAt = activeResult.evalNowSec + 5;
     activeResult.controller.revokeGrant(activeResult.grant.grantId, revokeAt);
     const followUp = activeResult.controller.answerRequest({
@@ -970,7 +971,7 @@ export function DemoPermissionsView(props: {
     setReceiptResult(null);
     await yieldToPaint();
     try {
-      const { prover } = await loadVerifiedProver();
+      const prover = await loadVerifiedProver();
       const demoW = AudrenWallet.fromSeed(randomBytes(32));
       const solAid = assetIdForToken(WSOL_MINT, true);
       const usdcAid = assetIdForToken(USDC_MINT, false);

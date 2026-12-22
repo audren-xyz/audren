@@ -11,14 +11,12 @@ description = "#![no_std] KoalaBear, verbatim Plonky3 Poseidon2-KB(t=32), Perfec
 default = []
 std = []
 prover = ["std", "dep:sha2"]
-parallel = ["prover", "dep:rayon"]
 wallet = ["prover", "dep:ml-kem", "dep:chacha20poly1305", "dep:hkdf", "dep:x25519-dalek", "dep:sha3"]
 
 [dependencies]
 audren-core = { path = "../audren-core" }
 zeroize = { version = "1.9", default-features = false, features = ["derive"] }
 sha2 = { version = "0.10", optional = true }
-rayon = { version = "1.10", optional = true }
 ml-kem = { version = "=0.3.8", default-features = false, features = ["zeroize"], optional = true }
 chacha20poly1305 = { version = "0.10.1", default-features = false, optional = true }
 hkdf = { version = "0.12.4", default-features = false, optional = true }

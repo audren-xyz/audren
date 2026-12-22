@@ -153,8 +153,8 @@ fn handle_execute(program_id: &Address, accounts: &mut [AccountView]) -> Program
     };
 
     if attack_mode == 1 {
-        // Adversarial hook tries to steal lamports from extra account [6] (e.g., payer or authority)
-        // via SystemProgram::Transfer — MUST fail because Audren strips `is_signer` on ALL trailing accounts!
+        // Adversarial hook: take lamports from extra account [6] with SystemProgram::Transfer. This
+        // must fail: Token-2022 passes extra accounts to a hook without signer privilege.
         if accounts.len() < 7 {
             return Err(ProgramError::NotEnoughAccountKeys);
         }

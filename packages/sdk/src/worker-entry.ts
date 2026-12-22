@@ -14,7 +14,7 @@ import {
 } from "./prover-entry.js";
 
 /** `"proved"` means the worker returned a proof; the worker does not verify it. */
-export type WorkerProveStage = "initializing" | "proving" | "proved" | "cancelled";
+export type WorkerProveStage = "proving" | "proved" | "cancelled";
 
 export interface WorkerProveOptions {
   signal?: AbortSignal;

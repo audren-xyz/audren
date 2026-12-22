@@ -27,7 +27,7 @@ test("A payment never pays for a nullifier shard it does not open", async () => 
 test("A withdrawal is quoted for the notes it selects, however its fee moves the choice", async () => {
   const quoting = (asked) => async (operation, suiteId, shards) => {
     asked.push([operation, suiteId, shards]);
-    return { operation, feeAmt: feeOf(suiteId, shards, operation === "exit" ? 114_332n : 620_322n), feeDest: "gw", quoteId: `${operation}|${suiteId}|${shards}`, ataRentLam: 0n, expiresAtMs: 60_000, quotedAtMs: 0 };
+    return { operation, feeAmt: feeOf(suiteId, shards, operation === "exit" ? 114_332n : 620_322n), feeDest: "gw", quoteId: `${operation}|${suiteId}|${shards}`, expiresAtMs: 60_000, quotedAtMs: 0 };
   };
   const base = { mint: WSOL_MINT, poolPauseState: 0, isDirect: false, countNewShards };
   const three = [note(100_100_000n, 1, 0), note(3_569_122n, 2, 1), note(107_814_254n, 3, 2)];
@@ -106,7 +106,7 @@ test("Whatever the notes and fees, the quote is the one of the notes chosen and 
 test("A quote request says everything the price depends on, and every Vault form asks through it", () => {
   const asked = { mint: WSOL_MINT, suiteId: SUITE_1IN_UNION, nOut: 1, kemCount: 0, newImtShards: 0 };
   assert.deepEqual(vaultQuoteRequest(asked), {
-    operation: "spend", mint: WSOL_MINT, suiteId: SUITE_1IN_UNION, nOut: 1, hasXwing: false, hasCompactMemo: true, newImtShards: 0,
+    operation: "spend", mint: WSOL_MINT, suiteId: SUITE_1IN_UNION, nOut: 1, hasXwing: false, newImtShards: 0,
   });
   assert.equal(vaultQuoteRequest({ ...asked, kemCount: 1 }).hasXwing, true);
   assert.deepEqual(vaultQuoteRequest({ ...asked, nOut: 0, createRecipientAta: true }), {
@@ -150,7 +150,7 @@ test("A payment that spends its notes whole is priced without change, from the M
 /** Quotes of a gateway that may refuse some of them, as (operation, suite, shards). */
 const withdrawing = (refuses = () => false) => async (operation, suiteId, shards) => {
   if (refuses(operation, suiteId, shards)) throw Object.assign(new Error("DAILY_BUDGET_REACHED"), { code: "DAILY_BUDGET_REACHED" });
-  return { operation, feeAmt: feeOf(suiteId, shards, operation === "exit" ? 114_332n : 620_322n), feeDest: "gw", quoteId: `${operation}|${suiteId}|${shards}`, ataRentLam: 0n };
+  return { operation, feeAmt: feeOf(suiteId, shards, operation === "exit" ? 114_332n : 620_322n), feeDest: "gw", quoteId: `${operation}|${suiteId}|${shards}` };
 };
 const withdraw = (over) => resolveWithdrawalPlan({ mint: WSOL_MINT, poolPauseState: 0, isDirect: false, countNewShards, fetchQuote: withdrawing(), ...over });
 
@@ -195,6 +195,8 @@ test("An exact withdrawal goes out whatever the other choices of notes cost or w
   assert.equal(short.route, "insufficient_balance");
   const paused = await withdraw({ poolPauseState: 1, targetAmt: 10_000_000n, notes: [note(target, 1, 0)], fetchQuote: withdrawing(() => true) });
   assert.deepEqual([paused.route, /soft pause/i.test(paused.summary)], ["blocked", true]);
+  // During a soft pause as well, whole notes that match the amount hear why the gateway refused them.
+  await assert.rejects(withdraw({ poolPauseState: 1, targetAmt: target, notes: [note(target, 1, 0)], fetchQuote: withdrawing(() => true) }), /DAILY_BUDGET_REACHED/);
 });
 
 test("Whatever the notes, fees and refusals, what can be paid is paid as quoted, and a maximum is the maximum", async () => {
@@ -208,7 +210,7 @@ test("Whatever the notes, fees and refusals, what can be paid is paid as quoted,
     const quote = (...kind) => {
       const fee = answer(...kind);
       if (fee === null) throw Object.assign(new Error("DAILY_BUDGET_REACHED"), { code: "DAILY_BUDGET_REACHED" });
-      return { of: kind.join("|"), totalFeeAtomic: fee.toString(), feeAmt: fee, feeDest: "gw", quoteId: "q", ataRentLam: 0n };
+      return { of: kind.join("|"), totalFeeAtomic: fee.toString(), feeAmt: fee, feeDest: "gw", quoteId: "q" };
     };
     const choices = notes.flatMap((a, i) => [[a], ...notes.slice(i + 1).map((b) => [a, b])]).map((spends) => {
       const kind = [spends.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION, countNewShards(spends)];
@@ -217,7 +219,10 @@ test("Whatever the notes, fees and refusals, what can be paid is paid as quoted,
     const exact = (amount) => choices.some((c) => c.whole !== null && c.total === amount + c.whole);
     const covered = (amount) => choices.some((c) => c.change !== null && c.total >= amount + c.change);
     const most = choices.reduce((best, c) => (c.whole !== null && c.total - c.whole > best ? c.total - c.whole : best), 0n);
-    const amount = BigInt(1 + random(60));
+    // Three in four amounts are what some choice of notes is worth, before or after its fee: random ones hardly ever are.
+    const pick = choices[random(choices.length)];
+    const worth = pick.total - (random(2) === 0 ? 0n : (pick.whole ?? 0n));
+    const amount = random(4) > 0 && worth > 0n ? worth : BigInt(1 + random(60));
     const settled = (promise) => promise.catch((err) => { assert.equal(err.code, "DAILY_BUDGET_REACHED"); return null; });
     const fetchQuote = async (suiteId, shards, nOut) => quote(nOut === 1 ? "spend" : "exit", suiteId, shards);
 
@@ -245,7 +250,7 @@ test("Whatever the notes, fees and refusals, what can be paid is paid as quoted,
         assert.equal(part.quote.of, `${part.route === "full_exit" ? "exit" : "spend"}|${part.plan.selection.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION}|${countNewShards(part.plan.selection.selected)}`);
         assert.ok(part.pubOut === amount || (part.route === "full_exit" && part.selectedTotal === amount));
         if (poolPauseState === 1) assert.equal(part.privateChange, 0n);
-      } else if (exact(amount) || (poolPauseState === 0 && covered(amount))) {
+      } else if (possible) {
         assert.fail(`round ${round}: a payable withdrawal was not offered`);
       }
     }

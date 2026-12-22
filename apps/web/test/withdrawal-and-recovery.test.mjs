@@ -29,41 +29,38 @@ import {
   SUITE_2IN_UNION,
   USDC_MINT,
   WSOL_MINT,
-  decodeCompactAddress,
   deriveAssetId,
   digestToBytes,
   generateEd25519Signer,
   sealSelfBackupRandom,
-  stealthDirPda,
   utf8,
   zeroDigest,
 } from "@audren-xyz/sdk";
-import {
+const {
   DIRECT_BURNER_CLEAR_PREFIX,
   DIRECT_BURNER_COOLDOWN_MS,
+  UNKNOWN_EXPIRY_BLOCKS,
+  UNKNOWN_EXPIRY_WAIT_MS,
   DIRECT_BURNER_FUND_PREFIX,
   advanceDirectBurnerPreBroadcast,
-  canAutoClearOnSync,
   createDirectBurnerRecord,
   isWalletPromptUserRejection,
   loadNormalizedDirectBurner,
   mergeDirectBurnerPostBroadcast,
   reclaimDirectBurnerOnChain,
+  recoverDirectBurner,
   removeDirectBurnerIfMatches,
   safelyClearEmptyDirectBurner,
-} from "../dist/test-lib/direct-recovery.js";
+} = await loadLib("direct-recovery");
 const {
-  buildExitIntentKey,
-  buildSendIntentKey,
   canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
   clusterCardNonceOffset,
-  computeDefaultSelfSplitAmount,
-  filterNotesByMint,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
   isSendQuoteReusable,
   isWithdrawalQuoteReusable,
+  claimLinkIsFunded,
   loadBearerLinks,
   loadPendingDefiTickets,
   mergeBearerLinkLists,
@@ -74,10 +71,10 @@ const {
   readCardTapFloor,
   removePendingDefiTicket,
   reserveCardTapFloor,
+  reserveNextBearerLinkIndexLocked,
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
-  stealthDirAddressFromOwner,
-  upsertBearerLinkStrict,
+  upsertBearerLinkStrictLocked,
   upsertPendingDefiTicket,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
@@ -85,11 +82,12 @@ const {
   quotedNotes,
   quotePreview,
 } = await loadLib("withdrawal-plan");
+const { notesOfAsset } = await loadLib("note-quotes");
 
 const PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 const T22_MINT = "So11111111111111111111111111111111111111113"; // synthetic 6-decimal Token-2022 mint (5% transfer fee)
 const DIRECT_RECOVERY_URL = pathToFileURL(
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/test-lib/direct-recovery.js"),
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/test-lib-modules/direct-recovery.mjs"),
 ).href;
 
 function makeMemoryStorage(initial = {}) {
@@ -192,126 +190,138 @@ test("Direct Self-Pay: wallet-prompt rejection never matches confirmation HTTP 5
   assert.equal(isWalletPromptUserRejection(new Error("Wallet disconnected")), false);
 });
 
-test("Direct Self-Pay: a funded session is kept for the full 90s cooldown, then cleared once it is empty", async () => {
-  const { signer } = generateEd25519Signer();
-  const t0 = 1_700_000_000_000;
-  const storage = makeMemoryStorage({
-    [`${DIRECT_BURNER_FUND_PREFIX}${signer.publicKey}`]: JSON.stringify({
-      secretHex: "aa".repeat(64),
-      pubkey: signer.publicKey,
-      owner: signer.publicKey,
-      cluster: "mainnet-beta",
-      fundingSubmitted: true,
-      fundingConfirmed: false,
-      createdAtMs: t0,
-      revision: 1,
-    }),
-  });
-
-  const loaded = loadNormalizedDirectBurner(storage, PROGRAM_ID, t0);
-  assert.ok(loaded);
-  assert.equal(loaded.createdAtMs, t0);
-  assert.equal(loaded.revision, 1);
-
-  let rpcCalls = 0;
-  const checkLive = async () => {
-    rpcCalls++;
-    return { lamports: 0n, bufferOpen: false, ticketOpen: false };
+/**
+ * Solana as an RPC endpoint shows it: many nodes, some behind. `funding` is what the chain knows of the funding
+ * transaction, `held` what the session's accounts hold. With `behind`, the node asked first has not seen the funding:
+ * a read that names no slot gets its empty answer, one that does is answered by a node that has reached the slot, or
+ * by none when `behind` is "every".
+ */
+function sessionChain(state = {}) {
+  const chain = { slot: 5_000, height: 1_001, funding: "unknown", fundedAt: 4_000, held: {}, behind: false, reads: [], sent: 0, down: false, onRead: null, ...state };
+  const up = () => { if (chain.down) throw new Error("RPC down"); };
+  const account = (lamports, owner) => ({ lamports, owner, executable: false, data: new Uint8Array(0) });
+  const rpc = {
+    getSignatureOutcomes: async () => { up(); return [chain.funding === "unknown" ? { outcome: "unknown" } : { outcome: chain.funding, slot: chain.fundedAt }]; },
+    getEpochInfo: async () => { up(); return { absoluteSlot: chain.slot, blockHeight: chain.height }; },
+    getMultipleAccountsWithContext: async (keys, _commitment, { minContextSlot } = {}) => {
+      up();
+      chain.reads.push({ keys, minContextSlot });
+      if (chain.behind && minContextSlot === undefined) return { slot: 1, accounts: keys.map(() => null) };
+      if (chain.behind === "every") throw new Error("Solana RPC getMultipleAccounts error (-32016): Minimum context slot has not been reached");
+      await chain.onRead?.(keys);
+      const { lamports = 0n, buffer = 0n, proofState = 0n, strangerBuffer = 0n } = chain.held;
+      return {
+        slot: chain.slot,
+        accounts: [
+          lamports > 0n ? account(lamports, "11111111111111111111111111111111") : null,
+          buffer > 0n ? account(buffer, PROGRAM_ID) : strangerBuffer > 0n ? account(strangerBuffer, "11111111111111111111111111111111") : null,
+          proofState > 0n ? account(proofState, PROGRAM_ID) : null,
+        ].slice(0, keys.length),
+      };
+    },
+    // Closing an account returns its rent to the session key; the transfer empties the key.
+    sendAndConfirmV1: async () => {
+      chain.sent++;
+      const which = chain.held.proofState ? "proofState" : "buffer";
+      chain.held = { ...chain.held, lamports: chain.held.lamports - 6_000n + chain.held[which], [which]: 0n };
+      return { signature: "close", slot: ++chain.slot };
+    },
+    sendAndConfirmLegacy: async ({ instructions: [transfer] }) => { chain.sent++; chain.paid = transfer.keys[1].pubkey; chain.held = { ...chain.held, lamports: 0n }; return { signature: "sweep", slot: ++chain.slot }; },
   };
+  return { chain, rpc };
+}
 
-  // Blocked at +1s and +89.999s
-  const r1 = await safelyClearEmptyDirectBurner({
-    entry: loaded,
-    storage,
-    programId: PROGRAM_ID,
-    checkLive,
-    nowMs: t0 + 1_000,
-  });
-  assert.equal(r1.status, "cooldown_active");
-  assert.equal(rpcCalls, 0);
-  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 1_000));
-
-  const r2 = await safelyClearEmptyDirectBurner({
-    entry: loaded,
-    storage,
-    programId: PROGRAM_ID,
-    checkLive,
-    nowMs: t0 + DIRECT_BURNER_COOLDOWN_MS - 1,
-  });
-  assert.equal(r2.status, "cooldown_active");
-  assert.equal(rpcCalls, 0);
-
-  // Permitted at +90s once live RPC verifies 0 SOL and no open buffer/ticket
-  const r3 = await safelyClearEmptyDirectBurner({
-    entry: loaded,
-    storage,
-    programId: PROGRAM_ID,
-    checkLive,
-    nowMs: t0 + DIRECT_BURNER_COOLDOWN_MS,
-  });
-  assert.equal(r3.status, "cleared");
-  assert.equal(rpcCalls, 1);
-  assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + DIRECT_BURNER_COOLDOWN_MS), null);
-});
-
-test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-chain, even after 120s wall time", async () => {
-  const { signer } = generateEd25519Signer();
-  const t0 = 1_700_000_000_000;
-  const entry = {
-    secretHex: "bb".repeat(64),
+/** A session record in storage, as the wallet left it at `t0`. */
+function storedSession(patch, t0 = 1_700_000_000_000) {
+  const { signer, secretKey64 } = generateEd25519Signer();
+  const record = {
+    secretHex: Buffer.from(secretKey64).toString("hex"),
     pubkey: signer.publicKey,
-    owner: signer.publicKey,
-    cluster: "mainnet-beta",
-    bufferAddress: signer.publicKey,
+    owner: generateEd25519Signer().signer.publicKey,
+    cluster: "devnet",
+    bufferAddress: generateEd25519Signer().signer.publicKey,
     fundingSubmitted: true,
-    fundingConfirmed: false,
-    fundingSignature: "5sig",
-    fundingLastValidBlockHeight: 1000,
     fundingSubmittedAtMs: t0,
     createdAtMs: t0,
-    revision: 2,
+    revision: 1,
+    ...patch,
   };
-  const storage = makeMemoryStorage({
-    [`${DIRECT_BURNER_FUND_PREFIX}${signer.publicKey}`]: JSON.stringify(entry),
-  });
+  const key = `${record.fundingSubmitted ? DIRECT_BURNER_FUND_PREFIX : "audren_demo_direct_burner_v2_base:"}${signer.publicKey}`;
+  const storage = makeMemoryStorage({ [key]: JSON.stringify(record) });
+  return { signer, record, storage, t0, kept: () => loadNormalizedDirectBurner(storage, PROGRAM_ID, t0) };
+}
 
-  // Still valid at blockHeight 1000 even 120s later!
-  const blocked = await safelyClearEmptyDirectBurner({
-    entry,
-    storage,
-    programId: PROGRAM_ID,
-    getBlockHeight: async () => 1000,
-    checkLive: async () => ({ lamports: 0n, bufferOpen: false, ticketOpen: false }),
-    nowMs: t0 + 120_000,
-  });
-  assert.equal(blocked.status, "blockhash_still_valid");
-  assert.equal(blocked.blocksRemaining, 1);
-  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 120_000));
+test("Direct Self-Pay: a session is forgotten only once its funding can no longer arrive unseen", async () => {
+  const clear = (session, rpc, nowMs) =>
+    safelyClearEmptyDirectBurner({ rpc, entry: session.kept() ?? session.record, storage: session.storage, programId: PROGRAM_ID, nowMs });
 
-  // Expired at blockHeight 1001, but live RPC sees late funding (102_000_000 lamports) -> refuses to clear!
-  const funded = await safelyClearEmptyDirectBurner({
-    entry,
-    storage,
-    programId: PROGRAM_ID,
-    getBlockHeight: async () => 1001,
-    checkLive: async () => ({ lamports: 102_000_000n, bufferOpen: false, ticketOpen: false }),
-    nowMs: t0 + 120_000,
-  });
-  assert.equal(funded.status, "still_has_funds");
-  assert.equal(funded.lamports, 102_000_000n);
-  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 120_000));
+  // Known expiry: only the block height counts, however much time has passed.
+  const signed = storedSession({ fundingSignature: "5sig", fundingLastValidBlockHeight: 1_000 });
+  const { chain, rpc } = sessionChain({ height: 1_000 });
+  assert.deepEqual(await clear(signed, rpc, signed.t0 + 9e9), { status: "blockhash_still_valid", blocksRemaining: 1 });
+  assert.equal(chain.reads.length, 0, "an empty account before that proves nothing, so it is not even read");
+  chain.height = 1_001;
+  chain.held = { lamports: 102_000_000n };
+  const funded = await clear(signed, rpc, signed.t0);
+  assert.deepEqual([funded.status, funded.held.lamports], ["still_has_funds", 102_000_000n]);
+  assert.ok(signed.kept());
+  chain.held = {};
+  assert.equal((await clear(signed, rpc, signed.t0)).status, "cleared");
+  assert.equal(chain.reads.at(-1).minContextSlot, chain.slot, "read at or after the slot in which the expiry was seen");
+  assert.equal(signed.kept(), null);
 
-  // Expired at blockHeight 1001 and live RPC confirms empty -> clears cleanly!
-  const cleared = await safelyClearEmptyDirectBurner({
-    entry,
-    storage,
-    programId: PROGRAM_ID,
-    getBlockHeight: async () => 1001,
-    checkLive: async () => ({ lamports: 0n, bufferOpen: false, ticketOpen: false }),
-    nowMs: t0 + 120_000,
-  });
-  assert.equal(cleared.status, "cleared");
-  assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 120_000), null);
+  // A wallet that sends by itself may have chosen a newer blockhash: the expiry is not known, so time has to pass,
+  // and then as many blocks as a transaction signed just before this look could still land in.
+  const byWallet = storedSession({});
+  const wallet = sessionChain();
+  assert.deepEqual(await clear(byWallet, wallet.rpc, byWallet.t0 + UNKNOWN_EXPIRY_WAIT_MS - 1), { status: "cooldown_active", waitSeconds: 1 });
+  assert.ok(byWallet.kept());
+  for (const at of [UNKNOWN_EXPIRY_WAIT_MS, 9e9]) {
+    assert.deepEqual(await clear(byWallet, wallet.rpc, byWallet.t0 + at), { status: "blockhash_still_valid", blocksRemaining: UNKNOWN_EXPIRY_BLOCKS + 1 });
+    assert.equal(byWallet.kept().secretHex, byWallet.record.secretHex);
+  }
+  assert.equal(wallet.chain.reads.length, 0);
+  wallet.chain.height += UNKNOWN_EXPIRY_BLOCKS + 1;
+  wallet.chain.held = { lamports: 70_000_000n };
+  assert.equal((await clear(byWallet, wallet.rpc, byWallet.t0 + 9e9)).status, "still_has_funds");
+  wallet.chain.held = {};
+  assert.equal((await clear(byWallet, wallet.rpc, byWallet.t0 + 9e9)).status, "cleared");
+  assert.equal(byWallet.kept(), null);
+
+  // Never handed to a wallet: reserved for the tab that opened it, then gone.
+  const unsigned = storedSession({ fundingSubmitted: false, fundingSubmittedAtMs: undefined });
+  assert.equal((await clear(unsigned, sessionChain().rpc, unsigned.t0 + DIRECT_BURNER_COOLDOWN_MS - 1)).status, "cooldown_active");
+  assert.equal((await clear(unsigned, sessionChain().rpc, unsigned.t0 + DIRECT_BURNER_COOLDOWN_MS)).status, "cleared");
+
+  // Without an answer from Solana nothing is decided.
+  const offline = storedSession({ fundedSlot: 4_000 });
+  assert.deepEqual(await clear(offline, sessionChain({ down: true }).rpc, offline.t0 + 9e9), { status: "rpc_error", message: "RPC down" });
+  assert.ok(offline.kept());
+});
+
+test("Direct Self-Pay: a node that lags behind the funding never makes the wallet forget a key that holds SOL", async () => {
+  for (const funding of [{ fundedSlot: 4_000 }, { fundingSignature: "5sig", fundingLastValidBlockHeight: 1_000 }]) {
+    const recover = (session, rpc) =>
+      recoverDirectBurner({ rpc, entry: session.kept(), burnerSigner: session.signer, storage: session.storage, programId: PROGRAM_ID, nowMs: session.t0 });
+
+    // The SOL is found on a node that has seen the funding, and returned.
+    const lagging = storedSession(funding);
+    const a = sessionChain({ funding: "landed", held: { lamports: 70_000_000n }, behind: true });
+    const got = await recover(lagging, a.rpc);
+    assert.deepEqual([got.sweptLamports, got.cleared.status, lagging.kept()], [69_995_000n, "cleared", null]);
+    assert.equal(a.chain.reads[0].minContextSlot, 4_000);
+    assert.equal(a.chain.reads.at(-1).minContextSlot, a.chain.slot, "and it is forgotten only as of the transfer that emptied it");
+
+    // No node has seen it: the key stays.
+    const stuck = storedSession(funding);
+    const b = sessionChain({ funding: "landed", held: { lamports: 70_000_000n }, behind: "every" });
+    await assert.rejects(recover(stuck, b.rpc), /Minimum context slot/);
+    assert.equal(stuck.kept().secretHex, stuck.record.secretHex);
+    const cleared = await safelyClearEmptyDirectBurner({ rpc: b.rpc, entry: stuck.kept(), storage: stuck.storage, programId: PROGRAM_ID, nowMs: stuck.t0 + 9e9 });
+    assert.equal(cleared.status, "rpc_error");
+    assert.ok(stuck.kept());
+    assert.equal(b.chain.sent, 0);
+  }
 });
 
 test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent ALL multi-tab key loss", async () => {
@@ -320,7 +330,7 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
   const t0 = 1_700_000_000_000;
 
   // Scenario A (same-pubkey delayed empty check race):
-  // Tab 1 creates A (rev 1, unsigned). At 90.5s, Tab 2 starts checkLive() on A.
+  // Tab 1 creates A (rev 1, unsigned). At 90.5s, Tab 2 starts reading A's accounts.
   // Mid-RPC, Tab 1 signs A, advances rev 1->2 (lastValidBlockHeight=2000), and persists fundingSignature (rev 2->3).
   // Tab 2's zero-balance RPC returns -> MUST NOT delete A!
   {
@@ -334,7 +344,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
         cluster: "mainnet-beta",
         bufferAddress: signerA.publicKey,
         fundingSubmitted: false,
-        fundingConfirmed: false,
         createdAtMs: t0,
       },
       PROGRAM_ID,
@@ -344,12 +353,8 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     const rev1 = created.saved;
     assert.equal(rev1.revision, 1);
 
-    const outcome = await safelyClearEmptyDirectBurner({
-      entry: rev1,
-      storage,
-      programId: PROGRAM_ID,
-      nowMs: t0 + 90_500,
-      checkLive: async () => {
+    const { rpc } = sessionChain({
+      onRead: () => {
         const pre = advanceDirectBurnerPreBroadcast(
           storage,
           rev1,
@@ -367,9 +372,9 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
         );
         assert.equal(post.ok, true);
         assert.equal(post.saved.revision, 3);
-        return { lamports: 0n, bufferOpen: false, ticketOpen: false };
       },
     });
+    const outcome = await safelyClearEmptyDirectBurner({ rpc, entry: rev1, storage, programId: PROGRAM_ID, nowMs: t0 + 90_500 });
     assert.equal(outcome.status, "updated_by_other_tab");
     assert.equal(outcome.replacement.pubkey, signerA.publicKey);
     assert.equal(outcome.replacement.revision, 3);
@@ -395,7 +400,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
         cluster: "mainnet-beta",
         bufferAddress: signerA.publicKey,
         fundingSubmitted: false,
-        fundingConfirmed: false,
         createdAtMs: t0,
       },
       PROGRAM_ID,
@@ -404,13 +408,7 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     assert.equal(createdA.ok, true);
     const revA = createdA.saved;
 
-    const clearedA = await safelyClearEmptyDirectBurner({
-      entry: revA,
-      storage,
-      programId: PROGRAM_ID,
-      nowMs: t0 + 95_000,
-      checkLive: async () => ({ lamports: 0n, bufferOpen: false, ticketOpen: false }),
-    });
+    const clearedA = await safelyClearEmptyDirectBurner({ rpc: sessionChain().rpc, entry: revA, storage, programId: PROGRAM_ID, nowMs: t0 + 95_000 });
     assert.equal(clearedA.status, "cleared");
 
     // Case B1: Storage has CLEAR_KEY(A) -> Tab 1's pre-broadcast MUST fail closed (`cleared_by_other_tab`)!
@@ -435,7 +433,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
         cluster: "mainnet-beta",
         bufferAddress: signerB.publicKey,
         fundingSubmitted: false,
-        fundingConfirmed: false,
         createdAtMs: t0 + 97_000,
       },
       PROGRAM_ID,
@@ -468,7 +465,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
         cluster: "mainnet-beta",
         bufferAddress: signerA.publicKey,
         fundingSubmitted: false,
-        fundingConfirmed: false,
         createdAtMs: t0,
       },
       PROGRAM_ID,
@@ -476,11 +472,8 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     );
     assert.equal(createdA.ok, true);
     const entryA = createdA.saved;
-    const resMid = await safelyClearEmptyDirectBurner({
-      entry: entryA,
-      storage,
-      programId: PROGRAM_ID,
-      checkLive: async () => {
+    const { rpc } = sessionChain({
+      onRead: () => {
         // Another tab creates session B mid-RPC
         storage.setItem(
           `audren_demo_direct_burner_v2_fund:${signerB.publicKey}`,
@@ -491,26 +484,18 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
             cluster: "mainnet-beta",
             bufferAddress: signerB.publicKey,
             fundingSubmitted: true,
-            fundingConfirmed: false,
             fundingSubmittedAtMs: t0 + 100_000,
             createdAtMs: t0 + 100_000,
             revision: 2,
           }),
         );
-        return { lamports: 0n, bufferOpen: false, ticketOpen: false };
       },
-      nowMs: t0 + 101_000,
     });
+    const resMid = await safelyClearEmptyDirectBurner({ rpc, entry: entryA, storage, programId: PROGRAM_ID, nowMs: t0 + 101_000 });
     assert.equal(resMid.status, "replaced_by_other_tab");
     assert.equal(resMid.replacement.pubkey, signerB.publicKey);
     assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 101_000)?.pubkey, signerB.publicKey);
   }
-
-  // canAutoClearOnSync strictly requires confirmed + verified 0 + closed accounts
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: false, createdAtMs: 1 }, { lamports: 0n, bufferOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), false);
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: null, bufferOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), false);
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: true, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), false);
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), true);
 });
 
 test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/400 recovery losses without navigator.locks", async () => {
@@ -654,7 +639,6 @@ test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/
             cluster: "mainnet-beta",
             bufferAddress: signer.publicKey,
             fundingSubmitted: false,
-            fundingConfirmed: false,
             createdAtMs: t0,
           },
           PROGRAM_ID,
@@ -704,29 +688,16 @@ test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/
   }
 });
 
-test("Direct Self-Pay: 0-SOL open 36 KB proof buffer gives actionable top-up guidance with exact pubkey", async () => {
-  const { signer } = generateEd25519Signer();
-  const fakeRpc = {
-    async getAccountInfo() {
-      return { lamports: 93_200_000n, owner: PROGRAM_ID, executable: false, data: new Uint8Array(0) };
-    },
-    async getBalance() {
-      return 0n;
-    },
-  };
+test("Direct Self-Pay: a session key without SOL names itself, the rent it holds and the top-up it needs", async () => {
+  const { signer, record } = storedSession({});
+  const { rpc } = sessionChain({ held: { buffer: 93_200_000n } });
   await assert.rejects(
-    () =>
-      reclaimDirectBurnerOnChain({
-        rpc: fakeRpc,
-        burnerSigner: signer,
-        dst: signer.publicKey,
-        bufferAddress: signer.publicKey,
-        programId: PROGRAM_ID,
-      }),
+    () => reclaimDirectBurnerOnChain({ rpc, burnerSigner: signer, session: record, programId: PROGRAM_ID }),
     (err) => {
       assert.ok(err instanceof Error);
       assert.ok(err.message.includes(signer.publicKey));
-      assert.ok(err.message.includes("0.001 SOL"));
+      assert.ok(err.message.includes("0.0932 SOL of refundable rent"));
+      assert.ok(err.message.includes("Send 0.001 SOL"));
       assert.ok(err.message.includes("Recover SOL & close buffer"));
       return true;
     },
@@ -750,9 +721,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     fetchQuote: async (op) => ({
       operation: op,
       feeAmt: op === "exit" ? 14_586n : 29_844n,
-      feeAta: "FeeAta1111111111111111111111111111111111111",
       quoteId: `q-preview-${op}`,
-      ataRentLam: 0n,
     }),
   });
   assert.equal(preview.route, "full_exit");
@@ -783,9 +752,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     fetchQuote: async (op) => ({
       operation: op,
       feeAmt: op === "exit" ? 14_587n : 29_844n,
-      feeAta: "FeeAta1111111111111111111111111111111111111",
       quoteId: `q-drifted-${op}`,
-      ataRentLam: 0n,
     }),
   });
   assert.equal(driftedFresh.route, "partial_spend_payout");
@@ -856,9 +823,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     fetchQuote: async (op) => ({
       operation: op,
       feeAmt: 247_425n,
-      feeAta: "FeeAta1111111111111111111111111111111111111",
       quoteId: "q-sol-1",
-      ataRentLam: 0n,
     }),
   });
   const solAfter = await resolveWithdrawalPlan({
@@ -870,9 +835,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     fetchQuote: async (op) => ({
       operation: op,
       feeAmt: 247_426n,
-      feeAta: "FeeAta1111111111111111111111111111111111111",
       quoteId: "q-sol-2",
-      ataRentLam: 0n,
     }),
   });
   const solDrift = verifyWithdrawalExecutionPlan({
@@ -886,7 +849,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   assert.ok(solDrift.reason.includes("0.999752575 SOL → 0.999752574 SOL"), solDrift.reason);
 });
 
-test("Direct Self-Pay: stale tab empty-check reads fresh ticketAddress from storage & resists shifting enumeration", async () => {
+test("Direct Self-Pay: stale tab empty-check reads the latest proofStateAddress from storage & resists shifting enumeration", async () => {
   const { signer } = generateEd25519Signer();
   const t0 = 1_700_000_000_000;
   const storage = makeMemoryStorage();
@@ -899,7 +862,6 @@ test("Direct Self-Pay: stale tab empty-check reads fresh ticketAddress from stor
       cluster: "mainnet-beta",
       bufferAddress: signer.publicKey,
       fundingSubmitted: false,
-      fundingConfirmed: false,
       createdAtMs: t0,
     },
     PROGRAM_ID,
@@ -914,37 +876,24 @@ test("Direct Self-Pay: stale tab empty-check reads fresh ticketAddress from stor
     t0 + 1_000,
   );
   assert.equal(pre.ok, true);
-  // Tab 2 holds stale React state (confirmed, NO ticketAddress yet)
-  const staleTab2Entry = { ...pre.saved, fundingConfirmed: true };
-  // Tab 1 mints a verification ticket and saves ticketAddress into storage!
-  const withTicket = mergeDirectBurnerPostBroadcast(
+  // Tab 2 holds stale React state (funded, no proofStateAddress yet)
+  const staleTab2Entry = { ...pre.saved, fundedSlot: 4_000 };
+  // Tab 1 opens a proof state and saves its address into storage.
+  const withProofState = mergeDirectBurnerPostBroadcast(
     storage,
-    { ...staleTab2Entry, ticketAddress: "TicketPda1111111111111111111111111111111111" },
+    { ...staleTab2Entry, proofStateAddress: "StatePda11111111111111111111111111111111111" },
     PROGRAM_ID,
     t0 + 2_000,
   );
-  assert.equal(withTicket.ok, true);
+  assert.equal(withProofState.ok, true);
 
-  let inspectedTicket = null;
-  const outcome = await safelyClearEmptyDirectBurner({
-    entry: staleTab2Entry,
-    storage,
-    programId: PROGRAM_ID,
-    nowMs: t0 + 3_000,
-    checkLive: async (snapshot) => {
-      inspectedTicket = snapshot.ticketAddress ?? null;
-      return {
-        lamports: 0n,
-        bufferOpen: false,
-        ticketOpen: inspectedTicket === "TicketPda1111111111111111111111111111111111",
-      };
-    },
-  });
-  assert.equal(inspectedTicket, "TicketPda1111111111111111111111111111111111");
+  const { chain, rpc } = sessionChain({ held: { proofState: 30_000_000n } });
+  const outcome = await safelyClearEmptyDirectBurner({ rpc, entry: staleTab2Entry, storage, programId: PROGRAM_ID, nowMs: t0 + 3_000 });
+  assert.equal(chain.reads[0].keys[2], "StatePda11111111111111111111111111111111111");
   assert.equal(outcome.status, "still_has_funds");
-  assert.equal(outcome.ticketOpen, true);
-  assert.equal(outcome.snapshot.ticketAddress, "TicketPda1111111111111111111111111111111111");
-  assert.equal(outcome.snapshot.revision, withTicket.saved.revision);
+  assert.equal(outcome.held.proofState.lamports, 30_000_000n);
+  assert.equal(outcome.snapshot.proofStateAddress, "StatePda11111111111111111111111111111111111");
+  assert.equal(outcome.snapshot.revision, withProofState.saved.revision);
   assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 3_000));
 });
 
@@ -955,9 +904,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   const quoteFetcher = async (op) => ({
     operation: op,
     feeAmt: op === "exit" ? 13_856n : 28_351n,
-    feeAta: "FeeAta1111111111111111111111111111111111111",
     quoteId: `q-${op}`,
-    ataRentLam: 0n,
     quotedAtMs: t0,
     expiresAtMs: t0 + 60_000,
   });
@@ -1011,6 +958,13 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     verifyWithdrawalExecutionPlan({ previewPlan, freshPlan: softFresh, isDirect: false }).status,
     "blocked",
   );
+
+  // A Soft Pause closes merges too, so nobody is told to merge notes first.
+  const threeNotes = { mint: USDC_MINT, targetAmt: 55_000_000n, notes: [20_000_000n, 20_000_001n, 20_000_002n].map((amount, i) => makeNote(USDC_MINT, amount, i)), isDirect: true, fetchQuote: quoteFetcher };
+  assert.equal((await resolveWithdrawalPlan({ ...threeNotes, poolPauseState: PAUSE_STATE.LIVE })).route, "consolidate_first");
+  const pausedThree = await resolveWithdrawalPlan({ ...threeNotes, poolPauseState: PAUSE_STATE.SOFT });
+  assert.equal(pausedThree.route, "blocked");
+  assert.match(pausedThree.plan.summary, /only withdrawals of one or two whole notes are open/);
 
   // 2. Hard Freeze flips on-chain before click -> MUST NOT reuse; fresh resolve -> blocked!
   const hardCtx = { ...baseCtx, poolPauseState: PAUSE_STATE.HARD };
@@ -1134,9 +1088,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       return {
         operation: op,
         feeAmt,
-        feeAta: "FeeAta1111111111111111111111111111111111111",
         quoteId: `q-${op}-${calls.length}`,
-        ataRentLam: op === "spend" ? (fees.swapRent ?? 0n) : (fees.exitRent ?? 0n),
       };
     };
     return { fetchQuote, calls };
@@ -1385,7 +1337,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
 
     const initialRec = alice.recoverFromLedger(gma);
     assert.equal(initialRec.unspent.length, 2, "real SDK recovers both SOL and USDC");
-    const previewUsdcNotes = filterNotesByMint(initialRec.unspent, USDC_MINT);
+    const previewUsdcNotes = notesOfAsset(initialRec.unspent, usdcAsset);
     assert.equal(previewUsdcNotes.length, 1);
     assert.equal(previewUsdcNotes[0].amount, 100_000_000n);
 
@@ -1399,9 +1351,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
       fetchQuote: async (op) => ({
         operation: op,
         feeAmt: 13_856n,
-        feeAta: "FeeAta1111111111111111111111111111111111111",
         quoteId: `q-${op}`,
-        ataRentLam: 0n,
         quotedAtMs: tNow,
         expiresAtMs: tNow + 60_000,
       }),
@@ -1422,7 +1372,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
     };
 
     const freshRec = alice.recoverFromLedger(gma);
-    const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
+    const freshUsdcNotes = notesOfAsset(freshRec.unspent, usdcAsset);
     assert.equal(freshUsdcNotes.length, 1);
     assert.equal(freshUsdcNotes[0].amount, 100_000_000n, "MUST select 100 USDC, NEVER the older 2 SOL note!");
     const freshTarget = freshUsdcNotes[0].amount;
@@ -1445,8 +1395,8 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
     });
     assert.equal(directPlan.route, "full_exit");
     assert.equal(directPlan.recipientNet, 100_000_000n);
-    assert.equal(filterNotesByMint(freshRec.unspent, WSOL_MINT).length, 1);
-    assert.equal(filterNotesByMint(freshRec.unspent, WSOL_MINT)[0].amount, 2_000_000_000n);
+    assert.equal(notesOfAsset(freshRec.unspent, wsolAsset).length, 1);
+    assert.equal(notesOfAsset(freshRec.unspent, wsolAsset)[0].amount, 2_000_000_000n);
   }
 
   {
@@ -1454,7 +1404,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
     const dUsdc = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 100_000_000n, usdcAsset);
     const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
     const freshRec = alice.recoverFromLedger(gma);
-    const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
+    const freshUsdcNotes = notesOfAsset(freshRec.unspent, usdcAsset);
     assert.equal(freshUsdcNotes.length, 1);
     assert.equal(freshUsdcNotes[0].amount, 100_000_000n);
   }
@@ -1466,8 +1416,8 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
     const rec1 = alice.recoverFromLedger(gma);
     const rec2 = alice.recoverFromLedger(gma);
     assert.equal(
-      formatWithdrawalNotesKey(filterNotesByMint(rec1.unspent, USDC_MINT)),
-      formatWithdrawalNotesKey(filterNotesByMint(rec2.unspent, USDC_MINT)),
+      formatWithdrawalNotesKey(notesOfAsset(rec1.unspent, usdcAsset)),
+      formatWithdrawalNotesKey(notesOfAsset(rec2.unspent, usdcAsset)),
     );
   }
 });
@@ -1478,9 +1428,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   const quote = {
     operation: "exit",
     feeAmt: 10_000n,
-    feeAta: "FeeAta1111111111111111111111111111111111111",
     quoteId: "q-cap-1",
-    ataRentLam: 0n,
     quotedAtMs: tNow,
     expiresAtMs: tNow + 60_000,
   };
@@ -1642,9 +1590,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
   const makeLocalFetcher = (fees) => async (op) => ({
     operation: op,
     feeAmt: op === "spend" ? (fees.spend ?? fees.swap) : fees[op],
-    feeAta: PROGRAM_ID,
     quoteId: `q-${op}`,
-    ataRentLam: 0n,
     expiresAtMs: Date.now() + 60_000,
     quotedAtMs: Date.now(),
   });
@@ -1874,58 +1820,6 @@ test("Send fee confirmation gate prevents silent higher fees on recipient change
     assert.equal(gateDirectGrowth.status, "reconfirm");
     assert.match(gateDirectGrowth.reason, /1 SOL → 1\.5 SOL/);
   }
-
-  // Blank self-split SSOT: halves balance AFTER fee so preview change matches execution to the exact lamport!
-  const splitAmt = computeDefaultSelfSplitAmount(10_000_000n, 506_257n);
-  assert.equal(splitAmt, 4_746_871n);
-  assert.equal(10_000_000n - splitAmt - 506_257n, 4_746_872n);
-  assert.equal(computeDefaultSelfSplitAmount(900_000n, 506_257n), 196_871n);
-  assert.equal(computeDefaultSelfSplitAmount(506_257n, 506_257n), 0n);
-
-  // Compact aud1… StealthDir lookup MUST match registration PDA!
-  const w = AudrenWallet.fromSeed(new Uint8Array(32).fill(7));
-  const dirOwner = new Uint8Array(32).fill(9);
-  const compactAddr = w.compactAddress(dirOwner);
-  const decCompact = decodeCompactAddress(compactAddr);
-  assert.ok(decCompact);
-  assert.equal(
-    stealthDirAddressFromOwner(PROGRAM_ID, decCompact.kemId),
-    stealthDirPda(PROGRAM_ID, dirOwner).address,
-    "compact address StealthDir lookup MUST match registerStealthDir PDA",
-  );
-
-  // User-intent keys MUST survive background RPC refreshes (Token-2022 metadata / busy pool) while aborting on ANY user edit!
-  const baseSend = {
-    mode: "wallet",
-    walletTab: "send",
-    cluster: "mainnet-beta",
-    seedHex: "22".repeat(32),
-    mint: WSOL_MINT,
-    amountInput: "0.25",
-    recipientInput: compactAddr,
-    submissionMode: "default",
-    gatewayUrl: "https://gateway.audren.xyz",
-  };
-  assert.equal(buildSendIntentKey(baseSend), buildSendIntentKey({ ...baseSend, amountInput: " 0.25 " }));
-  assert.notEqual(buildSendIntentKey(baseSend), buildSendIntentKey({ ...baseSend, amountInput: "0.05" }));
-  assert.notEqual(buildSendIntentKey(baseSend), buildSendIntentKey({ ...baseSend, mint: USDC_MINT }));
-  assert.notEqual(buildSendIntentKey(baseSend), buildSendIntentKey({ ...baseSend, recipientInput: "" }));
-
-  const baseExit = {
-    mode: "wallet",
-    walletTab: "exit",
-    cluster: "mainnet-beta",
-    seedHex: "22".repeat(32),
-    mint: T22_MINT,
-    amountInput: "",
-    dstOwner: PROGRAM_ID,
-    submissionMode: "default",
-    gatewayUrl: "https://gateway.audren.xyz",
-  };
-  assert.equal(buildExitIntentKey(baseExit), buildExitIntentKey({ ...baseExit }));
-  assert.notEqual(buildExitIntentKey(baseExit), buildExitIntentKey({ ...baseExit, mint: USDC_MINT }));
-  assert.notEqual(buildExitIntentKey(baseExit), buildExitIntentKey({ ...baseExit, amountInput: "1" }));
-  assert.notEqual(buildExitIntentKey(baseExit), buildExitIntentKey({ ...baseExit, submissionMode: "direct", gatewayUrl: "direct" }));
 });
 
 test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card separation, durable Claim Links (>20), multi-ticket DeFi journal, and custom fee actionLabel", async () => {
@@ -1937,7 +1831,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.equal(readCardTapFloor(storage, "CardPda1"), 0);
   reserveCardTapFloor(storage, "CardPda1", 1);
   assert.equal(readCardTapFloor(storage, "CardPda1"), 1);
-  // Pass-2 Claude H2: reserveCardTapFloor MUST throw if prev >= nextTapToPersist (cross-tab collision)
+  // A tap that another tab already reserved is refused.
   assert.throws(() => reserveCardTapFloor(storage, "CardPda1", 1), /already reserved/i);
   assert.throws(() => reserveCardTapFloor(storage, "CardPda1", 0), /already reserved/i);
   assert.equal(readCardTapFloor(storage, "CardPda1"), 1);
@@ -1952,7 +1846,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.throws(() => reserveCardTapFloor(brokenStorage, "CardPda1", 3), /durably save/i);
 
   for (let i = 0; i < 25; i++) {
-    upsertBearerLinkStrict(storage, {
+    await upsertBearerLinkStrictLocked(storage, {
       link: `https://audren.xyz/demo/?cluster=mainnet-beta#claim=audb1test${i}`,
       amountLabel: "1",
       symbol: "USDC",
@@ -1976,13 +1870,13 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.equal(merged.persisted, true);
   assert.equal(merged.links.length, 26);
 
-  // Pass-2 Claude H2: advancing a separate card floor and rejecting duplicate/regressed reservations
+  // Each Card has its own counter, and it never repeats or goes back.
   reserveCardTapFloor(storage, "CardAddr1", 5);
   assert.equal(readCardTapFloor(storage, "CardAddr1"), 5);
   assert.throws(() => reserveCardTapFloor(storage, "CardAddr1", 5), /already reserved/i);
   assert.throws(() => reserveCardTapFloor(storage, "CardAddr1", 4), /already reserved/i);
 
-  // Pass-2 Astra H3 + H9: DeFi ticket journal MUST fail closed on storage write rejection, and backup restore reports persisted: false
+  // A swap record that cannot be stored stops the swap, and a backup restore reports that nothing was persisted.
   const failingStorage = {
     getItem: () => null,
     setItem: () => { throw new Error("QuotaExceededError"); },
@@ -2029,42 +1923,42 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.equal(chk.status, "reconfirm");
   assert.match(chk.reason, /click Load Card again/i);
 
-  // Pass-2 Astra H14: exact [4M, 6.651338M, 20M] edge case MUST resolve to matching suiteId & selection.selected.length!
-  const assetH14 = deriveAssetId(USDC_MINT);
-  const mkNoteH14 = (pos, amount) => ({
+  // [4M, 6.651338M, 20M]: the suite of the quote matches the number of notes selected.
+  const usdcAsset = deriveAssetId(USDC_MINT);
+  const usdcNote = (pos, amount) => ({
     globalPos: pos,
-    assetId: assetH14,
+    assetId: usdcAsset,
     amount,
     rho: zeroDigest(),
     cm: zeroDigest(),
     source: "self_backup",
   });
-  const h14 = await resolveSpendFeeQuote({
-    notes: [mkNoteH14(0, 4_000_000n), mkNoteH14(1, 6_651_338n), mkNoteH14(2, 20_000_000n)],
-    assetId: assetH14,
+  const collapsed = await resolveSpendFeeQuote({
+    notes: [usdcNote(0, 4_000_000n), usdcNote(1, 6_651_338n), usdcNote(2, 20_000_000n)],
+    assetId: usdcAsset,
     targetAmount: 10_000_000n,
     fetchQuote: async (sid) => ({
       totalFeeAtomic: sid === SUITE_1IN_UNION ? "651338" : "752486",
     }),
   });
-  assert.equal(h14.suiteId, SUITE_1IN_UNION, "Collapsed 2-in -> 1-in selection MUST return SUITE_1IN_UNION");
-  assert.equal(h14.selection.ok, true);
-  assert.equal(h14.selection.selected.length, 1);
-  assert.equal(h14.selection.selected[0].amount, 20_000_000n);
+  assert.equal(collapsed.suiteId, SUITE_1IN_UNION, "Collapsed 2-in -> 1-in selection MUST return SUITE_1IN_UNION");
+  assert.equal(collapsed.selection.ok, true);
+  assert.equal(collapsed.selection.selected.length, 1);
+  assert.equal(collapsed.selection.selected[0].amount, 20_000_000n);
 
-  // Pass-3 Astra M: [5.3M, 5.4M] target 10M with fees 651,338 / 752,486 MUST NOT return SUITE_1IN_UNION with 2 notes!
-  const p3Infeasible = await resolveSpendFeeQuote({
-    notes: [mkNoteH14(0, 5_300_000n), mkNoteH14(1, 5_400_000n)],
-    assetId: assetH14,
+  // [5.3M, 5.4M] cannot pay 10M plus the two-note fee: the quote stays the two-note one and the selection says so.
+  const infeasible = await resolveSpendFeeQuote({
+    notes: [usdcNote(0, 5_300_000n), usdcNote(1, 5_400_000n)],
+    assetId: usdcAsset,
     targetAmount: 10_000_000n,
     fetchQuote: async (sid) => ({
       totalFeeAtomic: sid === SUITE_1IN_UNION ? "651338" : "752486",
     }),
   });
-  assert.equal(p3Infeasible.suiteId, SUITE_2IN_UNION);
-  assert.equal(p3Infeasible.selection.ok, false, "Infeasible 2-in spend MUST propagate selection.ok=false instead of downgrading to SUITE_1IN_UNION");
+  assert.equal(infeasible.suiteId, SUITE_2IN_UNION);
+  assert.equal(infeasible.selection.ok, false, "Infeasible 2-in spend MUST propagate selection.ok=false instead of downgrading to SUITE_1IN_UNION");
 
-  // Pass-3 Astra H1 + M: locked Claim Link mutation preserves interleaved writes, and mergeBearerLinkLists preserves in-memory restored links
+  // Interleaved Claim Link writes are all kept, and merging keeps links that exist only in memory.
   const lockStorage = makeMemoryStorage();
   await Promise.all([
     mutateBearerLinksLocked(lockStorage, (cur) => [
@@ -2077,6 +1971,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
     ]),
   ]);
   const lockedLinks = loadBearerLinks(lockStorage);
+  assert.deepEqual(["pending", "outstanding", "claimed"].map((status) => claimLinkIsFunded({ status, archived: true })), [false, true, true]);
   assert.equal(lockedLinks.length, 2, "Locked concurrent mutations MUST preserve both links");
   const exportMerged = mergeBearerLinkLists(
     [],
@@ -2085,7 +1980,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.equal(exportMerged.length, 1);
   assert.equal(exportMerged[0].link, "audb1memonly");
 
-  // Pass-4 Astra #1: Archiving a link when storage failed preserves sibling in-memory restored links!
+  // Archiving a link while storage fails keeps the other links that exist only in memory.
   const memRestored = [
     { link: "audb1mem1", amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta", createdAtMs: 10 },
     { link: "audb1mem2", amountLabel: "2", symbol: "SOL", cluster: "mainnet-beta", createdAtMs: 20 },
@@ -2100,7 +1995,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.equal(afterArchive.links.find((x) => x.link === "audb1mem1")?.archived, true);
   assert.equal(afterArchive.links.find((x) => x.link === "audb1mem2")?.archived, undefined);
 
-  // Pass-4 Astra #2: Concurrent swap selecting same note MUST NOT overwrite an already-open DeFi ticket!
+  // A second swap that selects the same note does not overwrite the open ticket of the first.
   const openTkt = { ...mkTkt("mainnet-beta", "TktRace"), status: "open" };
   upsertPendingDefiTicket(storage, openTkt);
   assert.throws(
@@ -2110,20 +2005,15 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   // Updating an already-open ticket to open with same mints still succeeds cleanly
   upsertPendingDefiTicket(storage, { ...openTkt, status: "open" });
 
-  // Deterministic Claim Link reservation: wallet-owner scoping, failed-TX exclusion, concurrent lock, and createdAtMs preservation
-  const { reserveNextBearerLinkIndexLocked, upsertBearerLinkStrictLocked } = await loadLib("withdrawal-plan");
+  // Deterministic Claim Link reservation: wallet-owner scoping, concurrent lock, and createdAtMs preservation
   const rStore = makeMemoryStorage();
-  // Seed 12 links for Wallet A and 1 failed link for Wallet B -> Wallet B MUST still start at index 0!
+  // Seed 12 links for Wallet A -> Wallet B MUST still start at index 0!
   for (let i = 0; i < 12; i++) {
     await upsertBearerLinkStrictLocked(rStore, {
       link: `audb1walletA_${i}`, amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta",
       createdAtMs: 1_000 + i, status: "outstanding", linkIndex: i, walletOwnerPkHex: "aa".repeat(32),
     });
   }
-  await upsertBearerLinkStrictLocked(rStore, {
-    link: "audb1walletB_failed", amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta",
-    createdAtMs: 2_000, status: "failed", linkIndex: 15, walletOwnerPkHex: "bb".repeat(32),
-  });
   const [res0, res1] = await Promise.all([
     reserveNextBearerLinkIndexLocked(rStore, {
       cluster: "mainnet-beta", walletOwnerPkHex: "bb".repeat(32), minIndex: 0n,
@@ -2203,8 +2093,49 @@ test("A fee quote names the nullifier shards the notes it will spend open, and i
   const exits = [];
   const plan = await resolveWithdrawalPlan({
     mint: WSOL_MINT, targetAmt: 50_000_000n, notes: [big, small], poolPauseState: 0, isDirect: false, countNewShards: count,
-    fetchQuote: async (operation, suiteId, shards) => { exits.push([operation, shards]); return { operation, feeAmt: FEE + RENT * BigInt(shards ?? 1), feeDest: "gw", quoteId: "q", ataRentLam: 0n }; },
+    fetchQuote: async (operation, suiteId, shards) => { exits.push([operation, shards]); return { operation, feeAmt: FEE + RENT * BigInt(shards ?? 1), feeDest: "gw", quoteId: "q" }; },
   });
   assert.equal(plan.route, "partial_spend_payout");
   assert.deepEqual(exits, [["spend", 0]]);
+});
+
+test("Direct Self-Pay: Recover SOL returns everything a session holds and keeps the key while more can arrive", async () => {
+  const start = (patch, state) => {
+    const session = storedSession({ fundingSignature: "5sig", fundingLastValidBlockHeight: 1_000, ...patch });
+    const { chain, rpc } = sessionChain(state);
+    const recover = () => recoverDirectBurner({ rpc, entry: session.kept(), burnerSigner: session.signer, storage: session.storage, programId: PROGRAM_ID, nowMs: session.t0 });
+    return { ...session, chain, recover };
+  };
+
+  // Clicked before the funding is visible: nothing to send yet, and the key that will hold it stays.
+  const early = start({}, { height: 990 });
+  assert.deepEqual([(await early.recover()).cleared.status, early.chain.sent], ["blockhash_still_valid", 0]);
+  assert.equal(early.kept().secretHex, early.record.secretHex);
+  Object.assign(early.chain, { funding: "landed", held: { lamports: 70_000_000n } });
+  const second = await early.recover();
+  assert.deepEqual([second.sweptLamports, second.cleared.status, early.kept()], [69_995_000n, "cleared", null]);
+  assert.equal(early.chain.paid, early.record.owner, "it goes back to the wallet that funded it, whichever is connected now");
+
+  // Both temporary accounts are closed first, so their rent is part of what comes back.
+  const open = start({ fundedSlot: 4_000, bufferNonce: "7", proofStateAddress: generateEd25519Signer().signer.publicKey }, { held: { lamports: 1_000_000n, buffer: 60_000_000n, proofState: 30_000_000n } });
+  const all = await open.recover();
+  assert.deepEqual([all.sweptLamports, open.chain.sent, all.cleared.status], [91_000_000n - 12_000n - 5_000n, 3, "cleared"]);
+  assert.deepEqual(open.chain.reads.map((read) => read.minContextSlot), [4_000, 5_001, 5_002, 5_003], "every read is at or after the transaction before it");
+
+  // SOL from someone else does not show that the funding arrived, and SOL sent to a proof account's address opens none.
+  const stranger = start({}, { height: 990, held: { lamports: 6_000n } });
+  assert.equal((await stranger.recover()).cleared.status, "blockhash_still_valid");
+  assert.ok(stranger.kept());
+  const dusted = start({ fundedSlot: 4_000 }, { held: { lamports: 70_000_000n, strangerBuffer: 890_880n } });
+  assert.deepEqual([(await dusted.recover()).cleared.status, dusted.chain.sent], ["cleared", 1]);
+
+  // The funding failed on chain, or never landed and its last valid block has passed.
+  for (const state of [{ height: 990, funding: "failed" }, { height: 1_001 }]) {
+    const none = start({}, state);
+    assert.deepEqual([(await none.recover()).cleared.status, none.kept(), none.chain.sent], ["cleared", null, 0]);
+  }
+
+  const offline = start({}, { down: true });
+  await assert.rejects(offline.recover(), /RPC down/);
+  assert.ok(offline.kept());
 });

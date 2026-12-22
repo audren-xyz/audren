@@ -34,13 +34,14 @@ import {
 const {
   computeDirectSelfPayFundingLamports,
   computeMaxSpendableWithFee,
+  firstSolPaymentRefusal,
   lamportsPerByteFromRent1024,
   planScopedBackupContactsRestore,
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
 } = await loadLib("withdrawal-plan");
-import { DIRECT_BURNER_QUIET_MS, canAutoClearOnSync } from "../dist/test-lib/direct-recovery.js";
+const { DIRECT_BURNER_QUIET_MS, directBurnerIsQuiet } = await loadLib("direct-recovery");
 
 test("Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
   const { signer: burner } = generateEd25519Signer();
@@ -86,7 +87,7 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
   const nf2 = new Uint8Array(32).fill(2);
   const imtWit = new Uint8Array(72); // actD = 0 valid header
 
-  // H4: 1-in zero-conjecture SpendMasp builds cleanly
+  // 1-in zero-conjecture SpendMasp builds cleanly
   const spend1 = ixSpendMasp({
     programId: DEFAULT_PROGRAM_ID,
     payer: payer.publicKey,
@@ -181,7 +182,7 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
   assert.ok(open1.data.length > 0 && open1.keys.length >= 12);
   void zeroDigest;
 
-  // H5: Direct SPL CardPay compiled as Tx v1 (0x81) fits well below 4,096 B
+  // Direct SPL CardPay compiled as Tx v1 (0x81) fits well below 4,096 B
   const payIx = ixCardPay({
     programId: DEFAULT_PROGRAM_ID,
     payer: payer.publicKey,
@@ -207,7 +208,7 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
   const payWire = serializeV1Transaction(payV1, [new Uint8Array(64)]);
   assert.ok(payWire.length <= SOLANA_TX_V1_MAX_SIZE, `CardPay V1 ${payWire.length} B > 4,096 B`);
 
-  // H6: Token-2022 CardReclaim defaults mint to writable (required for withheld transfer fees)
+  // Token-2022 CardReclaim defaults mint to writable (required for withheld transfer fees)
   const reclaimT22 = ixCardReclaim({
     programId: DEFAULT_PROGRAM_ID,
     payer: payer.publicKey,
@@ -255,7 +256,6 @@ test("2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), an
         feeAmt: suiteId === SUITE_2IN_UNION ? 221_197n : 120_048n,
         feeDest: SYSTEM_PROGRAM_ID,
         quoteId: `q_${op}_${suiteId}`,
-        ataRentLam: 0n,
       };
     },
   });
@@ -279,7 +279,6 @@ test("2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), an
         feeAmt: suiteId === SUITE_2IN_UNION ? 221_197n : 120_048n,
         feeDest: SYSTEM_PROGRAM_ID,
         quoteId: `q_${op}_${suiteId}`,
-        ataRentLam: 0n,
       };
     },
   });
@@ -288,29 +287,13 @@ test("2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), an
   assert.equal(planBump.feeAmt, 221_197n, "Fee-bumped 2-note withdrawal MUST re-quote with SUITE_2IN_UNION");
   assert.equal(planBump.quote?.quoteId, `q_spend_${SUITE_2IN_UNION}`);
   assert.ok(quotedSuites2.some((q) => q.suiteId === SUITE_2IN_UNION));
-
-  // RPC failure (bufferOpen: null) MUST NOT auto-clear persisted burner record
-  assert.equal(
-    canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: null, proofStateOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }),
-    false,
-    "RPC error reading bufferOpen must never auto-clear burner record",
-  );
-  assert.equal(
-    canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: false, proofStateOpen: null, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }),
-    false,
-    "RPC error reading proofStateOpen must never auto-clear burner record",
-  );
 });
 
-test("A temporary signer's record is left alone while its payment is running and shortly after its last step", () => {
-  const funded = { fundingConfirmed: true, createdAtMs: 1_000, fundingSubmittedAtMs: 5_000 };
-  // What a node that lags behind reports for a signer that was funded a moment ago.
-  const emptyOnChain = { lamports: 0n, bufferOpen: false, proofStateOpen: false, ticketOpen: false };
-  assert.equal(canAutoClearOnSync(funded, emptyOnChain, { flowRunning: true, nowMs: 10_000_000 }), false);
-  assert.equal(canAutoClearOnSync(funded, emptyOnChain, { flowRunning: false, nowMs: 5_000 + DIRECT_BURNER_QUIET_MS - 1 }), false);
-  assert.equal(canAutoClearOnSync(funded, emptyOnChain, { flowRunning: false, nowMs: 5_000 + DIRECT_BURNER_QUIET_MS }), true);
-  // A record without a usable timestamp is never cleared in the background.
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: Number.NaN }, emptyOnChain, { flowRunning: false, nowMs: 10_000_000 }), false);
+test("A background check leaves a temporary signer's record alone until some time after its last step", () => {
+  const session = { createdAtMs: 1_000, fundingSubmittedAtMs: 5_000 };
+  assert.equal(directBurnerIsQuiet(session, 5_000 + DIRECT_BURNER_QUIET_MS - 1), false);
+  assert.equal(directBurnerIsQuiet(session, 5_000 + DIRECT_BURNER_QUIET_MS), true);
+  assert.equal(directBurnerIsQuiet({ createdAtMs: 1_000 }, 1_000 + DIRECT_BURNER_QUIET_MS), true);
 });
 
 test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION identically for preview & submit (no reconfirm loop)", async () => {
@@ -401,7 +384,7 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
 });
 
 test("Dynamic Direct Self-Pay rollover funding and cluster-scoped backup contacts", async () => {
-  // M4: Simultaneous LeafPage (8,256 B) + CompactMemoPage (8,256 B) + ProofBuf (48 + 15,103 B) at 2,575 lam/B
+  // Simultaneous LeafPage (8,256 B) + CompactMemoPage (8,256 B) + ProofBuf (48 + 15,103 B) at 2,575 lam/B
   const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
   assert.equal(lpb, 2_575n);
   const peakRolloverLamports = computeDirectSelfPayFundingLamports({
@@ -431,9 +414,18 @@ test("Dynamic Direct Self-Pay rollover funding and cluster-scoped backup contact
   assert.deepEqual(planScopedBackupContactsRestore({ permissionsState: undefined }).byCluster, {});
 });
 
+test("A first SOL payment below the empty-account minimum is refused, whatever that minimum is", () => {
+  for (const minimum of [329_600n, 890_880n]) {
+    const refusal = firstSolPaymentRefusal({ lamports: minimum - 1n, recipientExists: false, minimum });
+    assert.match(refusal, minimum === 329_600n ? /below 0\.0003296 SOL/ : /below 0\.00089088 SOL/);
+    assert.equal(firstSolPaymentRefusal({ lamports: minimum, recipientExists: false, minimum }), null);
+    assert.equal(firstSolPaymentRefusal({ lamports: 1n, recipientExists: true, minimum }), null);
+  }
+});
+
 test("NullifierPage/ImtShard rollover funding and DeFi canonical sizes", async () => {
   const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
-  // H1: Missing CompactMemoPage (8,256 B) + missing NullifierPage (8,256 B) + ProofBuf (48 + 15,103 B)
+  // Missing CompactMemoPage (8,256 B) + missing NullifierPage (8,256 B) + ProofBuf (48 + 15,103 B)
   const nfRolloverFunding = computeDirectSelfPayFundingLamports({
     accountDataSizes: [8_256, 8_256, 48 + 15_103],
     txCount: 8,

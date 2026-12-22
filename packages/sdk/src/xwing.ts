@@ -25,6 +25,7 @@ import {
   INV_REF_LEN,
   IVK_BYTES_LEN,
   KB_P,
+  MEMO_FLAG,
   MLKEM768_CT_LEN,
   MLKEM768_EK_LEN,
   SELF_BACKUP_LEN,
@@ -34,7 +35,7 @@ import {
   XWING_LABEL,
   XWING_PK_LEN,
 } from "./constants.js";
-import { base58Decode, bytesEqual, concatBytes, digestFromSeed, sha256Slices, utf8 } from "./pda.js";
+import { base58Decode, bytesEqual, concatBytes, digestFromSeed, sha256Slices, u32le, utf8 } from "./pda.js";
 import {
   digestEqual,
   digestFromBytes,
@@ -48,18 +49,6 @@ import {
 
 export const CH_DIR_INIT_TO_RESP = 0;
 export const ZERO_INV_REF = new Uint8Array(INV_REF_LEN);
-
-function u32le(v: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, true);
-  return b;
-}
-
-function u64le(v: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, v, true);
-  return b;
-}
 
 function isZero32(b: Uint8Array): boolean {
   let acc = 0;
@@ -310,7 +299,7 @@ export class IncomingViewingKey {
 /**
  * Capability 2: Watch-Only `FullViewingKey` (`audfvk1…`, `192 B`) — ZERO `spendSk`!
  * Can decrypt ALL incoming X-Wing mails, Contact Channels, `55 B` SelfBackups, AND DeFi swap memos,
- * AND compute exact nullifiers `nf = H_NF(nk, rho, globalPos)` to track live spentness & exact balances!
+ * AND compute nullifiers `nf = H_NF(nk, rho, globalPos)` to tell which notes are spent.
  */
 export class FullViewingKey {
   readonly ownerPk: DigestKb;
@@ -336,11 +325,6 @@ export class FullViewingKey {
 
   get x25519Sk(): Uint8Array {
     return this.ivk.x25519Sk;
-  }
-
-  /** Alias for `selfBackupKey` for ergonomic familiarity. */
-  get selfViewKey(): Uint8Array {
-    return this.selfBackupKey;
   }
 
   defiViewKey(): Uint8Array {
@@ -430,9 +414,6 @@ export class FullViewingKey {
   }
 }
 
-/** Alias for `FullViewingKey` (Mode 2 Watch-Only Key with zero `spendSk`). */
-export type ReadOnlyViewKey = FullViewingKey;
-
 export class AudrenIdentity {
   readonly spendSk: DigestKb;
   readonly nk: DigestKb;
@@ -480,10 +461,6 @@ export class AudrenIdentity {
     return this.fvk.selfBackupKey;
   }
 
-  get selfViewKey(): Uint8Array {
-    return this.fvk.selfBackupKey;
-  }
-
   defiViewKey(): Uint8Array {
     return this.fvk.defiViewKey();
   }
@@ -500,11 +477,6 @@ export class AudrenIdentity {
   /** Export merchant `IncomingViewingKey` (`audivk1…`, ZERO `spendSk`, ZERO `nk`!). */
   exportIvk(): IncomingViewingKey {
     return this.fvk.exportIvk();
-  }
-
-  /** Alias for `exportFvk()`. */
-  exportReadOnlyViewKey(): FullViewingKey {
-    return this.exportFvk();
   }
 }
 
@@ -841,10 +813,6 @@ export function openSelfBackupWithKey(
   return { rho, amount, assetId, cm, invRef };
 }
 
-/** Aliases of `openSelfBackupWithKey`. */
-export const openSelfBackupWithViewKey = openSelfBackupWithKey;
-export const openSelfBackup = openSelfBackupWithKey;
-
 // =============================================================================
 // 6. Unlinkable Per-Swap Ephemeral DeFi Keys & On-Chain Dynamic Memos (`146 B`)
 // =============================================================================
@@ -1157,7 +1125,7 @@ export function recoverOutgoingContactChannel(
     let maxUsedEpoch = -1;
     // Scan every CONTACT_CH memo from `baseChannel` (rotEpoch = 0) so out-of-order lower-epoch memos are never missed!
     for (const memo of ledger.memos) {
-      if (memo.flags !== 4 /* MEMO_FLAG.CONTACT_CH */ || memo.globalPos >= ledger.leaves.length) continue;
+      if (memo.flags !== MEMO_FLAG.CONTACT_CH || memo.globalPos >= ledger.leaves.length) continue;
       const expectedCm = ledger.leaves[memo.globalPos];
       const hit = baseChannel.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, memo.viewTag, memo.payload, maxRot, expectedCm);
       if (hit) {
@@ -1262,5 +1230,3 @@ export function sendStealthXwingSeedRecoverable(
   const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);
   return { ...built, channelIndex: next };
 }
-
-export { u64le };

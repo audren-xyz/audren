@@ -439,14 +439,11 @@ dependencies = [
 name = "audren-client"
 version = "1.0.0"
 dependencies = [
- "agave-feature-set",
  "audren-core",
  "audren-prover",
  "audren-stark-core",
  "bs58",
  "litesvm",
- "rand 0.8.8",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "solana-account",
@@ -455,12 +452,9 @@ dependencies = [
  "solana-keypair",
  "solana-message",
  "solana-program-pack",
- "solana-rent",
  "solana-signer",
- "solana-system-interface",
  "solana-transaction",
  "spl-token-2022-interface",
- "wincode",
  "zeroize",
 ]
 
@@ -480,30 +474,22 @@ dependencies = [
 name = "audren-ffi"
 version = "1.0.0"
 dependencies = [
- "agave-feature-set",
  "audren-client",
  "audren-core",
  "audren-prover",
- "audren-stark-core",
  "bs58",
  "litesvm",
  "rand 0.8.8",
  "serde_json",
- "sha2 0.10.9",
  "solana-account",
  "solana-address 2.8.0",
  "solana-instruction 3.5.1",
  "solana-keypair",
  "solana-message",
- "solana-program-pack",
- "solana-rent",
  "solana-signer",
- "solana-system-interface",
  "solana-transaction",
- "spl-token-2022-interface",
  "thiserror 2.0.21",
  "uniffi",
- "wincode",
  "zeroize",
 ]
 
@@ -526,7 +512,6 @@ dependencies = [
  "getrandom 0.2.17",
  "hkdf",
  "ml-kem",
- "rayon",
  "sha2 0.10.9",
  "sha3 0.10.9",
  "x25519-dalek",
@@ -952,31 +937,6 @@ checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "crossbeam-deque"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-utils"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crunchy"
@@ -2412,26 +2372,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rayon"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
-name = "rayon-core"
-version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
-dependencies = [
- "crossbeam-deque",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2548,15 +2488,6 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde-big-array"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11fc7cc2c76d73e0f27ee52abbd64eec84d46f370c88371120433196934e4b7f"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -3299,8 +3230,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8e7db78c122d02189619490b1fef04a2a042c389662920617c0e6381fdf8fdd"
 dependencies = [
  "num-traits",
- "serde",
- "serde_derive",
  "solana-program-error",
 ]
 
@@ -3437,8 +3366,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef4b58f6d685adebefc945f28cf051cf3c11e295233e6dd3adfc0a71c3c6fb76"
 dependencies = [
  "blake3",
- "serde",
- "serde_derive",
  "solana-address 2.8.0",
  "solana-hash",
  "solana-instruction 3.5.1",
@@ -3817,8 +3744,6 @@ checksum = "fe45ce95700ac8045e422344b88e273843d70185873cc1cc880ba06dd9fa9002"
 dependencies = [
  "five8",
  "serde",
- "serde-big-array",
- "serde_derive",
  "solana-ed25519",
  "solana-sanitize",
  "wincode",
@@ -4091,8 +4016,6 @@ version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "444a979f617ef7ed4e01aa228800df52d0af55f533e1840e8d48d468e607885f"
 dependencies = [
- "serde",
- "serde_derive",
  "solana-address 2.8.0",
  "solana-hash",
  "solana-instruction 3.5.1",
@@ -4131,8 +4054,6 @@ version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a37cf28c58b03878d38c38411f0414d3a99a9e3b7e5ebb0f83f3317b2796d18"
 dependencies = [
- "serde",
- "serde_derive",
  "solana-instruction-error",
  "solana-sanitize",
 ]

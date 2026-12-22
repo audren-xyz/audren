@@ -33,9 +33,10 @@ import {
 } from "@audren-xyz/sdk";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
-import { WalletGateway, gatewayAmount } from "@/lib/gateway-fee";
+import { WalletGateway } from "@/lib/gateway-fee";
 import { checkGatewayUrl, explainOperationError, gatewayReported } from "@/lib/gateway-url";
 import { AUDREN } from "@/lib/protocol";
+import { gatewayAmount } from "@/lib/withdrawal-plan";
 import s from "./SubpageShell.module.css";
 
 interface CustomRateRow {
@@ -389,7 +390,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         nonWsolCatalog ??
         WSOL_MINT;
       try {
-        const q: GatewayQuoteResponse = await client.quote({ operation: "spend", mint: quoteMint, hasXwing: false, hasCompactMemo: true });
+        const q: GatewayQuoteResponse = await client.quote({ operation: "spend", mint: quoteMint, hasXwing: false });
         if (seq !== probeSeqRef.current) return;
         const qFeeAtomic = gatewayAmount(q.totalFeeAtomic);
         const isSponsoredQuote = qFeeAtomic === 0n;
@@ -421,10 +422,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         }
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
-          ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeDest)),
+          ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeAta)),
           detail: isSponsoredQuote
             ? `Quoted ${formattedQuote} (sponsored)`
-            : `Quoted ${formattedQuote} · feeDest ${shortMintLabel(q.feeDest)}${q.feeDestExists === false ? " (auto-creates on first tx)" : ""} · ${gatewayReported(`pricing source ${q.pricingSource ?? "not stated"}`)}`,
+            : `Quoted ${formattedQuote} · fee account ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (created by the first relay that pays into it)" : ""} · ${gatewayReported(`pricing source ${q.pricingSource ?? "not stated"}`)}`,
           fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
         });
       } catch (quoteErr) {

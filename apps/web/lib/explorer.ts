@@ -1,6 +1,6 @@
 import { isPubkeyString, isTxSignature } from "@audren-xyz/sdk";
 
-export type ExplorerCluster = "mainnet-beta" | "devnet";
+type ExplorerCluster = "mainnet-beta" | "devnet";
 
 function clusterQuery(cluster: ExplorerCluster): string {
   return cluster === "devnet" ? "?cluster=devnet" : "";

@@ -20,10 +20,10 @@ export type WalletTab = "deposit" | "send" | "links" | "card" | "defi" | "exit";
 export type ClusterId = "mainnet-beta" | "devnet";
 export type SubmissionMode = "gateway" | "custom" | "direct";
 
-export interface BrowserWalletProvider {
+interface BrowserWalletProvider {
   isPhantom?: boolean;
   isSolflare?: boolean;
-  publicKey?: { toBase58(): string; toBytes?(): Uint8Array };
+  publicKey?: { toBase58(): string };
   connect(opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: { toBase58(): string } }>;
   signTransaction?(tx: unknown): Promise<{ serialize(): Uint8Array }>;
   signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
@@ -167,7 +167,7 @@ export function isDisplayableBalance(atomic: bigint, decimals: number): boolean 
 }
 
 /** True when `atomic` renders as a non-dust balance at 4-decimal compact display precision (>= 0.0001). */
-export function isCompactDisplayableBalance(atomic: bigint, decimals: number): boolean {
+function isCompactDisplayableBalance(atomic: bigint, decimals: number): boolean {
   return atomic > 0n && formatTokenAmount(atomic, decimals, 4) !== "0";
 }
 
@@ -246,22 +246,16 @@ export function assetIdKey(aid: AssetIdKb): string {
 // Cached Verified WASM Prover & Non-Blocking Worker Prover
 // =============================================================================
 
-let cachedProverPromise: Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> | null = null;
+let cachedProverPromise: Promise<AudrenWasmProver> | null = null;
 let cachedWorkerClient: AudrenWorkerProverClient | null = null;
 
-export function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> {
+export function loadVerifiedProver(): Promise<AudrenWasmProver> {
   if (!cachedProverPromise) {
     const wasmUrl = `/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}`;
-    cachedProverPromise = AudrenWasmProver.fromUrl(wasmUrl, true)
-      .then((prover) => ({
-        prover,
-        wasmSha: AUDREN.wasmSha256,
-        wasmBytes: AUDREN.wasmBytes,
-      }))
-      .catch((err) => {
-        cachedProverPromise = null;
-        throw err;
-      });
+    cachedProverPromise = AudrenWasmProver.fromUrl(wasmUrl, true).catch((err) => {
+      cachedProverPromise = null;
+      throw err;
+    });
   }
   return cachedProverPromise;
 }
@@ -288,6 +282,6 @@ export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<W
     }
   }
   await yieldToPaint();
-  const { prover } = await loadVerifiedProver();
+  const prover = await loadVerifiedProver();
   return prover.proveSpend(req);
 }

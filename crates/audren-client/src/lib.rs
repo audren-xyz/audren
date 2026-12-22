@@ -890,8 +890,8 @@ impl AudrenWallet {
         map
     }
 
-    /// Fast ownership matcher (`< 0.05 ms`) for an on-chain `CardAccount` (`AUDRCRD1`); see
-    /// [`match_card_account_to_seed`] for exactly which fields the match authenticates.
+    /// Ownership matcher for an on-chain `CardAccount` (`AUDRCRD1`); see
+    /// [`match_card_account_to_seed`] for its cost and for exactly which fields the match authenticates.
     pub fn match_card_account(
         &self,
         parsed: &ParsedCardAccount,
@@ -914,7 +914,7 @@ impl AudrenWallet {
         recipient_xwing_pk: &[u8; XWING_PK_LEN],
         ledger: &AudrenLedgerState,
         max_rotations: u32,
-    ) -> Option<RecoveredOutgoingContactChannel> {
+    ) -> Result<Option<RecoveredOutgoingContactChannel>, &'static str> {
         recover_outgoing_contact_channel(
             program_id,
             cluster,
@@ -1075,8 +1075,9 @@ pub fn cluster_card_nonce_offset(cluster: &str) -> u64 {
     }
 }
 
-/// Compute a Spending Card's `32 B` `recovery_root` (`525` SHA-256 calls, `< 0.05 ms`) WITHOUT building
-/// the 1,024-leaf WOTS+ Merkle tree (`537,600` hashes).
+/// Compute a Spending Card's `32 B` `recovery_root` (`561` SHA-256 calls: 35 chain secrets, 35 × 15
+/// chain steps and one public-key hash) without building the 1,024-leaf WOTS+ Merkle tree, which
+/// takes that many for every leaf.
 pub fn derive_card_recovery_root(recovery_seed: &[u8; 32], card_id: &[u8; 32]) -> [u8; 32] {
     let mut pk_flat = [0u8; WOTS_SIG_LEN];
     for ch in 0..WOTS_CHAINS {
@@ -1092,7 +1093,7 @@ pub fn derive_card_recovery_root(recovery_seed: &[u8; 32], card_id: &[u8; 32]) -
 }
 
 /// Compute the deterministic `576 B` stateless Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
-/// in `< 0.05 ms` WITHOUT building the 1,024-leaf WOTS+ tree. Matches `PqSpendingCard::sign_reclaim` byte-for-byte.
+/// without building the 1,024-leaf WOTS+ tree. Matches `PqSpendingCard::sign_reclaim` byte-for-byte.
 pub fn sign_card_cold_reclaim_fast(
     recovery_seed: &[u8; 32],
     card_id: &[u8; 32],
@@ -1332,8 +1333,9 @@ impl std::fmt::Debug for MatchedCardAccount {
     }
 }
 
-/// Fast ownership matcher for an on-chain `ParsedCardAccount` (`AUDRCRD1`) that avoids building
-/// the 1,024-leaf WOTS+ tree.
+/// Ownership matcher for an on-chain `ParsedCardAccount` (`AUDRCRD1`) that never builds the
+/// 1,024-leaf WOTS+ tree: it costs four SHA-256 calls per candidate nonce, and tries `max_nonce`
+/// (at most 4,096) nonces per offset before it reports that the card is not this seed's.
 ///
 /// What a match proves: this seed derives `card_id` for the account's
 /// `(asset_kind, mint_key, reclaim_dest, inactivity_slots)`, derives its `recovery_root`, and the
@@ -1353,10 +1355,9 @@ pub fn match_card_account_to_seed(
     nonce_offsets: Option<&[u64]>,
 ) -> Option<MatchedCardAccount> {
     let cap = max_nonce.clamp(1, 4096);
-    let default_offsets: Vec<u64> = if cluster.trim().eq_ignore_ascii_case("devnet") {
-        vec![1_000_000, 0]
-    } else {
-        vec![0]
+    let default_offsets: Vec<u64> = match cluster_card_nonce_offset(cluster) {
+        0 => vec![0],
+        offset => vec![offset, 0],
     };
     let offsets = nonce_offsets.unwrap_or(&default_offsets);
     let mint_key = if parsed.asset_kind == 0 { [0u8; 32] } else { parsed.mint_key };
@@ -1515,7 +1516,8 @@ impl std::fmt::Debug for RecoveredOutgoingContactChannel {
 pub const CONTACT_CHANNEL_INDICES: u32 = 64;
 
 /// Recover an outgoing seed-derived Contact Channel purely from `(program_id, cluster, epoch, sender_seed, recipient_owner_pk, recipient_xwing_pk)` + `ledger`.
-/// The channel of the highest first-contact index found on chain is returned.
+/// The channel of the highest first-contact index found on chain is returned, `Ok(None)` when there is
+/// none. An empty cluster label or an invalid recipient key is an error, not "no channel".
 #[allow(clippy::too_many_arguments)]
 pub fn recover_outgoing_contact_channel(
     program_id: &[u8; 32],
@@ -1526,7 +1528,7 @@ pub fn recover_outgoing_contact_channel(
     recipient_xwing_pk: &[u8; XWING_PK_LEN],
     ledger: &AudrenLedgerState,
     max_rotations: u32,
-) -> Option<RecoveredOutgoingContactChannel> {
+) -> Result<Option<RecoveredOutgoingContactChannel>, &'static str> {
     let eff_rot = max_rotations.clamp(1, MAX_CHANNEL_ROTATIONS);
     let owner_bytes = digest_to_bytes(recipient_owner_pk);
 
@@ -1539,8 +1541,7 @@ pub fn recover_outgoing_contact_channel(
             &owner_bytes,
             recipient_xwing_pk,
             channel_index,
-        )
-        .ok()?;
+        )?;
         let (_rho, _cm, probe_mail, base_ch) = send_stealth_xwing_deterministic(
             recipient_owner_pk,
             recipient_xwing_pk,
@@ -1548,8 +1549,7 @@ pub fn recover_outgoing_contact_channel(
             [Kb::ZERO, Kb::ZERO],
             [0u8; INV_REF_LEN],
             *coins,
-        )
-        .ok()?;
+        )?;
         let ct_xwing = &probe_mail[..XWING_CT_LEN];
         let Some(mail_hit) = ledger.mails.iter().find(|m| &m.mail[..XWING_CT_LEN] == ct_xwing) else {
             continue;
@@ -1582,15 +1582,15 @@ pub fn recover_outgoing_contact_channel(
                 ready_ch.rotate();
             }
         }
-        return Some(RecoveredOutgoingContactChannel {
+        return Ok(Some(RecoveredOutgoingContactChannel {
             channel_index,
             next_rot_epoch: ready_ch.rot_epoch,
             channel: ready_ch,
             first_contact_global_pos: mail_hit.global_pos,
             repeat_payments,
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 /// Seed-recoverable first-contact X-Wing mail sender, strictly scoped to `(program_id, cluster, epoch)`.
@@ -1963,6 +1963,7 @@ mod contact_ch_self_backup_tests {
                 &ledger,
                 32,
             )
+            .expect("valid inputs")
             .expect("recover outgoing channel");
         assert_eq!(rec_ch.channel_index, 0);
         assert_eq!(rec_ch.first_contact_global_pos, 1);
@@ -1979,6 +1980,7 @@ mod contact_ch_self_backup_tests {
                 &ledger,
                 32,
             )
+            .unwrap()
             .is_none());
 
         // Pinning already-used channel_index=0 MUST fail closed
@@ -2039,6 +2041,7 @@ mod contact_ch_self_backup_tests {
         });
         let found = alice
             .recover_outgoing_contact_channel(&pid, "mainnet-beta", 0, &bob.owner_pk(), &bob.public_address().xwing_pk, &only_last, 32)
+            .unwrap()
             .expect("the last index is found");
         assert_eq!(found.channel_index, last);
 
@@ -2305,9 +2308,13 @@ mod authenticated_scan_tests {
         assert!(recover_outgoing_contact_channel(
             &[0x11u8; 32], "mainnet-beta", 0, &[0x91u8; 32], &bob.owner_pk(), &xwing_pk, &ledger, u32::MAX,
         )
+        .unwrap()
         .is_none());
 
-        // An empty cluster label is reported, not asserted on.
+        // An empty cluster label is reported, not asserted on and not mistaken for an empty result.
+        assert!(alice
+            .recover_outgoing_contact_channel(&[0x11u8; 32], " ", 0, &bob.owner_pk(), &xwing_pk, &ledger, 8)
+            .is_err());
         assert!(derive_sender_bearer_seed(&[0x91u8; 32], &[0x11u8; 32], "", 0, 0).is_err());
         assert!(alice.derive_sender_bearer_seed(&[0x11u8; 32], " \t", 0, 0).is_err());
         assert!(alice.derive_sender_bearer_seed(&[0x11u8; 32], "devnet", 0, 0).is_ok());

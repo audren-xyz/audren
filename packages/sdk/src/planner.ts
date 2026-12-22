@@ -1,6 +1,5 @@
 /**
- * Intelligent Payment Planner, Automatic 1-or-2 Note Selection, Contact-Channel Book,
- * Adaptive `4 kB / 8 kB / 12 kB` Transaction Plan Estimator, and Actionable `AudrenError` Translation.
+ * Automatic 1-or-2 note selection, the contact-channel book, and plain-language `AudrenError` messages.
  */
 
 import { AUDREN_ERROR } from "./constants.js";
@@ -190,17 +189,23 @@ export class ContactChannelBook {
 // 3. Actionable On-Chain AudrenError Translation (`7101..=7149`)
 // =============================================================================
 
+const AUDREN_ERROR_CODES: ReadonlySet<number> = new Set(Object.values(AUDREN_ERROR));
+
+/**
+ * The first number in `message` that is an Audren error code, or `NaN`. Reads the forms Solana reports a
+ * program error in: `custom program error: 0x1bc5`, `Custom(7109)` and `{"Custom":7109}`. Other hex
+ * numbers, such as an instruction tag, are skipped.
+ */
+function findAudrenErrorCode(message: string): number {
+  for (const m of message.matchAll(/Custom"?\s*[(:]\s*(\d+)|0x([0-9a-f]+)|error\s+(\d+)/gi)) {
+    const code = m[2] !== undefined ? parseInt(m[2], 16) : Number(m[1] ?? m[3]);
+    if (AUDREN_ERROR_CODES.has(code)) return code;
+  }
+  return NaN;
+}
+
 export function describeAudrenError(codeOrMessage: number | string): string {
-  const code =
-    typeof codeOrMessage === "number"
-      ? codeOrMessage
-      : (() => {
-          const m = String(codeOrMessage).match(/Custom\((\d+)\)|0x([0-9a-fA-F]+)|error\s+(\d{4})/i);
-          if (!m) return NaN;
-          if (m[1]) return Number(m[1]);
-          if (m[2]) return parseInt(m[2], 16);
-          return Number(m[3]);
-        })();
+  const code = typeof codeOrMessage === "number" ? codeOrMessage : findAudrenErrorCode(codeOrMessage);
 
   switch (code) {
     case AUDREN_ERROR.BadInstruction: return "Malformed Audren instruction payload or missing required account.";

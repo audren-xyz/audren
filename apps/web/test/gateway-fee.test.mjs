@@ -10,12 +10,12 @@ const {
   canApproveFee,
   WalletGateway,
   describeRejectedFee,
-  gatewayAmount,
   gatewayRelay,
   isFeeApproved,
   judgeGatewayFee,
   previewFeeWarning,
 } = await loadLib("gateway-fee");
+const { gatewayAmount, resolveSpendFeeQuote } = await loadLib("withdrawal-plan");
 
 const SOL = { mint: SYSTEM_PROGRAM_ID, isNativeSol: true, decimals: 9, symbol: "SOL" };
 const USDC = { mint: USDC_MINT, isNativeSol: false, decimals: 6, symbol: "USDC" };
@@ -28,7 +28,7 @@ function quotingGateway(totalFeeAtomic, feeMint = SYSTEM_PROGRAM_ID) {
   const gateway = new WalletGateway(GW, {
     fetch: async (url, init) => {
       requests.push({ path: new URL(String(url)).pathname, body: init.body ? JSON.parse(init.body) : null });
-      const quote = { quoteId: "quote-1", expiresAtMs: Date.now() + 60_000, totalFeeAtomic, baseFeeLamports: "5000", feeMint, feeDest: SYSTEM_PROGRAM_ID };
+      const quote = { quoteId: "quote-1", expiresAtMs: Date.now() + 60_000, totalFeeAtomic, baseFeeLamports: "5000", feeMint, feeAta: SYSTEM_PROGRAM_ID };
       return new Response(JSON.stringify(quote), { status: 200, headers: { "content-type": "application/json" } });
     },
   });
@@ -61,8 +61,8 @@ test("The wallet's gateway handle cannot relay; proofs and taps leave only throu
 test("Gateway amounts must be unsigned 64-bit decimal strings", () => {
   assert.equal(gatewayAmount("0"), 0n);
   assert.equal(gatewayAmount("18446744073709551615"), 18446744073709551615n);
-  for (const bad of ["-1", "18446744073709551616", "1e3", "0x10", " 5", "", 5, null, undefined, "1.5"]) {
-    assert.throws(() => gatewayAmount(bad), /not a valid amount/, `must reject ${String(bad)}`);
+  for (const bad of ["-1", "18446744073709551616", "1e3", "0x10", " 5", "", 5, -3, 1.5, 7n, null, undefined, "1.5"]) {
+    assert.throws(() => gatewayAmount(bad), { name: "RangeError", message: /not a valid amount/ }, `must reject ${String(bad)}`);
   }
 });
 
@@ -159,15 +159,9 @@ test("Rejected-fee wording names the fee, the reason and the normal ceiling", ()
   assert.match(mint.sentence, /different token/);
 });
 
-test("One parser decides what a gateway amount is, for quotes and for fee planning alike", async () => {
-  const plan = await loadLib("withdrawal-plan");
-  assert.equal(plan.gatewayAmount("5000"), gatewayAmount("5000"));
-  for (const bad of ["-1", "1.5", "0x10", "", "18446744073709551616", -3, 1.5, 7, 7n, null]) {
-    assert.throws(() => plan.gatewayAmount(bad), RangeError, `must reject ${String(bad)}`);
-    assert.throws(() => gatewayAmount(bad), RangeError);
-  }
+test("Fee planning refuses a quote whose fee is not a valid amount", async () => {
   await assert.rejects(
-    plan.resolveSpendFeeQuote({ notes: [], assetId: [0, 0], targetAmount: 1n, fetchQuote: async () => ({ totalFeeAtomic: "-100" }) }),
+    resolveSpendFeeQuote({ notes: [], assetId: [0, 0], targetAmount: 1n, fetchQuote: async () => ({ totalFeeAtomic: "-100" }) }),
     RangeError,
   );
 });

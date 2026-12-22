@@ -10,23 +10,19 @@ import {
   CARD_PROOF_LEN,
   CARD_RECLAIM_SIG_LEN,
   DEFAULT_PROGRAM_ID,
-  DEFI_REC_LEN,
   DEP_FLAGS,
   EXEC_EXT_FLAGS,
   EXEC_FLAGS,
   FINISH_FLAGS,
   IX_TAG,
   KEM_MODE_XWING,
-  SELF_BACKUP_LEN,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
-  STEALTH_XWING_MAIL_LEN,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID,
   TKT_FLAGS,
   TOKEN_2022_PROGRAM_ID,
-  VIEW_TAG_LEN,
   XWING_PK_LEN,
   RESERVED_ACCOUNT_KEYS,
 } from "./constants.js";
@@ -54,6 +50,9 @@ import {
   rootHistPda,
   sha256Slices,
   stealthDirPda,
+  u16le,
+  u32le,
+  u64le,
   utf8,
   vaultAtaPda,
   vaultAuthPda,
@@ -61,24 +60,6 @@ import {
 import { digestToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import type { AccountMeta, SolanaInstruction } from "./solana-tx.js";
 import { hashDefiRecBundle } from "./xwing.js";
-
-function u16le(v: number): Uint8Array {
-  const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v & 0xffff, true);
-  return b;
-}
-
-function u32le(v: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, true);
-  return b;
-}
-
-function u64le(v: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, v, true);
-  return b;
-}
 
 const ZERO32 = new Uint8Array(32);
 
@@ -88,7 +69,7 @@ export function computeTimelockHash(epoch: number, subPayload: Uint8Array): Uint
 }
 
 /**
- * Compute `(routerIxHash, routerAccsHash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
+ * The router account keys and one writable flag per account, as the program hashes them.
  *
  * The program hashes each router account with the writable flag it has at run time, and Solana makes
  * an account that is writable in any position writable in every position. A repeated account is
@@ -98,11 +79,7 @@ export function computeTimelockHash(epoch: number, subPayload: Uint8Array): Uint
  * read-only) cannot be known here: pass accounts through `normalizeRouterAccountsForHash` first, and
  * put those same normalised accounts in the instruction.
  */
-export function hashRouterSpec(
-  routerIxData: Uint8Array,
-  routerAccs: readonly AccountMeta[],
-): { routerIxHash: Uint8Array; routerAccsHash: Uint8Array } {
-  const routerIxHash = sha256Slices(routerIxData);
+function routerAccountKeysAndFlags(routerAccs: readonly AccountMeta[]): { keys: Uint8Array; flags: Uint8Array } {
   const keys = new Uint8Array(routerAccs.length * 32);
   const flags = new Uint8Array(routerAccs.length);
   const writableSomewhere = new Set<string>();
@@ -111,8 +88,24 @@ export function hashRouterSpec(
     keys.set(pubkeyBytes(routerAccs[i].pubkey), i * 32);
     flags[i] = writableSomewhere.has(routerAccs[i].pubkey) ? 1 : 0;
   }
-  const routerAccsHash = sha256Slices(keys, flags);
-  return { routerIxHash, routerAccsHash };
+  return { keys, flags };
+}
+
+/**
+ * Compute `(routerIxHash, routerAccsHash)` for `0x0D/0x0E` and `0x12 CardSwap`. Pass the accounts through
+ * `normalizeRouterAccountsForHash` first, and put those same normalised accounts in the instruction.
+ */
+export function hashRouterSpec(
+  routerIxData: Uint8Array,
+  routerAccs: readonly AccountMeta[],
+): { routerIxHash: Uint8Array; routerAccsHash: Uint8Array } {
+  const { keys, flags } = routerAccountKeysAndFlags(routerAccs);
+  return { routerIxHash: sha256Slices(routerIxData), routerAccsHash: sha256Slices(keys, flags) };
+}
+
+/** `"VUS|" || valid_until_slot_le`, which the program appends to a proof's context when the user sets an expiry slot. */
+function validUntilParts(validUntilSlot: bigint | undefined): Uint8Array[] {
+  return validUntilSlot === undefined ? [] : [utf8("VUS|"), u64le(validUntilSlot)];
 }
 
 /** Compute `0x04 SpendMasp` & `0x13 StartResumableSpend` 32-byte Fiat-Shamir `domain_ctx` matching `program/src/spend.rs` byte-for-byte. */
@@ -146,25 +139,6 @@ export function computeSpendCtx(params: {
       : ZERO32;
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
   const semanticFlags = params.flags & ~(SPEND_FLAGS.PROOF_IN_ACC | SPEND_FLAGS.AUTO_CLOSE_PROOF);
-  if (params.validUntilSlot !== undefined) {
-    return sha256Slices(
-      utf8("AUDR-SPEND-CTX|"),
-      pid,
-      u32le(params.epoch),
-      new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff]),
-      u32le(params.targetSeq),
-      u64le(params.pubAmount),
-      u64le(params.relayerFee),
-      recipK,
-      feeK,
-      vaultK,
-      sbHash,
-      bobMailHash,
-      boundK,
-      utf8("VUS|"),
-      u64le(params.validUntilSlot),
-    );
-  }
   return sha256Slices(
     utf8("AUDR-SPEND-CTX|"),
     pid,
@@ -179,6 +153,7 @@ export function computeSpendCtx(params: {
     sbHash,
     bobMailHash,
     boundK,
+    ...validUntilParts(params.validUntilSlot),
   );
 }
 
@@ -211,44 +186,10 @@ export function computeDefiCtx(params: {
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const recHash = hashDefiRecBundle(params.recBundle);
   const rIxHash = sha256Slices(params.routerIxData);
-  const keys = new Uint8Array(params.routerAccs.length * 32);
-  const wflags = new Uint8Array(params.routerAccs.length);
-  // As in `hashRouterSpec`: an account writable in any position is writable in every position at run time.
-  const writableSomewhere = new Set<string>();
-  for (const a of params.routerAccs) if (a.isWritable) writableSomewhere.add(a.pubkey);
-  for (let i = 0; i < params.routerAccs.length; i++) {
-    keys.set(pubkeyBytes(params.routerAccs[i].pubkey), i * 32);
-    wflags[i] = writableSomewhere.has(params.routerAccs[i].pubkey) ? 1 : 0;
-  }
+  const { keys, flags } = routerAccountKeysAndFlags(params.routerAccs);
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
   const semanticFlags =
     params.flags & ~(EXEC_FLAGS.PROOF_IN_ACC | EXEC_FLAGS.AUTO_CLOSE_PROOF | EXEC_FLAGS.MEMO_PAGE2);
-  if (params.validUntilSlot !== undefined) {
-    return sha256Slices(
-      utf8("AUDR-DEFI-CTX|"),
-      pid,
-      u32le(params.epoch),
-      new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff, params.routerAccs.length & 0xff]),
-      u32le(params.targetSeq),
-      u64le(params.swapInAmount),
-      u64le(params.relayerFee),
-      u64le(params.minOut),
-      pubkeyBytes(params.srcVault),
-      pubkeyBytes(params.dstVault),
-      pubkeyBytes(params.escrowSrcAta),
-      pubkeyBytes(params.escrowDstAta),
-      recHash,
-      feeK,
-      pubkeyBytes(params.routerProg),
-      rIxHash,
-      keys,
-      wflags,
-      sbHash,
-      boundK,
-      utf8("VUS|"),
-      u64le(params.validUntilSlot),
-    );
-  }
   return sha256Slices(
     utf8("AUDR-DEFI-CTX|"),
     pid,
@@ -267,9 +208,10 @@ export function computeDefiCtx(params: {
     pubkeyBytes(params.routerProg),
     rIxHash,
     keys,
-    wflags,
+    flags,
     sbHash,
     boundK,
+    ...validUntilParts(params.validUntilSlot),
   );
 }
 
@@ -1561,5 +1503,3 @@ export function ixPinCheckpoint(params?: { programId?: string; epoch?: number })
     data: new Uint8Array([IX_TAG.PinCheckpoint]),
   };
 }
-
-export { DEFI_REC_LEN, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN };

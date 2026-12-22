@@ -64,8 +64,8 @@ function fakeRpc() {
         mints: [],
         classicSplMints: [],
         poolAccounts: [
-          { mint: FAKE_USDC, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "x", vaultBalance: 0n },
-          { mint: HONEST, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "y", vaultBalance: 0n },
+          { mint: FAKE_USDC, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "x" },
+          { mint: HONEST, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "y" },
         ],
       };
     },

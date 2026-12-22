@@ -9,7 +9,6 @@ import {
   parseTokenAmount,
   parseU64Decimal,
   selectSpendableNotes,
-  stealthDirPda,
   type AssetIdKb,
   type GatewayQuoteRequest,
   type AudrenLedgerState,
@@ -18,48 +17,31 @@ import {
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 import { NoteQuotes, largestTwoNotes, largestTwoTotal, notesOfAsset, quotePayment, refusesThisKind, selectionOf, totalOf, type CountNewShards, type QuotedNotes } from "./note-quotes";
+import { runExclusive } from "./named-lock";
 
-export { largestTwoNotes, largestTwoTotal, selectionOf, type CountNewShards } from "./note-quotes";
-
-export type PaymentPlanRoute =
+type ResolvedWithdrawalRoute =
   | "full_exit"
   | "partial_spend_payout"
   | "blocked"
   | "insufficient_balance"
   | "consolidate_first";
 
-export interface PaymentPlan {
-  route: PaymentPlanRoute;
+interface PaymentPlan {
+  route: ResolvedWithdrawalRoute;
   selection: NoteSelectionResult;
-  feeDeductedFromExit: boolean;
   summary: string;
-  privacyNote: string;
 }
 
-function planPaymentRoute(params: {
-  intent: "public_payout";
-  mint: string;
-  amount: bigint;
-  feeAtomic: bigint;
-  notes: readonly RecoveredNote[];
-  poolPauseState: number;
-}): PaymentPlan {
-  const { mint, amount, feeAtomic, notes, poolPauseState } = params;
-  const assetId = deriveAssetId(mint);
+/** The route of a payout without a relay fee: the wallet pays the network itself, or the pool is paused. */
+function planWithoutFee(selection: NoteSelectionResult, poolPauseState: number): PaymentPlan {
   if (poolPauseState >= PAUSE_STATE.HARD) {
-    const sel = selectSpendableNotes(notes, assetId, amount);
     return {
       route: "blocked",
-      selection: sel,
-      feeDeductedFromExit: false,
-      summary: "Pool is hard-frozen by governance — withdrawals are temporarily paused.",
-      privacyNote: "Your shielded notes remain intact and verifiable via seed recovery.",
+      selection,
+      summary: "The pool is paused, so withdrawals are closed for now. Your notes stay yours and can be withdrawn once the pool reopens.",
     };
   }
-
-  const grossSel = selectSpendableNotes(notes, assetId, amount);
-  if (grossSel.ok && grossSel.exactMatch && grossSel.totalSelected > feeAtomic) return grossExitPlan(grossSel);
-  return planWithFee(selectSpendableNotes(notes, assetId, amount + feeAtomic), poolPauseState);
+  return selection.ok && selection.exactMatch ? grossExitPlan(selection) : planWithFee(selection, poolPauseState);
 }
 
 /** The amount is exactly one or two notes: they leave as a whole and the fee comes out of the payout. */
@@ -67,9 +49,7 @@ function grossExitPlan(selection: NoteSelectionResult): PaymentPlan {
   return {
     route: "full_exit",
     selection,
-    feeDeductedFromExit: true,
-    summary: "Full public exit via SpendMasp (zero private change; stays open under Soft Pause within the token’s withdrawal cap).",
-    privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
+    summary: "Whole notes leave your Vault, so no private change is created. This also works during a Soft Pause, within the token’s withdrawal cap.",
   };
 }
 
@@ -80,28 +60,24 @@ function planWithFee(withFeeSel: NoteSelectionResult, poolPauseState: number): P
       return {
         route: "full_exit",
         selection: withFeeSel,
-        feeDeductedFromExit: false,
-        summary: "Full public exit via SpendMasp (exact note match, zero private change).",
-        privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
+        summary: "Your notes cover the amount and the fee exactly, so no private change is created.",
       };
     }
     if (poolPauseState === PAUSE_STATE.SOFT) return softPausedPlan(withFeeSel);
     return {
       route: "partial_spend_payout",
       selection: withFeeSel,
-      feeDeductedFromExit: false,
-      summary: "Direct partial public withdrawal via SpendMasp (single-hop payout + private change back to your Vault).",
-      privacyNote: "Public payout amount and recipient are visible on Solana; your remaining Vault change stays private.",
+      summary: "The recipient is paid publicly and the rest returns to your Vault as private change.",
     };
   }
 
   if (withFeeSel.needsConsolidation) {
+    // A merge leaves the merged amount in the Vault as private change, which a Soft Pause closes too.
+    if (poolPauseState === PAUSE_STATE.SOFT) return softPausedPlan(withFeeSel);
     return {
       route: "consolidate_first",
       selection: withFeeSel,
-      feeDeductedFromExit: false,
-      summary: "Balance spans 3+ small notes — merge 2 notes privately first (2-in/1-out SpendMasp), then withdraw.",
-      privacyNote: "Merging keeps your combined balance completely shielded.",
+      summary: "This amount needs 3 or more notes, and one withdrawal spends at most 2. Merge 2 notes first, then withdraw.",
     };
   }
 
@@ -112,9 +88,7 @@ function insufficientPlan(selection: NoteSelectionResult): PaymentPlan {
   return {
     route: "insufficient_balance",
     selection,
-    feeDeductedFromExit: false,
-    summary: "Insufficient shielded balance to cover withdrawal amount plus relay fee.",
-    privacyNote: "Shield additional funds or lower the withdrawal amount.",
+    summary: "Your Vault balance is too low for this withdrawal, including any relay fee. Withdraw less or deposit more.",
   };
 }
 
@@ -122,9 +96,7 @@ function softPausedPlan(selection: NoteSelectionResult): PaymentPlan {
   return {
     route: "blocked",
     selection,
-    feeDeductedFromExit: false,
-    summary: "Soft Pause is active — full exits (exact 1-or-2-note balance with zero private change, within the token’s withdrawal cap) remain open; partial payouts with new private change are paused.",
-    privacyNote: "Select an exact note balance or leave amount blank for a full exit.",
+    summary: "Soft Pause is active: only withdrawals of one or two whole notes are open, within the token’s withdrawal cap. Enter the exact value of your notes, or leave the amount blank.",
   };
 }
 
@@ -134,21 +106,15 @@ export interface WithdrawalQuoteInfo {
   /** Token the gateway said the fee is quoted in (the System Program address for native SOL). */
   feeMint?: string;
   feeDest?: string;
-  feeAta?: string;
   quoteId?: string;
-  ataRentLam: bigint;
   /** Server-advertised quote expiry timestamp in ms (from `GatewayQuoteResponse.expiresAtMs`). */
   expiresAtMs?: number;
   /** Client timestamp when the quote was fetched. */
   quotedAtMs?: number;
-  /** Gateway pricing mode (`cost-recovery` vs `subsidized`). */
-  pricingMode?: "cost-recovery" | "subsidized";
-  /** Gateway pricing source (`native-sol`, `stablecoin`, `jupiter-price`, `operator-rate`, `subsidized`). */
-  pricingSource?: string;
 }
 
-export const QUOTE_REUSE_SAFETY_MARGIN_MS = 15_000;
-export const QUOTE_FALLBACK_MAX_AGE_MS = 40_000;
+const QUOTE_REUSE_SAFETY_MARGIN_MS = 15_000;
+const QUOTE_FALLBACK_MAX_AGE_MS = 40_000;
 
 export interface WithdrawalPreviewContext {
   mint: string;
@@ -169,16 +135,6 @@ export function formatWithdrawalNotesKey(notes: readonly RecoveredNote[]): strin
 }
 
 /**
- * Strictly filters recovered unspent notes to those belonging to `mint` with positive amount,
- * preserving recovery order so single-asset operations (e.g. blank-amount Withdraw) never mix
- * WSOL/other-asset notes returned by `AudrenLedgerState.recoverFromLedger`.
- */
-export function filterNotesByMint(notes: readonly RecoveredNote[], mint: string): RecoveredNote[] {
-  const aid = deriveAssetId(mint);
-  return notes.filter((n) => n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1]);
-}
-
-/**
  * Strict user-facing decimal parser for Web Vault inputs.
  * Rejects commas (preventing European decimal commas like "0,01" from parsing as "001" = 1.00)
  * and non-decimal syntax before delegating to `parseTokenAmount`.
@@ -193,14 +149,6 @@ export function parseStrictWebAmount(raw: string, decimals: number): bigint {
     throw new Error("Enter a valid decimal number using digits and an optional period (.).");
   }
   return parseTokenAmount(trimmed, decimals);
-}
-
-/**
- * Shared SSOT for blank-amount self-split (preview + execution): halves the spendable balance
- * remaining after relay fees so displayed private change matches the verified proof to the exact atomic unit.
- */
-export function computeDefaultSelfSplitAmount(balance: bigint, feeAtomic: bigint): bigint {
-  return balance > feeAtomic ? (balance - feeAtomic) / 2n : 0n;
 }
 
 export function formatTransferFeeKey(params: {
@@ -278,13 +226,6 @@ export function canReuseWithdrawalPreview(params: {
   return isWithdrawalQuoteReusable(preview.plan, nowMs);
 }
 
-export type ResolvedWithdrawalRoute =
-  | "full_exit"
-  | "partial_spend_payout"
-  | "blocked"
-  | "insufficient_balance"
-  | "consolidate_first";
-
 export interface ResolvedWithdrawalPlan {
   route: ResolvedWithdrawalRoute;
   plan: PaymentPlan;
@@ -299,12 +240,10 @@ export interface ResolvedWithdrawalPlan {
   pubOut: bigint;
   recipientNet: bigint;
   transferFeeHops: 0 | 1;
-  transferFeeWithheld: bigint;
   transferFeeBps: number;
   transferFeeMax?: bigint;
   transferFeeKey: string;
   summary: string;
-  privacyNote: string;
 }
 
 function finalizeResolved(params: {
@@ -353,12 +292,10 @@ function finalizeResolved(params: {
         pubOut: 0n,
         recipientNet: 0n,
         transferFeeHops: applyT22 ? 1 : 0,
-        transferFeeWithheld: h1,
         transferFeeBps: effectiveBps,
         transferFeeMax: effectiveMax,
         transferFeeKey,
         summary: "Net payout after fees is 0 — withdraw a larger amount or switch submission route.",
-        privacyNote: params.plan.privacyNote,
       };
     }
     return {
@@ -372,12 +309,10 @@ function finalizeResolved(params: {
       pubOut,
       recipientNet,
       transferFeeHops: applyT22 ? 1 : 0,
-      transferFeeWithheld: h1,
       transferFeeBps: effectiveBps,
       transferFeeMax: effectiveMax,
       transferFeeKey,
       summary: params.plan.summary,
-      privacyNote: params.plan.privacyNote,
     };
   }
 
@@ -400,18 +335,12 @@ function finalizeResolved(params: {
         pubOut: 0n,
         recipientNet: 0n,
         transferFeeHops: applyT22 ? 1 : 0,
-        transferFeeWithheld: h1,
         transferFeeBps: effectiveBps,
         transferFeeMax: effectiveMax,
         transferFeeKey,
         summary: "Net payout after Token-2022 transfer fees is 0 — enter a larger withdrawal amount.",
-        privacyNote: params.plan.privacyNote,
       };
     }
-    const zeroChangeSummary =
-      privateChange === 0n
-        ? "Exact-amount public withdrawal via SpendMasp (zero private change left in Vault)."
-        : params.plan.summary;
     return {
       route: "partial_spend_payout",
       plan: params.plan,
@@ -423,13 +352,13 @@ function finalizeResolved(params: {
       pubOut,
       recipientNet,
       transferFeeHops: applyT22 ? 1 : 0,
-      transferFeeWithheld: h1,
       transferFeeBps: effectiveBps,
       transferFeeMax: effectiveMax,
       transferFeeKey,
-      summary: zeroChangeSummary,
-      privacyNote:
-        "Public payout amount and recipient are visible on Solana; your remaining Vault balance stays private.",
+      summary:
+        privateChange === 0n
+          ? "Your notes cover the amount and the fee exactly, so no private change is created."
+          : params.plan.summary,
     };
   }
 
@@ -444,25 +373,22 @@ function finalizeResolved(params: {
     pubOut: 0n,
     recipientNet: 0n,
     transferFeeHops: 0,
-    transferFeeWithheld: 0n,
     transferFeeBps: effectiveBps,
     transferFeeMax: effectiveMax,
     transferFeeKey,
     summary: params.plan.summary,
-    privacyNote: params.plan.privacyNote,
   };
 }
 
 /**
- * Single Source of Truth for BOTH live withdrawal preview AND actual withdrawal execution.
+ * Plans a withdrawal. The live preview and the click both call it, so that what is shown is what is sent.
  *
- * Invariants guaranteed across ALL assets (SOL, Classic SPL, Token-2022) and ALL pool states:
- * 1. Preview and click execution ALWAYS agree 100% on route (`0x04 SpendMasp` full exit vs partial payout),
- *    relay fee, private change, Token-2022 hop count, and exact net recipient proceeds.
- * 2. When `route === "full_exit"`, `quote.operation` is ALWAYS `"exit"` (or `null` in Direct Self-Pay).
- * 3. When `route === "partial_spend_payout"`, `quote.operation` is ALWAYS `"spend"` (or `null` in Direct Self-Pay).
- * 4. Multi-note exact exits (`[100, 20]` or `[60, 40, 20]` requesting `100 - exitFee`) ALWAYS discover the
- *    cheaper exact `0x04 SpendMasp` full exit without demanding unnecessary consolidation.
+ * What holds for every asset (SOL, SPL Token, Token-2022) and pool state:
+ * 1. The same inputs give the same route, relay fee, private change, Token-2022 hop count and net payout.
+ * 2. When `route === "full_exit"`, `quote.operation` is `"exit"` (`quote` is `null` in Direct Self-Pay).
+ * 3. When `route === "partial_spend_payout"`, `quote.operation` is `"spend"` (`quote` is `null` in Direct Self-Pay).
+ * 4. When one or two whole notes are exactly the amount plus the exit fee, the plan is that full exit, unless a
+ *    payment with private change costs less.
  * 5. The quote is the one given for the selected notes: as many of them, opening as many nullifier shards.
  * 6. Without an amount, the notes chosen are the one or two that pay out the most after their own fee.
  */
@@ -491,45 +417,9 @@ export async function resolveWithdrawalPlan(params: {
     transferFeeEpochUnknown: params.transferFeeEpochUnknown,
   };
 
-  const initialPlan = planPaymentRoute({
-    intent: "public_payout",
-    mint,
-    amount: targetAmt,
-    feeAtomic: 0n,
-    notes,
-    poolPauseState,
-  });
-
-  if (poolPauseState >= PAUSE_STATE.HARD) {
-    return finalizeResolved({
-      route: "blocked",
-      plan: initialPlan,
-      quote: null,
-      targetAmt,
-      mint,
-      ...t22Opts,
-    });
-  }
-
-  if (isDirect || !params.fetchQuote) {
-    const r: ResolvedWithdrawalRoute =
-      initialPlan.route === "full_exit"
-        ? "full_exit"
-        : initialPlan.route === "partial_spend_payout"
-          ? "partial_spend_payout"
-          : initialPlan.route === "blocked"
-            ? "blocked"
-            : initialPlan.route === "consolidate_first"
-              ? "consolidate_first"
-              : "insufficient_balance";
-    return finalizeResolved({
-      route: r,
-      plan: initialPlan,
-      quote: null,
-      targetAmt,
-      mint,
-      ...t22Opts,
-    });
+  if (poolPauseState >= PAUSE_STATE.HARD || isDirect || !params.fetchQuote) {
+    const plan = planWithoutFee(selectSpendableNotes(assetNotes, assetId, targetAmt), poolPauseState);
+    return finalizeResolved({ route: plan.route, plan, quote: null, targetAmt, mint, ...t22Opts });
   }
 
   const fetchQuote = params.fetchQuote;
@@ -573,8 +463,8 @@ export async function resolveWithdrawalPlan(params: {
   // The amount is exactly one or two notes: they leave as a whole.
   const gross = selectSpendableNotes(assetNotes, assetId, targetAmt);
   if (gross.ok && gross.exactMatch) {
-    const quoted = await unlessRefused(exits.quoteFor(gross.selected));
-    if (quoted && gross.totalSelected > quoted.fee) return resolved("full_exit", grossExitPlan(gross), quoted);
+    const whole = await unlessRefused(exits.wholes(assetNotes, targetAmt));
+    if (whole) return resolved("full_exit", grossExitPlan(selectionOf(whole.spends, targetAmt)), whole);
   }
 
   // While the pool is softly paused only an exit without change is open.
@@ -587,19 +477,19 @@ export async function resolveWithdrawalPlan(params: {
   }
 
   // Nothing pays it. The quote shown is the one of the notes that come closest.
-  if (refusal && gross.ok && !softPaused) throw (refusal as { error: unknown }).error;
+  if (refusal && gross.ok && (gross.exactMatch || !softPaused)) throw (refusal as { error: unknown }).error;
   const quoted = await unlessRefused((softPaused ? exits : spends).quoteFor(gross.ok ? gross.selected : largestTwoNotes(assetNotes, assetId)));
   const selection = quoted ? selectSpendableNotes(assetNotes, assetId, targetAmt + quoted.fee) : gross;
   const plan = !selection.ok ? planWithFee(selection, poolPauseState) : softPaused ? softPausedPlan(selection) : insufficientPlan(selection);
   const route = plan.route === "insufficient_balance" || plan.route === "consolidate_first" ? plan.route : "blocked";
-  return resolved(softPaused && route === "consolidate_first" ? "blocked" : route, plan, quoted);
+  return resolved(route, plan, quoted);
 }
 
-export type WithdrawalQuoteDriftResult =
+type WithdrawalQuoteDriftResult =
   | { ok: true }
   | { ok: false; reason: string; changes: string[] };
 
-export interface WithdrawalFormatOptions {
+interface WithdrawalFormatOptions {
   decimals: number;
   symbol: string;
 }
@@ -614,14 +504,14 @@ function fmtDriftPair(before: bigint, after: bigint, fmt?: WithdrawalFormatOptio
 
 function fmtRouteLabel(route: ResolvedWithdrawalRoute): string {
   if (route === "full_exit") return "Full Exit";
-  if (route === "partial_spend_payout") return "Partial Withdrawal (SpendMasp)";
+  if (route === "partial_spend_payout") return "Partial Withdrawal";
   return route;
 }
 
 /**
  * Compares the withdrawal terms shown to the user in the preview against the freshly resolved click plan.
- * Fails closed whenever route, Token-2022 hop count, relay fee, recipient net, or private change differs,
- * guaranteeing that a live quote/price change between preview and click can NEVER silently alter payout terms!
+ * Any difference in route, Token-2022 hop count, relay fee, recipient net or private change is reported, so
+ * a quote that changes between preview and click never alters the payout without the user confirming it.
  */
 export function checkWithdrawalQuoteDrift(
   preview: ResolvedWithdrawalPlan,
@@ -670,7 +560,7 @@ export function checkWithdrawalQuoteDrift(
   return { ok: true };
 }
 
-export type WithdrawalExecutionCheck =
+type WithdrawalExecutionCheck =
   | { status: "proceed"; plan: ResolvedWithdrawalPlan }
   | { status: "reconfirm"; freshPlan: ResolvedWithdrawalPlan; reason: string; changes: string[] }
   | { status: "blocked"; plan: ResolvedWithdrawalPlan; reason: string };
@@ -788,8 +678,6 @@ export interface SendFeePreviewRecord {
   feeAta?: string;
   expiresAtMs?: number;
   quotedAtMs?: number;
-  pricingMode?: "cost-recovery" | "subsidized";
-  pricingSource?: string;
 }
 
 /** Private notes each kind of payment creates, change included. A quote prices the ledger space they take. */
@@ -818,7 +706,7 @@ export function vaultQuoteRequest(p: {
     operation: nOut > 0 ? "spend" : "exit",
     mint,
     suiteId,
-    ...(nOut > 0 ? { nOut, hasXwing: kemCount > 0, hasCompactMemo: true } : {}),
+    ...(nOut > 0 ? { nOut, hasXwing: kemCount > 0 } : {}),
     newImtShards,
     ...(createRecipientAta ? { createRecipientAta } : {}),
   };
@@ -863,7 +751,7 @@ export function newImtShardsOf(ledger: Pick<AudrenLedgerState, "imt"> | null, no
 }
 
 /** Asks for the price of a payment that spends notes of this kind and creates `nOut` notes. */
-export type FetchSpendQuote<Q> = (suiteId: ProofSuiteId, newImtShards: number | undefined, nOut: NotesCreated) => Promise<Q>;
+type FetchSpendQuote<Q> = (suiteId: ProofSuiteId, newImtShards: number | undefined, nOut: NotesCreated) => Promise<Q>;
 
 /**
  * Chooses the notes of a private payment together with the Gateway quote for exactly those notes: ones
@@ -939,7 +827,7 @@ export function feeBasisLabel(params: { selectedNotes?: number | null; kemCount?
   return parts.length > 0 ? ` (${parts.join(" · ")})` : "";
 }
 
-export type SendFeeConfirmationCheck =
+type SendFeeConfirmationCheck =
   | { status: "proceed" }
   | { status: "reconfirm"; reason: string };
 
@@ -1020,8 +908,8 @@ export function shownQuote(params: {
 
 /**
  * Confirmation gate for Send (`0x04 SpendMasp`): requires explicit reconfirmation whenever the live
- * relay fee just loaded or changed relative to the displayed preview so Send can NEVER silently
- * execute at a higher fee than shown to the user.
+ * relay fee just loaded or changed relative to the displayed preview, so Send never executes at a fee
+ * the user was not shown.
  */
 export function verifySendFeeConfirmation(params: {
   preview: SendFeePreviewRecord | null;
@@ -1067,82 +955,13 @@ export function verifySendFeeConfirmation(params: {
   return { status: "proceed" };
 }
 
-/**
- * Derives the on-chain `StealthDir` PDA for a Solana owner pubkey (or 32-byte key).
- */
-export function stealthDirAddressFromOwner(programId: string, owner: string | Uint8Array): string {
-  return stealthDirPda(programId, owner).address;
-}
-
-/**
- * Serializes user-controlled Send form inputs into a stable intent key.
- * Intentionally excludes background RPC/pool state (`nextBundleIdx`, `mintRegistry`, `activeDescriptor`)
- * so Token-2022 metadata refreshes or busy pool activity never cancel a legitimate user click,
- * while ANY user edit (amount, recipient, mint, tab, cluster, seed, gateway/direct) immediately invalidates an in-flight click.
- */
-export function buildSendIntentKey(params: {
-  mode: string;
-  walletTab: string;
-  cluster: string;
-  seedHex: string;
-  mint: string;
-  amountInput: string;
-  recipientInput: string;
-  submissionMode: string;
-  gatewayUrl: string;
-}): string {
-  return JSON.stringify([
-    params.mode,
-    params.walletTab,
-    params.cluster,
-    params.seedHex,
-    params.mint,
-    params.amountInput.trim(),
-    params.recipientInput.trim(),
-    params.submissionMode,
-    params.gatewayUrl,
-  ]);
-}
-
-
-/**
- * Serializes user-controlled Exit form inputs into a stable intent key.
- * Intentionally excludes background RPC/pool state (`nextBundleIdx`, `mintRegistry`, `activeDescriptor`)
- * so Token-2022 metadata refreshes or busy pool activity never cancel a legitimate user click,
- * while ANY user edit (amount, destination, mint, tab, cluster, seed, gateway/direct) immediately invalidates an in-flight click.
- */
-export function buildExitIntentKey(params: {
-  mode: string;
-  walletTab: string;
-  cluster: string;
-  seedHex: string;
-  mint: string;
-  amountInput: string;
-  dstOwner: string;
-  submissionMode: string;
-  gatewayUrl: string;
-}): string {
-  return JSON.stringify([
-    params.mode,
-    params.walletTab,
-    params.cluster,
-    params.seedHex,
-    params.mint,
-    params.amountInput.trim(),
-    params.dstOwner.trim(),
-    params.submissionMode,
-    params.gatewayUrl,
-  ]);
-}
-
-
 // =============================================================================
-// Production Card WOTS+ Tap Safety, Durable Claim Links & Multi-Ticket DeFi Journal
+// Spending Card tap counters, saved Claim Links and open swap tickets
 // =============================================================================
 
 export const CARD_TAP_FLOOR_PREFIX = "audren_demo_card_tap_floor_v1:";
 export const SAVED_BEARER_LINKS_KEY = "audren_demo_bearer_links_v1";
-export const PENDING_DEFI_TICKETS_KEY = "audren_demo_defi_tickets_v2";
+const PENDING_DEFI_TICKETS_KEY = "audren_demo_defi_tickets_v2";
 
 /**
  * Separates Devnet and Mainnet Spending Card derivations into disjoint nonce domains so a
@@ -1178,6 +997,15 @@ export function computeDirectSelfPayFundingLamports(params: {
   const computed = rentTotal + txFees + safety;
   const baseline = params.minBaselineLamports ?? 0n;
   return computed > baseline ? computed : baseline;
+}
+
+/**
+ * Why Solana would refuse this payment of SOL, or null. An address that holds nothing yet must receive at least
+ * the rent minimum of an empty account (`minimum`) in its first payment.
+ */
+export function firstSolPaymentRefusal(p: { lamports: bigint; recipientExists: boolean; minimum: bigint }): string | null {
+  if (p.recipientExists || p.lamports >= p.minimum) return null;
+  return `The recipient's Solana wallet is empty, and Solana accepts no first payment below ${formatTokenAmount(p.minimum, 9)} SOL. Nothing was sent.`;
 }
 
 /**
@@ -1220,7 +1048,7 @@ export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: str
   };
 }
 
-export interface BackupContactsRestorePlan {
+interface BackupContactsRestorePlan {
   /** Contact arrays to store, each under the network it belongs to. */
   byCluster: Partial<Record<"mainnet-beta" | "devnet", unknown[]>>;
 }
@@ -1284,7 +1112,7 @@ export function reserveCardTapFloor(storage: Storage | null, cardAddress: string
   }
 }
 
-export type BearerLinkStatus = "outstanding" | "pending" | "claimed" | "failed";
+export type BearerLinkStatus = "outstanding" | "pending" | "claimed";
 
 export interface SavedBearerLinkRecord {
   link: string;
@@ -1293,11 +1121,13 @@ export interface SavedBearerLinkRecord {
   cluster: "mainnet-beta" | "devnet";
   createdAtMs: number;
   status?: BearerLinkStatus;
-  operationId?: string;
   archived?: boolean;
   linkIndex?: number;
   walletOwnerPkHex?: string;
 }
+
+/** Until its payment is on Solana a link is worth nothing, and a payment that never leaves frees it for reuse, so it is not shown. */
+export const claimLinkIsFunded = (record: Pick<SavedBearerLinkRecord, "status">): boolean => record.status !== "pending";
 
 export function loadBearerLinks(storage: Storage | null): SavedBearerLinkRecord[] {
   if (!storage) return [];
@@ -1332,34 +1162,9 @@ export function persistBearerLinksStrict(storage: Storage | null, links: readonl
   }
 }
 
-const localStorageLockQueues = new Map<string, Promise<unknown>>();
-
-/**
- * Serializes cross-tab (via Web Locks API when available) and in-tab localStorage read-modify-write
- * sequences so concurrent tabs never drop newly created Claim Links or pending DeFi tickets.
- */
-export async function withStorageRecordLock<T>(lockName: string, fn: () => T | Promise<T>): Promise<T> {
-  const nav = typeof navigator !== "undefined" ? (navigator as Navigator & { locks?: { request: <R>(name: string, cb: () => Promise<R>) => Promise<R> } }) : null;
-  if (nav?.locks?.request) {
-    return await nav.locks.request(lockName, async () => await fn());
-  }
-  const prev = localStorageLockQueues.get(lockName) ?? Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((r) => {
-    release = r;
-  });
-  const tail = prev.then(() => next);
-  localStorageLockQueues.set(lockName, tail);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (localStorageLockQueues.get(lockName) === tail) {
-      localStorageLockQueues.delete(lockName);
-    }
-  }
-}
+/** Names of the locks that keep one tab from overwriting a record another tab has just stored. */
+const BEARER_LINKS_LOCK = "audren:bearer_links_v1";
+const DEFI_TICKETS_LOCK = "audren:defi_tickets_v1";
 
 export function mergeBearerLinkLists(
   persisted: readonly SavedBearerLinkRecord[],
@@ -1380,7 +1185,7 @@ export async function mutateBearerLinksLocked(
   mutator: (current: SavedBearerLinkRecord[]) => SavedBearerLinkRecord[],
   opts?: { strict?: boolean; fallbackLinks?: readonly SavedBearerLinkRecord[] },
 ): Promise<{ links: SavedBearerLinkRecord[]; persisted: boolean; error?: string }> {
-  return await withStorageRecordLock("audren:bearer_links_v1", () => {
+  return await runExclusive(BEARER_LINKS_LOCK, () => {
     const persisted = loadBearerLinks(storage);
     const current = opts?.fallbackLinks ? mergeBearerLinkLists(persisted, opts.fallbackLinks) : persisted;
     const next = mutator(current);
@@ -1395,20 +1200,6 @@ export async function mutateBearerLinksLocked(
       return { links: next, persisted: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
-}
-
-export function upsertBearerLinkStrict(
-  storage: Storage | null,
-  record: SavedBearerLinkRecord,
-): SavedBearerLinkRecord[] {
-  const existing = loadBearerLinks(storage);
-  const idx = existing.findIndex((r) => r.link === record.link);
-  const next =
-    idx >= 0
-      ? existing.map((r, i) => (i === idx ? { ...r, ...record, createdAtMs: r.createdAtMs || record.createdAtMs } : r))
-      : [record, ...existing];
-  persistBearerLinksStrict(storage, next);
-  return next;
 }
 
 export async function upsertBearerLinkStrictLocked(
@@ -1427,7 +1218,8 @@ export async function upsertBearerLinkStrictLocked(
 /**
  * Atomically reserves the next unused deterministic Claim Link index for `(cluster, walletOwnerPkHex)`
  * under the cross-tab storage lock BEFORE proof generation or broadcast so concurrent tabs never derive
- * the same bearer seed, while ignoring records belonging to other wallets or failed pre-broadcast attempts.
+ * the same bearer seed. Records of other wallets do not count. A link whose payment never left the browser is
+ * removed from the list, which frees its index; one whose outcome is unknown stays and keeps it.
  */
 export async function reserveNextBearerLinkIndexLocked<T>(
   storage: Storage | null,
@@ -1438,12 +1230,11 @@ export async function reserveNextBearerLinkIndexLocked<T>(
     buildForIndex: (linkIndex: bigint) => { record: SavedBearerLinkRecord; payload: T };
   },
 ): Promise<{ linkIndex: bigint; record: SavedBearerLinkRecord; payload: T; links: SavedBearerLinkRecord[] }> {
-  return await withStorageRecordLock("audren:bearer_links_v1", () => {
+  return await runExclusive(BEARER_LINKS_LOCK, () => {
     const existing = loadBearerLinks(storage);
     const maxSavedIdx = existing.reduce((m, item) => {
       if (item.cluster !== opts.cluster) return m;
       if (item.walletOwnerPkHex !== opts.walletOwnerPkHex) return m;
-      if (item.status === "failed") return m;
       if (typeof item.linkIndex === "number" && Number.isInteger(item.linkIndex) && item.linkIndex >= m) {
         return item.linkIndex + 1;
       }
@@ -1471,7 +1262,7 @@ export async function mergeRestoredBearerLinksLocked(
   storage: Storage | null,
   restored: readonly SavedBearerLinkRecord[] | undefined,
 ): Promise<{ links: SavedBearerLinkRecord[]; persisted: boolean; error?: string }> {
-  return await withStorageRecordLock("audren:bearer_links_v1", () => mergeRestoredBearerLinks(storage, restored));
+  return await runExclusive(BEARER_LINKS_LOCK, () => mergeRestoredBearerLinks(storage, restored));
 }
 
 export function mergeRestoredBearerLinks(
@@ -1480,14 +1271,7 @@ export function mergeRestoredBearerLinks(
 ): { links: SavedBearerLinkRecord[]; persisted: boolean; error?: string } {
   const current = loadBearerLinks(storage);
   if (!Array.isArray(restored) || restored.length === 0) return { links: current, persisted: true };
-  const byLink = new Map<string, SavedBearerLinkRecord>();
-  for (const r of restored) {
-    if (r && typeof r.link === "string" && r.link.length > 0) byLink.set(r.link, r);
-  }
-  for (const r of current) {
-    if (r && typeof r.link === "string" && r.link.length > 0) byLink.set(r.link, r);
-  }
-  const merged = Array.from(byLink.values()).sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+  const merged = mergeBearerLinkLists(current, restored);
   if (!storage) {
     return { links: merged, persisted: false, error: "Browser storage is unavailable" };
   }
@@ -1607,7 +1391,7 @@ export async function upsertPendingDefiTicketLocked(
   storage: Storage | null,
   record: PendingDefiTicketRecord,
 ): Promise<PendingDefiTicketRecord[]> {
-  return await withStorageRecordLock("audren:defi_tickets_v1", () => upsertPendingDefiTicket(storage, record));
+  return await runExclusive(DEFI_TICKETS_LOCK, () => upsertPendingDefiTicket(storage, record));
 }
 
 export async function removePendingDefiTicketLocked(
@@ -1615,7 +1399,7 @@ export async function removePendingDefiTicketLocked(
   cluster: "mainnet-beta" | "devnet",
   ticketAddress: string,
 ): Promise<PendingDefiTicketRecord[]> {
-  return await withStorageRecordLock("audren:defi_tickets_v1", () =>
+  return await runExclusive(DEFI_TICKETS_LOCK, () =>
     removePendingDefiTicket(storage, cluster, ticketAddress),
   );
 }

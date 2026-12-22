@@ -5117,7 +5117,7 @@ public func audrenCardDerive(programId: String, masterSeed: Data, cardNonce: UIn
 })
 }
 /**
- * Instant `< 0.05 ms` deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
+ * Deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
  * without building the 1,024-leaf WOTS+ tree.
  *
  * The recovery key is one-time: sign only for the card's own canonical `card_pda`
@@ -5307,27 +5307,19 @@ public func audrenComputePermissionChallenge(grant: FfiPermissionGrant, request:
     )
 })
 }
-public func audrenComputeSpendCtx(programId: String, epoch: UInt32, suiteId: UInt8, flags: UInt8, targetSeq: UInt32, pubAmount: UInt64, relayerFee: UInt64, recipient: String?, feeDest: String?, assetVault: String?)throws  -> Data  {
+/**
+ * The 32-byte `domain_ctx` a spend proof is bound to: everything of a `0x04 SpendMasp` or
+ * `0x13 StartResumableSpend` instruction that the program checks against the proof.
+ *
+ * Every value must be the one the instruction carries, or the program rejects the proof. The
+ * arguments with a default are parts an instruction may leave out: the encrypted memos (`3 B`
+ * view tag followed by the `55 B` memo, or the `1,166 B` X-Wing mail; for the recipient give one
+ * of the two), the only relayer allowed to submit it, and the last slot at which it is valid.
+ */
+public func audrenComputeSpendCtx(programId: String, epoch: UInt32, suiteId: UInt8, flags: UInt8, targetSeq: UInt32, pubAmount: UInt64, relayerFee: UInt64, recipient: String?, feeDest: String?, assetVault: String?, sb5558: Data? = nil, bobCh5558: Data? = nil, bobXwing1166: Data? = nil, boundRelayer: String? = nil, validUntilSlot: UInt64? = nil)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(
-        FfiConverterString.lower(programId),
-        FfiConverterUInt32.lower(epoch),
-        FfiConverterUInt8.lower(suiteId),
-        FfiConverterUInt8.lower(flags),
-        FfiConverterUInt32.lower(targetSeq),
-        FfiConverterUInt64.lower(pubAmount),
-        FfiConverterUInt64.lower(relayerFee),
-        FfiConverterOptionString.lower(recipient),
-        FfiConverterOptionString.lower(feeDest),
-        FfiConverterOptionString.lower(assetVault),uniffiCallStatus
-    )
-})
-}
-public func audrenComputeSpendCtxWithExpiry(programId: String, epoch: UInt32, suiteId: UInt8, flags: UInt8, targetSeq: UInt32, pubAmount: UInt64, relayerFee: UInt64, recipient: String?, feeDest: String?, assetVault: String?, sb5558: Data?, bobCh5558: Data?, bobXwing1166: Data?, boundRelayer: String?, validUntilSlot: UInt64?)throws  -> Data  {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
-        uniffiCallStatus in
-    uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(
         FfiConverterString.lower(programId),
         FfiConverterUInt32.lower(epoch),
         FfiConverterUInt8.lower(suiteId),
@@ -6316,7 +6308,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_card_derive() != 60628) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() != 59394) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() != 60866) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() != 57422) {
@@ -6343,10 +6335,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_compute_permission_challenge() != 52881) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() != 54318) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry() != 41692) {
+    if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() != 18800) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() != 23644) {

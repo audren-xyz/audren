@@ -1,7 +1,7 @@
 //! Zero-panic UniFFI `0.32.2` native mobile bridge (Swift `AudrenSDK` & Kotlin `xyz.audren.sdk`)
 //! for **Audren** (`PROTOCOL_VERSION = 1`).
 //!
-//! - **Zero elliptic-curve spend proofs:** 100% Perfect-ZK `SmallWood+GKR` over verbatim Plonky3
+//! - **Zero elliptic-curve spend proofs:** zero-knowledge `SmallWood+GKR` over verbatim Plonky3
 //!   `Poseidon2-KoalaBear-t32` (`0 B` proving key, `889,192,448` notes/epoch `O(1)` Redundant Forest)
 //! - **Zero required off-chain indexer:** Pure Solana `getMultipleAccounts` (`gMA`) sync & 256-shard
 //!   Depth-30 SHA-256 IMT non-membership witnesses (`$0` permanent nullifier rent)
@@ -38,7 +38,7 @@ use audren_client::disclosure::{
     SnapshotKind, ThresholdBalanceProof, DEFAULT_PERMISSION_SCOPE_ID,
 };
 use audren_client::ix::{
-    compute_spend_ctx, compute_spend_ctx_with_expiry, encode_defi_rec_bundle, hash_defi_rec_bundle,
+    compute_spend_ctx, encode_defi_rec_bundle, hash_defi_rec_bundle,
     hash_router_spec, normalize_router_accounts_for_hash, AccountMeta,
 };
 use audren_client::pda;
@@ -991,26 +991,26 @@ pub fn audren_export_spend_key(master_seed: Vec<u8>) -> Result<Vec<u8>, AudrenFf
 #[uniffi::export]
 pub fn audren_encode_fvk(fvk_bytes: Vec<u8>) -> Result<String, AudrenFfiError> {
     wipe_on_drop!(fvk_bytes);
-    Ok(core_encode_fvk(&to_arr::<FVK_BYTES_LEN>(&fvk_bytes, "fvk_bytes")?))
+    Ok(core_encode_fvk(&*secret_arr::<FVK_BYTES_LEN>(&fvk_bytes, "fvk_bytes")?))
 }
 
 #[uniffi::export]
 pub fn audren_decode_fvk(encoded: String) -> Result<Vec<u8>, AudrenFfiError> {
     wipe_on_drop!(encoded);
-    let raw = core_decode_fvk(&encoded).ok_or_else(|| err_in("invalid audfvk1 key"))?;
+    let raw = Zeroizing::new(core_decode_fvk(&encoded).ok_or_else(|| err_in("invalid audfvk1 key"))?);
     Ok(raw.to_vec())
 }
 
 #[uniffi::export]
 pub fn audren_encode_ivk(ivk_bytes: Vec<u8>) -> Result<String, AudrenFfiError> {
     wipe_on_drop!(ivk_bytes);
-    Ok(core_encode_ivk(&to_arr::<IVK_BYTES_LEN>(&ivk_bytes, "ivk_bytes")?))
+    Ok(core_encode_ivk(&*secret_arr::<IVK_BYTES_LEN>(&ivk_bytes, "ivk_bytes")?))
 }
 
 #[uniffi::export]
 pub fn audren_decode_ivk(encoded: String) -> Result<Vec<u8>, AudrenFfiError> {
     wipe_on_drop!(encoded);
-    let raw = core_decode_ivk(&encoded).ok_or_else(|| err_in("invalid audivk1 key"))?;
+    let raw = Zeroizing::new(core_decode_ivk(&encoded).ok_or_else(|| err_in("invalid audivk1 key"))?);
     Ok(raw.to_vec())
 }
 
@@ -1082,7 +1082,7 @@ pub fn audren_hash_note(
     wipe_on_drop!(rho);
     let cm = hash_note_u64(
         &to_digest(&owner_pk, "owner_pk")?,
-        &to_digest(&rho, "rho")?,
+        &secret_digest(&rho, "rho")?,
         amount,
         to_asset_id(&asset_id, "asset_id")?,
     );
@@ -1400,10 +1400,7 @@ pub fn audren_card_verify_tap(
     flags: u8,
     proof_896: Vec<u8>,
 ) -> Result<bool, AudrenFfiError> {
-    let rel = match relayer {
-        Some(r) => *parse_addr(&r, "relayer")?.as_array(),
-        None => [0u8; 32],
-    };
+    let rel = opt_addr(relayer, "relayer")?.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
     Ok(verify_card_sig(
         HostSha256,
         &to_arr::<32>(&card_id, "card_id")?,
@@ -1500,10 +1497,7 @@ pub fn audren_card_verify_swap(
     router_accs_hash: Vec<u8>,
     proof_896: Vec<u8>,
 ) -> Result<bool, AudrenFfiError> {
-    let bp = match bound_payer {
-        Some(r) => *parse_addr(&r, "bound_payer")?.as_array(),
-        None => [0u8; 32],
-    };
+    let bp = opt_addr(bound_payer, "bound_payer")?.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
     Ok(verify_card_swap_sig(
         HostSha256,
         &to_arr::<32>(&card_id, "card_id")?,
@@ -2587,43 +2581,29 @@ pub fn audren_hash_router_spec(
 // Spend `domain_ctx` Helpers
 // =============================================================================
 
-#[allow(clippy::too_many_arguments)]
-#[uniffi::export]
-pub fn audren_compute_spend_ctx(
-    program_id: String,
-    epoch: u32,
-    suite_id: u8,
-    flags: u8,
-    target_seq: u32,
-    pub_amount: u64,
-    relayer_fee: u64,
-    recipient: Option<String>,
-    fee_dest: Option<String>,
-    asset_vault: Option<String>,
-) -> Result<Vec<u8>, AudrenFfiError> {
-    let pid = parse_addr(&program_id, "program_id")?;
-    let r = match recipient {
-        Some(s) => Some(parse_addr(&s, "recipient")?),
-        None => None,
-    };
-    let f = match fee_dest {
-        Some(s) => Some(parse_addr(&s, "fee_dest")?),
-        None => None,
-    };
-    let v = match asset_vault {
-        Some(s) => Some(parse_addr(&s, "asset_vault")?),
-        None => None,
-    };
-    Ok(compute_spend_ctx(
-        &pid, epoch, suite_id, flags, target_seq, pub_amount, relayer_fee,
-        r.as_ref(), f.as_ref(), v.as_ref(), None, None, None, None,
-    )
-    .to_vec())
+type ViewTagAndMemo = ([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]);
+
+/// Split a `3 B` view tag + `55 B` memo buffer into its two parts.
+fn split_memo_58(v: Option<Vec<u8>>, label: &str) -> Result<Option<ViewTagAndMemo>, AudrenFfiError> {
+    v.map(|b| {
+        let arr = to_arr::<{ VIEW_TAG_LEN + SELF_BACKUP_LEN }>(&b, label)?;
+        Ok((to_arr(&arr[..VIEW_TAG_LEN], label)?, to_arr(&arr[VIEW_TAG_LEN..], label)?))
+    })
+    .transpose()
 }
 
+/// The 32-byte `domain_ctx` a spend proof is bound to: everything of a `0x04 SpendMasp` or
+/// `0x13 StartResumableSpend` instruction that the program checks against the proof.
+///
+/// Every value must be the one the instruction carries, or the program rejects the proof. The
+/// arguments with a default are parts an instruction may leave out: the encrypted memos (`3 B`
+/// view tag followed by the `55 B` memo, or the `1,166 B` X-Wing mail; for the recipient give one
+/// of the two), the only relayer allowed to submit it, and the last slot at which it is valid.
 #[allow(clippy::too_many_arguments)]
-#[uniffi::export]
-pub fn audren_compute_spend_ctx_with_expiry(
+#[uniffi::export(default(
+    sb55_58 = None, bob_ch55_58 = None, bob_xwing_1166 = None, bound_relayer = None, valid_until_slot = None
+))]
+pub fn audren_compute_spend_ctx(
     program_id: String,
     epoch: u32,
     suite_id: u8,
@@ -2641,49 +2621,16 @@ pub fn audren_compute_spend_ctx_with_expiry(
     valid_until_slot: Option<u64>,
 ) -> Result<Vec<u8>, AudrenFfiError> {
     let pid = parse_addr(&program_id, "program_id")?;
-    let r = match recipient {
-        Some(s) => Some(parse_addr(&s, "recipient")?),
-        None => None,
-    };
-    let f = match fee_dest {
-        Some(s) => Some(parse_addr(&s, "fee_dest")?),
-        None => None,
-    };
-    let v = match asset_vault {
-        Some(s) => Some(parse_addr(&s, "asset_vault")?),
-        None => None,
-    };
-    let sb_parts: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])> = match sb55_58 {
-        Some(b) => {
-            let arr = to_arr::<{ VIEW_TAG_LEN + SELF_BACKUP_LEN }>(&b, "sb55_58")?;
-            let mut vt = [0u8; VIEW_TAG_LEN];
-            let mut m = [0u8; SELF_BACKUP_LEN];
-            vt.copy_from_slice(&arr[..VIEW_TAG_LEN]);
-            m.copy_from_slice(&arr[VIEW_TAG_LEN..]);
-            Some((vt, m))
-        }
-        None => None,
-    };
-    let bob_ch_parts: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])> = match bob_ch55_58 {
-        Some(b) => {
-            let arr = to_arr::<{ VIEW_TAG_LEN + SELF_BACKUP_LEN }>(&b, "bob_ch55_58")?;
-            let mut vt = [0u8; VIEW_TAG_LEN];
-            let mut m = [0u8; SELF_BACKUP_LEN];
-            vt.copy_from_slice(&arr[..VIEW_TAG_LEN]);
-            m.copy_from_slice(&arr[VIEW_TAG_LEN..]);
-            Some((vt, m))
-        }
-        None => None,
-    };
-    let bob_xw_arr: Option<[u8; STEALTH_XWING_MAIL_LEN]> = match bob_xwing_1166 {
-        Some(b) => Some(to_arr::<STEALTH_XWING_MAIL_LEN>(&b, "bob_xwing_1166")?),
-        None => None,
-    };
-    let bound = match bound_relayer {
-        Some(s) => Some(parse_addr(&s, "bound_relayer")?),
-        None => None,
-    };
-    Ok(compute_spend_ctx_with_expiry(
+    let recipient = opt_addr(recipient, "recipient")?;
+    let fee_dest = opt_addr(fee_dest, "fee_dest")?;
+    let asset_vault = opt_addr(asset_vault, "asset_vault")?;
+    let sb = split_memo_58(sb55_58, "sb55_58")?;
+    let bob_ch = split_memo_58(bob_ch55_58, "bob_ch55_58")?;
+    let bob_xwing = bob_xwing_1166
+        .map(|b| to_arr::<STEALTH_XWING_MAIL_LEN>(&b, "bob_xwing_1166"))
+        .transpose()?;
+    let bound = opt_addr(bound_relayer, "bound_relayer")?;
+    Ok(compute_spend_ctx(
         &pid,
         epoch,
         suite_id,
@@ -2691,12 +2638,12 @@ pub fn audren_compute_spend_ctx_with_expiry(
         target_seq,
         pub_amount,
         relayer_fee,
-        r.as_ref(),
-        f.as_ref(),
-        v.as_ref(),
-        sb_parts.as_ref().map(|(vt, m)| (vt, m)),
-        bob_ch_parts.as_ref().map(|(vt, m)| (vt, m)),
-        bob_xw_arr.as_ref(),
+        recipient.as_ref(),
+        fee_dest.as_ref(),
+        asset_vault.as_ref(),
+        sb.as_ref().map(|(vt, m)| (vt, m)),
+        bob_ch.as_ref().map(|(vt, m)| (vt, m)),
+        bob_xwing.as_ref(),
         bound.as_ref(),
         valid_until_slot,
     )
@@ -2949,7 +2896,7 @@ pub fn audren_match_card_account(
     }))
 }
 
-/// Instant `< 0.05 ms` deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
+/// Deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
 /// without building the 1,024-leaf WOTS+ tree.
 ///
 /// The recovery key is one-time: sign only for the card's own canonical `card_pda`
@@ -3128,10 +3075,8 @@ pub fn audren_encode_tx_view_key(
     wipe_on_drop!(rho);
     let pid = parse_addr(&program_id, "program_id")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
-    let pk_d = digest_from_bytes(&to_arr::<32>(&owner_pk, "owner_pk")?)
-        .map_err(|_| err_in("owner_pk must be a canonical KoalaBear digest"))?;
-    let rho_d = digest_from_bytes(&to_arr::<32>(&rho, "rho")?)
-        .map_err(|_| err_in("rho must be a canonical KoalaBear digest"))?;
+    let pk_d = to_digest(&owner_pk, "owner_pk")?;
+    let rho_d = secret_digest(&rho, "rho")?;
     let inv = match inv_ref {
         Some(v) => {
             if v.len() > INV_REF_LEN {

@@ -46,6 +46,7 @@ import {
   pubkeyBytes,
   sha256Slices,
   stealthDirPda,
+  U64_MAX,
   utf8,
 } from "./pda.js";
 import {
@@ -158,6 +159,8 @@ const RECEIPT_KEYS: ReadonlySet<string> = new Set([
 ]);
 const HEX64 = /^[0-9a-fA-F]{64}$/;
 
+const isU32 = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 0xffff_ffff;
+
 export interface ReceiptExpectations {
   expectedMint?: string;
   expectedMinAmount?: bigint;
@@ -196,10 +199,8 @@ function checkReceiptPreimage(
     return { ok: false, reason: "Malformed receipt fields" };
   }
   if (
-    !Number.isSafeInteger(receipt.epoch) ||
-    receipt.epoch < 0 ||
-    !Number.isSafeInteger(receipt.globalPos) ||
-    receipt.globalPos < 0 ||
+    !isU32(receipt.epoch) ||
+    !isU32(receipt.globalPos) ||
     receipt.cluster.length > 32 ||
     (receipt.createdAtMs !== undefined && (typeof receipt.createdAtMs !== "number" || !Number.isFinite(receipt.createdAtMs))) ||
     (receipt.txSignature !== undefined && !isTxSignature(receipt.txSignature)) ||
@@ -303,24 +304,24 @@ function codeToCluster(code: number): string | null {
 
 /**
  * Encode a Mode 1 `PaymentReceiptEnvelope` into a compact, pasteable BIP-350 Bech32m
- * **Scoped Single-Transaction View Key (`audtx1…`)** (~190–310 chars).
+ * **Scoped Single-Transaction View Key (`audtx1…`)** (195 to 366 characters, depending on the optional fields).
  *
  * Security boundary: contains ONLY `(cluster, epoch, globalPos, amount, mint, ownerPk, rho, [invRef, txSignature, programId])`
  * — NEVER `spendSk` and NEVER `nk`. An auditor with `audtx1…` can verify this exact single payment directly against
- * Solana's `LeafPage` PDA in 1 RPC call, and learns ZERO about any other payment, Vault balance, or when the note is spent.
+ * Solana's `LeafPage` PDA, and learns ZERO about any other payment, Vault balance, or when the note is spent.
  */
 export function encodeTxViewKey(receipt: PaymentReceiptEnvelope): string {
   if (!receipt || receipt.version !== PAYMENT_RECEIPT_VERSION) {
     throw new RangeError("Expected a valid PaymentReceiptEnvelope (audren-receipt/v2)");
   }
-  if (!Number.isInteger(receipt.epoch) || receipt.epoch < 0 || receipt.epoch > 0xffff_ffff) {
+  if (!isU32(receipt.epoch)) {
     throw new RangeError("epoch must be a uint32");
   }
-  if (!Number.isInteger(receipt.globalPos) || receipt.globalPos < 0 || receipt.globalPos > 0xffff_ffff) {
+  if (!isU32(receipt.globalPos)) {
     throw new RangeError("globalPos must be a uint32");
   }
   const amount = BigInt(receipt.amountAtomic);
-  if (amount <= 0n || amount > 0xffff_ffff_ffff_ffffn) {
+  if (amount <= 0n || amount > U64_MAX) {
     throw new RangeError("amountAtomic must be within 1..=u64::MAX");
   }
   const mintBytes = receipt.mint === SYSTEM_PROGRAM_ID ? new Uint8Array(32) : pubkeyBytes(receipt.mint);
@@ -517,19 +518,17 @@ async function resolveExpectedRecipientOwnerPkHex(
   const compact = decodeCompactAddress(trimmed);
   if (compact) return { ok: true, ownerPkHex: bytesToHex(compact.spendPk) };
   if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return { ok: true, ownerPkHex: trimmed.toLowerCase() };
-  try {
-    const pkBytes = base58Decode(trimmed);
-    if (pkBytes.length === 32) {
-      const dirAddr = stealthDirPda(programId, trimmed).address;
-      const dirAcc = await rpc.getAccountInfo(dirAddr, commitment);
+  if (isPubkeyString(trimmed)) {
+    try {
+      const dirAcc = await rpc.getAccountInfo(stealthDirPda(programId, trimmed).address, commitment);
       if (!dirAcc || dirAcc.owner !== programId) {
         return { ok: false, error: `No registered Audren StealthDir found for Solana address ${trimmed}` };
       }
-      const parsed = parseStealthDir(dirAcc.data);
-      return { ok: true, ownerPkHex: bytesToHex(digestToBytes(parsed.ownerPk)) };
+      return { ok: true, ownerPkHex: bytesToHex(digestToBytes(parseStealthDir(dirAcc.data).ownerPk)) };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `Could not read the Audren StealthDir of Solana address ${trimmed}: ${reason}` };
     }
-  } catch {
-    // fall through
   }
   return { ok: false, error: "Expected recipient must be an aud1…, audpq1…, registered Solana address, or 64-hex ownerPk" };
 }
@@ -579,7 +578,7 @@ async function resolveMintDisplayMeta(
     };
   }
   const wk = lookupWellKnownToken(mint, cluster === "devnet" ? "devnet" : "mainnet-beta");
-  const isTrustedRegistry = Boolean(wk && wk.verified !== false);
+  const isTrustedRegistry = Boolean(wk?.verified);
   let onChainDecimals: number | undefined;
   let embeddedSymbol: string | undefined;
   try {
@@ -699,9 +698,6 @@ export async function verifyPaymentReceiptOnChain(
   if (!preCheck.ok) {
     return { ok: false, survivedSpend: false, recipientChecked, receipt, reason: preCheck.reason };
   }
-  if (!Number.isInteger(receipt.epoch) || receipt.epoch < 0 || !Number.isInteger(receipt.globalPos) || receipt.globalPos < 0) {
-    return { ok: false, survivedSpend: false, recipientChecked, receipt, reason: "Invalid epoch or globalPos" };
-  }
 
   const commitment = opts?.commitment ?? "confirmed";
   const pageId = Math.floor(receipt.globalPos / LEAF_PAGE_CAP);
@@ -808,10 +804,9 @@ export async function verifyPaymentReceiptOnChain(
     // non-canonical cluster string etc.
   }
 
-  const finalOk = onchainCheck.ok && recipientMatches !== false;
   return {
-    ok: finalOk,
-    reason: !onchainCheck.ok ? onchainCheck.reason : recipientCheckError,
+    ok: recipientMatches !== false,
+    reason: recipientCheckError,
     receipt,
     txViewKey,
     leafPageAddress: leafPageAddr,
@@ -876,13 +871,15 @@ export interface OnChainBundleVerification extends SelectiveDisclosureBundleVeri
 export async function verifySelectiveDisclosureBundleOnChain(
   bundle: SelectiveDisclosureBundle,
   rpc: Pick<GmaRpcAccountReader, "getAccountInfo"> &
-    Partial<Pick<GmaRpcAccountReader, "getMultipleAccountsRich" | "getMultipleAccounts">>,
+    Partial<Pick<GmaRpcAccountReader, "getMultipleAccountsRich">>,
   opts?: {
     commitment?: string;
     expectedCluster?: string;
     /** Defaults to canonical `DEFAULT_PROGRAM_ID` (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`). */
     expectedProgramId?: string;
     expectedMint?: string;
+    /** Least amount, in atomic units, that each receipt in the bundle must carry (not the bundle's total). */
+    expectedMinAmount?: bigint;
     /** Optional recipient `aud1…`, `audpq1…`, registered Solana address, or 64-hex `ownerPk` every receipt in the bundle must match. */
     expectedRecipientAddress?: string;
   },
@@ -912,8 +909,9 @@ export async function verifySelectiveDisclosureBundleOnChain(
     expectedCluster: opts?.expectedCluster,
     expectedProgramId,
     expectedMint: opts?.expectedMint,
+    expectedMinAmount: opts?.expectedMinAmount,
   };
-  const localCheck = checkBundle(bundle, bundleExpect, (r) => checkReceiptPreimage(r, bundleExpect));
+  const localCheck = checkBundle(bundle, (r) => checkReceiptPreimage(r, bundleExpect));
   if (!localCheck.ok) {
     return fail(localCheck.reason ?? "Bundle validation failed", localCheck.failedIndex);
   }
@@ -988,9 +986,7 @@ export async function verifySelectiveDisclosureBundleOnChain(
     }
     const check = verifyPaymentReceipt(r, {
       onChainLeafCm: extracted.leafCm,
-      expectedCluster: opts?.expectedCluster,
-      expectedProgramId,
-      expectedMint: opts?.expectedMint,
+      ...bundleExpect,
     });
     if (!check.ok) {
       return fail(check.reason ?? `On-chain commitment mismatch at receipt #${i}`, i);
@@ -1118,6 +1114,8 @@ export function verifySelectiveDisclosureBundle(
     expectedCluster?: string;
     expectedProgramId?: string;
     expectedMint?: string;
+    /** Least amount, in atomic units, that each receipt must carry. */
+    expectedMinAmount?: bigint;
   },
 ): SelectiveDisclosureBundleVerification {
   if (!trust?.ledger) {
@@ -1129,7 +1127,7 @@ export function verifySelectiveDisclosureBundle(
       reason: "No verified ledger supplied: a disclosure bundle can only be verified against on-chain LeafPages.",
     };
   }
-  return checkBundle(bundle, trust, (r) => verifyPaymentReceipt(r, trust));
+  return checkBundle(bundle, (r) => verifyPaymentReceipt(r, trust));
 }
 
 const BUNDLE_KEYS: ReadonlySet<string> = new Set(["version", "label", "receipts", "createdAtMs"]);
@@ -1137,7 +1135,6 @@ const BUNDLE_KEYS: ReadonlySet<string> = new Set(["version", "label", "receipts"
 /** Bundle shape, de-duplication and per-receipt checks; `checkReceipt` decides what a receipt is checked against. */
 function checkBundle(
   bundle: SelectiveDisclosureBundle,
-  expect: ReceiptExpectations,
   checkReceipt: (r: PaymentReceiptEnvelope) => { ok: boolean; reason?: string },
 ): SelectiveDisclosureBundleVerification {
   const fail = (reason: string, failedIndex?: number): SelectiveDisclosureBundleVerification => ({
@@ -1525,7 +1522,7 @@ export interface FinalizedMaspSnapshot {
 }
 
 export async function fetchFinalizedPoolSnapshot(
-  rpc: Pick<GmaRpcAccountReader, "getAccountInfo"> & Partial<Pick<GmaRpcAccountReader, "getMultipleAccounts">>,
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
   opts?: {
     cluster?: string;
     programId?: string;
@@ -1588,5 +1585,3 @@ export async function fetchFinalizedPoolSnapshot(
     ...(unixTimestamp !== undefined ? { unixTimestamp } : {}),
   };
 }
-
-export { pubkeyBytes };

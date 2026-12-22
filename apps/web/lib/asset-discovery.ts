@@ -16,7 +16,7 @@ import {
   type TokenDescriptor,
 } from "@audren-xyz/sdk";
 
-export type AssetCluster = "mainnet-beta" | "devnet";
+type AssetCluster = "mainnet-beta" | "devnet";
 
 export const NATIVE_SOL_ASSET_KEY = "native:SOL";
 
@@ -36,7 +36,7 @@ export interface DiscoveredAsset extends TokenDescriptor {
   unsupportedReason?: string;
 }
 
-export type AssetDiscoveryRpc = Pick<
+type AssetDiscoveryRpc = Pick<
   SolanaRpcClient,
   "getBalance" | "call" | "getMultipleAccountsRich" | "getEpochInfo" | "discoverPoolMints"
 >;
@@ -68,7 +68,7 @@ export async function discoverDynamicAssets(params: {
   const { rpc, cluster, walletAddress, extraMints = [], programId, epoch = 0 } = params;
   const byKey = new Map<string, DiscoveredAsset>();
 
-  const discoveredMintBalances = new Map<string, { balance: bigint; canonicalBalance: bigint; tokenProgram: string }>();
+  const discoveredMintBalances = new Map<string, { balance: bigint; canonicalBalance: bigint }>();
   const failedTokenPrograms = new Set<string>();
   const fetchProgramTokens = async (owner: string, tokenProgram: string) => {
     try {
@@ -91,7 +91,6 @@ export async function discoverDynamicAssets(params: {
         discoveredMintBalances.set(mint, {
           balance: (prev?.balance ?? 0n) + amt,
           canonicalBalance: (prev?.canonicalBalance ?? 0n) + (isCanonical ? amt : 0n),
-          tokenProgram,
         });
       }
     } catch {

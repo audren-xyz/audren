@@ -316,7 +316,7 @@ fn build_canonical_vectors() -> Value {
     let ctx_spend = compute_spend_ctx(
         &pid, 0, SUITE_1IN_UNION, SPEND_FLAG_HAS_CHG, 5, 1_000_000_000, 0,
         Some(&merchant_ata), None, Some(&pda::asset_vault_pda(&pid, 0, wsol_asset).0),
-        None, None, None, None,
+        None, None, None, None, None,
     );
     let in_w = forest.witness_for(alice.spend_sk(), alice.nk(), sb_rho, amount0, wsol_asset, gp0);
     let (sw_pf, sw_pub) = prove_audren_proof(

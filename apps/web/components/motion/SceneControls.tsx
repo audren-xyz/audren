@@ -122,7 +122,7 @@ export function StepButton({
   );
 }
 
-export function ProgressTrack({
+function ProgressTrack({
   state,
   animate,
   running,

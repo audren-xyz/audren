@@ -1,4 +1,4 @@
-import { base58Encode, type SolanaRpcClient } from "@audren-xyz/sdk";
+import { base58Decode, base58Encode, type SolanaRpcClient } from "@audren-xyz/sdk";
 
 const SIGNATURE_BYTES = 64;
 const TRANSACTION_V1_PREFIX = 0x81;
@@ -32,20 +32,33 @@ export function signatureFromSignedWire(wire: Uint8Array): string | null {
 }
 
 /**
- * Waits until Solana confirms a transaction a browser wallet sent. When it does not in time, the
- * transaction is looked up once more, and what is not known is said: a wallet extension may have sent
- * it with a newer blockhash, so its expiry cannot be told and no advice to send again is given.
+ * Whether signed wire bytes still use the blockhash they were built with. A wallet may put in a newer one while it
+ * signs, and then the transaction can land later than the last valid block height that came with the old one.
+ */
+export function wireUsesBlockhash(wire: Uint8Array, blockhash: string): boolean {
+  const hash = base58Decode(blockhash);
+  for (let at = 0; at + hash.length <= wire.length; at++) {
+    if (hash.every((b, i) => wire[at + i] === b)) return true;
+  }
+  return false;
+}
+
+/**
+ * Waits until Solana confirms a transaction a browser wallet sent, and returns the slot it landed in when
+ * Solana names it. When it is not confirmed in time, the transaction is looked up once more, and what is
+ * not known is said: a wallet extension may have sent it with a newer blockhash, so its expiry cannot be
+ * told and no advice to send again is given.
  */
 export async function confirmSentTransaction(
   rpc: Pick<SolanaRpcClient, "confirmTransaction" | "getSignatureOutcomes">,
   signature: string,
-): Promise<void> {
+): Promise<{ slot?: number }> {
   try {
-    await rpc.confirmTransaction(signature, { commitment: "confirmed", timeoutMs: 60_000 });
+    return await rpc.confirmTransaction(signature, { commitment: "confirmed", timeoutMs: 60_000 });
   } catch (err) {
-    const seen = await rpc.getSignatureOutcomes([signature]).then(([s]) => s.outcome, () => "unknown" as const);
-    if (seen === "landed") return;
-    if (seen === "failed") throw err;
+    const seen = await rpc.getSignatureOutcomes([signature]).then(([s]) => s, () => null);
+    if (seen?.outcome === "landed") return { slot: seen.slot };
+    if (seen?.outcome === "failed") throw err;
     throw new Error(
       `Solana has not confirmed the transaction (signature ${signature}). It may still have gone through, so check your balance or look the signature up on Solscan before trying again.`,
     );

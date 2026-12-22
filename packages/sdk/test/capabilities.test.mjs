@@ -22,14 +22,27 @@ import {
   WSOL_MINT,
   AudrenGatewayClient,
   AudrenWallet,
+  LEAF_PAGE_HDR,
+  LEAF_PAGE_SIZE,
+  CARD_ACCOUNT_SIZE,
+  MAGIC,
+  SolanaRpcClient,
   ImtClient,
+  U64_MAX,
+  matchCardAccountToMasterSeed,
+  precomputeCardNonceSeeds,
   PermissionGrantRejectedError,
   MAX_OPEN_REQUESTS_PER_GRANT,
   PermissionProofVerifier,
   RedundantForestClient,
   WalletPermissionController,
   buildAndSignV1Transaction,
+  base58Encode,
+  base64ToBytes,
   buildAndSignV2Transaction,
+  buildSystemTransferIx,
+  cardPda,
+  computeCardConfigHash,
   computeForestSnapshotHash,
   computeGrossForToken2022Net,
   computeProofUploadPlan,
@@ -37,15 +50,22 @@ import {
   createBearerClaimLink,
   createMlDsa44Signer,
   createPaymentReceipt,
+  createSelectiveDisclosureBundle,
   decryptVaultBackup,
   deriveAssetId,
   describeAudrenError,
   digestToBytes,
+  discoverSpendingCards,
   encryptVaultBackup,
+  findNextUnusedCardNonce,
   formatTokenAmount,
   generateEd25519Signer,
+  generateMlDsa44Signer,
   hashNullifier,
+  hexToBytes,
   inspectBearerClaimLink,
+  leafPagePda,
+  parseV2Transaction,
   ixAdminControl,
   ixCardPay,
   ixCardReclaim,
@@ -66,13 +86,18 @@ import {
   ixStartResumableSpend,
   ixWriteProofChunk,
   parseTokenAmount,
+  pubkeyBytes,
   planProofChunks,
   sealSelfBackupDeterministic,
   selectSpendableNotes,
   sha256Slices,
+  stealthDirPda,
+  u64le,
   utf8,
   verifyMode3ThresholdProof,
+  verifyAudrenDisclosure,
   verifyPaymentReceipt,
+  verifyPaymentReceiptOnChain,
   verifyV2Transaction,
 } from "../dist/index.js";
 import { AudrenWasmProver } from "../dist/prover-entry.js";
@@ -872,10 +897,10 @@ test("A gateway is untrusted: responses are validated, fees are capped, and sett
   }
 
   // Quotes: every numeric field must be a u64 decimal string and every address a real address.
-  const q = { quoteId: "q1_abc", expiresAtMs: Date.now() + 60_000, baseFeeLamports: "5000", amortizedPageRentLamports: "100", totalFeeAtomic: "5250", feeMint: SYSTEM_PROGRAM_ID, feeDest: DEFAULT_PROGRAM_ID };
+  const q = { quoteId: "q1_abc", expiresAtMs: Date.now() + 60_000, baseFeeLamports: "5000", amortizedPageRentLamports: "100", totalFeeAtomic: "5250", feeMint: SYSTEM_PROGRAM_ID, feeAta: DEFAULT_PROGRAM_ID };
   const quoteWith = (patch, req = { operation: "spend", mint: WSOL_MINT, isNativeSol: true }, opts) => gwWith(() => json({ ...q, ...patch })).quote(req, opts);
   assert.equal((await quoteWith({})).totalFeeAtomic, "5250");
-  for (const patch of [{ totalFeeAtomic: "-5" }, { totalFeeAtomic: "1e9" }, { totalFeeAtomic: "18446744073709551616" }, { totalFeeAtomic: 5250 }, { baseFeeLamports: "0x10" }, { feeDest: "nope" }, { feeMint: "nope" }, { quoteId: "q 1" }, { mintDecimals: 99 }]) {
+  for (const patch of [{ totalFeeAtomic: "-5" }, { totalFeeAtomic: "1e9" }, { totalFeeAtomic: "18446744073709551616" }, { totalFeeAtomic: 5250 }, { baseFeeLamports: "0x10" }, { feeAta: "nope" }, { feeMint: "nope" }, { quoteId: "q 1" }, { mintDecimals: 99 }]) {
     await assert.rejects(() => quoteWith(patch), /malformed response/, JSON.stringify(patch));
   }
 
@@ -934,6 +959,11 @@ test("A gateway is untrusted: responses are validated, fees are capped, and sett
   const expired = await run(pending, new Set(), { asOfSlot: 501 });
   assert.deepEqual([expired.status, expired.settledBy], ["failed", "chain"]);
   assert.deepEqual(await run(expired, new Set([nfHex]), { asOfSlot: 900 }), expired);
+  // A stored nullifier that is not one is missing from every spent set, which says nothing about the payment.
+  const landedSig = { rpc: { getSignatureOutcomes: async () => [{ outcome: "landed", slot: 7 }] } };
+  const damaged = { ...pending, nullifier1Hex: "abc" };
+  for (const spent of [new Set(), new ImtClient()]) assert.equal((await run(damaged, spent, { asOfSlot: 501 })).status, "submitted");
+  assert.equal((await run({ ...damaged, gatewayUrl: undefined, finalSignature: SIG_A }, new Set(), { asOfSlot: 501, ...landedSig })).status, "confirmed");
   for (const bad of [NaN, -1, 1.5, "501"]) assert.equal((await run(pending, new Set(), { asOfSlot: bad })).status, "submitted");
 
   // A spent nullifier only says SOME spend of that note landed. When the record knows its own output
@@ -1150,6 +1180,14 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   assert.equal(scanned.links[1].status, "claimable");
   assert.equal(scanned.links[1].unspentNotes[0].amount, 50_000_000n);
   assert.equal(scanned.links[1].link, l1.link);
+
+  // Links that were created but never funded leave a run of unused indices; a funded one behind it is still found.
+  const lone = createSenderBearerClaimLink(masterSeed, 60, SYSTEM_PROGRAM_ID, mainScope);
+  const loneMemo = sealBearerFundingMemo(lone.wallet, 7n, solAsset, new Uint8Array(12).fill(3));
+  const sparse = { epoch: 0, leaves: [loneMemo.cm], memos: [{ globalPos: 0, flags: MEMO_FLAG.DEPOSIT_SB, viewTag: loneMemo.viewTag, payload: loneMemo.backup55 }], mails: [] };
+  assert.deepEqual(scanSenderBearerLinks(masterSeed, sparse, { cluster: "mainnet-beta" }).links.map((l) => l.linkIndex), [60n]);
+  assert.equal(scanSenderBearerLinks(masterSeed, sparse, { cluster: "mainnet-beta", gapLimit: 5 }).links.length, 0);
+  assert.equal(scanSenderBearerLinks(masterSeed, sparse, { cluster: "mainnet-beta", gapLimit: 5, minNextIndex: 58 }).links.length, 1, "indices known to be handed out are no gap");
 
   // Truncated pagination signal when maxScan hits before gapLimit
   const paged = scanSenderBearerLinks(masterSeed, ledger, { cluster: "mainnet-beta", maxScan: 2, gapLimit: 5 });
@@ -1386,41 +1424,26 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   // MatchCardAccountToMasterSeed verifies exact nonce & rejects wrong seed / tampered recoveryRoot
   assert.equal(clusterCardNonceOffset("mainnet-beta"), 0);
   assert.equal(clusterCardNonceOffset("devnet"), 1_000_000);
-  const matched = matchCardAccountToMasterSeed(seed, {
+  const onChain = {
     cardId: cardFull.cardId,
+    wotsRoot: cardFull.root,
     recoveryRoot: cardFull.recoveryRoot,
+    configHash: cfgHash,
     assetKind: ASSET_KIND.SPL_TOKEN,
     mintKey: jupMint,
     reclaimDest: customColdReclaim,
     inactivitySlots: 864_000n,
-  });
+  };
+  const matched = matchCardAccountToMasterSeed(seed, onChain);
   assert.ok(matched);
   assert.equal(matched.displayCardNonce, 2);
   assert.equal(matched.effectiveCardNonce, 2);
-  assert.equal(
-    matchCardAccountToMasterSeed(new Uint8Array(32).fill(0x11), {
-      cardId: cardFull.cardId,
-      recoveryRoot: cardFull.recoveryRoot,
-      assetKind: ASSET_KIND.SPL_TOKEN,
-      mintKey: jupMint,
-      reclaimDest: customColdReclaim,
-      inactivitySlots: 864_000n,
-    }),
-    null,
-  );
-  const badRecRoot = cardFull.recoveryRoot.slice();
-  badRecRoot[0] ^= 0xff;
-  assert.equal(
-    matchCardAccountToMasterSeed(seed, {
-      cardId: cardFull.cardId,
-      recoveryRoot: badRecRoot,
-      assetKind: ASSET_KIND.SPL_TOKEN,
-      mintKey: jupMint,
-      reclaimDest: customColdReclaim,
-      inactivitySlots: 864_000n,
-    }),
-    null,
-  );
+  assert.equal(matchCardAccountToMasterSeed(new Uint8Array(32).fill(0x11), onChain), null);
+  for (const field of ["recoveryRoot", "configHash", "wotsRoot"]) {
+    const tampered = onChain[field].slice();
+    tampered[0] ^= 0xff;
+    assert.equal(matchCardAccountToMasterSeed(seed, { ...onChain, [field]: tampered }), null, `tampered ${field}`);
+  }
 
   // 2. Build a synthetic full on-chain Epoch 0 ledger with:
   //    - pos 0: Alice SOL deposit (unspent, 0.25 SOL)
@@ -1897,7 +1920,7 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   assert.equal(portfolio.vault.balancesByAsset[0].isNativeSol, true);
   assert.equal(portfolio.vault.balancesByAsset[0].totalAtomic, 250_000_000n);
   assert.equal(portfolio.cards.method, "gpa");
-  assert.deepEqual(portfolio.cards.searchedDisplayNonces, { start: 0, count: 64 });
+  assert.deepEqual(portfolio.cards.searchedDisplayNonces, { start: 0, count: 256 });
   assert.equal(portfolio.cards.active.length, 1);
   assert.equal(portfolio.cards.active[0].mint, jupMint);
   assert.equal(portfolio.cards.active[0].balance, 1_250_000n);
@@ -2678,13 +2701,12 @@ test("gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B 
   assert.equal(foundEarly.searchedDisplayNonces.count, 2, "Early stop must report actual searched count");
   assert.ok(foundEarly.warnings.some((w) => w.includes("stopped early")));
 
-  // 2. computeProofUploadPlan caps chunk0Max and chunkMax at <= 10,192 B (program 10,240 B limit - 48 B header)
+  // 2. computeProofUploadPlan caps chunkMax at <= 10,192 B (program 10,240 B limit - 48 B header)
   const plan12k = computeProofUploadPlan({
     totalBytes: 22_000,
     kind: "spend",
     maxTxSize: SOLANA_TX_SIZE_12KB,
   });
-  assert.equal(plan12k.chunk0Max, 10_192);
   assert.equal(plan12k.chunkMax, 10_192);
 
   // 3. computeProofUploadPlan advertised max chunks MUST compile strictly <= maxTxSize with priorityFeeLamports!
@@ -2753,26 +2775,34 @@ test("gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B 
 });
 
 test("Annotations and acknowledgements from outside are not trusted: receipt fields, quote expiry, broadcast signature, signature status level", async () => {
-  const { AudrenWallet, AudrenGatewayClient, SolanaRpcClient, createPaymentReceipt, verifyPaymentReceipt, base58Encode, SYSTEM_PROGRAM_ID, WSOL_MINT } = await import("../dist/index.js");
+  const { AudrenWallet, AudrenGatewayClient, SolanaRpcClient, createPaymentReceipt, createSelectiveDisclosureBundle, verifyPaymentReceipt, verifyPaymentReceiptOnChain, verifySelectiveDisclosureBundleOnChain, base58Encode, SYSTEM_PROGRAM_ID, WSOL_MINT } = await import("../dist/index.js");
 
   // Receipt annotations are typed before anything reads them.
   const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(3));
   const receipt = createPaymentReceipt({ cluster: "devnet", epoch: 0, globalPos: 0, ownerPk: wallet.ownerPk, rho: wallet.ownerPk, amount: 5n, mint: SYSTEM_PROGRAM_ID });
   const anchored = (r) => verifyPaymentReceipt(r, { onChainLeafCm: Uint8Array.from(Buffer.from(receipt.commitmentHex, "hex")) });
   assert.equal(anchored(receipt).ok, true);
-  for (const patch of [{ txSignature: 12345 }, { txSignature: "https://evil.example" }, { invRefHex: 7 }, { invRefHex: "zz" }, { createdAtMs: "now" }, { globalPos: -1 }, { globalPos: 1.5 }, { epoch: "0" }]) {
+  for (const patch of [{ txSignature: 12345 }, { txSignature: "https://evil.example" }, { invRefHex: 7 }, { invRefHex: "zz" }, { createdAtMs: "now" }, { globalPos: -1 }, { globalPos: 1.5 }, { globalPos: 2 ** 32 }, { epoch: "0" }, { epoch: 2 ** 32 }]) {
     assert.deepEqual([anchored({ ...receipt, ...patch }).ok, anchored({ ...receipt, ...patch }).reason], [false, "Malformed receipt fields"], JSON.stringify(patch));
   }
   assert.equal(anchored({ ...receipt, txSignature: base58Encode(new Uint8Array(64).fill(9)) }).ok, true);
+  // A position or epoch the program has no account for is an answer, not an exception, and nothing is fetched for it.
+  const noRpc = new Proxy({}, { get: (_t, name) => () => { throw new Error(`unexpected ${String(name)}`); } });
+  for (const patch of [{ epoch: 2 ** 32 }, { globalPos: 2 ** 41 }]) {
+    const outside = { ...receipt, ...patch };
+    assert.deepEqual([(await verifyPaymentReceiptOnChain(outside, noRpc)).reason], ["Malformed receipt fields"]);
+    const bundle = createSelectiveDisclosureBundle({ label: "x", receipts: [receipt] });
+    assert.equal((await verifySelectiveDisclosureBundleOnChain({ ...bundle, receipts: [outside] }, noRpc)).ok, false);
+  }
 
   // A quote that is already past its own expiry is refused.
-  const q = { quoteId: "q1_abc", baseFeeLamports: "5000", amortizedPageRentLamports: "100", totalFeeAtomic: "5250", feeMint: SYSTEM_PROGRAM_ID, feeDest: DEFAULT_PROGRAM_ID };
+  const q = { quoteId: "q1_abc", baseFeeLamports: "5000", amortizedPageRentLamports: "100", totalFeeAtomic: "5250", feeMint: SYSTEM_PROGRAM_ID, feeAta: DEFAULT_PROGRAM_ID };
   const gw = (expiresAtMs) => new AudrenGatewayClient("https://gw.example", { fetch: async () => new Response(JSON.stringify({ ...q, expiresAtMs }), { status: 200 }) });
   await assert.rejects(() => gw(Date.now() - 1).quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true }), /expired or about to expire/);
   await assert.rejects(() => gw(Date.now() + 1_000).quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true }), /expired or about to expire/);
   await assert.rejects(() => gw(Date.now() + 3 * 24 * 3600 * 1000).quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true }), /implausibly far/);
   for (const flag of ["no", 1, null]) {
-    await assert.rejects(() => new AudrenGatewayClient("https://gw.example", { fetch: async () => new Response(JSON.stringify({ ...q, expiresAtMs: Date.now() + 60_000, feeDestExists: flag }), { status: 200 }) }).quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true }), /feeDestExists/);
+    await assert.rejects(() => new AudrenGatewayClient("https://gw.example", { fetch: async () => new Response(JSON.stringify({ ...q, expiresAtMs: Date.now() + 60_000, feeAtaExists: flag }), { status: 200 }) }).quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true }), /feeAtaExists/);
   }
   assert.equal((await gw(Date.now() + 60_000).quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true })).quoteId, "q1_abc");
 
@@ -2815,6 +2845,30 @@ test("Annotations and acknowledgements from outside are not trusted: receipt fie
     (e) => e.name === "SolanaRpcHttpError" && e.status === 429 && e.retryAfterMs === 0,
   );
   assert.equal(alwaysLimited, 4);
+  // A transaction is preflighted by a node that knows its blockhash and what was confirmed before it; one that is
+  // behind is waited for, and one sent without a preflight asks for none.
+  const asked = [];
+  let behind = 2;
+  let late = 105;
+  const cluster = new SolanaRpcClient("https://rpc.example", async (_u, init) => {
+    const { method, params } = JSON.parse(init.body);
+    if (method === "sendTransaction") asked.push(params[1].minContextSlot);
+    if (method === "sendTransaction" && behind-- > 0) return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32016, message: "Minimum context slot has not been reached" } });
+    if (method === "getLatestBlockhash") return Response.json({ jsonrpc: "2.0", id: 1, result: { context: { slot: 100 }, value: { blockhash: SYSTEM_PROGRAM_ID, lastValidBlockHeight: 9 } } });
+    if (method === "getSignatureStatuses") return Response.json({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: late, err: null, confirmationStatus: "confirmed" }] } });
+    return Response.json({ jsonrpc: "2.0", id: 1, result: mine });
+  });
+  const send = async (opts) => { await cluster.getLatestBlockhash(); return cluster.sendRawTransaction(new Uint8Array(200), opts); };
+  assert.equal(await send(), mine);
+  await cluster.confirmTransaction(mine);
+  await send();
+  await send({ skipPreflight: true });
+  assert.deepEqual(asked, [100, 100, 100, 105, undefined]);
+  // One learned to have landed only after its wait was over counts as well.
+  late = 109;
+  assert.deepEqual(await cluster.getSignatureOutcomes([mine]), [{ outcome: "landed", slot: 109 }]);
+  await send();
+  assert.equal(asked.at(-1), 109);
   // Signature statuses are asked for in batches of 64.
   const batchSizes = [];
   const manySigs = new SolanaRpcClient("https://rpc.example", async (_u, init) => {
@@ -2832,6 +2886,9 @@ test("Annotations and acknowledgements from outside are not trusted: receipt fie
   // A failure seen only at the "processed" level can still be rolled back, so it settles nothing.
   const statuses = rpcReplying({ context: { slot: 9 }, value: [{ slot: 5, err: { InstructionError: [0, "Custom"] }, confirmationStatus: "processed" }, { slot: 5, err: { InstructionError: [0, "Custom"] }, confirmationStatus: "confirmed" }, { slot: 6, err: null, confirmationStatus: "finalized" }, { slot: 6, err: null, confirmationStatus: "processed" }, null] });
   assert.deepEqual((await statuses.getSignatureOutcomes([mine, mine, mine, mine, mine])).map((o) => o.outcome), ["unknown", "failed", "landed", "unknown", "unknown"]);
+  // Neither does an answer that leaves out how the transaction ended.
+  const noOutcome = rpcReplying({ context: { slot: 9 }, value: [{ slot: 7, confirmationStatus: "confirmed" }] });
+  assert.deepEqual(await noOutcome.getSignatureOutcomes([mine]), [{ outcome: "unknown" }]);
 
   // Account reads report the slot they describe, and refuse an answer older than the slot asked for.
   const acct = { lamports: 1, owner: SYSTEM_PROGRAM_ID, executable: false, data: ["", "base64"] };
@@ -2934,6 +2991,11 @@ test("Waiting for a confirmation survives failed status requests and ends at its
   const flaky = new SolanaRpcClient("https://rpc.example", { fetch: async () => replies.shift()() });
   assert.deepEqual(await flaky.confirmTransaction("sig", { pollMs: 1 }), { slot: 9, confirmationStatus: "confirmed" });
 
+  // A failure in a block that was then dropped, and an answer without an outcome, are no result yet.
+  const seen = [{ slot: 7, err: { InstructionError: [0, "Custom"] }, confirmationStatus: "processed" }, { slot: 8, confirmationStatus: "confirmed" }, { slot: 9, err: null, confirmationStatus: "confirmed" }];
+  const forked = new SolanaRpcClient("https://rpc.example", { fetch: async () => answer(200, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [seen.shift()] } })) });
+  assert.equal((await forked.confirmTransaction("sig", { pollMs: 1 })).slot, 9);
+
   // The endpoint asks for a 15 s pause; the caller only has a fifth of a second.
   const limited = new SolanaRpcClient("https://rpc.example", { fetch: async () => answer(429, "slow down", { "retry-after": "15" }) });
   const from = Date.now();
@@ -2941,7 +3003,7 @@ test("Waiting for a confirmation survives failed status requests and ends at its
   assert.ok(Date.now() - from < 2_000);
 
   const failed = new SolanaRpcClient("https://rpc.example", {
-    fetch: async () => answer(200, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 9, err: { InstructionError: [0, { Custom: 6001 }] }, confirmationStatus: "processed" }] } })),
+    fetch: async () => answer(200, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 9, err: { InstructionError: [0, { Custom: 6001 }] }, confirmationStatus: "confirmed" }] } })),
   });
   await assert.rejects(failed.confirmTransaction("sig"), /failed on-chain: .*6001/);
 
@@ -2956,7 +3018,7 @@ test("A quote is good for as long as the gateway said, whatever this device's cl
   const { AudrenGatewayClient, WSOL_MINT, DEFAULT_PROGRAM_ID } = await import("../dist/index.js");
   const gatewayNow = 1_800_000_000_000;
   const quoteWith = async (extra) => {
-    const body = { quoteId: "q1", expiresAtMs: gatewayNow + 60_000, baseFeeLamports: "5000", totalFeeAtomic: "10000", feeMint: WSOL_MINT, feeDest: DEFAULT_PROGRAM_ID, ...extra };
+    const body = { quoteId: "q1", expiresAtMs: gatewayNow + 60_000, baseFeeLamports: "5000", totalFeeAtomic: "10000", feeMint: WSOL_MINT, feeAta: DEFAULT_PROGRAM_ID, ...extra };
     const gw = new AudrenGatewayClient("https://gw.example", { fetch: async () => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } }) });
     return gw.quote({ operation: "spend", mint: WSOL_MINT, isNativeSol: true });
   };
@@ -2983,4 +3045,178 @@ test("ImtClient.countNewShards counts each shard nobody has spent into once", ()
   assert.equal(imt.countNewShards([nf(9, 1), nf(9, 2)]), 1, "two notes of one shard open it once");
   assert.equal(imt.countNewShards([nf(0, 1), nf(255, 2)]), 2);
   assert.equal(imt.countNewShards([]), 0);
+});
+
+test("hexToBytes and u64le reject input they would otherwise turn into other bytes", () => {
+  assert.deepEqual(hexToBytes("00fFa1"), new Uint8Array([0, 255, 161]));
+  for (const bad of ["zz", "0x", "1 ", "-1", "abc"]) assert.throws(() => hexToBytes(bad), /hex/i, JSON.stringify(bad));
+  assert.deepEqual(u64le(2n ** 64n - 1n), new Uint8Array(8).fill(255));
+  for (const bad of [-1n, 2n ** 64n]) assert.throws(() => u64le(bad), RangeError);
+});
+
+test("describeAudrenError finds the program's code in every form Solana reports it", () => {
+  const spent = describeAudrenError(AUDREN_ERROR.DoubleSpend);
+  for (const text of [
+    "custom program error: 0x1bc5",
+    "Custom(7109)",
+    'Transaction 5x failed on-chain: {"InstructionError":[2,{"Custom":7109}]}',
+    "0x13 StartResumableSpend failed: custom program error: 0x1bc5",
+  ]) {
+    assert.equal(describeAudrenError(text), spent, text);
+  }
+  for (const text of ["custom program error: 0x1", "0x04 SpendMasp was not sent", "error 5000", "error 71090"]) {
+    assert.equal(describeAudrenError(text), text);
+  }
+});
+
+test("computeGrossForToken2022Net ends for a mint that takes the whole transfer", () => {
+  assert.equal(computeGrossForToken2022Net(5n, 10_000, 7n), 12n);
+  assert.equal(computeToken2022TransferFee(12n, 10_000, 7n), 7n);
+  assert.throws(() => computeGrossForToken2022Net(5n, 10_000), /No transfer of this mint delivers 5/);
+  assert.throws(() => computeGrossForToken2022Net(1n, 10_000, U64_MAX), /No transfer/, "a token account holds a u64");
+  assert.equal(computeGrossForToken2022Net(U64_MAX, 0), U64_MAX);
+});
+
+test("encryptVaultBackup never writes a backup that decryptVaultBackup refuses", async () => {
+  const payload = (over) => ({ seedHex: "11".repeat(32), contacts: [], cardNextTap: {}, pendingOps: [], history: [], ...over });
+  await assert.rejects(encryptVaultBackup(payload(), "strong-test-passphrase-2026", 2_000_001), /2,000,000/);
+  await assert.rejects(
+    encryptVaultBackup(payload({ history: ["x".repeat(2 * 1024 * 1024)] }), "strong-test-passphrase-2026", 100_000),
+    /more than the 2097152 B a restore accepts/,
+  );
+});
+
+test("A V2 transaction paid by an ML-DSA-44 signer is tracked by the 2,420-byte signature it carries, whatever the RPC answers", async () => {
+  const { signer } = generateMlDsa44Signer();
+  const other = base58Encode(new Uint8Array(2_420).fill(7));
+  const asked = [];
+  let carried;
+  const rpc = new SolanaRpcClient("https://rpc.example", {
+    fetch: async (_url, init) => {
+      const { method, params } = JSON.parse(init.body);
+      let result;
+      if (method === "getLatestBlockhash") result = { value: { blockhash: DEFAULT_PROGRAM_ID, lastValidBlockHeight: 1 } };
+      else if (method === "sendTransaction") {
+        carried = base58Encode(parseV2Transaction(base64ToBytes(params[0])).typedSignatures[0].rawSignature);
+        result = other;
+      } else {
+        asked.push(params[0][0]);
+        result = { value: [{ slot: 5, err: null, confirmationStatus: "confirmed" }] };
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
+    },
+  });
+  const sent = await rpc.sendAndConfirmV2({
+    feePayer: signer,
+    instructions: [buildSystemTransferIx({ from: signer.publicKey, to: DEFAULT_PROGRAM_ID, lamports: 1n })],
+    config: { computeUnitLimit: 1_000 },
+  });
+  assert.equal(sent.slot, 5);
+  assert.equal(sent.signature, carried);
+  assert.deepEqual(asked, [sent.signature]);
+  assert.deepEqual(await rpc.getSignatureOutcomes([sent.signature]), [{ outcome: "landed", slot: 5 }]);
+});
+
+test("Disclosure checks apply the minimum to every receipt of a bundle and name an RPC failure as one", async () => {
+  const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(7));
+  const receipt = createPaymentReceipt({ globalPos: 0, mint: WSOL_MINT, amount: 5n, ownerPk: wallet.ownerPk, rho: [1, 2, 3, 4, 5, 6, 7, 8] });
+  const second = createPaymentReceipt({ globalPos: 1, mint: WSOL_MINT, amount: 4n, ownerPk: wallet.ownerPk, rho: [8, 7, 6, 5, 4, 3, 2, 1] });
+  const page = new Uint8Array(LEAF_PAGE_SIZE);
+  page.set(utf8(MAGIC.LEAF));
+  new DataView(page.buffer).setUint16(16, 2, true);
+  page.set(hexToBytes(receipt.commitmentHex), LEAF_PAGE_HDR);
+  page.set(hexToBytes(second.commitmentHex), LEAF_PAGE_HDR + 32);
+  const leafPage = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
+  const directory = stealthDirPda(DEFAULT_PROGRAM_ID, USDC_MINT).address;
+  const rpc = {
+    async getAccountInfo(key) {
+      if (key === directory) throw new Error("503 from the node");
+      return key === leafPage ? { data: page, owner: DEFAULT_PROGRAM_ID } : null;
+    },
+  };
+  const bundle = createSelectiveDisclosureBundle({ label: "invoices", receipts: [receipt] });
+  assert.equal((await verifyAudrenDisclosure(bundle, rpc, { expectedMinAmount: 5n })).ok, true);
+  const short = await verifyAudrenDisclosure(bundle, rpc, { expectedMinAmount: 6n });
+  assert.equal(short.ok, false);
+  assert.match(short.reason, /below minimum/);
+  const both = createSelectiveDisclosureBundle({ label: "invoices", receipts: [receipt, second] });
+  assert.equal((await verifyAudrenDisclosure(both, rpc, { expectedMinAmount: 4n })).ok, true);
+  assert.match((await verifyAudrenDisclosure(both, rpc, { expectedMinAmount: 5n })).reason, /below minimum/, "the second receipt pays 4");
+
+  const unread = await verifyPaymentReceiptOnChain(receipt, rpc, { expectedRecipientAddress: USDC_MINT });
+  assert.equal(unread.ok, false);
+  assert.match(unread.recipientCheckError, /Could not read .*503 from the node/);
+  const nonsense = await verifyPaymentReceiptOnChain(receipt, rpc, { expectedRecipientAddress: "not an address" });
+  assert.match(nonsense.recipientCheckError, /^Expected recipient must be/);
+});
+
+test("findNextUnusedCardNonce does not offer a card address whose account it cannot read", async () => {
+  const rpc = { getAccountInfo: async () => ({ data: new Uint8Array(3), owner: DEFAULT_PROGRAM_ID }) };
+  await assert.rejects(
+    findNextUnusedCardNonce(new Uint8Array(32).fill(7), rpc, {
+      assetKind: ASSET_KIND.NATIVE_SOL,
+      mintKey: new Uint8Array(32),
+      reclaimDest: DEFAULT_PROGRAM_ID,
+      inactivitySlots: 432_000n,
+    }),
+  );
+});
+
+test("Card discovery lists a card only at the address its parameters derive, and opens only this wallet's signing key", async () => {
+  const seed = new Uint8Array(32).fill(0x37);
+  const params = { assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: USDC_MINT, inactivitySlots: 432_000n };
+  const card = AudrenWallet.fromSeed(seed).deriveSpendingCard({ cardNonce: 0, ...params });
+  const account = (wotsRoot, change = {}) => {
+    const configHash = computeCardConfigHash({ ...params, wotsRoot, recoveryRoot: card.recoveryRoot });
+    const data = new Uint8Array(CARD_ACCOUNT_SIZE);
+    data.set(utf8(MAGIC.CARD), 0);
+    data.set(card.cardId, 8);
+    data.set(wotsRoot, 40);
+    data[72] = params.assetKind;
+    data[73] = 9;
+    data.set(card.recoveryRoot, 144);
+    data.set(pubkeyBytes(params.reclaimDest), 176);
+    data.set(u64le(params.inactivitySlots), 208);
+    data.set(configHash, 256);
+    return { pubkey: cardPda(DEFAULT_PROGRAM_ID, card.cardId, configHash).address, lamports: 10_000_000n, owner: DEFAULT_PROGRAM_ID, data, ...change };
+  };
+  const discover = async (...accounts) =>
+    (
+      await discoverSpendingCards(
+        seed,
+        { getAccountInfo: async () => null, getProgramAccounts: async () => accounts, getMinimumBalanceForRentExemption: async () => 2_895_360n },
+        { maxNonce: 2 },
+      )
+    ).active;
+
+  const own = account(card.root);
+  const [found] = await discover(own);
+  assert.equal(found.address, own.pubkey);
+  assert.deepEqual(found.openSigner().root, card.root);
+  assert.deepEqual(await discover({ ...own, pubkey: WSOL_MINT }), [], "an RPC cannot put another address in the card's place");
+
+  // A list of card seeds computed for another wallet matches nothing of that wallet's for this one.
+  const stranger = new Uint8Array(32).fill(0x38);
+  const theirs = precomputeCardNonceSeeds(seed, { maxNonce: 2 });
+  assert.equal(matchCardAccountToMasterSeed(seed, found.cardAccount, { precomputedSeeds: theirs }).effectiveCardNonce, 0);
+  assert.equal(matchCardAccountToMasterSeed(stranger, found.cardAccount, { precomputedSeeds: theirs }), null);
+
+  // cardId and recoveryRoot are public, so someone else can create a card with them and a signing key of their own.
+  const [lookAlike] = await discover(account(new Uint8Array(32).fill(9)));
+  assert.throws(() => lookAlike.openSigner(), /not this wallet's/);
+});
+
+test("Card discovery says so when it could not read the rent", async () => {
+  const res = await discoverSpendingCards(
+    new Uint8Array(32).fill(0x37),
+    {
+      getAccountInfo: async () => null,
+      getProgramAccounts: async () => [],
+      getMinimumBalanceForRentExemption: async () => {
+        throw new Error("503 from the node");
+      },
+    },
+    { maxNonce: 1 },
+  );
+  assert.match(res.warnings.join(), /rent could not be read \(503 from the node\)/);
 });

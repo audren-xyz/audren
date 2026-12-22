@@ -97,12 +97,6 @@ pub fn derive_bearer_note_keys(bearer_seed: &[u8; 32]) -> (AudrenIdentity, Diges
     (identity, rho)
 }
 
-/// Parse a canonical 32-byte KoalaBear digest (`8 * u32 < KB_P`).
-#[inline]
-pub fn parse_digest_kb(bytes: &[u8; 32]) -> Result<Digest, u32> {
-    digest_from_bytes(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

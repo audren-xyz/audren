@@ -342,7 +342,7 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert_eq!(audren_pda_root_hist(pid.clone(), 0).unwrap().address, v["pdas"]["root_hist_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_checkpoint_ring(pid.clone(), 0).unwrap().address, v["pdas"]["checkpoint_ring_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_asset_vault(pid.clone(), 0, wsol_asset.clone()).unwrap().address, v["pdas"]["asset_vault_wsol"]["address"].as_str().unwrap());
-    assert_eq!(audren_pda_vault_ata(pid.clone(), 0, wsol_asset).unwrap().address, v["pdas"]["vault_ata_wsol"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_vault_ata(pid.clone(), 0, wsol_asset.clone()).unwrap().address, v["pdas"]["vault_ata_wsol"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_leaf_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["leaf_page_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_nf_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["nf_page_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_memo_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["memo_page_0"]["address"].as_str().unwrap());
@@ -352,25 +352,45 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert_eq!(audren_pda_escrow_auth(pid.clone(), 0, nf0.clone()).unwrap().address, v["pdas"]["escrow_auth_nf0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_defi_ticket(pid.clone(), 0, nf0).unwrap().address, v["pdas"]["defi_ticket_nf0"]["address"].as_str().unwrap());
 
+    let addr = |k: &str| v["pdas"][k]["address"].as_str().unwrap().to_string();
+    let shard = v["pdas"]["imt_shard_0"]["shard"].as_u64().unwrap() as u8;
+    assert_eq!(audren_pda_imt_shard(pid.clone(), 0, shard).unwrap().address, addr("imt_shard_0"));
+    assert_eq!(audren_pda_vault_auth(pid.clone(), 0, wsol_asset).unwrap().address, addr("vault_auth_wsol"));
+    assert_eq!(audren_pda_stealth_dir(pid.clone(), v["wallets"]["bob"]["dir_owner"].as_str().unwrap().to_string()).unwrap().address, addr("stealth_dir_bob"));
+    assert_eq!(audren_pda_card(pid.clone(), hex_dec(sc["card_id_hex"].as_str().unwrap()), hex_dec(sc["config_hash_hex"].as_str().unwrap())).unwrap().address, addr("card_0"));
+    assert_eq!(audren_pda_card_ata(pid.clone(), addr("card_0")).unwrap().address, addr("card_ata_0"));
+
     // Zero-panic error handling checks
     assert!(audren_wallet_from_seed(vec![1u8; 31]).is_err());
     assert!(audren_decode_compact_address("not_a_valid_addr".into()).is_err());
     assert!(audren_pda_masp_pool("invalid-base58!".into(), 0).is_err());
 
     // FFI exports: valid_until_slot domain_ctx (incl. memos + bound_relayer), cluster/epoch-scoped sender bearer link, and Multi-TX SelectiveDisclosureBundle
-    let ctx_base = audren_compute_spend_ctx(pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None).unwrap();
-    let ctx_none = audren_compute_spend_ctx_with_expiry(
+    let ctx_vector = audren_compute_spend_ctx(
+        pid.clone(), 0, 1, 2, 5, 1_000_000_000, 0, Some(merchant_ata.clone()), None,
+        Some(v["pdas"]["asset_vault_wsol"]["address"].as_str().unwrap().to_string()), None, None, None, None, None,
+    ).unwrap();
+    assert_eq!(hex_enc(&ctx_vector), v["forest_imt_and_proof"]["spend_ctx_hex"].as_str().unwrap());
+    let ctx_base = audren_compute_spend_ctx(
         pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None, None, None, None, None, None,
     ).unwrap();
-    let ctx_exp = audren_compute_spend_ctx_with_expiry(
+    let ctx_exp = audren_compute_spend_ctx(
         pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None, None, None, None, None, Some(123_456),
     ).unwrap();
-    let ctx_memo = audren_compute_spend_ctx_with_expiry(
-        pid.clone(), 0, 1, 0x0A, u32::MAX, 1_000, 0, None, None, None, Some(vec![0x33u8; 58]), None, None, Some(pid.clone()), Some(123_456),
-    ).unwrap();
-    assert_eq!(ctx_base, ctx_none);
     assert_ne!(ctx_base, ctx_exp);
-    assert_ne!(ctx_exp, ctx_memo);
+    let mut bound = vec![ctx_exp];
+    for (sb55, bob_ch55, bob_xwing, relayer) in [
+        (Some(vec![0x33u8; 58]), None, None, None),
+        (None, Some(vec![0x33u8; 58]), None, None),
+        (None, None, Some(vec![0x33u8; 1_166]), None),
+        (None, None, None, Some(pid.clone())),
+    ] {
+        let ctx = audren_compute_spend_ctx(
+            pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None, sb55, bob_ch55, bob_xwing, relayer, Some(123_456),
+        ).unwrap();
+        assert!(!bound.contains(&ctx), "each memo and the bound relayer changes the context on its own");
+        bound.push(ctx);
+    }
 
     let alice_seed = hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap());
     let bseed0 = audren_derive_sender_bearer_seed(alice_seed.clone(), pid.clone(), "mainnet-beta".into(), 0, 0).unwrap();

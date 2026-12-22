@@ -1,6 +1,6 @@
 //! Comprehensive End-to-End, Adversarial Red-Team & Worst-Case Depth-30 IMT CU Proof Suite
-//! running against the freshly compiled sBPFv3 `audren.so`, `audren_mock_router.so`, and
-//! `audren_mock_cpi_caller.so` on stock `LiteSVM 0.18.3`.
+//! running against the freshly compiled sBPFv3 `audren.so`, `audren_mock_router.so`,
+//! `audren_mock_hook.so` and `audren_mock_cpi_caller.so` on stock `LiteSVM 0.18.3`.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -13,8 +13,7 @@ use audren_client::disclosure::{
     DEFAULT_PERMISSION_SCOPE_ID,
 };
 use audren_client::ix::{
-    compute_defi_ctx, compute_defi_ctx_with_expiry, compute_spend_ctx,
-    compute_spend_ctx_with_expiry, compute_ticket_open_ctx, compute_timelock_hash,
+    compute_defi_ctx, compute_spend_ctx, compute_ticket_open_ctx, compute_timelock_hash,
     encode_defi_rec_bundle, hash_router_spec, ix_admin_control, ix_card_pay, ix_card_reclaim,
     ix_card_swap, ix_close_proof_buf, ix_close_proof_state, ix_deposit_masp,
     ix_exec_via_escrow_masp, ix_finish_resumable_spend, ix_init_ciphertext_page,
@@ -640,7 +639,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let ctx_u = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, spend_flags, snap_t3, 1_000_000_000, 10_000_000,
         Some(&merchant_sol), Some(&authority.pubkey()), Some(&sol_vault),
-        Some((&chg_vt, &chg_sb)), None, None, Some(&authority.pubkey()),
+        Some((&chg_vt, &chg_sb)), None, None, Some(&authority.pubkey()), None,
     );
     let in0 = forest.witness_for(alice.spend_sk(), alice.nk(), rho0, 3_000_000_000, sol_asset, gp0);
     let wit_u = AudrenSpendWitness {
@@ -800,7 +799,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let bearer_dest = Keypair::new().pubkey();
     let ctx_ex = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF,
-        u32::MAX, 500_000_000, 0, Some(&bearer_dest), None, Some(&sol_vault), None, None, None, None,
+        u32::MAX, 500_000_000, 0, Some(&bearer_dest), None, Some(&sol_vault), None, None, None, None, None,
     );
     let in_b = forest.witness_for(bearer_id.spend_sk, bearer_id.nk(), dec_bearer_rho, 500_000_000, sol_asset, gp_bearer);
     let (pf_b, pub_b) = prove_audren_proof(
@@ -929,7 +928,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let f_xw = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_HAS_BOB_XWING | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let ctx_xw = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, f_xw, u32::MAX, 0, 0,
-        None, None, None, Some((&chg1_vt, &chg1_sb)), None, Some(&xw_mail), None,
+        None, None, None, Some((&chg1_vt, &chg1_sb)), None, Some(&xw_mail), None, None,
     );
     let in_u1 = forest.witness_for(alice.spend_sk(), alice.nk(), rho1, 100_000_000, usdc_asset, gp1);
     let (pf_xw, pub_xw) = prove_audren_proof(
@@ -993,7 +992,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let f_ch = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_HAS_BOB_CH55 | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let ctx_ch = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, f_ch, u32::MAX, 0, 0,
-        None, None, None, Some((&chg2_vt, &chg2_sb)), Some((&bob_vt2, &bob_ch2)), None, None,
+        None, None, None, Some((&chg2_vt, &chg2_sb)), Some((&bob_vt2, &bob_ch2)), None, None, None,
     );
     let in_c1 = forest.witness_for(alice.spend_sk(), alice.nk(), chg1_rho, 60_000_000, usdc_asset, gp_chg1);
     let (pf_ch, pub_ch) = prove_audren_proof(
@@ -1070,7 +1069,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let f_2in = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
     let ctx_2in = compute_spend_ctx(
         &pid, epoch, SUITE_2IN_UNION, f_2in, snap_seq, 0, 0,
-        None, None, None, Some((&bob_m_vt, &bob_m_sb)), None, None, None,
+        None, None, None, Some((&bob_m_vt, &bob_m_sb)), None, None, None, None,
     );
     let b_in1 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_rho1, 40_000_000, usdc_asset, gp_bob1);
     let b_in2 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_rho2, 15_000_000, usdc_asset, gp_bob2);
@@ -1209,16 +1208,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     // -------------------------------------------------------------------------
     // Initialize Mock DEX pool (`TAG_INIT_DEX`) + liquidity vaults for USDC <-> T22
     let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
-    let mut init_dex_data = vec![0u8];
-    init_dex_data.extend_from_slice(&10_000u64.to_le_bytes());
-    init_dex_data.extend_from_slice(&0u64.to_le_bytes());
     send_ixs(
         &mut svm,
         &authority,
         &[],
         vec![Instruction::new_with_bytes(
             MOCK_ROUTER_ID,
-            &init_dex_data,
+            &[0u8], // TAG_INIT_DEX
             vec![
                 AccountMeta::new(authority.pubkey(), true),
                 AccountMeta::new(dex_pool, false),
@@ -1256,7 +1252,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         AccountMeta::new_readonly(spl_id, false),
         AccountMeta::new_readonly(t22_id, false),
     ];
-    let mut router_ix1 = vec![5u8, 0u8]; // TAG_SWAP_SPL_TO_SPL, attack_mode = 0
+    let mut router_ix1 = vec![1u8]; // TAG_SWAP
     router_ix1.extend_from_slice(&20_000_000u64.to_le_bytes()); // consumes 20 of 30 USDC -> 10 USDC leftover refund!
     router_ix1.extend_from_slice(&18_000_000u64.to_le_bytes()); // outputs 18 T22 gross
     router_ix1.push(6);
@@ -1274,7 +1270,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let ctx_d1 = compute_defi_ctx(
         &pid, epoch, SUITE_1IN_UNION, d_flags, u32::MAX, 30_000_000, 0, 15_000_000,
         &usdc_vault, &t22_vault, &esc_src_ata1, &esc_dst_ata1, &rec_b, None,
-        &MOCK_ROUTER_ID, &router_ix1, &router_accs1, Some((&dchg_vt, &dchg_sb)), None,
+        &MOCK_ROUTER_ID, &router_ix1, &router_accs1, Some((&dchg_vt, &dchg_sb)), None, None,
     );
     let in_d1 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_m_rho, 55_000_000, usdc_asset, gp_bob_merged);
     let (pf_d1, pub_d1) = prove_audren_proof(
@@ -1356,7 +1352,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         AccountMeta::new_readonly(spl_id, false),
         AccountMeta::new_readonly(t22_id, false),
     ];
-    let mut router_ix2 = vec![5u8, 0u8];
+    let mut router_ix2 = vec![1u8];
     router_ix2.extend_from_slice(&25_000_000u64.to_le_bytes());
     router_ix2.extend_from_slice(&22_000_000u64.to_le_bytes());
     router_ix2.push(6);
@@ -1519,7 +1515,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         AccountMeta::new_readonly(spl_id, false),
         AccountMeta::new_readonly(t22_id, false),
     ];
-    let mut cswap_router_ix = vec![5u8, 0u8];
+    let mut cswap_router_ix = vec![1u8];
     cswap_router_ix.extend_from_slice(&15_000_000u64.to_le_bytes());
     cswap_router_ix.extend_from_slice(&14_000_000u64.to_le_bytes());
     cswap_router_ix.push(6);
@@ -1992,7 +1988,7 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
     // 1. SUITE_1IN_UNION at worst-case `act_d = 30` (n = 1,073,741,823 — literally last slot before 2^30 full!)
     let (c0_rho, c0_cm, c0_vt, c0_sb) = alice.seal_self_backup(1_000_000_000, sol_asset, [50; 12]).unwrap();
     let f1 = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_AUTO_CLOSE_PROOF;
-    let ctx1 = compute_spend_ctx(&pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 0, 0, None, None, None, Some((&c0_vt, &c0_sb)), None, None, None);
+    let ctx1 = compute_spend_ctx(&pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 0, 0, None, None, None, Some((&c0_vt, &c0_sb)), None, None, None, None);
     let (pf1, pub1) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
@@ -2030,7 +2026,7 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
     // 2. Zero-Conjecture `SUITE_2IN_UNION` (`0x13` + `0x14`) with TWO distinct `act_d = 30` shards (`2 × 1,032 B` witnesses)!
     let (c2_rho, c2_cm, c2_vt, c2_sb) = alice.seal_self_backup(2_000_000_000, sol_asset, [52; 12]).unwrap();
     let f2 = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
-    let ctx2 = compute_spend_ctx(&pid, epoch, SUITE_2IN_UNION, f2, u32::MAX, 0, 0, None, None, None, Some((&c2_vt, &c2_sb)), None, None, None);
+    let ctx2 = compute_spend_ctx(&pid, epoch, SUITE_2IN_UNION, f2, u32::MAX, 0, 0, None, None, None, Some((&c2_vt, &c2_sb)), None, None, None, None);
     let (pf2, pub2) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
@@ -2238,13 +2234,13 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     let vus1 = cur_slot + 50;
     let out_dest = Keypair::new().pubkey();
     let f1 = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
-    let ctx1 = compute_spend_ctx_with_expiry(
+    let ctx1 = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 1_000_000_000, 0,
         Some(&out_dest), None, Some(&sol_vault), None, None, None, None, Some(vus1),
     );
     let ctx1_no_vus = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 1_000_000_000, 0,
-        Some(&out_dest), None, Some(&sol_vault), None, None, None, None,
+        Some(&out_dest), None, Some(&sol_vault), None, None, None, None, None,
     );
     assert_ne!(ctx1, ctx1_no_vus, "valid_until_slot must strictly domain-separate domain_ctx");
 
@@ -2345,7 +2341,7 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     let vus2 = cur_slot + 20;
     let (m_rho, m_cm, m_vt, m_sb) = alice.seal_self_backup(2_000_000_000, sol_asset, [33; 12]).unwrap();
     let f2 = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
-    let ctx2 = compute_spend_ctx_with_expiry(
+    let ctx2 = compute_spend_ctx(
         &pid, epoch, SUITE_2IN_UNION, f2, u32::MAX, 0, 0,
         None, None, None, Some((&m_vt, &m_sb)), None, None, None, Some(vus2),
     );
@@ -2447,9 +2443,9 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     let dummy_rec = [7u8; 146];
     let dc0 = compute_defi_ctx(
         &pid, epoch, SUITE_1IN_UNION, 8, u32::MAX, 100, 0, 90,
-        &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None,
+        &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None, None,
     );
-    let dc1 = compute_defi_ctx_with_expiry(
+    let dc1 = compute_defi_ctx(
         &pid, epoch, SUITE_1IN_UNION, 8, u32::MAX, 100, 0, 90,
         &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None, Some(vus2),
     );
@@ -2486,7 +2482,7 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     let claim_dest = Keypair::new().pubkey();
     let ctx_b0 = compute_spend_ctx(
         &pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 200_000_000, 0,
-        Some(&claim_dest), None, Some(&sol_vault), None, None, None, None,
+        Some(&claim_dest), None, Some(&sol_vault), None, None, None, None, None,
     );
     let (pf_b0, pub_b0) = prove_audren_proof(
         HostSha256,
@@ -2911,7 +2907,7 @@ impl GuardEnv {
         let flags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
         let ctx = compute_spend_ctx(
             &self.pid, self.epoch, SUITE_1IN_UNION, flags, u32::MAX, note.amount, 0,
-            Some(recipient), None, Some(&self.sol_vault), None, None, None, None,
+            Some(recipient), None, Some(&self.sol_vault), None, None, None, None, None,
         );
         self.proof_nonce += 1;
         let (proof, public) = prove_audren_proof(
@@ -3251,16 +3247,13 @@ impl SweepEnv {
 
         // Mock DEX with liquidity on both sides.
         let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
-        let mut init_dex = vec![0u8];
-        init_dex.extend_from_slice(&10_000u64.to_le_bytes());
-        init_dex.extend_from_slice(&0u64.to_le_bytes());
         send_ixs(
             &mut svm,
             &authority,
             &[],
             vec![Instruction::new_with_bytes(
                 MOCK_ROUTER_ID,
-                &init_dex,
+                &[0u8], // TAG_INIT_DEX
                 vec![
                     AccountMeta::new(me, true),
                     AccountMeta::new(dex_pool, false),
@@ -3353,7 +3346,7 @@ impl SweepEnv {
 
     /// Router leg: consume exactly `amount_in` USDC, pay `OUT_GROSS` Token-2022.
     fn router_ix(amount_in: u64) -> Vec<u8> {
-        let mut ix = vec![5u8, 0u8]; // TAG_SWAP_SPL_TO_SPL, honest mode
+        let mut ix = vec![1u8]; // TAG_SWAP
         ix.extend_from_slice(&amount_in.to_le_bytes());
         ix.extend_from_slice(&Self::OUT_GROSS.to_le_bytes());
         ix.push(6);
@@ -3489,7 +3482,7 @@ impl SweepEnv {
         let flags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
         let ctx = compute_spend_ctx(
             &self.pid, self.epoch, SUITE_1IN_UNION, flags, u32::MAX, amount, 0,
-            Some(recipient), None, Some(&self.usdc_vault), None, None, None, None,
+            Some(recipient), None, Some(&self.usdc_vault), None, None, None, None, None,
         );
         let proof = self.prove_full_spend(note_idx, ctx, proof_nonce as u8);
         let nf = self.nullifier(note_idx);
@@ -3618,7 +3611,7 @@ fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
     let ctx3 = compute_defi_ctx(
         &env.pid, env.epoch, SUITE_1IN_UNION, exec_flags, u32::MAX, NOTE, 0, SweepEnv::MIN_OUT,
         &env.usdc_vault, &env.t22_vault, &esc_src3, &esc_dst3, &rec3, None,
-        &MOCK_ROUTER_ID, &router_ix, &router_accs3, None, None,
+        &MOCK_ROUTER_ID, &router_ix, &router_accs3, None, None, None,
     );
     let proof3 = env.prove_full_spend(2, ctx3, 0x83);
     let wit3 = env.imt.build_witness(&nf3).unwrap();
@@ -3773,6 +3766,73 @@ fn litesvm_expired_swap_refund_sent_by_a_stranger_pays_only_the_owner() {
     assert!(send_ixs(&mut env.svm, &stranger, &[], vec![refund]).is_err(), "a second refund is refused");
     assert_eq!(env.next_seq(), 3);
     println!("[T15b] {tried} attempts to redirect an expired swap refused; its refund paid only the owner");
+}
+
+/// T15c: a router that turns hostile after the ticket was signed gains nothing.
+///
+/// The route is hashed into the ticket, but the router's own state is not, so the same signed route
+/// can start to misbehave. Each hostile mode is refused with an exact error and changes no balance;
+/// the ticket stays usable and the owner gets the whole input back after expiry.
+#[test]
+fn litesvm_hostile_router_is_refused_and_the_input_is_refunded() {
+    const NOTE: u64 = 30_000_000;
+    let mut env = SweepEnv::new(UsdcVaultPolicy::default());
+    env.deposit_usdc(NOTE, 1).expect("USDC deposit");
+    let attacker = Address::new_from_array([0xE7u8; 32]);
+    env.svm.airdrop(&attacker, 1_000_000_000).unwrap();
+
+    let nf = env.nullifier(0);
+    let (esc_src, esc_dst, mut router_accs) = env.escrow_for(&nf, 0x30);
+    router_accs.push(AccountMeta::new(attacker, false));
+    let accs_hash = hash_router_spec(&SweepEnv::router_ix(NOTE), &router_accs).1;
+    let expiry = env.cur_slot + 50;
+    let ticket = env.open_ticket_on(0, 0x93, expiry, 5_151, esc_src, esc_dst, router_accs, accs_hash);
+
+    let set_mode = |env: &mut SweepEnv, mode: u8| {
+        let mut pool = env.svm.get_account(&env.dex_pool).unwrap();
+        pool.data[1] = mode;
+        env.svm.set_account(env.dex_pool, pool).unwrap();
+    };
+    let state = |env: &SweepEnv| {
+        [esc_src, esc_dst, env.dex_usdc_vault, env.dex_t22_vault, env.usdc_vault_ata, env.t22_vault_ata, attacker]
+            .map(|a| env.svm.get_account(&a).map(|acc| (acc.lamports, acc.owner, acc.data)))
+    };
+    let before = state(&env);
+    for (mode, code, label) in [
+        (1u8, 7124, "takes the input and pays nothing"),
+        (2, 7119, "takes ownership of the output account"),
+        (3, 7119, "leaves itself as a delegate of the input account"),
+        (4, 7119, "leaves itself as close authority of the input account"),
+        (5, 7119, "closes the input account for its rent"),
+    ] {
+        set_mode(&mut env, mode);
+        let settle = env.settle_ix(&ticket, 0, true);
+        assert_custom_err(env.send(vec![settle]), code, label);
+        assert!(state(&env) == before, "router that {label}: no account changed");
+        env.svm.expire_blockhash();
+    }
+
+    // Control: the same ticket and route settle when the router is honest, so every refusal above is
+    // about what the router did.
+    set_mode(&mut env, 0);
+    let mut honest = env.svm.clone();
+    let settle = env.settle_ix(&ticket, 0, true);
+    let payer = env.authority.insecure_clone();
+    send_ixs(&mut honest, &payer, &[], vec![settle]).expect("honest router settles the same ticket");
+
+    // The router stays hostile until expiry: the owner's refund does not call it.
+    set_mode(&mut env, 1);
+    env.warp(51);
+    let seq = env.next_seq();
+    let refund = env.settle_ix(&ticket, 0, false);
+    env.send(vec![refund]).expect("timeout refund");
+    let (_, leaves) = sync_forest(&env.svm, &env.pid, env.epoch);
+    assert_eq!(
+        leaves[seq as usize],
+        hash_note_u64(&ticket.bundle.ephem_pk, &ticket.bundle.refund_rho, NOTE, env.usdc_asset),
+        "the whole input came back in the owner's refund note"
+    );
+    env.assert_tvl_matches_custody("after the refund");
 }
 
 /// T16: a sweep without a note into a GOVERNED vault is an inflow like any other for the

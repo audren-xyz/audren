@@ -4,7 +4,7 @@ import { SUITE_1IN_UNION, SUITE_2IN_UNION, type AssetIdKb, type NoteSelectionSuc
 export type CountNewShards = (notes: readonly RecoveredNote[]) => number | undefined;
 
 /** What a quote was given for: the proof suite and the nullifier shards the payment opens. */
-export interface QuoteKind {
+interface QuoteKind {
   suiteId: ProofSuiteId;
   newImtShards: number | undefined;
 }
@@ -186,6 +186,30 @@ export class NoteQuotes<Q> {
       if (!found.unasked) return null;
       await this.answerFor(found.unasked);
     }
+  }
+
+  /** One or two notes worth exactly `amount`, the choice with the lowest fee; `null` when no such notes are worth more than their fee. */
+  async wholes(notes: readonly RecoveredNote[], amount: bigint): Promise<QuotedNotes<Q> | null> {
+    const byKind = new Map<string, RecoveredNote[]>();
+    for (const size of [1, 2] as const) {
+      eachChoice(notes, size, (total, choice) => {
+        if (total !== amount) return;
+        const spends = choice();
+        const { suiteId, newImtShards } = this.kindOf(spends);
+        const kind = `${suiteId}|${newImtShards}`;
+        if (!byKind.has(kind)) byKind.set(kind, spends);
+      });
+    }
+    let refused: { error: unknown } | null = null;
+    let best: { spends: RecoveredNote[]; fee: bigint } | null = null;
+    for (const spends of byKind.values()) {
+      const answer = await this.answerFor(spends);
+      if ("refused" in answer) refused ??= { error: answer.refused };
+      else if (answer.fee < (best?.fee ?? amount)) best = { spends, fee: answer.fee };
+    }
+    if (best) return this.quoteFor(best.spends);
+    if (refused) throw refused.error;
+    return null;
   }
 
   /** The one or two notes that pay the most after their own fee; `null` when no choice is worth more than its fee. */

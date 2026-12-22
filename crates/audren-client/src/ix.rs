@@ -48,49 +48,17 @@ pub fn hash_defi_rec_bundle(rec: &[u8; DEFI_REC_LEN]) -> [u8; 32] {
     sha256_slices(&[b"AUDR-DEFI-REC|", rec])
 }
 
-/// Compute `0x04 SpendMasp` / `0x13 StartResumableSpend` 32-byte Fiat–Shamir `domain_ctx`
-/// without optional user-set proof expiry (backwards-compatible wrapper over `compute_spend_ctx_with_expiry`).
-#[allow(clippy::too_many_arguments)]
-pub fn compute_spend_ctx(
-    program_id: &Address,
-    epoch: u32,
-    suite_id: u8,
-    flags: u8,
-    target_seq: u32,
-    pub_amount: u64,
-    relayer_fee: u64,
-    recip: Option<&Address>,
-    fee_dest: Option<&Address>,
-    asset_vault: Option<&Address>,
-    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
-    bob_ch44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
-    bob_xwing: Option<&[u8; STEALTH_XWING_MAIL_LEN]>,
-    bound_relayer: Option<&Address>,
-) -> [u8; 32] {
-    compute_spend_ctx_with_expiry(
-        program_id,
-        epoch,
-        suite_id,
-        flags,
-        target_seq,
-        pub_amount,
-        relayer_fee,
-        recip,
-        fee_dest,
-        asset_vault,
-        sb44,
-        bob_ch44,
-        bob_xwing,
-        bound_relayer,
-        None,
-    )
+/// `"VUS|" || valid_until_slot` as the program appends it to a `domain_ctx` preimage; empty when the
+/// user set no expiry.
+fn expiry_suffix(valid_until_slot: Option<u64>) -> Vec<u8> {
+    valid_until_slot.map_or(Vec::new(), |slot| [b"VUS|".as_slice(), &slot.to_le_bytes()].concat())
 }
 
 /// Compute `0x04 SpendMasp` & `0x13 StartResumableSpend` 32-byte Fiat–Shamir `domain_ctx`
 /// matching `program/src/spend.rs` and `program/src/resumable.rs` byte-for-byte,
 /// including optional user-set `valid_until_slot` (`SPEND_EXT_HAS_VALID_UNTIL = 0x20`).
 #[allow(clippy::too_many_arguments)]
-pub fn compute_spend_ctx_with_expiry(
+pub fn compute_spend_ctx(
     program_id: &Address,
     epoch: u32,
     suite_id: u8,
@@ -124,42 +92,22 @@ pub fn compute_spend_ctx_with_expiry(
     };
     let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
     let semantic_flags = flags & !(SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF);
-    if let Some(vus) = valid_until_slot {
-        let vus_b = vus.to_le_bytes();
-        sha256_slices(&[
-            b"AUDR-SPEND-CTX|",
-            program_id.as_ref(),
-            &epoch.to_le_bytes(),
-            &[suite_id, semantic_flags],
-            &target_seq.to_le_bytes(),
-            &pub_amount.to_le_bytes(),
-            &relayer_fee.to_le_bytes(),
-            recip_k,
-            fee_k,
-            vault_k,
-            &sb_hash,
-            &bob_mail_hash,
-            bound_k,
-            b"VUS|",
-            &vus_b,
-        ])
-    } else {
-        sha256_slices(&[
-            b"AUDR-SPEND-CTX|",
-            program_id.as_ref(),
-            &epoch.to_le_bytes(),
-            &[suite_id, semantic_flags],
-            &target_seq.to_le_bytes(),
-            &pub_amount.to_le_bytes(),
-            &relayer_fee.to_le_bytes(),
-            recip_k,
-            fee_k,
-            vault_k,
-            &sb_hash,
-            &bob_mail_hash,
-            bound_k,
-        ])
-    }
+    sha256_slices(&[
+        b"AUDR-SPEND-CTX|",
+        program_id.as_ref(),
+        &epoch.to_le_bytes(),
+        &[suite_id, semantic_flags],
+        &target_seq.to_le_bytes(),
+        &pub_amount.to_le_bytes(),
+        &relayer_fee.to_le_bytes(),
+        recip_k,
+        fee_k,
+        vault_k,
+        &sb_hash,
+        &bob_mail_hash,
+        bound_k,
+        &expiry_suffix(valid_until_slot),
+    ])
 }
 
 /// Accounts Solana never lets a transaction write (its native programs and sysvars): marking one
@@ -283,57 +231,10 @@ pub fn hash_router_spec(router_ix_data: &[u8], router_accs: &[AccountMeta]) -> (
     (ix_h, accs_h)
 }
 
-/// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` without optional proof expiry.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_defi_ctx(
-    program_id: &Address,
-    epoch: u32,
-    suite_id: u8,
-    flags: u8,
-    target_seq: u32,
-    swap_in_amount: u64,
-    relayer_fee: u64,
-    min_out: u64,
-    src_vault: &Address,
-    dst_vault: &Address,
-    escrow_src_ata: &Address,
-    escrow_dst_ata: &Address,
-    rec_bundle: &[u8; DEFI_REC_LEN],
-    fee_ata: Option<&Address>,
-    router_prog: &Address,
-    router_ix_data: &[u8],
-    router_accs: &[AccountMeta],
-    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
-    bound_relayer: Option<&Address>,
-) -> [u8; 32] {
-    compute_defi_ctx_with_expiry(
-        program_id,
-        epoch,
-        suite_id,
-        flags,
-        target_seq,
-        swap_in_amount,
-        relayer_fee,
-        min_out,
-        src_vault,
-        dst_vault,
-        escrow_src_ata,
-        escrow_dst_ata,
-        rec_bundle,
-        fee_ata,
-        router_prog,
-        router_ix_data,
-        router_accs,
-        sb44,
-        bound_relayer,
-        None,
-    )
-}
-
 /// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`,
 /// including optional user-set `valid_until_slot` (`EXEC_EXT_HAS_VALID_UNTIL = 0x02`).
 #[allow(clippy::too_many_arguments)]
-pub fn compute_defi_ctx_with_expiry(
+pub fn compute_defi_ctx(
     program_id: &Address,
     epoch: u32,
     suite_id: u8,
@@ -367,56 +268,29 @@ pub fn compute_defi_ctx_with_expiry(
     let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
     let semantic_flags =
         flags & !(EXEC_FLAG_PROOF_IN_ACC | EXEC_FLAG_AUTO_CLOSE_PROOF | EXEC_FLAG_MEMO_PAGE2);
-    if let Some(vus) = valid_until_slot {
-        let vus_b = vus.to_le_bytes();
-        sha256_slices(&[
-            b"AUDR-DEFI-CTX|",
-            program_id.as_ref(),
-            &epoch.to_le_bytes(),
-            &[suite_id, semantic_flags, router_accs.len() as u8],
-            &target_seq.to_le_bytes(),
-            &swap_in_amount.to_le_bytes(),
-            &relayer_fee.to_le_bytes(),
-            &min_out.to_le_bytes(),
-            src_vault.as_ref(),
-            dst_vault.as_ref(),
-            escrow_src_ata.as_ref(),
-            escrow_dst_ata.as_ref(),
-            &rec_hash,
-            fee_k,
-            router_prog.as_ref(),
-            &r_ix_hash,
-            &keys,
-            &wflags,
-            &sb_hash,
-            bound_k,
-            b"VUS|",
-            &vus_b,
-        ])
-    } else {
-        sha256_slices(&[
-            b"AUDR-DEFI-CTX|",
-            program_id.as_ref(),
-            &epoch.to_le_bytes(),
-            &[suite_id, semantic_flags, router_accs.len() as u8],
-            &target_seq.to_le_bytes(),
-            &swap_in_amount.to_le_bytes(),
-            &relayer_fee.to_le_bytes(),
-            &min_out.to_le_bytes(),
-            src_vault.as_ref(),
-            dst_vault.as_ref(),
-            escrow_src_ata.as_ref(),
-            escrow_dst_ata.as_ref(),
-            &rec_hash,
-            fee_k,
-            router_prog.as_ref(),
-            &r_ix_hash,
-            &keys,
-            &wflags,
-            &sb_hash,
-            bound_k,
-        ])
-    }
+    sha256_slices(&[
+        b"AUDR-DEFI-CTX|",
+        program_id.as_ref(),
+        &epoch.to_le_bytes(),
+        &[suite_id, semantic_flags, router_accs.len() as u8],
+        &target_seq.to_le_bytes(),
+        &swap_in_amount.to_le_bytes(),
+        &relayer_fee.to_le_bytes(),
+        &min_out.to_le_bytes(),
+        src_vault.as_ref(),
+        dst_vault.as_ref(),
+        escrow_src_ata.as_ref(),
+        escrow_dst_ata.as_ref(),
+        &rec_hash,
+        fee_k,
+        router_prog.as_ref(),
+        &r_ix_hash,
+        &keys,
+        &wflags,
+        &sb_hash,
+        bound_k,
+        &expiry_suffix(valid_until_slot),
+    ])
 }
 
 /// Compute `0x0D OpenDefiEscrow` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`.
@@ -1917,7 +1791,7 @@ mod tests {
         let ctx = |accs: &[AccountMeta]| {
             compute_defi_ctx(
                 &key(10), 0, 0, 0, u32::MAX, 1, 0, 1, &key(11), &key(12), &key(13), &key(14),
-                &[0u8; DEFI_REC_LEN], None, &key(15), b"route", accs, None, None,
+                &[0u8; DEFI_REC_LEN], None, &key(15), b"route", accs, None, None, None,
             )
         };
         assert_eq!(ctx(&listed), ctx(&normalized));

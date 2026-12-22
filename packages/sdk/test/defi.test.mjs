@@ -10,7 +10,9 @@ import {
   DEFAULT_PROGRAM_ID,
   DFLOW_ROUTER_PROGRAM_ID,
   JUPITER_CPI_EXCLUDED_DEXES,
+  DEFI_REC_LEN,
   JUPITER_V6_PROGRAM_ID,
+  SOLANA_TX_V1_MAX_SIZE,
   JupiterLendPrivateClient,
   KaminoPrivateClient,
   OKX_ROUTER_V2_PROGRAM_ID,
@@ -25,6 +27,7 @@ import {
   bytesToBase64,
   checkDefiSettlementTxFit,
   compileV1Message,
+  computeDefiCtx,
   deriveAssetId,
   deriveDefiBurnerSigner,
   discoverIntermediateEscrowAtas,
@@ -216,26 +219,13 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
 
   assert.equal(SUPPORTED_AGGREGATORS.length, 6);
   assert.equal(normalizeAggregatorId("blox"), "bloxroute");
-  assert.equal(normalizeAggregatorId("okex"), "okx");
-  assert.equal(normalizeAggregatorId("dlow"), "dflow");
+  assert.equal(normalizeAggregatorId(" OKX "), "okx");
   assert.equal(router.listProviders().every((p) => p.configured), true);
 
   // Verify default router does NOT silently enable bloXroute public testing endpoint!
   const defaultRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { fetch: mockFetch });
   const defaultBlox = defaultRouter.listProviders().find((p) => p.id === "bloxroute");
   assert.equal(defaultBlox?.configured, false, "bloXroute must not silently route production funds to api-dev.blox.ag");
-
-  // Verify buildQuoteUrl for OKX uses slippagePercent
-  const okxUrl = router.buildQuoteUrl({
-    venue: "okx",
-    inputMint: WSOL_MINT,
-    outputMint: USDC_MINT,
-    amount: 100_000_000n,
-    slippageBps: 50,
-    userAuthority: DEFAULT_PROGRAM_ID,
-  });
-  assert.ok(okxUrl.includes("slippagePercent=0.5"), "OKX buildQuoteUrl must emit slippagePercent");
-  assert.ok(!okxUrl.includes("slippageBps="), "OKX buildQuoteUrl must not emit slippageBps");
 
   const impacts = new Map();
   for (const venue of ["jupiter", "blox", "titan", "dflow", "okx", "bedrock"]) {
@@ -272,6 +262,10 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
   assert.equal(seenHeaders.get("dflow")["x-api-key"], "test-dflow-key");
   assert.equal(seenHeaders.get("okx")["OK-ACCESS-KEY"], "k");
   assert.ok(seenHeaders.get("okx")["OK-ACCESS-SIGN"].length > 20);
+  // OKX takes the slippage in percent, under its own parameter name.
+  const okxUrl = new URL(seenUrls.find((u) => u.includes("web3.okx.com")));
+  assert.equal(okxUrl.searchParams.get("slippagePercent"), "1");
+  assert.equal(okxUrl.searchParams.has("slippageBps"), false);
 
   const beforeRace = seenRequests.length;
   const raced = await router.planPrivateSwap({
@@ -1275,6 +1269,7 @@ test("DeFi route validation: setupInstructions firewall, Jupiter Lend amount/fee
         return {
           venue: id,
           quote: req.quote,
+          effectiveMinOut: req.quote.minOut,
           routerProgramId: jupRouter,
           routerIxData: new Uint8Array([1]),
           remainingAccounts: [{ pubkey: USDC_MINT, isSigner: false, isWritable: false }],
@@ -1555,4 +1550,147 @@ test("A transaction with several signers carries each signature at its signer's 
     });
   }
   assert.throws(() => buildAndSignLegacyTransaction({ ...params, extraSigners: [writable] }), /Missing Ed25519 signer/);
+});
+
+test("computeDefiCtx hashes a reserved account as read-only, as hashRouterSpec does", () => {
+  const ctx = (routerAccs) =>
+    computeDefiCtx({
+      epoch: 0,
+      suiteId: 1,
+      flags: 0,
+      targetSeq: 1,
+      swapInAmount: 1n,
+      relayerFee: 0n,
+      minOut: 1n,
+      srcVault: WSOL_MINT,
+      dstVault: USDC_MINT,
+      escrowSrcAta: WSOL_MINT,
+      escrowDstAta: USDC_MINT,
+      recBundle: new Uint8Array(DEFI_REC_LEN),
+      routerProg: JUPITER_V6_PROGRAM_ID,
+      routerIxData: new Uint8Array([1]),
+      routerAccs,
+    });
+  const meta = (pubkey, isWritable) => ({ pubkey, isSigner: false, isWritable });
+  assert.deepEqual(ctx([meta(SYS_PROG, true)]), ctx([meta(SYS_PROG, false)]), "no transaction can make the System Program writable");
+  assert.notDeepEqual(ctx([meta(MOCK_MINT_JUP, true)]), ctx([meta(MOCK_MINT_JUP, false)]));
+});
+
+test("checkDefiSettlementTxFit reports the measured size of a transaction that does not fit", () => {
+  const check = (nAccounts, nData, prependInstructions) =>
+    checkDefiSettlementTxFit({
+      prependInstructions,
+      payer: base58Encode(sha256Slices(new TextEncoder().encode("fit-payer"))),
+      nf1: NF1,
+      srcMint: WSOL_MINT,
+      srcTokProg: SPL_TOKEN_PROGRAM_ID,
+      dstMint: USDC_MINT,
+      dstTokProg: SPL_TOKEN_PROGRAM_ID,
+      routerProg: JUPITER_V6_PROGRAM_ID,
+      routerAccs: Array.from({ length: nAccounts }, (_, i) => ({
+        pubkey: base58Encode(sha256Slices(new TextEncoder().encode(`fit-${i}`))),
+        isSigner: false,
+        isWritable: false,
+      })),
+      routerIxData: new Uint8Array(nData),
+    });
+  const fits = check(5, 100);
+  assert.equal(fits.ok, true);
+  assert.equal(fits.error, undefined);
+
+  const big = check(5, 4_100);
+  assert.equal(big.ok, false);
+  assert.equal(big.uniqueAccounts, fits.uniqueAccounts);
+  assert.equal(big.wireBytes, fits.wireBytes + 4_000);
+  assert.match(big.error, new RegExp(`${big.wireBytes} B`));
+
+  const crowded = check(60, 100);
+  assert.equal(crowded.ok, false);
+  assert.equal(crowded.uniqueAccounts, fits.uniqueAccounts + 55);
+  assert.match(crowded.error, new RegExp(`${crowded.uniqueAccounts} unique accounts`));
+
+  // Compute limit (4 bytes), priority fee (8) and heap size (4) are all part of the measured size.
+  assert.equal(fits.wireBytes, 1_091);
+  // The largest router payload that passes fills the transaction exactly.
+  const most = 100 + (SOLANA_TX_V1_MAX_SIZE - fits.wireBytes);
+  assert.deepEqual([check(5, most).ok, check(5, most).wireBytes, check(5, most + 1).ok], [true, SOLANA_TX_V1_MAX_SIZE, false]);
+
+  // Instructions that make no transaction at all are a "no", not an exception.
+  const noop = { programId: SPL_TOKEN_PROGRAM_ID, keys: [], data: new Uint8Array(0) };
+  const tooMany = check(5, 100, Array.from({ length: 64 }, () => noop));
+  assert.deepEqual([tooMany.ok, tooMany.wireBytes], [false, undefined]);
+  assert.match(tooMany.error, /instruction count/);
+});
+
+test("The minimum output a swap enforces is never below the winning quote's, less the output fee", async () => {
+  const planFor = async ({ quotes, planPatch = {}, outFeeAtomic, provider = "auto" }) => {
+    const asked = [];
+    const router = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { fetch: async () => new Response("", { status: 503 }) });
+    router.registerAdapter({
+      id: "price-mover",
+      name: "Price mover",
+      capabilities: { supportsPlatformFeeBps: false, supportsSwapInstructions: true, quoteRequiresUserPubkey: true, keylessPublicDefault: true, feeSide: "output", feeAccountStyle: "ata" },
+      isConfigured: () => true,
+      async quote(req) {
+        const outAmount = quotes[Math.min(asked.length, quotes.length - 1)];
+        asked.push(req.userAuthority);
+        return {
+          provider: "price-mover", inputMint: req.inputMint, outputMint: req.outputMint, inAmount: req.amount, outAmount,
+          minOut: AudrenSwapRouter.applySlippage(outAmount, req.slippageBps), slippageBps: req.slippageBps,
+          priceImpactPct: "0", routePlan: [], contextSlot: null, latencyMs: 1, rawQuote: {},
+        };
+      },
+      async swapInstructions(req) {
+        return {
+          venue: "price-mover", routerProgramId: JUPITER_V6_PROGRAM_ID, inputMint: req.quote.inputMint, outputMint: req.quote.outputMint,
+          amountIn: req.quote.inAmount, minOut: req.quote.minOut, quotedOutAmount: req.quote.outAmount,
+          effectiveMinOut: req.quote.minOut - (req.outFeeAtomic ?? 0n), priceImpactPct: "0", routerIxData: new Uint8Array([1]),
+          remainingAccounts: [{ pubkey: USDC_MINT, isSigner: false, isWritable: false }], excludedDexes: [], setupInstructions: [],
+          addressLookupTableAddresses: [], intermediateEscrowAtas: [], routerIxHash: new Uint8Array(32), routerAccsHash: new Uint8Array(32),
+          ...planPatch,
+        };
+      },
+    });
+    const res = await router.planPrivateSwap({ epoch: 0, nf1: NF1, provider, inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: 1_000n, slippageBps: 100, outFeeAtomic });
+    return { ...res, asked };
+  };
+
+  // Won at 1,000 (minimum 990) for a throwaway address, then quoted at 990 (minimum 980) for the escrow.
+  const moved = await planFor({ quotes: [1_000n, 990n] });
+  assert.equal(new Set(moved.asked).size, 2);
+  assert.deepEqual([moved.quote.outAmount, moved.quote.minOut, moved.plan.effectiveMinOut], [990n, 990n, 990n]);
+  const better = await planFor({ quotes: [1_000n, 1_100n] });
+  assert.equal(better.plan.effectiveMinOut, 1_089n);
+  await assert.rejects(planFor({ quotes: [1_000n, 989n] }), /price fell below/);
+
+  assert.equal((await planFor({ quotes: [1_000n], outFeeAtomic: 40n })).plan.effectiveMinOut, 950n);
+  await assert.rejects(planFor({ quotes: [1_000n], outFeeAtomic: 990n }), /does not cover the output fee/);
+  for (const effectiveMinOut of [0n, 989n, undefined]) {
+    await assert.rejects(planFor({ quotes: [1_000n], planPatch: { effectiveMinOut } }), /below the quoted 990/);
+  }
+});
+
+test("A route whose minimum output does not cover the output fee is refused", async () => {
+  const router = new AudrenSwapRouter(DEFAULT_PROGRAM_ID);
+  const user = router.deriveEscrowAuthority(0, NF1).address;
+  const route = (outFeeAtomic) =>
+    router.fetchJupiterSwapRoute({
+      inputMint: WSOL_MINT,
+      outputMint: USDC_MINT,
+      amount: 1_000n,
+      slippageBps: 50,
+      userAuthority: user,
+      outFeeAtomic,
+      fetch: async (url) =>
+        new Response(
+          JSON.stringify(
+            String(url).includes("/quote?")
+              ? { outAmount: "1000", otherAmountThreshold: "995" }
+              : { swapInstruction: makeMockSwapIx(JUPITER_V6_PROGRAM_ID, user) },
+          ),
+          { status: 200 },
+        ),
+    });
+  assert.equal((await route(5n)).effectiveMinOut, 990n);
+  await assert.rejects(route(995n), /does not cover the output fee/);
 });

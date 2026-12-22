@@ -12,7 +12,7 @@ import {
   WSOL_MINT,
 } from "./constants.js";
 import { stripUnsafeText } from "./http.js";
-import { base58Decode, base58Encode, findProgramAddress, utf8 } from "./pda.js";
+import { base58Decode, base58Encode, findProgramAddress, U64_MAX, utf8 } from "./pda.js";
 
 export const METAPLEX_METADATA_PROGRAM_ID = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
 export const USDT_MINT_MAINNET = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -147,7 +147,7 @@ export function parseTokenAmount(uiInput: string, decimals: number): bigint {
   let scale = 1n;
   for (let i = 0; i < decimals; i++) scale *= 10n;
   const total = whole * scale + frac;
-  if (total > 18446744073709551615n) {
+  if (total > U64_MAX) {
     throw new Error("Amount exceeds Solana u64 maximum.");
   }
   return total;
@@ -206,7 +206,6 @@ function sanitizeTokenText(raw: string, maxLen: number): string {
 export function foldTokenLabel(text: string): string {
   return text.normalize("NFKC").toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
-const foldLabel = foldTokenLabel;
 
 /** Longest symbol shown for a mint outside the registry; anything longer is replaced by the mint address. */
 const MAX_UNVERIFIED_SYMBOL_CHARS = 16;
@@ -222,17 +221,17 @@ const RESERVED_NAME_TEXT = [...REGISTRY_TOKENS.map((t) => t.name), "Wrapped SOL"
 const labelWords = (text: string): string[] => text.split(/[^A-Za-z0-9]+/).filter((w) => w !== "");
 
 /** Every registry symbol and name, folded: a label equal to one of them is reserved. */
-const RESERVED_TOKEN_LABELS: ReadonlySet<string> = new Set([...RESERVED_SYMBOL_TEXT, ...RESERVED_NAME_TEXT].map(foldLabel));
+const RESERVED_TOKEN_LABELS: ReadonlySet<string> = new Set([...RESERVED_SYMBOL_TEXT, ...RESERVED_NAME_TEXT].map(foldTokenLabel));
 /** Registry symbols, folded: reserved as any single word of a label ("Real USDC", "USDC.e"). */
-const RESERVED_TOKEN_SYMBOLS: ReadonlySet<string> = new Set(RESERVED_SYMBOL_TEXT.map(foldLabel));
+const RESERVED_TOKEN_SYMBOLS: ReadonlySet<string> = new Set(RESERVED_SYMBOL_TEXT.map(foldTokenLabel));
 /** Registry names of two or more words, folded: reserved as a run of words inside a label ("USD Coin (Official)"). */
-const RESERVED_TOKEN_PHRASES: ReadonlySet<string> = new Set(RESERVED_NAME_TEXT.filter((n) => labelWords(n).length >= 2).map(foldLabel));
+const RESERVED_TOKEN_PHRASES: ReadonlySet<string> = new Set(RESERVED_NAME_TEXT.filter((n) => labelWords(n).length >= 2).map(foldTokenLabel));
 
 /** True when a creator-chosen label reuses a registry label: whole, as a word (symbols), or as a run of words (names). */
 function borrowsRegistryLabel(text: string): boolean {
   if (text === "") return false;
-  if (RESERVED_TOKEN_LABELS.has(foldLabel(text))) return true;
-  const words = labelWords(text).map(foldLabel);
+  if (RESERVED_TOKEN_LABELS.has(foldTokenLabel(text))) return true;
+  const words = labelWords(text).map(foldTokenLabel);
   if (words.some((w) => RESERVED_TOKEN_SYMBOLS.has(w))) return true;
   for (let from = 0; from < words.length; from++) {
     let run = words[from];
@@ -274,7 +273,7 @@ export function resolveTokenLabel(params: {
     borrowsRegistryLabel(symbolCandidate) ||
     symbolCandidate === "" ||
     symbolCandidate.length > MAX_UNVERIFIED_SYMBOL_CHARS ||
-    foldLabel(symbolCandidate) === "" ||
+    foldTokenLabel(symbolCandidate) === "" ||
     !isPlainAscii(symbolCandidate)
   ) {
     return { symbol: short, name: `Unverified token ${short}`, verified: false };
@@ -489,11 +488,25 @@ export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFe
   return maxFee !== undefined && raw > maxFee ? maxFee : raw;
 }
 
-/** Minimum gross input required so the recipient receives at least `desiredNet` after a Token-2022 transfer fee. */
+/**
+ * Minimum gross input required so the recipient receives at least `desiredNet` after a Token-2022 transfer fee.
+ * Throws when no amount a token account can hold does that, as with a mint that takes 100%.
+ */
 export function computeGrossForToken2022Net(desiredNet: bigint, feeBps: number, maxFee?: bigint): bigint {
+  const gross = grossForNet(desiredNet, feeBps, maxFee);
+  if (gross === null || gross > U64_MAX) {
+    throw new RangeError(`No transfer of this mint delivers ${desiredNet} after its transfer fee`);
+  }
+  return gross;
+}
+
+function grossForNet(desiredNet: bigint, feeBps: number, maxFee?: bigint): bigint | null {
   if (desiredNet <= 0n || feeBps <= 0) return desiredNet;
   if (maxFee !== undefined && maxFee <= 0n) return desiredNet;
-  const bps = BigInt(Math.min(9_999, Math.max(0, feeBps)));
+  if (feeBps >= 10_000) {
+    return maxFee === undefined ? null : desiredNet + maxFee;
+  }
+  const bps = BigInt(feeBps);
   const denom = 10_000n - bps;
   let gross = (desiredNet * 10_000n + denom - 1n) / denom;
   if (maxFee !== undefined && gross - desiredNet > maxFee) gross = desiredNet + maxFee;

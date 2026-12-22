@@ -25,6 +25,31 @@ export function utf8(s: string): Uint8Array {
   return TE.encode(s);
 }
 
+// The encoders below throw on a value that does not fit, where `DataView` would wrap it silently.
+
+export function u16le(v: number): Uint8Array {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff) throw new RangeError(`u16 out of range: ${v}`);
+  const b = new Uint8Array(2);
+  new DataView(b.buffer).setUint16(0, v, true);
+  return b;
+}
+
+export function u32le(v: number): Uint8Array {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff_ffff) throw new RangeError(`u32 out of range: ${v}`);
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v, true);
+  return b;
+}
+
+export const U64_MAX = (1n << 64n) - 1n;
+
+export function u64le(v: bigint): Uint8Array {
+  if (v < 0n || v > U64_MAX) throw new RangeError(`u64 out of range: ${v}`);
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, v, true);
+  return b;
+}
+
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
   let len = 0;
   for (const p of parts) len += p.length;
@@ -62,8 +87,10 @@ export function bytesToHex(b: Uint8Array): string {
   return s;
 }
 
+/** Decodes hex text without a `0x` prefix. Throws on an odd length or on any character that is not a hex digit. */
 export function hexToBytes(hex: string): Uint8Array {
   if (hex.length % 2 !== 0) throw new Error("Odd hex string length");
+  if (/[^0-9a-f]/i.test(hex)) throw new Error("Invalid hex character");
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return out;
@@ -128,7 +155,7 @@ export function isPubkeyString(value: unknown): value is string {
   }
 }
 
-/** True when `value` is base58 text that decodes to exactly 64 bytes (a Solana transaction signature). */
+/** True when `value` is base58 text that decodes to exactly 64 bytes: an Ed25519 transaction signature. */
 export function isTxSignature(value: unknown): value is string {
   if (typeof value !== "string" || value.length < 64 || value.length > 88) return false;
   try {
@@ -138,8 +165,24 @@ export function isTxSignature(value: unknown): value is string {
   }
 }
 
+/** Base58 length of a 2,420-byte ML-DSA-44 signature: at most `ceil(2420 * log(256) / log(58))` characters. */
+const ML_DSA_44_SIG_B58_MAX_CHARS = 3_305;
+
+/**
+ * True when `value` is a signature an RPC node or a gateway may report for a transaction: 64 bytes
+ * (Ed25519 fee payer) or 2,420 bytes (ML-DSA-44 fee payer of a V2 transaction), in base58.
+ */
+export function isFeePayerSignature(value: unknown): value is string {
+  if (isTxSignature(value)) return true;
+  if (typeof value !== "string" || value.length < 2_420 || value.length > ML_DSA_44_SIG_B58_MAX_CHARS) return false;
+  try {
+    return base58Decode(value, ML_DSA_44_SIG_B58_MAX_CHARS).length === 2_420;
+  } catch {
+    return false;
+  }
+}
+
 const U64_DECIMAL = /^(0|[1-9]\d{0,19})$/;
-const U64_MAX_VALUE = (1n << 64n) - 1n;
 
 /**
  * Parses an untrusted canonical decimal string as a u64. Anything else (signs, exponents, hex,
@@ -148,7 +191,7 @@ const U64_MAX_VALUE = (1n << 64n) - 1n;
 export function parseU64Decimal(value: unknown): bigint | null {
   if (typeof value !== "string" || !U64_DECIMAL.test(value)) return null;
   const n = BigInt(value);
-  return n <= U64_MAX_VALUE ? n : null;
+  return n <= U64_MAX ? n : null;
 }
 
 export function isOnEd25519Curve(bytes: Uint8Array): boolean {
@@ -181,18 +224,6 @@ export function findProgramAddress(seeds: Uint8Array[], programId: string | Uint
     }
   }
   throw new Error("Unable to find valid PDA bump");
-}
-
-function u32le(v: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, true);
-  return b;
-}
-
-function u64le(v: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, v, true);
-  return b;
 }
 
 /** Derive a canonical 8-limb KoalaBear `DigestKb` from SHA-256 rejection sampling (`< KB_P`). */

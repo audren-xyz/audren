@@ -11,7 +11,7 @@
 /** How long the form must stay unchanged before a preview asks. */
 export const FEE_PREVIEW_DELAY_MS = 700;
 
-export interface PreviewForm {
+interface PreviewForm {
   /** The amount entered, in base units; zero when empty or not a number. */
   amountAtomic: bigint;
   /** Whether the recipient field holds a complete, valid address. Leave out for a payment that has no recipient field. */
@@ -23,7 +23,7 @@ export function isCompletePayment(form: PreviewForm): boolean {
   return form.amountAtomic > 0n && form.recipientValid !== false;
 }
 
-export interface PreviewTimers {
+interface PreviewTimers {
   set(fn: () => void, ms: number): unknown;
   clear(handle: unknown): void;
   defer(fn: () => void): void;

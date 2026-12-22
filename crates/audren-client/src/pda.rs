@@ -4,9 +4,9 @@ use audren_core::{
     ASSOCIATED_TOKEN_PROGRAM_ID, BPF_LOADER_UPGRADEABLE_ID, SEED_CARD, SEED_CARD_ATA, SEED_CFG,
     SEED_CKPT, SEED_CT_PAGE, SEED_DEFI_TICKET, SEED_ESCROW_AUTH, SEED_HIST, SEED_IMT,
     SEED_LEAF_PAGE, SEED_MEMO_PAGE, SEED_NF_PAGE, SEED_POOL, SEED_PROOF_BUF, SEED_PROOF_STATE,
-    SEED_STEALTH_DIR, SEED_VAULT, SEED_VAULT_ATA, SEED_VAULT_AUTH, XWING_PK_LEN,
+    SEED_STEALTH_DIR, SEED_VAULT, SEED_VAULT_ATA, SEED_VAULT_AUTH,
 };
-use audren_prover::{kem_id_from_xwing_pk, Kb};
+use audren_prover::Kb;
 use solana_address::Address;
 
 pub fn pool_config_pda(pid: &Address, epoch: u32) -> (Address, u8) {
@@ -122,8 +122,4 @@ pub fn associated_token_address(owner: &Address, mint: &Address, token_prog: &Ad
         &Address::new_from_array(ASSOCIATED_TOKEN_PROGRAM_ID),
     )
     .0
-}
-
-pub fn kem_id_from_pk(xwing_pk: &[u8; XWING_PK_LEN]) -> [u8; 32] {
-    kem_id_from_xwing_pk(xwing_pk)
 }

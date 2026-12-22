@@ -16,7 +16,7 @@ import {
   WOTS_N,
   WOTS_SIG_LEN,
 } from "./constants.js";
-import { bytesEqual, pubkeyBytes, sha256Slices, utf8 } from "./pda.js";
+import { bytesEqual, pubkeyBytes, sha256Slices, u16le, u64le, utf8 } from "./pda.js";
 
 const REC_LEAF_DOMAIN = 0xffff;
 const TAG_WOTS = utf8("AUDR-WOTS|");
@@ -26,18 +26,6 @@ const TAG_WSK = utf8("AUDR-WSK||");
 const TAG_MSG = utf8("AUDR-CARD-MSG|");
 const TAG_REC = utf8("AUDR-CARD-REC|");
 const TAG_SWP = utf8("AUDR-CARD-SWP|");
-
-function u16le(v: number): Uint8Array {
-  const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v & 0xffff, true);
-  return b;
-}
-
-function u64le(v: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, v, true);
-  return b;
-}
 
 /** Deterministic unique `card_id` bound to `(cardSeed, recoverySeed, nonce32, assetKind, mintKey, reclaimDest, inactivitySlots)`. */
 export function deriveCardId(params: {
@@ -333,8 +321,8 @@ export function clusterCardNonceOffset(cluster: "mainnet-beta" | "devnet" | "loc
 }
 
 /**
- * Compute the `32 B` `recovery_root` for a Spending Card (`525` SHA-256 calls, `< 0.5 ms`)
- * WITHOUT building the 1,024-leaf WOTS+ Merkle tree (`537,600` hashes).
+ * Compute the `32 B` `recovery_root` for a Spending Card: 561 SHA-256 calls (35 chain secrets, 35 chains
+ * of 15 steps, one key hash), against 575,487 for the 1,024-leaf WOTS+ tree.
  */
 export function deriveCardRecoveryRoot(recoverySeed32: Uint8Array, cardId32: Uint8Array): Uint8Array {
   const pkFlat = new Uint8Array(WOTS_SIG_LEN);
@@ -350,7 +338,7 @@ export function deriveCardRecoveryRoot(recoverySeed32: Uint8Array, cardId32: Uin
 
 /**
  * 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`)
- * in `< 0.5 ms` WITHOUT building the 1,024-leaf WOTS+ tree.
+ * without building the 1,024-leaf WOTS+ tree.
  * Rebuilding from seed across any number of devices ALWAYS produces the exact same `576 B` signature.
  */
 export function signCardColdReclaim(
@@ -382,15 +370,6 @@ export function signCardColdReclaim(
   return sig;
 }
 
-export interface MatchedCardAccount {
-  effectiveCardNonce: number;
-  displayCardNonce: number;
-  nonceOffset: number;
-  cardSeed: Uint8Array;
-  recoverySeed: Uint8Array;
-  nonce32: Uint8Array;
-}
-
 export interface PrecomputedCardNonceSeed {
   effectiveCardNonce: number;
   displayCardNonce: number;
@@ -400,9 +379,12 @@ export interface PrecomputedCardNonceSeed {
   nonce32: Uint8Array;
 }
 
+/** Card numbers a seed-only scan covers by default: #0 to #255 of each asset. */
+export const CARD_NUMBERS = 256;
+
 /**
  * Precompute `(cardSeed, recoverySeed, nonce32)` once per candidate nonce so batch card matching
- * runs only 1 SHA-256 (`deriveCardId`) per `(card, nonce)` instead of 4 (4× speedup).
+ * runs only 1 SHA-256 (`deriveCardId`) per `(card, nonce)` instead of 4.
  */
 export function precomputeCardNonceSeeds(
   masterSeed32: Uint8Array,
@@ -415,7 +397,7 @@ export function precomputeCardNonceSeeds(
 ): PrecomputedCardNonceSeed[] {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
   const startNonce = Math.max(0, Math.trunc(opts?.startNonce ?? 0));
-  const count = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? 64)), 4096);
+  const count = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? CARD_NUMBERS)), 4096);
   const offsets = opts?.nonceOffsets
     ? Array.from(new Set(opts.nonceOffsets))
     : opts?.cluster === "devnet"
@@ -434,16 +416,22 @@ export function precomputeCardNonceSeeds(
 }
 
 /**
- * Fast ownership matcher for any on-chain `CardAccount` (`AUDRCRD1`).
- * Works across arbitrary assets, arbitrary `inactivitySlots`, and even custom cold-wallet `reclaimDest`s
- * purely from `masterSeed32` — cryptographically verified against both `cardId` AND `recoveryRoot`.
- * Pass `precomputedSeeds` from `precomputeCardNonceSeeds(...)` when scanning many accounts (4× faster).
+ * Finds the card nonce for which `masterSeed32` derives an on-chain `CardAccount` (`AUDRCRD1`), for any asset,
+ * `inactivitySlots` and `reclaimDest`, without building the card's WOTS+ tree. Pass `precomputedSeeds` from
+ * `precomputeCardNonceSeeds(...)` when matching many accounts.
+ *
+ * A match proves that this seed derives the account's `cardId` and `recoveryRoot`, and that its `configHash` is
+ * the hash of its own fields. It does not prove `wotsRoot`: `cardId` and `recoveryRoot` are public once a card
+ * exists, so anyone can create a second card that carries them with a signing key of their own. Compare
+ * `wotsRoot` with `PqSpendingCard.fromPersistedState(...).root` before sending the card any money.
  */
 export function matchCardAccountToMasterSeed(
   masterSeed32: Uint8Array,
   parsedCard: {
     cardId: Uint8Array;
+    wotsRoot: Uint8Array;
     recoveryRoot: Uint8Array;
+    configHash: Uint8Array;
     assetKind: number;
     mintKey: string | Uint8Array;
     reclaimDest: string | Uint8Array;
@@ -456,7 +444,7 @@ export function matchCardAccountToMasterSeed(
     cluster?: "mainnet-beta" | "devnet" | "localnet";
     precomputedSeeds?: readonly PrecomputedCardNonceSeed[];
   },
-): MatchedCardAccount | null {
+): PrecomputedCardNonceSeed | null {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
   const candidates = opts?.precomputedSeeds ?? precomputeCardNonceSeeds(masterSeed32, opts);
   const mintKeyBytes = parsedCard.assetKind === 0 ? new Uint8Array(32) : pubkeyBytes(parsedCard.mintKey);
@@ -474,8 +462,19 @@ export function matchCardAccountToMasterSeed(
       inactivitySlots: parsedCard.inactivitySlots,
     });
     if (!bytesEqual(candId, parsedCard.cardId)) continue;
+    // `precomputedSeeds` is the caller's: a list made from another seed must not match that seed's cards.
+    if (opts?.precomputedSeeds && !bytesEqual(deriveCardSeedsFromMaster(masterSeed32, c.effectiveCardNonce).cardSeed, c.cardSeed)) continue;
     const recRoot = deriveCardRecoveryRoot(c.recoverySeed, candId);
     if (!bytesEqual(recRoot, parsedCard.recoveryRoot)) continue;
+    const configHash = computeCardConfigHash({
+      assetKind: parsedCard.assetKind,
+      mintKey: mintKeyBytes,
+      wotsRoot: parsedCard.wotsRoot,
+      recoveryRoot: recRoot,
+      reclaimDest: reclaimDestBytes,
+      inactivitySlots: parsedCard.inactivitySlots,
+    });
+    if (!bytesEqual(configHash, parsedCard.configHash)) return null;
     return {
       effectiveCardNonce: c.effectiveCardNonce,
       displayCardNonce: c.displayCardNonce,
@@ -569,20 +568,12 @@ export class PqSpendingCard {
         tree[dst] = hashCardNode(cardId32, lvl, pos, tree[dst * 2], tree[dst * 2 + 1]);
       }
     }
-    for (let ch = 0; ch < WOTS_CHAINS; ch++) {
-      let cur = chainSecret(recoverySeed32, cardId32, REC_LEAF_DOMAIN, ch);
-      for (let s = 0; s < 15; s++) {
-        cur = wotsStep(cardId32, REC_LEAF_DOMAIN, ch, s, cur);
-      }
-      pkFlat.set(cur, ch * WOTS_N);
-    }
-    const recoveryRoot = hashWotsPk(cardId32, REC_LEAF_DOMAIN, pkFlat);
     return new PqSpendingCard(
       cardSeed32.slice(),
       recoverySeed32.slice(),
       cardId32.slice(),
       tree[1].slice(),
-      recoveryRoot,
+      deriveCardRecoveryRoot(recoverySeed32, cardId32),
       persistedNextTap,
       tree,
     );
@@ -614,26 +605,6 @@ export class PqSpendingCard {
       idx >>>= 1;
     }
     return proof;
-  }
-
-  /**
-   * Signing randomness for a `0x0F CardPay` tap, derived from the card secret and the exact message.
-   * Signing the same payment again (a retry, a second device, another SDK) yields the identical
-   * signature, so one leaf never carries two different signatures for one payment. Signing a
-   * DIFFERENT payment on the same leaf is still a one-time-signature reuse; `persistNextTap` and the
-   * host's durable tap counter are what prevent that.
-   */
-  private tapRand16(
-    cardPda: Uint8Array,
-    leafIdx: number,
-    expirySlot: bigint,
-    recipient: Uint8Array,
-    relayer: Uint8Array,
-    amount: bigint,
-    fee: bigint,
-    flags: number,
-  ): Uint8Array {
-    return deriveCardTapRand16(this.cardSeed, this.cardId, cardPda, leafIdx, expirySlot, recipient, relayer, amount, fee, flags);
   }
 
   private _signQueue: Promise<unknown> = Promise.resolve();
@@ -674,7 +645,18 @@ export class PqSpendingCard {
       const relayer = pubkeyBytes(params.relayer);
       const rand16 =
         params.rand16?.slice(0, 16) ??
-        this.tapRand16(cardPda, leafIdx, params.expirySlot, recipient, relayer, params.amount, params.fee, params.flags);
+        deriveCardTapRand16(
+          this.cardSeed,
+          this.cardId,
+          cardPda,
+          leafIdx,
+          params.expirySlot,
+          recipient,
+          relayer,
+          params.amount,
+          params.fee,
+          params.flags,
+        );
       if (rand16.length !== 16) throw new RangeError("rand16 must be 16 bytes");
       const digits = wotsMsgDigits(
         cardPda,
@@ -726,20 +708,20 @@ export class PqSpendingCard {
       const rand16 =
         params.rand16?.slice(0, 16) ??
         deriveCardSwapRand16(
-        this.cardSeed,
-        this.cardId,
-        cardPda,
-        leafIdx,
-        params.expirySlot,
-        dstAta,
-        routerProg,
-        boundPayer,
-        params.maxIn,
-        params.minOut,
-        params.flags,
-        params.routerIxHash,
-        params.routerAccsHash,
-      );
+          this.cardSeed,
+          this.cardId,
+          cardPda,
+          leafIdx,
+          params.expirySlot,
+          dstAta,
+          routerProg,
+          boundPayer,
+          params.maxIn,
+          params.minOut,
+          params.flags,
+          params.routerIxHash,
+          params.routerAccsHash,
+        );
       if (rand16.length !== 16) throw new RangeError("rand16 must be 16 bytes");
       const digits = wotsSwapDigits(
         cardPda,
@@ -764,27 +746,7 @@ export class PqSpendingCard {
    * Rebuilding from seed across any number of devices ALWAYS produces the exact same `576 B` signature.
    */
   signReclaim(cardPda: string | Uint8Array, reclaimDest: string | Uint8Array): Uint8Array {
-    const cardPdaBytes = pubkeyBytes(cardPda);
-    const reclaimDestBytes = pubkeyBytes(reclaimDest);
-    const rHash = sha256Slices(
-      utf8("AUDR-REC-R16||"),
-      this.recoverySeed,
-      this.cardId,
-      cardPdaBytes,
-      reclaimDestBytes,
-    );
-    const rand16 = rHash.subarray(0, 16);
-    const digits = wotsReclaimDigits(cardPdaBytes, rand16, reclaimDestBytes);
-    const sig = new Uint8Array(CARD_RECLAIM_SIG_LEN);
-    sig.set(rand16, 0);
-    for (let ch = 0; ch < WOTS_CHAINS; ch++) {
-      let cur = chainSecret(this.recoverySeed, this.cardId, REC_LEAF_DOMAIN, ch);
-      for (let s = 0; s < digits[ch]; s++) {
-        cur = wotsStep(this.cardId, REC_LEAF_DOMAIN, ch, s, cur);
-      }
-      sig.set(cur, 16 + ch * WOTS_N);
-    }
-    return sig;
+    return signCardColdReclaim(this.recoverySeed, this.cardId, cardPda, reclaimDest);
   }
 }
 
@@ -792,6 +754,11 @@ export class PqSpendingCard {
  * Deterministic `rand16` of a `0x0F CardPay` signature: the first 16 bytes of
  * `SHA256("AUDR-TAP-R16||" ‖ cardSeed ‖ cardId ‖ cardPda ‖ leafIdx_le16 ‖ expirySlot_le64 ‖ recipient ‖
  * relayer ‖ amount_le64 ‖ fee_le64 ‖ flags)`. Byte-identical to `derive_card_tap_rand16` in the Rust client.
+ *
+ * Signing the same payment again (a retry, a second device, another SDK) yields the identical
+ * signature, so one leaf never carries two different signatures for one payment. Signing a
+ * DIFFERENT payment on the same leaf is still a one-time-signature reuse; `persistNextTap` and the
+ * host's durable tap counter are what prevent that.
  */
 export function deriveCardTapRand16(
   cardSeed: Uint8Array,
@@ -858,5 +825,3 @@ export function deriveCardSwapRand16(
     routerAccsHash,
   ).slice(0, 16);
 }
-
-export { u16le };

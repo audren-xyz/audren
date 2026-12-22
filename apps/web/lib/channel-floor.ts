@@ -8,12 +8,12 @@ import { runExclusive } from "./named-lock";
  * (and key and nonce) being used for a different payment.
  */
 
-export interface FloorStore {
+interface FloorStore {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
 }
 
-export interface ChannelScope {
+interface ChannelScope {
   cluster: string;
   /** The sending wallet's owner key, hex. */
   walletId: string;
@@ -56,9 +56,7 @@ export class ChannelFloorNotStoredError extends Error {
 }
 
 /** Runs `fn` while no other tab is taking a channel index for the same wallet and recipient. */
-export type FloorLock = <T>(name: string, fn: () => T | Promise<T>) => Promise<T>;
-
-const browserLock: FloorLock = runExclusive;
+type FloorLock = <T>(name: string, fn: () => T | Promise<T>) => Promise<T>;
 
 /**
  * Seals a first-contact payment at an index at or above the stored floor, then moves the floor past
@@ -69,7 +67,7 @@ export function sealFirstContact<T extends { channelIndex: number }>(
   store: FloorStore,
   scope: ChannelScope,
   seal: (minChannelIndex: number) => T,
-  lock: FloorLock = browserLock,
+  lock: FloorLock = runExclusive,
 ): Promise<T> {
   return lock(`audren-channel-floor:${floorKey(scope)}`, () => {
     const floor = loadChannelFloor(store, scope);

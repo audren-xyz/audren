@@ -3,16 +3,20 @@ import {
   ixCloseProofState,
   proofBufPda,
   buildSystemTransferIx,
+  formatTokenAmount,
   type Ed25519Signer,
+  type RichAccountInfo,
+  type SolanaInstruction,
   type SolanaRpcClient,
 } from "@audren-xyz/sdk";
+import { runExclusive } from "./named-lock";
 
-export const DIRECT_BURNER_BASE_PREFIX = "audren_demo_direct_burner_v2_base:";
+const DIRECT_BURNER_BASE_PREFIX = "audren_demo_direct_burner_v2_base:";
 export const DIRECT_BURNER_FUND_PREFIX = "audren_demo_direct_burner_v2_fund:";
 export const DIRECT_BURNER_CLEAR_PREFIX = "audren_demo_direct_burner_v2_clear:";
-export const DIRECT_BURNER_HINT_KEY = "audren_demo_direct_burner_v2_hint";
+const DIRECT_BURNER_HINT_KEY = "audren_demo_direct_burner_v2_hint";
+/** Lock that every change to a self-pay signer's records is made under. */
 export const DIRECT_BURNER_LOCK_NAME = "audren_demo_direct_burner_lock_v2";
-export const DIRECT_BURNER_COOLDOWN_MS = 90_000;
 const CLEAR_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type DirectClusterId = "mainnet-beta" | "devnet";
@@ -33,9 +37,9 @@ export interface PersistedDirectBurner {
   bufferAddress: string;
   bufferNonce?: string;
   proofStateAddress?: string;
-  ticketAddress?: string;
   fundingSubmitted: boolean;
-  fundingConfirmed: boolean;
+  /** Slot in which Solana confirmed the funding transaction; unset until this wallet saw that. */
+  fundedSlot?: number;
   fundingSignature?: string;
   fundingLastValidBlockHeight?: number;
   fundingSubmittedAtMs?: number;
@@ -44,25 +48,28 @@ export interface PersistedDirectBurner {
   revision: number;
 }
 
-export interface PendingDirectBurnerState extends PersistedDirectBurner {
-  lamports: bigint | null;
-  bufferOpen: boolean | null;
-  proofStateOpen?: boolean | null;
-  ticketOpen: boolean | null;
-  cleanupWarning?: string;
+/** What a session's key and its temporary proof accounts hold. */
+export interface BurnerHoldings {
+  lamports: bigint;
+  buffer: RichAccountInfo | null;
+  proofState: RichAccountInfo | null;
 }
 
-export type BurnerSnapshotKey = Pick<
+/** A session the wallet offers to recover; `held` is null while its balance is not known. */
+export interface PendingDirectBurnerState extends PersistedDirectBurner {
+  held: BurnerHoldings | null;
+}
+
+type BurnerSnapshotKey = Pick<
   PersistedDirectBurner,
   | "pubkey"
   | "revision"
   | "fundingSubmitted"
-  | "fundingConfirmed"
+  | "fundedSlot"
   | "fundingSignature"
   | "fundingLastValidBlockHeight"
   | "bufferAddress"
   | "proofStateAddress"
-  | "ticketAddress"
 >;
 
 function baseKey(pubkey: string): string {
@@ -78,19 +85,11 @@ function clearKey(pubkey: string): string {
 }
 
 /**
- * Exclusive browser Web Locks API serialization (`navigator.locks`) when available, layered on top of
- * per-pubkey `FUND_KEY` / `CLEAR_KEY` separation which guarantees zero recovery-key loss even without `navigator.locks`!
+ * Runs `fn` alone among all changes to these records. The records stay safe without it too: funding and
+ * clearing a signer write separate keys, so neither can erase the other's.
  */
-export async function withDirectBurnerLock<T>(fn: () => Promise<T> | T): Promise<T> {
-  const nav =
-    typeof globalThis !== "undefined" && "navigator" in globalThis
-      ? (globalThis as { navigator?: { locks?: { request?: (name: string, opts: { mode: "exclusive" }, cb: () => Promise<unknown> | unknown) => Promise<unknown> } } }).navigator
-      : undefined;
-  const req = nav?.locks?.request;
-  if (typeof req === "function") {
-    return (await req.call(nav!.locks, DIRECT_BURNER_LOCK_NAME, { mode: "exclusive" }, () => fn())) as T;
-  }
-  return fn();
+export function withDirectBurnerLock<T>(fn: () => T | Promise<T>): Promise<T> {
+  return runExclusive(DIRECT_BURNER_LOCK_NAME, fn);
 }
 
 function storageSetRetry(storage: StorageLike, key: string, value: string): void {
@@ -197,9 +196,8 @@ function parseNormalizedRecord(
       bufferAddress: parsed.bufferAddress || proofBufPda(programId, parsed.pubkey, BigInt(parsed.bufferNonce ?? "0")).address,
       ...(parsed.bufferNonce ? { bufferNonce: parsed.bufferNonce } : {}),
       ...(parsed.proofStateAddress ? { proofStateAddress: parsed.proofStateAddress } : {}),
-      ...(parsed.ticketAddress ? { ticketAddress: parsed.ticketAddress } : {}),
       fundingSubmitted: parsed.fundingSubmitted ?? defaultFundingSubmitted,
-      fundingConfirmed: parsed.fundingConfirmed ?? false,
+      ...(Number.isSafeInteger(parsed.fundedSlot) && parsed.fundedSlot! >= 0 ? { fundedSlot: parsed.fundedSlot } : {}),
       ...(parsed.fundingSignature ? { fundingSignature: parsed.fundingSignature } : {}),
       ...(typeof parsed.fundingLastValidBlockHeight === "number" &&
       Number.isFinite(parsed.fundingLastValidBlockHeight) &&
@@ -237,11 +235,10 @@ function loadRecordForPubkey(
  * Enumerates all active Direct Self-Pay recovery sessions in storage.
  * Funded records (`FUND_KEY`) ALWAYS win over unsigned records (`BASE_KEY`) and are IMMUNE to `CLEAR_KEY`.
  */
-export function listActiveDirectBurners(
+function listActiveDirectBurners(
   storage: StorageLike | null | undefined,
   programId: string,
   nowMs = Date.now(),
-  opts?: { readOnly?: boolean },
 ): PersistedDirectBurner[] {
   if (!storage) return [];
   const allKeys = enumerateKeys(storage);
@@ -269,21 +266,19 @@ export function listActiveDirectBurners(
   }
 
   // 3. Opportunistic GC of expired CLEAR tombstones (> 24h old) ONLY when no base/fund key exists
-  if (!opts?.readOnly) {
-    for (const k of allKeys) {
-      if (!k.startsWith(DIRECT_BURNER_CLEAR_PREFIX)) continue;
-      const pk = k.slice(DIRECT_BURNER_CLEAR_PREFIX.length);
-      if (byPubkey.has(pk) || storage.getItem(fundKey(pk)) !== null || storage.getItem(baseKey(pk)) !== null) {
-        continue;
+  for (const k of allKeys) {
+    if (!k.startsWith(DIRECT_BURNER_CLEAR_PREFIX)) continue;
+    const pk = k.slice(DIRECT_BURNER_CLEAR_PREFIX.length);
+    if (byPubkey.has(pk) || storage.getItem(fundKey(pk)) !== null || storage.getItem(baseKey(pk)) !== null) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(storage.getItem(k) ?? "") as { clearedAtMs?: number };
+      if (typeof parsed?.clearedAtMs === "number" && nowMs - parsed.clearedAtMs > CLEAR_TOMBSTONE_TTL_MS) {
+        storage.removeItem(k);
       }
-      try {
-        const parsed = JSON.parse(storage.getItem(k) ?? "") as { clearedAtMs?: number };
-        if (typeof parsed?.clearedAtMs === "number" && nowMs - parsed.clearedAtMs > CLEAR_TOMBSTONE_TTL_MS) {
-          storage.removeItem(k);
-        }
-      } catch {
-        // Leave intact
-      }
+    } catch {
+      // Leave intact
     }
   }
 
@@ -328,17 +323,16 @@ export function isWalletPromptUserRejection(err: unknown): boolean {
  * Exact full-state comparison across pubkey, revision, funding submission/signature/blockheight,
  * and open account addresses.
  */
-export function sameBurnerSnapshot(a: BurnerSnapshotKey, b: BurnerSnapshotKey): boolean {
+function sameBurnerSnapshot(a: BurnerSnapshotKey, b: BurnerSnapshotKey): boolean {
   return (
     a.pubkey === b.pubkey &&
     a.revision === b.revision &&
     a.fundingSubmitted === b.fundingSubmitted &&
-    a.fundingConfirmed === b.fundingConfirmed &&
+    a.fundedSlot === b.fundedSlot &&
     (a.fundingSignature ?? "") === (b.fundingSignature ?? "") &&
     (a.fundingLastValidBlockHeight ?? 0) === (b.fundingLastValidBlockHeight ?? 0) &&
     (a.bufferAddress ?? "") === (b.bufferAddress ?? "") &&
-    (a.proofStateAddress ?? "") === (b.proofStateAddress ?? "") &&
-    (a.ticketAddress ?? "") === (b.ticketAddress ?? "")
+    (a.proofStateAddress ?? "") === (b.proofStateAddress ?? "")
   );
 }
 
@@ -349,10 +343,8 @@ export function loadNormalizedDirectBurner(
   storage: StorageLike | null | undefined,
   programId: string,
   nowMs = Date.now(),
-  opts?: { readOnly?: boolean },
 ): PersistedDirectBurner | null {
-  const active = listActiveDirectBurners(storage, programId, nowMs, opts);
-  return active[0] ?? null;
+  return listActiveDirectBurners(storage, programId, nowMs)[0] ?? null;
 }
 
 /**
@@ -373,7 +365,6 @@ export function createDirectBurnerRecord(
   const saved: PersistedDirectBurner = {
     ...record,
     fundingSubmitted: false,
-    fundingConfirmed: false,
     revision: 1,
   };
   storageSetRetry(storage, baseKey(saved.pubkey), JSON.stringify(saved));
@@ -386,7 +377,7 @@ export function createDirectBurnerRecord(
  * or `signAndSendTransaction`!
  *
  * Zero-key-loss invariants:
- * 1. In browsers with Web Locks (`navigator.locks`), `withDirectBurnerLock` enforces exclusive cross-tab serialization.
+ * 1. In browsers with Web Locks (`navigator.locks`), `DIRECT_BURNER_LOCK_NAME` serializes every change across tabs.
  * 2. Even without Web Locks (e.g., concurrent Node processes or multi-process browser storage), funding writes the
  *    self-contained recovery record to `FUND_KEY(pk)` FIRST and then checks `CLEAR_KEY(pk)`, while unsigned clears
  *    write `CLEAR_KEY(pk)` FIRST and NEVER delete `FUND_KEY(pk)`. Because `listActiveDirectBurners` always prioritizes
@@ -453,7 +444,7 @@ export function advanceDirectBurnerPreBroadcast(
 }
 
 /**
- * Monotonic post-broadcast state merge (`onSignature`, `fundingConfirmed`, `onBufferAllocated`, `onTicketMinted`).
+ * Records what is known once the funding transaction was handed over (its signature, that it confirmed).
  * Writes strictly to `FUND_KEY(record.pubkey)`, NEVER clobbers any other pubkey `B`, and always bumps `revision`.
  */
 export function mergeDirectBurnerPostBroadcast(
@@ -474,9 +465,8 @@ export function mergeDirectBurnerPostBroadcast(
     bufferAddress: record.bufferAddress || cur?.bufferAddress || proofBufPda(programId, pk, BigInt(record.bufferNonce ?? cur?.bufferNonce ?? "0")).address,
     ...(record.bufferNonce || cur?.bufferNonce ? { bufferNonce: record.bufferNonce || cur?.bufferNonce } : {}),
     ...(record.proofStateAddress || cur?.proofStateAddress ? { proofStateAddress: record.proofStateAddress || cur?.proofStateAddress } : {}),
-    ...(record.ticketAddress || cur?.ticketAddress ? { ticketAddress: record.ticketAddress || cur?.ticketAddress } : {}),
     fundingSubmitted: true,
-    fundingConfirmed: Boolean(cur?.fundingConfirmed || record.fundingConfirmed),
+    ...((record.fundedSlot ?? cur?.fundedSlot) !== undefined ? { fundedSlot: record.fundedSlot ?? cur?.fundedSlot } : {}),
     ...(record.fundingSignature || cur?.fundingSignature
       ? { fundingSignature: record.fundingSignature || cur?.fundingSignature }
       : {}),
@@ -556,57 +546,56 @@ export function removeDirectBurnerIfMatches(
   return { removed: true, replacement: null };
 }
 
+/** How long a session without a funding transaction stays reserved for the tab that opened it. */
+export const DIRECT_BURNER_COOLDOWN_MS = 90_000;
+
+/**
+ * How long a funding transaction of unknown expiry may still arrive. A wallet extension that signs and sends in one
+ * step may choose a newer blockhash than the one it was given, so its transaction has no expiry this wallet knows.
+ */
+export const UNKNOWN_EXPIRY_WAIT_MS = 600_000;
+
+/**
+ * How many blocks such a transaction is given after that, counted from a look at the chain while no payment runs.
+ * A blockhash is valid for 150; twice that covers a wallet whose Solana node is ahead of ours, a prompt that was
+ * answered late and a clock that was changed.
+ */
+export const UNKNOWN_EXPIRY_BLOCKS = 300;
+
 /** How long after a session's last recorded step a background check leaves its record alone. */
 export const DIRECT_BURNER_QUIET_MS = 300_000;
 
 /**
- * Whether a background check may delete a session's record (and with it the temporary signer's key).
- *
- * Only when funding was confirmed and a live read shows at most 5,000 lamports and no open proof
- * buffer, proof state or ticket. A single read from a node that lags behind shows exactly that for a
- * session that is being used right now, so the record is also left alone while a payment is running in
- * this tab and for `DIRECT_BURNER_QUIET_MS` after the session's last recorded step (which covers a
- * payment running in another tab).
+ * Whether a background check may look into forgetting a session, by the rule of `safelyClearEmptyDirectBurner`.
+ * The wait covers a payment that runs in another tab of a browser whose tabs cannot see each other's locks.
  */
-export function canAutoClearOnSync(
-  entry: Pick<PersistedDirectBurner, "fundingConfirmed" | "fundingSubmittedAtMs" | "createdAtMs">,
-  live: { lamports: bigint | null; bufferOpen: boolean | null; proofStateOpen?: boolean | null; ticketOpen: boolean | null },
-  activity: { flowRunning: boolean; nowMs: number },
-): boolean {
-  if (activity.flowRunning) return false;
-  const lastStepMs = Math.max(
-    typeof entry.createdAtMs === "number" && Number.isFinite(entry.createdAtMs) ? entry.createdAtMs : 0,
-    typeof entry.fundingSubmittedAtMs === "number" && Number.isFinite(entry.fundingSubmittedAtMs) ? entry.fundingSubmittedAtMs : 0,
-  );
-  if (lastStepMs <= 0 || activity.nowMs - lastStepMs < DIRECT_BURNER_QUIET_MS) return false;
-  return (
-    entry.fundingConfirmed === true &&
-    live.lamports !== null &&
-    live.lamports <= 5_000n &&
-    live.bufferOpen === false &&
-    (live.proofStateOpen === undefined || live.proofStateOpen === false) &&
-    live.ticketOpen === false
-  );
+export function directBurnerIsQuiet(entry: Pick<PersistedDirectBurner, "fundingSubmittedAtMs" | "createdAtMs">, nowMs: number): boolean {
+  return nowMs - Math.max(entry.createdAtMs, entry.fundingSubmittedAtMs ?? 0) >= DIRECT_BURNER_QUIET_MS;
 }
 
+/** The lock a payment holds from creating its temporary signer until it is done with it, so no other tab empties or forgets the signer meanwhile. */
+export const directPaymentLock = (pubkey: string): string => `audren:direct_payment:${pubkey}`;
+
+/** Nothing worth a transaction is left: the network fee of a transfer is 5,000 lamports. */
+const isEmpty = (held: BurnerHoldings): boolean => held.lamports <= 5_000n && held.buffer === null && held.proofState === null;
+
+type BurnerReader = Pick<SolanaRpcClient, "getMultipleAccountsWithContext">;
+
 /**
- * Returns remaining milliseconds before an unconfirmed Direct Self-Pay recovery entry may be cleared.
+ * What a session holds, in one answer from a node that has reached `minSlot`. An RPC endpoint is many nodes, and
+ * one that lags behind shows an account funded a moment ago as empty; the client waits for one that does not.
  */
-export function remainingUnconfirmedCooldownMs(
-  entry: Pick<PersistedDirectBurner, "fundingConfirmed" | "fundingSubmittedAtMs" | "createdAtMs">,
-  nowMs = Date.now(),
-): number {
-  if (entry.fundingConfirmed) return 0;
-  const refMs =
-    typeof entry.fundingSubmittedAtMs === "number" &&
-    Number.isFinite(entry.fundingSubmittedAtMs) &&
-    entry.fundingSubmittedAtMs > 0
-      ? entry.fundingSubmittedAtMs
-      : typeof entry.createdAtMs === "number" && Number.isFinite(entry.createdAtMs) && entry.createdAtMs > 0
-        ? entry.createdAtMs
-        : nowMs;
-  const elapsed = nowMs - refMs;
-  return elapsed >= DIRECT_BURNER_COOLDOWN_MS ? 0 : DIRECT_BURNER_COOLDOWN_MS - elapsed;
+export async function readDirectBurner(
+  rpc: BurnerReader,
+  session: Pick<PersistedDirectBurner, "pubkey" | "bufferAddress" | "proofStateAddress">,
+  programId: string,
+  minSlot?: number,
+): Promise<BurnerHoldings> {
+  // SOL somebody else sent to a proof account's address opens no proof account, and nobody can take it back.
+  const open = (account: RichAccountInfo | null | undefined) => (account?.owner === programId ? account : null);
+  const addresses = [session.pubkey, session.bufferAddress, ...(session.proofStateAddress ? [session.proofStateAddress] : [])];
+  const { accounts } = await rpc.getMultipleAccountsWithContext(addresses, "confirmed", minSlot === undefined ? {} : { minContextSlot: minSlot });
+  return { lamports: accounts[0]?.lamports ?? 0n, buffer: open(accounts[1]), proofState: open(accounts[2]) };
 }
 
 export type ClearEmptyOutcome =
@@ -615,176 +604,158 @@ export type ClearEmptyOutcome =
   | { status: "updated_by_other_tab"; replacement: PersistedDirectBurner }
   | { status: "blockhash_still_valid"; blocksRemaining: number }
   | { status: "cooldown_active"; waitSeconds: number }
-  | { status: "still_has_funds"; snapshot: PersistedDirectBurner; lamports: bigint; bufferOpen: boolean; ticketOpen: boolean }
+  | { status: "still_has_funds"; snapshot: PersistedDirectBurner; held: BurnerHoldings }
   | { status: "rpc_error"; message: string };
 
+type FundingStillOpen = Extract<ClearEmptyOutcome, { status: "blockhash_still_valid" | "cooldown_active" }>;
+
 /**
- * Safely clears an empty Direct Self-Pay entry:
- * 1. Reads the latest persisted snapshot BEFORE RPC (re-checking funding & expiry against the latest revision!).
- * 2. Enforces on-chain `fundingLastValidBlockHeight` expiry (when present) or conservative 90s wall-clock cooldown.
- * 3. Performs a fresh live RPC check of balance, buffer, and ticket.
- * 4. Executes the disjoint-key write/read delete under `withDirectBurnerLock` AFTER RPC so neither a different pubkey `B`
- *    NOR a concurrent same-pubkey funding write (`advanceDirectBurnerPreBroadcast`) can EVER lose a funded key!
+ * The slot from which Solana's state shows for certain whether a session's funding arrived: the slot it landed or
+ * failed in, or one past its validity. Before there is such a slot, an empty account proves nothing. A funding
+ * transaction of unknown expiry gets the block height `expiresAfter`, for the caller to store as its last valid one.
+ */
+async function fundingDecidedAt(
+  rpc: Pick<SolanaRpcClient, "getSignatureOutcomes" | "getEpochInfo">,
+  session: PersistedDirectBurner,
+  nowMs: number,
+): Promise<{ slot: number } | { expiresAfter: number } | FundingStillOpen> {
+  if (session.fundedSlot !== undefined) return { slot: session.fundedSlot };
+  if (session.fundingSignature) {
+    const [funding] = await rpc.getSignatureOutcomes([session.fundingSignature]);
+    if (funding.outcome !== "unknown" && funding.slot !== undefined) return { slot: funding.slot };
+  }
+  const lastValid = session.fundingLastValidBlockHeight;
+  if (lastValid === undefined) {
+    const since = session.fundingSubmittedAtMs ?? session.createdAtMs;
+    const waitMs = since + (session.fundingSubmitted ? UNKNOWN_EXPIRY_WAIT_MS : DIRECT_BURNER_COOLDOWN_MS) - nowMs;
+    if (waitMs > 0) return { status: "cooldown_active", waitSeconds: Math.ceil(waitMs / 1_000) };
+  }
+  // One answer carries both numbers, so the height is known to have been reached at that slot.
+  const { absoluteSlot, blockHeight } = await rpc.getEpochInfo("confirmed");
+  if (lastValid !== undefined && blockHeight <= lastValid) {
+    return { status: "blockhash_still_valid", blocksRemaining: lastValid - blockHeight + 1 };
+  }
+  if (lastValid === undefined && session.fundingSubmitted) return { expiresAfter: blockHeight + UNKNOWN_EXPIRY_BLOCKS };
+  return { slot: absoluteSlot };
+}
+
+/**
+ * Forgets a session, and with it the only key to what it holds. This happens in one case only: the outcome of its
+ * funding is decided, and a read at or after that slot (and after `sinceSlot`, that of a transaction sent since)
+ * shows it empty. The record is taken from storage before the reads and removed only if no tab changed it meanwhile.
  */
 export async function safelyClearEmptyDirectBurner(params: {
+  rpc: BurnerReader & Pick<SolanaRpcClient, "getSignatureOutcomes" | "getEpochInfo">;
   entry: PersistedDirectBurner;
   storage: StorageLike | null | undefined;
   programId: string;
-  /** Receives the freshly-loaded persisted snapshot so RPC always checks the latest bufferAddress, proofStateAddress & ticketAddress! */
-  checkLive: (snapshot: PersistedDirectBurner) => Promise<{ lamports: bigint; bufferOpen: boolean; proofStateOpen?: boolean; ticketOpen: boolean }>;
-  getBlockHeight?: () => Promise<number>;
+  sinceSlot?: number;
   nowMs?: number;
 }): Promise<ClearEmptyOutcome> {
+  const { rpc, storage, programId } = params;
   const nowMs = params.nowMs ?? Date.now();
-  const currentInStorage = await withDirectBurnerLock(() => {
-    const enumerated = loadNormalizedDirectBurner(params.storage, params.programId, nowMs);
-    if (enumerated) return enumerated;
-    // Direct-key fallback prevents a transient empty return if key enumeration shifted concurrently
-    return params.storage ? loadRecordForPubkey(params.storage, params.entry.pubkey, params.programId, nowMs) : null;
-  });
-  if (!currentInStorage) {
-    return { status: "cleared" };
-  }
-  if (currentInStorage.pubkey !== params.entry.pubkey) {
-    return { status: "replaced_by_other_tab", replacement: currentInStorage };
-  }
-  const snapshot = currentInStorage;
-  if (!snapshot.fundingConfirmed) {
-    const lvbh = snapshot.fundingLastValidBlockHeight;
-    if (typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0 && params.getBlockHeight) {
-      let curHeight: number;
-      try {
-        curHeight = await params.getBlockHeight();
-      } catch (err) {
-        return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
-      }
-      if (curHeight <= lvbh) {
-        return { status: "blockhash_still_valid", blocksRemaining: Math.max(1, lvbh - curHeight + 1) };
-      }
-    } else {
-      const waitMs = remainingUnconfirmedCooldownMs(snapshot, nowMs);
-      if (waitMs > 0) {
-        return { status: "cooldown_active", waitSeconds: Math.max(1, Math.ceil(waitMs / 1000)) };
-      }
-    }
-  }
-  let live: { lamports: bigint; bufferOpen: boolean; proofStateOpen?: boolean; ticketOpen: boolean };
+  const snapshot = await withDirectBurnerLock(
+    () =>
+      loadNormalizedDirectBurner(storage, programId, nowMs) ??
+      // Key enumeration can shift while another tab writes; the record itself is still there.
+      (storage ? loadRecordForPubkey(storage, params.entry.pubkey, programId, nowMs) : null),
+  );
+  if (!snapshot) return { status: "cleared" };
+  if (snapshot.pubkey !== params.entry.pubkey) return { status: "replaced_by_other_tab", replacement: snapshot };
   try {
-    live = await params.checkLive(snapshot);
+    const decided = await fundingDecidedAt(rpc, snapshot, nowMs);
+    if ("status" in decided) return decided;
+    if ("expiresAfter" in decided) {
+      await withDirectBurnerLock(() => {
+        const current = storage ? loadRecordForPubkey(storage, snapshot.pubkey, programId, nowMs) : null;
+        if (current && sameBurnerSnapshot(current, snapshot)) {
+          mergeDirectBurnerPostBroadcast(storage, { ...snapshot, fundingLastValidBlockHeight: decided.expiresAfter }, programId, nowMs);
+        }
+      });
+      return { status: "blockhash_still_valid", blocksRemaining: UNKNOWN_EXPIRY_BLOCKS + 1 };
+    }
+    const held = await readDirectBurner(rpc, snapshot, programId, Math.max(decided.slot, params.sinceSlot ?? 0));
+    if (!isEmpty(held)) return { status: "still_has_funds", snapshot, held };
+    const { removed, replacement } = await withDirectBurnerLock(() => removeDirectBurnerIfMatches(storage, snapshot, programId, nowMs));
+    if (removed || !replacement) return { status: "cleared" };
+    return { status: replacement.pubkey === snapshot.pubkey ? "updated_by_other_tab" : "replaced_by_other_tab", replacement };
   } catch (err) {
     return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
   }
-  if (live.lamports > 5_000n || live.bufferOpen || Boolean(live.proofStateOpen) || live.ticketOpen) {
-    return {
-      status: "still_has_funds",
-      snapshot,
-      lamports: live.lamports,
-      bufferOpen: live.bufferOpen || Boolean(live.proofStateOpen),
-      ticketOpen: live.ticketOpen,
-    };
-  }
-  let cas: { removed: boolean; replacement: PersistedDirectBurner | null };
-  try {
-    cas = await withDirectBurnerLock(() =>
-      removeDirectBurnerIfMatches(params.storage, snapshot, params.programId, nowMs),
-    );
-  } catch (err) {
-    return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
-  }
-  if (!cas.removed && cas.replacement) {
-    if (cas.replacement.pubkey !== snapshot.pubkey) {
-      return { status: "replaced_by_other_tab", replacement: cas.replacement };
-    }
-    return { status: "updated_by_other_tab", replacement: cas.replacement };
-  }
-  return { status: "cleared" };
 }
 
-export async function reclaimDirectBurnerOnChain(params: {
+/**
+ * Sends what a session holds back to the wallet that funded it, then forgets the session by the rule of `safelyClearEmptyDirectBurner`.
+ * `sinceSlot` is that of the last transaction the session is known to have sent.
+ */
+export async function recoverDirectBurner(params: {
   rpc: SolanaRpcClient;
+  entry: PersistedDirectBurner;
   burnerSigner: Ed25519Signer;
-  dst: string;
-  bufferAddress: string;
-  bufferNonce?: string | bigint;
-  proofStateAddress?: string;
-  ticketAddress?: string;
+  storage: StorageLike | null | undefined;
   programId: string;
-}): Promise<{
-  sweptLamports: bigint;
-  closedBuffer: boolean;
-  closedProofState: boolean;
-  closedTicket: boolean;
-  remainingLamports: bigint;
-  bufferOpen: boolean;
-  proofStateOpen: boolean;
-  ticketOpen: boolean;
-}> {
-  const { rpc, burnerSigner, dst, bufferAddress, bufferNonce, proofStateAddress, ticketAddress, programId: pid } = params;
-  let closedBuffer = false;
-  let closedProofState = false;
-  const closedTicket = false;
-  let sweptLamports = 0n;
+  sinceSlot?: number;
+  nowMs?: number;
+}): Promise<{ sweptLamports: bigint; cleared: ClearEmptyOutcome }> {
+  const { rpc, entry, burnerSigner, storage, programId, nowMs } = params;
+  const decided = await fundingDecidedAt(rpc, entry, nowMs ?? Date.now());
+  const minSlot = "slot" in decided ? Math.max(decided.slot, params.sinceSlot ?? 0) : params.sinceSlot;
+  const { sweptLamports, lastSlot } = await reclaimDirectBurnerOnChain({
+    rpc,
+    burnerSigner,
+    session: entry,
+    programId,
+    minSlot,
+  });
+  return { sweptLamports, cleared: await safelyClearEmptyDirectBurner({ rpc, entry, storage, programId, nowMs, sinceSlot: lastSlot }) };
+}
 
-  if (proofStateAddress) {
-    const pstateInfo = await rpc.getAccountInfo(proofStateAddress, "confirmed");
-    if (pstateInfo !== null && pstateInfo.owner === pid) {
-      const preBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-      if (preBal < 6_000n) {
-        throw new Error(
-          `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open ProofState (~0.032 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full balance.`,
-        );
-      }
-      await rpc.sendAndConfirmV1({
-        feePayer: burnerSigner,
-        instructions: [ixCloseProofState({ payer: burnerSigner.publicKey, proofState: proofStateAddress, programId: pid })],
-        config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
-      });
-      closedProofState = true;
-    }
-  }
+/** What closing one temporary account costs the session key: one signature plus the priority fee set below. */
+const CLOSE_PRIORITY_FEE_LAMPORTS = 1_000n;
+const CLOSE_FEE_LAMPORTS = 5_000n + CLOSE_PRIORITY_FEE_LAMPORTS;
 
-  const bufInfo = await rpc.getAccountInfo(bufferAddress, "confirmed");
-  if (bufInfo !== null && bufInfo.owner === pid) {
-    const preBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-    if (preBal < 6_000n) {
+/**
+ * Closes a session's open proof accounts, which returns their rent to the session key, and sends what the key then
+ * holds to the session's `owner`. Each read is at or after the transaction before it, the first one at or after `minSlot`; `lastSlot`
+ * is that of the last transaction sent.
+ */
+export async function reclaimDirectBurnerOnChain(params: {
+  rpc: BurnerReader & Pick<SolanaRpcClient, "sendAndConfirmV1" | "sendAndConfirmLegacy">;
+  burnerSigner: Ed25519Signer;
+  session: Pick<PersistedDirectBurner, "pubkey" | "owner" | "bufferAddress" | "bufferNonce" | "proofStateAddress">;
+  programId: string;
+  minSlot?: number;
+}): Promise<{ sweptLamports: bigint; lastSlot?: number }> {
+  const { rpc, burnerSigner, session, programId } = params;
+  const payer = burnerSigner.publicKey;
+  let lastSlot = params.minSlot;
+  let held = await readDirectBurner(rpc, session, programId, lastSlot);
+
+  const close = async (rentLamports: bigint, instruction: SolanaInstruction): Promise<void> => {
+    if (held.lamports < CLOSE_FEE_LAMPORTS) {
       throw new Error(
-        `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open proof buffer (~0.04 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full balance.`,
+        `Temporary session key ${payer} does not hold enough SOL to pay the fee for closing its proof account, which holds ${formatTokenAmount(rentLamports, 9, 4)} SOL of refundable rent. Send 0.001 SOL to ${payer}, then click "Recover SOL & close buffer" to get the full balance back.`,
       );
     }
-    const nonce = typeof bufferNonce === "bigint" ? bufferNonce : BigInt(bufferNonce ?? "0");
-    await rpc.sendAndConfirmV1({
+    ({ slot: lastSlot } = await rpc.sendAndConfirmV1({
       feePayer: burnerSigner,
-      instructions: [ixCloseProofBuf({ authority: burnerSigner.publicKey, nonce, programId: pid })],
-      config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
-    });
-    closedBuffer = true;
-  }
-
-  const rem = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-  if (rem > 5_000n) {
-    await rpc.sendAndConfirmLegacy({
-      feePayer: burnerSigner,
-      instructions: [
-        buildSystemTransferIx({ from: burnerSigner.publicKey, to: dst, lamports: rem - 5_000n }),
-      ],
-    });
-    sweptLamports = rem - 5_000n;
-  }
-
-  const [afterBuf, afterPstate, afterTkt, afterBal] = await Promise.all([
-    rpc.getAccountInfo(bufferAddress, "confirmed"),
-    proofStateAddress ? rpc.getAccountInfo(proofStateAddress, "confirmed") : Promise.resolve(null),
-    ticketAddress ? rpc.getAccountInfo(ticketAddress, "confirmed") : Promise.resolve(null),
-    rpc.getBalance(burnerSigner.publicKey, "confirmed"),
-  ]);
-  return {
-    sweptLamports,
-    closedBuffer,
-    closedProofState,
-    closedTicket,
-    remainingLamports: afterBal,
-    bufferOpen: afterBuf !== null,
-    proofStateOpen: afterPstate !== null,
-    ticketOpen: afterTkt !== null,
+      instructions: [instruction],
+      config: { computeUnitLimit: 30_000, priorityFeeLamports: CLOSE_PRIORITY_FEE_LAMPORTS },
+    }));
+    held = await readDirectBurner(rpc, session, programId, lastSlot);
   };
+
+  if (session.proofStateAddress && held.proofState) {
+    await close(held.proofState.lamports, ixCloseProofState({ payer, proofState: session.proofStateAddress, programId }));
+  }
+  if (held.buffer) {
+    await close(held.buffer.lamports, ixCloseProofBuf({ authority: payer, nonce: BigInt(session.bufferNonce ?? "0"), programId }));
+  }
+  if (held.lamports <= 5_000n) return { sweptLamports: 0n, lastSlot };
+  const sweptLamports = held.lamports - 5_000n;
+  ({ slot: lastSlot } = await rpc.sendAndConfirmLegacy({
+    feePayer: burnerSigner,
+    instructions: [buildSystemTransferIx({ from: payer, to: session.owner, lamports: sweptLamports })],
+  }));
+  return { sweptLamports, lastSlot };
 }

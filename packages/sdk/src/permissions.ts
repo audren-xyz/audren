@@ -1,8 +1,8 @@
 /**
- * Audren Proof Permissions (`audren-permission/v2`) — First-Class Scoped, Expiring,
- * Recurring, Scheduled, Historical & Revocable Zero-Knowledge Disclosure (`0` Solana TXs!).
+ * Audren Proof Permissions (`audren-permission/v2`): zero-knowledge balance proofs limited by recipient,
+ * purpose, expiry, cadence, number of uses and snapshot. Issuing and verifying one sends no transaction.
  *
- * Matches `crates/audren-client/src/disclosure.rs::compute_permission_challenge` byte-for-byte!
+ * Matches `crates/audren-client/src/disclosure.rs::compute_permission_challenge` byte-for-byte.
  */
 
 import { DEFAULT_PROGRAM_ID } from "./constants.js";
@@ -19,9 +19,11 @@ import {
   base58Decode,
   bytesEqual,
   bytesToHex,
-  hexToBytes,
   maspPoolPda,
   sha256Slices,
+  u32le,
+  u64le,
+  U64_MAX,
   utf8,
 } from "./pda.js";
 import type { DigestKb } from "./poseidon2.js";
@@ -175,8 +177,6 @@ export const MAX_OPEN_REQUESTS_PER_GRANT = 256;
 /** Longest `proofTtlSec` a relying party accepts unless it says otherwise. */
 export const DEFAULT_MAX_PROOF_TTL_SEC = 3600;
 
-const U64_MAX = (1n << 64n) - 1n;
-
 export class PermissionGrantRejectedError extends Error {
   readonly code: PermissionRejectCode;
 
@@ -187,16 +187,8 @@ export class PermissionGrantRejectedError extends Error {
   }
 }
 
-function u32le(v: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, true);
-  return b;
-}
-
-function u64le(v: bigint | number): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, typeof v === "bigint" ? v : BigInt(Math.trunc(v)), true);
-  return b;
+function secondsLe(sec: number): Uint8Array {
+  return u64le(BigInt(Math.trunc(sec)));
 }
 
 function lenPrefixedUtf8(s: string): Uint8Array[] {
@@ -236,16 +228,16 @@ export function computePermissionChallenge(
     ...lenPrefixedUtf8(grant.purpose),
     mintBytes32(grant.mint),
     u64le(grant.minAmount),
-    u64le(grant.validFromSec),
-    u64le(grant.validUntilSec ?? 0),
-    u64le(grant.cadenceSec),
+    secondsLe(grant.validFromSec),
+    secondsLe(grant.validUntilSec ?? 0),
+    secondsLe(grant.cadenceSec),
     u32le(grant.maxUses ?? 0),
     new Uint8Array([grant.snapshotKind === "historical" ? 1 : 0]),
     req.requestNonce,
     u64le(req.periodIndex),
-    u64le(req.issuedAtSec),
-    u64le(req.notBeforeSec),
-    u64le(req.expiresAtSec),
+    secondsLe(req.issuedAtSec),
+    secondsLe(req.notBeforeSec),
+    secondsLe(req.expiresAtSec),
     new Uint8Array([grant.singleUse ? 1 : 0]),
     u64le(req.snapshot.slot),
     u32le(req.snapshot.forestSeq),
@@ -660,9 +652,6 @@ export class PermissionProofVerifier {
     // A proof may not stay valid far beyond the request it answers: its slot expiry is held to the
     // grant's proof lifetime at Solana's target slot rate.
     const chainSlot = params.latestSlot;
-    if (presentation.request.snapshot.slot > chainSlot) {
-      return { ok: false, code: "snapshot_mismatch", reason: "Proof snapshot slot is ahead of the chain slot" };
-    }
     if (presentation.proof.expiresAtSlot > chainSlot + BigInt(grant.proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC) {
       return { ok: false, code: "terms_mismatch", reason: "Proof slot expiry exceeds the permitted proof lifetime" };
     }
@@ -704,8 +693,15 @@ export class PermissionProofVerifier {
     };
   }
 
+  /**
+   * Reads the pool and the Solana clock over RPC and verifies a presentation against them.
+   *
+   * RPC serves the pool as it is now. A grant with a `historicalSnapshot` therefore verifies here only
+   * while the pool still equals that snapshot; for an older one, call `verifyPresentation` with the
+   * forest roots of the snapshot, taken from an archive the verifier trusts.
+   */
   async verifyPresentationAgainstRpc(params: {
-    rpc: Pick<GmaRpcAccountReader, "getAccountInfo"> & Partial<Pick<GmaRpcAccountReader, "getMultipleAccounts">>;
+    rpc: Pick<GmaRpcAccountReader, "getAccountInfo">;
     presentation: PermissionedHoldingsProof;
     prover: AudrenWasmProver;
     expectedRecipient: string;
@@ -757,5 +753,3 @@ export class PermissionProofVerifier {
     };
   }
 }
-
-export { hexToBytes };

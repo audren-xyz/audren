@@ -565,12 +565,16 @@ test("Each /api route admits only this site's own pages: Origin and Sec-Fetch-Si
       assert.equal(unknown.status, open ? 404 : 403, `unknown path with ${label}`);
       for (const r of [rpc, providers, unknown]) assert.equal(r.headers.get("x-content-type-options"), "nosniff");
     }
-    // The preflight of the RPC route answers this origin only.
-    const preflight = await send("/api/rpc/mainnet", "OPTIONS", { origin: ORIGIN, "sec-fetch-site": "same-origin" });
-    assert.equal(preflight.status, 204);
-    assert.equal(preflight.headers.get("access-control-allow-origin"), ORIGIN);
-    assert.equal((await send("/api/rpc/mainnet", "OPTIONS", { origin: "https://evil.example" })).status, 403);
-    assert.equal((await send("/api/rpc/mainnet", "OPTIONS", { "sec-fetch-site": "cross-site" })).status, 403);
+    // A browser asks for a CORS preflight only on behalf of another origin, and no such origin is ever allowed.
+    for (const headers of [{ origin: "https://evil.example" }, { "sec-fetch-site": "cross-site" }]) {
+      const preflight = await send("/api/rpc/mainnet", "OPTIONS", headers);
+      assert.equal(preflight.status, 403);
+      assert.equal(preflight.headers.get("access-control-allow-origin"), null);
+    }
+    // The page itself never asks for one, so its own OPTIONS request is a wrong method like any other.
+    for (const path of ["/api/rpc/mainnet", "/api/swap/providers"]) {
+      assert.equal((await send(path, "OPTIONS", { "sec-fetch-site": "same-origin" })).status, 405, path);
+    }
     // The Jupiter route is open until it carries this deployment's key.
     const keyed = baseEnv({ JUPITER_API_KEY: "jk" });
     const jupiter = (env2, headers) => worker.fetch(new Request(`${ORIGIN}/api/jupiter/quote?inputMint=a&outputMint=b&amount=1`, { headers: { "cf-connecting-ip": "100.71.0.1", ...headers } }), env2);
@@ -738,6 +742,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["getTokenAccountsByOwner", [KEY_A, { programId: TOKEN_PROGRAM }, b64cfg]],
       ["getTokenAccountsByOwner", [KEY_A, { programId: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" }, b64cfg]],
       ["sendTransaction", [TX_B64, { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 5 }]],
+      ["sendTransaction", [TX_B64, { encoding: "base64", preflightCommitment: "confirmed", minContextSlot: 5 }]],
       ["getSignatureStatuses", [[SIG], { searchTransactionHistory: true }]],
       ["getSignatureStatuses", [Array(64).fill(SIG), { searchTransactionHistory: true }]],
     ];
@@ -760,7 +765,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["getTokenAccountsByOwner", [KEY_A, { programId: TOKEN_PROGRAM }, { ...b64cfg, minContextSlot: 5 }]],
       ["getLatestBlockhash", [{ commitment: "confirmed", minContextSlot: 5 }]],
       ["getBalance", [KEY_A, { commitment: "confirmed", minContextSlot: 5 }]],
-      ["sendTransaction", [TX_B64, { encoding: "base64", minContextSlot: 5 }]],
+      ["sendTransaction", [TX_B64, { encoding: "base64", minContextSlot: -5 }]],
       ["getAccountInfo", [KEY_A, { ...b64cfg, withContext: true }]],
       ["getMultipleAccounts", [Array(101).fill(KEY_A), b64cfg]],
       ["getMultipleAccounts", [[], b64cfg]],
@@ -1224,11 +1229,9 @@ test("Every response carries the security headers, and an HTML document's script
   assert.deepEqual(listedHashes(js.headers.get("content-security-policy")), []);
   assert.doesNotMatch(directive(js.headers.get("content-security-policy"), "script-src"), /unsafe-inline/);
 
-  const preflight = await worker.fetch(new Request(`${ORIGIN}/api/rpc/mainnet`, { method: "OPTIONS", headers: { origin: ORIGIN } }), env);
-  assert.equal(preflight.status, 204);
   const apiError = await worker.fetch(new Request(`${ORIGIN}/api/rpc/mainnet`, { method: "POST", body: "{}" }), env);
   assert.equal(apiError.status, 403);
-  for (const r of [page, notFound, js, preflight, apiError]) {
+  for (const r of [page, notFound, js, apiError]) {
     assert.equal(r.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
     assert.equal(r.headers.get("cross-origin-opener-policy"), "same-origin");
     assert.equal(r.headers.get("x-content-type-options"), "nosniff");

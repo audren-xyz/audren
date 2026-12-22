@@ -115,7 +115,7 @@ export function SandboxPayment() {
       worker.current = null;
       try {
         await yieldToPaint();
-        const { prover } = await loadVerifiedProver();
+        const prover = await loadVerifiedProver();
         if (receipt.current) finish(prover.runSandboxSuite(sample.suite, sample.hasBob));
       } catch (error) {
         finish({ error: error instanceof Error ? error.message : "Could not run the sample proof." });

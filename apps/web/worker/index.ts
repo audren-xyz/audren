@@ -828,7 +828,6 @@ const JUPITER_QUERY_PARAMS = new Set([
   "maxAccounts",
   "excludeDexes",
   "platformFeeBps",
-  "swapMode",
 ]);
 const BLOXROUTE_QUERY_PARAMS = new Set([
   "inputMint",
@@ -953,7 +952,7 @@ const COMMITMENT_KEYS = ["commitment"] as const;
 /**
  * Per-method parameter rules. Only methods the app calls are listed, and only with the options it
  * sends: bounded key counts, base64-only whole-account data, `minContextSlot` on the batched
- * account read alone, and no option that makes the upstream do more work than the method needs.
+ * account read and the send alone, and no option that makes the upstream do more work than the method needs.
  */
 const RPC_PARAM_RULES: Record<string, (p: unknown[]) => boolean> = {
   getAccountInfo: (p) =>
@@ -986,7 +985,7 @@ const RPC_PARAM_RULES: Record<string, (p: unknown[]) => boolean> = {
   sendTransaction: (p) =>
     p.length === 2 &&
     isBase64Tx(p[0]) &&
-    validConfig(p[1], ["encoding", "skipPreflight", "preflightCommitment", "maxRetries"], true),
+    validConfig(p[1], ["encoding", "skipPreflight", "preflightCommitment", "maxRetries", "minContextSlot"], true),
   getSignatureStatuses: (p) =>
     p.length >= 1 &&
     p.length <= 2 &&
@@ -1113,21 +1112,7 @@ function checkRpcCall(item: unknown): RpcCheck {
   return { ok: true, call, discovery: false };
 }
 
-function preflightResponse(request: Request): Response {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      "access-control-allow-origin": new URL(request.url).origin,
-      "access-control-allow-methods": "POST,OPTIONS",
-      "access-control-allow-headers": "content-type",
-      vary: "Origin",
-      ...SECURITY_HEADERS,
-    },
-  });
-}
-
 async function handleRpcProxy(request: Request, upstreamUrl: string, cluster: string, ctx?: Waiter): Promise<Response> {
-  if (request.method === "OPTIONS") return preflightResponse(request);
   if (request.method !== "POST") return jsonError("Method not allowed", 405);
   const body = await readBodyCapped(request, MAX_API_BODY_BYTES);
   if (!body.ok) return jsonError("RPC payload too large", 413);
@@ -1507,12 +1492,12 @@ function apiRoute(request: Request, env: Env, pathname: string, ctx?: Waiter): A
   switch (pathname) {
     case "/api/rpc/mainnet":
       return {
-        strict: request.method !== "OPTIONS",
+        strict: true,
         serve: () => handleRpcProxy(request, env.MAINNET_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com", "mainnet", ctx),
       };
     case "/api/rpc/devnet":
       return {
-        strict: request.method !== "OPTIONS",
+        strict: true,
         serve: () => handleRpcProxy(request, env.DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com", "devnet", ctx),
       };
     case "/api/swap/providers":

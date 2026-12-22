@@ -1,6 +1,6 @@
 # Wire Stability, Account Layouts & Transaction Budgets
 
-Single source of truth: `crates/audren-core/src/lib.rs`, with generated Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), TypeScript (`@audren-xyz/sdk@1.22.1`) constants, and WASM pin integrity verified by `python3 idl/verify-idl.py` (and cross-language crypto/wire parity verified across Rust, TypeScript, Swift, and Kotlin via `spec/test-vectors.json`).
+Single source of truth: `crates/audren-core/src/lib.rs`, with generated Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), TypeScript (`@audren-xyz/sdk@1.23.0`) constants, and WASM pin integrity verified by `python3 idl/verify-idl.py` (and cross-language crypto/wire parity verified across Rust, TypeScript, Swift, and Kotlin via `spec/test-vectors.json`).
 
 ## 1. Account Layouts (16 Canonical `AUDR*` Magics)
 
@@ -29,16 +29,16 @@ Additional canonical signer/custody PDA seeds (no custom header):
 - `audren_esca` (`["audren_esca", epoch, nf1_32b]`) — ephemeral per-swap DeFi escrow signer PDA
 - `audren_crda` (`["audren_crda", card_pda]`) — canonical Spending Card token account PDA
 
-## 2. Solana Transaction Wire Sizing (Today `4 kB` -> Planned `8 kB` -> Planned `12 kB`)
+## 2. Solana Transaction Wire Sizing (Today `4 kB`, planned `8 kB`, possible `12 kB`)
 
-| Flow | Wire Size (v1) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | Planned `12 kB` (Ed25519 / `ML-DSA-44`) |
+| Flow | Wire Size (v1) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | If `12 kB` (Ed25519 / `ML-DSA-44`) |
 |---|---:|---|---|---|
 | `0x03 DepositMasp` (Native SOL / SPL & T22) | `579 B` / `711 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** (`4,249 B` / `4,381 B`) |
 | `0x0F CardPay` (1,024-tap WOTS+, SOL / SPL & T22) | `1,173 B` / `1,272 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** (`4,843 B` / `4,942 B`) |
 | `0x11 CardReclaim` (`576 B` cold-seed) | `~850 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** |
 | `0x04 SpendMasp` (`SUITE_1IN_UNION`, `~15.1 KB`) | chunked | `5 TX` | `2` / `4 TX` | `2` / `2 TX` |
 | `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, `~18.3 KB`) | chunked + 2-stage | `7 TX` | `5` / `7 TX` | `4` / `5 TX` |
-| `0x0D` + `0x0E` Heavy-DeFi Ticket (`~1.33M CU` router) | `5 + 1` | `6 TX` | `3` / `5 TX` | `3` / `3 TX` |
+| `0x0D` + `0x0E` Heavy-DeFi Ticket (`~1.3M CU` router) | `5 + 1` | `6 TX` | `3` / `5 TX` | `3` / `3 TX` |
 | `0x16 PinCheckpoint` (permissionless) | `282–290 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | off-chain | **`0 TX`** | **`0 TX`** | **`0 TX`** |
 

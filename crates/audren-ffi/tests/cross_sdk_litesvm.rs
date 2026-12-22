@@ -314,7 +314,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let sol_vault = pda::asset_vault_pda(&pid, 0, sol_asset).0;
     let ctx = audren_client::ix::compute_spend_ctx(
         &pid, 0, SUITE_1IN_UNION, sflags, u32::MAX, 500_000_000, 0,
-        Some(&card_pda), None, Some(&sol_vault), Some((&vt_chg, &m_chg)), None, None, None,
+        Some(&card_pda), None, Some(&sol_vault), Some((&vt_chg, &m_chg)), None, None, None, None,
     );
     let pf_res = audren_prove_spend(
         SUITE_1IN_UNION, ctx.to_vec(), vec![sb0.commitment.clone()],

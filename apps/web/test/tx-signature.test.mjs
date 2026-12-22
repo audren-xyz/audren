@@ -10,7 +10,7 @@ import {
 } from "@audren-xyz/sdk";
 import { loadLib } from "./helpers/load-lib.mjs";
 
-const { confirmSentTransaction, signatureFromSignedWire } = await loadLib("tx-signature");
+const { confirmSentTransaction, signatureFromSignedWire, wireUsesBlockhash } = await loadLib("tx-signature");
 
 const BLOCKHASH = base58Encode(new Uint8Array(32).fill(3));
 
@@ -30,6 +30,16 @@ test("The tracked signature is read from the signed bytes for legacy and Transac
   });
   assert.equal(v1.wireBytes[0], 0x81);
   assert.equal(signatureFromSignedWire(v1.wireBytes), v1.signature);
+});
+
+test("A blockhash the wallet replaced while signing is noticed in both layouts", () => {
+  const payer = generateEd25519Signer().signer;
+  const instructions = [buildSystemTransferIx({ from: payer.publicKey, to: SYSTEM_PROGRAM_ID, lamports: 1n })];
+  const other = base58Encode(new Uint8Array(32).fill(4));
+  for (const build of [buildAndSignLegacyTransaction, buildAndSignV1Transaction]) {
+    const { wireBytes } = build({ feePayer: payer, recentBlockhash: BLOCKHASH, instructions, config: { computeUnitLimit: 200_000, priorityFeeLamports: 1_000n } });
+    assert.deepEqual([wireUsesBlockhash(wireBytes, BLOCKHASH), wireUsesBlockhash(wireBytes, other)], [true, false]);
+  }
 });
 
 test("With several signers the first signature is the transaction's own", () => {
@@ -68,10 +78,10 @@ test("Bytes without a real signature give no signature to track", () => {
 
 test("A transaction that is not confirmed in time is looked up again, and sending it again is not advised", async () => {
   const wait = (confirm, outcome) =>
-    confirmSentTransaction({ confirmTransaction: confirm, getSignatureOutcomes: async () => { if (!outcome) throw new Error("rpc down"); return [{ outcome }]; } }, "sig-1");
+    confirmSentTransaction({ confirmTransaction: confirm, getSignatureOutcomes: async () => { if (!outcome) throw new Error("rpc down"); return [{ outcome, slot: 7 }]; } }, "sig-1");
   const timedOut = async () => { throw new Error("confirmation timed out"); };
-  await wait(async () => ({ slot: 1, confirmationStatus: "confirmed" }), null);
-  await wait(timedOut, "landed");
+  assert.equal((await wait(async () => ({ slot: 1, confirmationStatus: "confirmed" }), null)).slot, 1);
+  assert.equal((await wait(timedOut, "landed")).slot, 7);
   await assert.rejects(wait(async () => { throw new Error("Transaction sig-1 failed on-chain: {}"); }, "failed"), /failed on-chain/);
   for (const outcome of ["unknown", null]) {
     await assert.rejects(wait(timedOut, outcome), (e) => /signature sig-1/.test(e.message) && /may still have gone through/.test(e.message) && !/submit again/i.test(e.message));

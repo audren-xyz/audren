@@ -49,7 +49,7 @@ export default function PrivacyPage() {
                     session-replay scripts are loaded. However, the hosted <code>audren.xyz</code> Cloudflare zone
                     currently injects Cloudflare’s cookie-free Web Analytics beacon (
                     <code>static.cloudflareinsights.com/beacon.min.js</code>) into HTML responses at the edge for basic
-                    aggregate page-load metrics. Self-hosting <code>apps/web</code> or running the SDK/CLI omits that
+                    aggregate page-load metrics. Self-hosting <code>apps/web</code> or running the SDK omits that
                     beacon completely.
                   </li>
                 </ul>
@@ -69,7 +69,7 @@ export default function PrivacyPage() {
                     address.
                   </li>
                   <li>
-                    <strong>Direct Self-Pay Vault Transfer:</strong> In local-signer SDK/CLI flows, your signer is the
+                    <strong>Direct Self-Pay Vault Transfer:</strong> In local-signer SDK flows, your signer is the
                     public Solana fee payer; in the hosted browser wallet (injected wallets like Phantom/Solflare), your
                     connected wallet signs one public funding transfer to a temporary local signer that submits and pays
                     the proof-upload and settlement fees (sweeping unused SOL back afterward). Sender note, recipient,
