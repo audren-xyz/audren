@@ -45,7 +45,13 @@ export function exampleRoute(id: string | null): FeeRoute {
   return FEE_ROUTES.find((route) => route.id === id) ?? FEE_ROUTES[0];
 }
 
-export function sampleHref(route: FeeRoute = FEE_ROUTES[0]) {
-  const base = "/demo/?mode=sandbox";
-  return route.id === "token" ? base : `${base}&sampleFee=${route.id}`;
+export function sampleHref(route: FeeRoute = FEE_ROUTES[0], view: "payment" | "receipt" = "payment") {
+  const fee = route.id === "token" ? "" : `&sampleFee=${route.id}`;
+  return view === "receipt"
+    ? `/demo/?mode=permissions&view=verify${fee}#sample-receipt`
+    : `/demo/?mode=sandbox${fee}`;
+}
+
+export function paymentGuideHref(route: FeeRoute, section: "getting-started" | "security") {
+  return route.id === "token" ? `/#${section}` : `/?fee=${route.id}#${section}`;
 }

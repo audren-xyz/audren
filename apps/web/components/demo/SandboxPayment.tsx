@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { ArrowLeft, ArrowRight, CheckCircle2, Loader2, LockKeyhole, ShieldCheck } from "lucide-react";
 import { SUITE_2IN_UNION } from "@audren-xyz/sdk";
-import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, sampleHref } from "@/lib/payment-example";
+import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, paymentGuideHref, sampleHref } from "@/lib/payment-example";
 import { sampleIndexFor, SAMPLES } from "@/lib/sandbox-examples";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
@@ -38,6 +38,7 @@ function returningReceipt() {
 
 // A shared receipt URL can open in a new tab with no payment to return to.
 export function SamplePaymentLinks() {
+  const route = exampleRoute(useSearchParams().get("sampleFee"));
   const [canReturn] = useState(() => lastReceipt?.openedReceipt === true);
   return (
     <div className={s.receiptLinks}>
@@ -46,9 +47,9 @@ export function SamplePaymentLinks() {
           <ArrowLeft size={15} aria-hidden="true" /> Back to payment
         </button>
       ) : (
-        <Link href={sampleHref()} prefetch={false}>Try a payment</Link>
+        <Link href={sampleHref(route)} prefetch={false}>Try a payment</Link>
       )}
-      <Link href="/#getting-started" prefetch={false}>Setup &amp; fees</Link>
+      <Link href={paymentGuideHref(route, "getting-started")} prefetch={false}>Setup &amp; fees</Link>
     </div>
   );
 }
@@ -214,9 +215,9 @@ export function SandboxPayment() {
               Alice pays the gateway in USDC. It pays Solana in SOL.{" "}
               {sample.id === "payment" ? (
                 <>
-                  With the {GATEWAY_EXAMPLE.date} quote, she’d spend about{" "}
+                  On {GATEWAY_EXAMPLE.date}, Alice would pay about{" "}
                   <strong>{GATEWAY_EXAMPLE.firstTotal}&nbsp;USDC</strong> with setup or{" "}
-                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> next time.
+                  <strong>{GATEWAY_EXAMPLE.repeatTotal}&nbsp;USDC</strong> to pay Bob again.
                 </>
               ) : (
                 "Two notes can change the fee. Private Send shows the quote before you confirm."
@@ -237,7 +238,7 @@ export function SandboxPayment() {
             {sample.hasBob && (
               <>
                 <p className={s.receiptHint}>An accountant can check one receipt without seeing Alice’s balance.</p>
-                <Link className="btn-primary" prefetch={false} href="/demo/?mode=permissions&view=verify#sample-receipt" onNavigate={() => rememberReceipt(true)}>
+                <Link className="btn-primary" prefetch={false} href={sampleHref(route, "receipt")} onNavigate={() => rememberReceipt(true)}>
                   Check a sample receipt <ArrowRight size={15} aria-hidden="true" />
                 </Link>
               </>
@@ -249,7 +250,7 @@ export function SandboxPayment() {
               <button type="button" onClick={run}>Run again</button>
               <Link
                 prefetch={false}
-                href={route.id === "token" ? "/#security" : `/?fee=${route.id}#security`}
+                href={paymentGuideHref(route, "security")}
                 onNavigate={() => rememberReceipt()}
               >
                 Before you deposit

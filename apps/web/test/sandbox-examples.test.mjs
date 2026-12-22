@@ -40,8 +40,8 @@ test("The public sandbox verifies each displayed example with the shipped browse
   }
 });
 
-test("Fee examples stay on the sandbox route and retain the selected public fee payer", async () => {
-  const { exampleRoute, sampleHref } = await loadLib("payment-example");
+test("Sample payment, receipt and setup links agree on who pays the fee", async () => {
+  const { exampleRoute, paymentGuideHref, sampleHref } = await loadLib("payment-example");
   for (const [id, payer] of [["token", "Gateway"], ["direct", "Alice"], ["sponsored", "Gateway"]]) {
     const href = new URL(sampleHref(exampleRoute(id)), "https://audren.xyz/");
     assert.equal(href.pathname, "/demo/");
@@ -50,6 +50,19 @@ test("Fee examples stay on the sandbox route and retain the selected public fee 
     assert.equal(selected.id, id);
     assert.equal(selected.payer, payer);
     assert.equal(selected.feesHref, { token: "/faq/#costs", direct: "/faq/#direct-fees", sponsored: "/faq/#sponsored" }[id]);
+    const receipt = new URL(sampleHref(selected, "receipt"), href);
+    assert.equal(receipt.pathname, "/demo/");
+    assert.equal(receipt.searchParams.get("mode"), "permissions");
+    assert.equal(receipt.searchParams.get("view"), "verify");
+    assert.equal(receipt.hash, "#sample-receipt");
+    const fromReceipt = exampleRoute(receipt.searchParams.get("sampleFee"));
+    assert.equal(sampleHref(fromReceipt), sampleHref(selected));
+    for (const section of ["getting-started", "security"]) {
+      const guide = new URL(paymentGuideHref(fromReceipt, section), receipt);
+      assert.equal(guide.pathname, "/");
+      assert.equal(guide.hash, "#" + section);
+      assert.equal(exampleRoute(guide.searchParams.get("fee")).id, id);
+    }
   }
   assert.equal(exampleRoute("unknown").id, "token");
 });
