@@ -7115,7 +7115,10 @@ export function DemoExperience() {
                           Start with <button
                             type="button"
                             className="backup-jump"
-                            onClick={() => document.getElementById("seed-backup-toggle")?.focus()}
+                            onClick={() => {
+                              setShowSeedTools(true);
+                              document.getElementById("seed-backup-toggle")?.focus();
+                            }}
                           >Seed &amp; backup</button> to save your recovery seed. Use Shield to add funds, then Private Send
                           to pay an Audren address. This app has not yet had an independent audit.
                         </>
