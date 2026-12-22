@@ -855,14 +855,20 @@ if (withJupiterSwap || onlyJupiterSwap) {
     200_000,
   );
 
-  const swapRouter = new AudrenSwapRouter(programId);
-  const route = await swapRouter.fetchJupiterSwapRoute({
+  // The escrow holds the two sides of the swap only, so a route through a third token is not taken. This is
+  // settled before the proof is made and before anything is locked, as the wallet does.
+  const swapRouter = new AudrenSwapRouter(programId, { jupiter: { apiKey: process.env.JUPITER_API_KEY } });
+  const { plan: route } = await swapRouter.planPrivateSwap({
+    provider: "jupiter",
+    epoch,
+    nf1: aliceUsdc.nullifierBytes,
     inputMint: usdcMint,
     outputMint: WSOL_MINT,
     amount: swapAmt,
     slippageBps: 150,
-    userAuthority: escAuth,
-    apiKey: process.env.JUPITER_API_KEY,
+    onlyDirectRoutes: true,
+    requireNoIntermediateEscrowAtas: true,
+    verifySettlementTxFit: true,
   });
   // `route.remainingAccounts` already carries run-time writable flags; normalising again is a no-op that
   // keeps this script correct for any hand-built route too.
