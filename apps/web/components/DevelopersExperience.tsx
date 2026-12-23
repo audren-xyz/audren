@@ -280,7 +280,7 @@ export function DevelopersExperience() {
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="developers" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={s.hero}>
           <div className="container">
             <div className={s.heroSingle}>

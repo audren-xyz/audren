@@ -104,24 +104,22 @@ export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: Sit
 
   return (
     <header className="site-header">
-      {(current === "home" || current === "demo" || current === "permissions") && (
-        <Link
-          className="skip-link"
-          href="#main"
-          prefetch={false}
-          onNavigate={(event) => {
-            // Move the reading position without replacing a receipt fragment
-            // or adding an extra history entry to the payment journey.
-            const main = document.getElementById("main");
-            if (!main) return;
-            event.preventDefault();
-            main.focus({ preventScroll: true });
-            main.scrollIntoView({ behavior: "instant" });
-          }}
-        >
-          Skip to content
-        </Link>
-      )}
+      <Link
+        className="skip-link"
+        href="#main"
+        prefetch={false}
+        onNavigate={(event) => {
+          // Move the reading position without replacing a receipt fragment
+          // or adding an extra history entry to the payment journey.
+          const main = document.getElementById("main");
+          if (!main) return;
+          event.preventDefault();
+          main.focus({ preventScroll: true });
+          main.scrollIntoView({ behavior: "instant" });
+        }}
+      >
+        Skip to content
+      </Link>
       <div className="container header-inner">
         <SiteBrand home={current === "home"} />
 

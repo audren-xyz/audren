@@ -16,7 +16,7 @@ export default function PrivacyPage() {
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="privacy" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={s.hero}>
           <div className="container">
             <div className={s.heroSingle}>

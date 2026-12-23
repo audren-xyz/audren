@@ -9,21 +9,21 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX, shortHash, solscanAccou
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
-  { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "5.4k–5.7k CU", pct: 0.4, note: "6-slot active-peaks ring · a pinned snapshot stays provable until later pins evict it" },
+  { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "5.4k–5.8k CU", pct: 0.4, note: "6-slot active-peaks ring · a pinned snapshot stays provable until later pins evict it" },
   { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "42k–74k CU", pct: 5.3, note: "Single tx today & w/ ML-DSA-44 · 889M pool" },
   { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "45k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
   { name: "0x12 CardSwap (WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "Single tx · ~1.34M CU free for any compatible Solana DEX/CPI route" },
   { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "53k–99k CU", pct: 7.0, note: "~1.3M CU free for multi-hop DeFi routes" },
-  { name: "0x14 FinishResumableSpend (2-in TX B · 2× Depth-30 IMT)", cu: "819k–847k CU", pct: 60.5, note: "553k CU headroom · closes ProofState & ProofBuf (100% rent refund)" },
-  { name: "0x13 StartResumableSpend (2-in TX A · SUITE_2IN_UNION)", cu: "1,156k–1,163k CU", pct: 82.9, note: "240k CU headroom · zero-conjecture 18.3 KB proof" },
-  { name: "0x04 SpendMasp (1-in SUITE_1IN_UNION · Depth-30 IMT)", cu: "1,222k–1,269k CU", pct: 90.6, note: "131k–178k CU headroom · zero-conjecture 15.1 KB" },
+  { name: "0x14 FinishResumableSpend (2-in TX B · 2× Depth-30 IMT)", cu: "819k–848k CU", pct: 60.6, note: "552k CU headroom · closes ProofState & ProofBuf (100% rent refund)" },
+  { name: "0x13 StartResumableSpend (2-in TX A · SUITE_2IN_UNION)", cu: "1,156k–1,164k CU", pct: 83.2, note: "236k CU headroom · zero-conjecture 18.3 KB proof" },
+  { name: "0x04 SpendMasp (1-in SUITE_1IN_UNION · Depth-30 IMT)", cu: "1,222k–1,271k CU", pct: 90.8, note: "129k–178k CU headroom · zero-conjecture 15.1 KB" },
 ] as const;
 
 export function ArchitectureExperience() {
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="architecture" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={s.hero}>
           <div className="container">
             <div className={s.heroSingle}>

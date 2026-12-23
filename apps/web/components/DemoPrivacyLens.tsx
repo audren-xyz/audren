@@ -74,7 +74,7 @@ export function DemoPrivacyLens({
       shortHint: "Share one transaction (audtx1…), an Audit Bundle, a balance proof, or optional watch-only keys.",
       title: "What an auditor, recipient, or verifier learns",
       summary:
-        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees ONLY those payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage and mint). Only share continuous watch-only keys (audivk1… / audfvk1…) when ongoing visibility is required.",
+        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees ONLY those payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage, mint metadata, and optional StealthDir address if checking a Solana recipient). Only share continuous watch-only keys (audivk1… / audfvk1…) when ongoing visibility is required.",
       visibleTitle: "Only what you authorize",
       visible: [
         ["TX view key (audtx1…)", "Exact token, amount & on-chain match for ONE payment only"],

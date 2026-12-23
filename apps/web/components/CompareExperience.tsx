@@ -124,7 +124,7 @@ const COMPARE_ROWS = [
     audren: {
       label: "Outbound + Inbound CPI",
       tone: "hidden" as const,
-      note: "Spend privately into any compatible Solana program via isolated escrow (~1.3M CU free on 2-step tickets, plus direct Card swaps), or deposit from your own program via #![no_std] CPI; trade pairs & amounts remain public",
+      note: "Spend privately into any compatible Solana program via isolated escrow (leaving ~93% of Solana's per-tx compute budget free on 2-step swaps, plus direct Card swaps), or deposit directly from another Solana program; trade pairs & amounts remain public",
     },
   },
   {
@@ -192,7 +192,7 @@ export function CompareExperience() {
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="compare" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={`${s.hero} ${s.compareIntro}`}>
           <div className="container">
             <div className={s.heroSingle}>

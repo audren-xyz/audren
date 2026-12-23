@@ -15,7 +15,7 @@ export function HowItWorksExperience() {
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="how-it-works" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={s.hero}>
           <div className="container">
             <div className={s.heroSingle}>
@@ -77,8 +77,8 @@ export function HowItWorksExperience() {
                     has no wallet ready yet.
                   </li>
                   <li>
-                    Supports protocol-agnostic DeFi escrows (any compatible Solana program or DEX), inbound{" "}
-                    <code>#![no_std]</code> program CPI, and offline minimum-balance proofs.
+                    Works with any compatible Solana program or DEX via isolated escrows, lets other Solana programs
+                    deposit directly into the pool, and supports offline minimum-balance proofs.
                   </li>
                 </ul>
               </article>
@@ -98,10 +98,10 @@ export function HowItWorksExperience() {
                   </li>
                   <li>Zero pool ledger growth per tap and ~96% compute headroom left free for direct card swaps.</li>
                   <li>
-                    Lost-phone safe: each active Card taps exclusively from one device with durable storage and Web
-                    Locks, and your recovery seed sweeps unused funds back to your reclaim destination in one
-                    transaction (minus any Token-2022 transfer fee and 16-byte tombstone rent; excess token account rent
-                    refunds to the reclaim fee payer) so you can open a fresh Card immediately.
+                    Lost-phone safe: each active Card taps from one device at a time, and your recovery seed sweeps
+                    unused funds back to your reclaim destination in one transaction (minus any Token-2022 transfer fee
+                    and a tiny permanent closed-card marker; excess account deposit refunds to the fee payer) so you can
+                    open a fresh Card immediately.
                   </li>
                 </ul>
               </article>
@@ -167,10 +167,11 @@ export function HowItWorksExperience() {
               <p>
                 Audren routes funds through temporary one-time escrows into any compatible Solana program—DEX
                 aggregators, lending markets, yield vaults, or custom contracts—enforcing your minimum output before
-                shielding proceeds and any partial fill back into a new private note. The app runs live Mainnet swaps
-                (with Jupiter default, selectable bloXroute public testing, and plug-in keys for Titan, DFlow, or OKX),
-                while the SDK ships executable multi-aggregator adapters (Jupiter, bloXroute, Titan, DFlow, OKX,
-                Bedrock, or custom routers) plus Kamino and Jupiter Lend integration examples. The pool does not
+                shielding proceeds and any partial fill back into a new private note. The app defaults to Auto routing
+                across configured aggregators (using Jupiter out of the box when no extra provider keys are added,
+                alongside selectable bloXroute public testing and plug-in keys for Titan, DFlow, or OKX), while the SDK
+                ships executable multi-aggregator adapters (Jupiter, bloXroute, Titan, DFlow, OKX, Bedrock, or custom
+                routers) plus Kamino and Jupiter Lend integration examples. The pool does not
                 disclose which shielded note funded an action or owns the output; however, exact amounts, token pairs,
                 adjacent timing, and fee payers can still create side-channel correlation.
               </p>

@@ -232,8 +232,10 @@ if (isCatchUp) {
     if (cfg.authMemoCount < totalMemos) {
       const startPage = Math.floor(cfg.authMemoCount / COMPACT_MEMO_CAP);
       for (let pageId = startPage; pageId <= cfg.activeMemoPage; pageId++) {
+        const pageStart = pageId * COMPACT_MEMO_CAP;
         const pageEnd = pageId < cfg.activeMemoPage ? (pageId + 1) * COMPACT_MEMO_CAP : totalMemos;
-        if (pageEnd <= cfg.authMemoCount) continue;
+        if (pageEnd <= pageStart || pageEnd <= cfg.authMemoCount) continue;
+        if (pageId === cfg.activeMemoPage && !activeMemoRaw) continue;
         const r = await sendLegacy(
           [ixCatchUpCompactMemoPage({ programId, payer: payer.publicKey, epoch, pageId })],
           [],
@@ -250,8 +252,10 @@ if (isCatchUp) {
     if (cfg.authCtCount < totalCts) {
       const startPage = Math.floor(cfg.authCtCount / CT_PAGE_CAP);
       for (let pageId = startPage; pageId <= cfg.activeCtPage; pageId++) {
+        const pageStart = pageId * CT_PAGE_CAP;
         const pageEnd = pageId < cfg.activeCtPage ? (pageId + 1) * CT_PAGE_CAP : totalCts;
-        if (pageEnd <= cfg.authCtCount) continue;
+        if (pageEnd <= pageStart || pageEnd <= cfg.authCtCount) continue;
+        if (pageId === cfg.activeCtPage && !activeCtRaw) continue;
         const r = await sendLegacy(
           [ixCatchUpCiphertextPage({ programId, payer: payer.publicKey, epoch, pageId })],
           [],
@@ -283,7 +287,7 @@ if (isCatchUp) {
 
   let memoHead = new Uint8Array(32);
   let memoOrd = 0;
-  let observedMemoPrefixHex = null;
+  let observedMemoPrefixHex = expectMemoPrefix?.count === 0 ? bytesToHex(memoHead) : null;
   for (let p = 0; p < memoPages.length; p++) {
     const raw = memoPages[p];
     if (!raw) break;
@@ -306,7 +310,7 @@ if (isCatchUp) {
   }
   let ctHead = new Uint8Array(32);
   let ctOrd = 0;
-  let observedCtPrefixHex = null;
+  let observedCtPrefixHex = expectCtPrefix?.count === 0 ? bytesToHex(ctHead) : null;
   for (let p = 0; p < ctPages.length; p++) {
     const raw = ctPages[p];
     if (!raw) break;
@@ -359,7 +363,13 @@ if (isCatchUp) {
   }
 
   // Also verify cold end-to-end RPC sync succeeds against the newly authenticated heads
-  const synced = await AudrenLedgerState.syncFromRpc(rpc, programId, epoch, { commitment: "confirmed" });
+  const synced = await AudrenLedgerState.syncFromRpc(rpc, {
+    programId,
+    epoch,
+    commitment: "confirmed",
+    verifyTouchedShards: true,
+    usePageCache: false,
+  });
 
   catchUpReport.authVersion = finalCfg.authVersion;
   catchUpReport.authMemoCount = finalCfg.authMemoCount;

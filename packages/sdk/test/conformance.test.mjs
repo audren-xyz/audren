@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
-  ASSET_KIND,
   CARD_MAX_TAPS,
   CH_DIR_INIT_TO_RESP,
   DEFAULT_PROGRAM_ID,
@@ -77,8 +76,6 @@ import {
   poolConfigPda,
   proofBufPda,
   proofStatePda,
-  receiveStealthXwing,
-  receiveStealthXwingWithViewKeys,
   rootHistPda,
   sealSelfBackupDeterministic,
   sendStealthXwingDeterministic,

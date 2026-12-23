@@ -79,7 +79,7 @@ jobs:
               "elf_sha256": info["elf_sha256"],
               "executable_hash": info["executable_hash"],
               "elf_bytes": info["elf_bytes"],
-              "worktree_clean": True,
+              "worktree_clean": not bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()),
               "agave_version": "4.3.0",
               "tools_version": "v1.57",
               "sbf_arch": "v3",

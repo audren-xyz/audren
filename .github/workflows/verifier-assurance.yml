@@ -3,6 +3,7 @@ name: Verifier Assurance (Miri, Mutation, Fuzz, & Continuity)
 on:
   push:
     branches: [main]
+  pull_request:
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
@@ -48,10 +49,11 @@ jobs:
           set -euo pipefail
           AUDREN_FUZZ_ITERS=1024 cargo test -p audren-stark-core --features prover,wallet --release --test fuzz_verifier_zero_panic
           cargo test --manifest-path program/Cargo.toml
-      - name: Check-disabling mutation testing on audren-stark-core verifier checks
+      - name: Check-disabling mutation testing on audren-stark-core & program FIPS 203 verifier checks
         run: |
           set -euo pipefail
           python3 scripts/mutate-verifier.py --target stark-core --test-filter "verifier_error_code_40_matrix internal_verifier_helper_error_codes_and_invariants" --timeout-sec 90
+          python3 scripts/mutate-verifier.py --target program-unit --timeout-sec 90
 
   verifiable-elf-continuity:
     name: Verifiable Docker ELF Live-State Continuity Suite
@@ -100,7 +102,7 @@ jobs:
               "elf_sha256": info["elf_sha256"],
               "executable_hash": info["executable_hash"],
               "elf_bytes": info["elf_bytes"],
-              "worktree_clean": True,
+              "worktree_clean": not bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()),
               "agave_version": "4.3.0",
               "tools_version": "v1.57",
               "sbf_arch": "v3",

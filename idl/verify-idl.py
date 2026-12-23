@@ -32,7 +32,6 @@ EXPECTED_VERIFY_BASE_IMAGE = (
     "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
 )
 EXPECTED_TOOLS_VERSION = "v1.57"
-EXPECTED_SBF_ARCH = "v3"
 
 FORBIDDEN_CURVE_TOKENS = (
     "ark-bls12-381",
@@ -410,6 +409,34 @@ def check_wasm_mirrors_and_versions() -> list[str]:
     sdk_version = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text(encoding="utf-8")).get("version")
     if not str(sdk_version).startswith("1."):
         errs.append(f"packages/sdk/package.json version {sdk_version} must be 1.x")
+    else:
+        sdk_doc_files = [
+            ROOT / "README.md",
+            ROOT / "AGENTS.md",
+            ROOT / "docs" / "INTEGRATION_GUIDE.md",
+            ROOT / "docs" / "WIRE_STABILITY.md",
+            ROOT / "docs" / "DEPLOYMENTS.md",
+            ROOT / "packages" / "sdk" / "AGENTS.md",
+            ROOT / "packages" / "sdk" / "README.md",
+            ROOT / "apps" / "web" / "lib" / "protocol.ts",
+            ROOT / "apps" / "web" / "public" / "llms.txt",
+            ROOT / "apps" / "web" / "public" / "llms-full.txt",
+        ]
+        for dp in sdk_doc_files:
+            if not dp.exists():
+                continue
+            dtxt = dp.read_text(encoding="utf-8")
+            for m_sdk in re.finditer(r"@audren-xyz/sdk@(\d+\.\d+\.\d+)", dtxt):
+                if m_sdk.group(1) != sdk_version:
+                    errs.append(f"Stale @audren-xyz/sdk@{m_sdk.group(1)} in {dp.relative_to(ROOT)} (expected {sdk_version})")
+            if dp == ROOT / "apps" / "web" / "lib" / "protocol.ts":
+                m_pub = re.search(r'publishedSdkVersion:\s*"([^"]+)"', dtxt)
+                if not m_pub or m_pub.group(1) != sdk_version:
+                    errs.append(f"apps/web/lib/protocol.ts publishedSdkVersion != {sdk_version}")
+            if dp == ROOT / "packages" / "sdk" / "README.md":
+                m_hdr = re.search(r"`v(\d+\.\d+\.\d+)`", dtxt.splitlines()[0] if dtxt else "")
+                if not m_hdr or m_hdr.group(1) != sdk_version:
+                    errs.append(f"packages/sdk/README.md header version != {sdk_version}")
     web_version = json.loads((ROOT / "apps" / "web" / "package.json").read_text(encoding="utf-8")).get("version")
     if web_version != EXPECTED_VERSION:
         errs.append(f"apps/web/package.json version {web_version} != {EXPECTED_VERSION}")
@@ -523,6 +550,7 @@ def check_verifiable_toolchain_pins() -> list[str]:
         ROOT / "scripts" / "upgrade-program.sh",
         ROOT / ".github" / "workflows" / "ci.yml",
         ROOT / ".github" / "workflows" / "verifiable-build.yml",
+        ROOT / ".github" / "workflows" / "verifier-assurance.yml",
     ]
     for p in pin_files:
         if not p.exists():

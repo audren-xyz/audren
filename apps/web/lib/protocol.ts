@@ -1,7 +1,7 @@
 export const AUDREN = {
   version: "1.1.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.24.0",
+  publishedSdkVersion: "1.24.1",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   maspPoolPda: "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",
   programSizeBytes: 621_208,
@@ -59,11 +59,11 @@ export const INSTRUCTIONS: readonly InstructionRow[] = [
   { tag: "0x01", name: "InitMaspEpoch", lane: "Governance", cu: "~25k", summary: "Initialize an epoch's PoolConfig (256 B), O(1) 889M-note MaspPool (8,432 B), Dual-Ring RootHistory (10,048 B), and 6-slot CheckpointRing (9,952 B)." },
   { tag: "0x02", name: "RegisterAssetVault", lane: "Vault", cu: "13k–29k", summary: "Permissionlessly register Native SOL, Classic SPL, or Token-2022 into the shared MASP epoch with neutral defaults (Pool Authority can optionally configure per-asset VaultGuard caps, TVL cap, or deposit attester)." },
   { tag: "0x03", name: "DepositMasp", lane: "Vault", cu: "42k–74k", summary: "Shield any amount (full u64) of SOL, SPL, or Token-2022 in 1 TX with O(1) <=1-hash append, automatic transfer-fee accounting, and optional 55 B self-backup or 1,166 B X-Wing mail." },
-  { tag: "0x04", name: "SpendMasp", lane: "Vault", cu: "1,222k–1,269k", summary: "Atomically verify zero-conjecture 1-in SmallWood+GKR (SUITE_1IN_UNION) with optional user-set validUntilSlot expiry, update Depth-30 IMT + NullifierPage, write change/recipient outputs, and close ProofBuf." },
-  { tag: "0x05", name: "ExecViaEscrowMasp", lane: "DeFi", cu: "1,284k–1,352k", summary: "Atomically route a shielded spend (with optional user-set validUntilSlot expiry) through a one-time per-nullifier escrow into any compatible Solana program or DEX router, re-shielding output + any partial fill privately (a watch-only FVK sees them as unauthenticated hints). It leaves little compute for the router, so larger routes use 0x0D and 0x0E." },
-  { tag: "0x06", name: "RegisterStealthDir", lane: "Vault", cu: "15k–22k", summary: "Publish your 1,216 B X-Wing public key (checked on-chain against FIPS 203 §7.2 EncapsulationKeyCheck) and owner key (owner_pk) in StealthDir so senders can resolve you from your Solana address." },
+  { tag: "0x04", name: "SpendMasp", lane: "Vault", cu: "1,222k–1,271k", summary: "Atomically verify zero-conjecture 1-in SmallWood+GKR (SUITE_1IN_UNION) with optional user-set validUntilSlot expiry, update Depth-30 IMT + NullifierPage, write change/recipient outputs, and close ProofBuf." },
+  { tag: "0x05", name: "ExecViaEscrowMasp", lane: "DeFi", cu: "1,284k–1,354k", summary: "Atomically route a shielded spend (with optional user-set validUntilSlot expiry) through a one-time per-nullifier escrow into any compatible Solana program or DEX router, re-shielding output + any partial fill privately (a watch-only FVK sees them as unauthenticated hints). It leaves little compute for the router, so larger routes use 0x0D and 0x0E." },
+  { tag: "0x06", name: "RegisterStealthDir", lane: "Vault", cu: "12k–22k", summary: "Publish your 1,216 B X-Wing public key (checked on-chain against FIPS 203 §7.2 EncapsulationKeyCheck) and owner key (owner_pk) in StealthDir so senders can resolve you from your Solana address." },
   { tag: "0x07", name: "InitCiphertextPage", lane: "Vault", cu: "~9k", summary: "Permissionlessly open the next 9,600 B CiphertextPage for 1,166 B X-Wing first-contact mail (10 B), or advance PoolConfig's rolling SHA-256 mail history head via 11 B maintenance mode=1." },
-  { tag: "0x08", name: "InitCompactMemoPage", lane: "Vault", cu: "5k–8k", summary: "Permissionlessly open the next 8,256 B CompactMemoPage for 55 B self-backups, repeat contact channels, and DeFi recovery records (10 B), or advance PoolConfig's rolling SHA-256 memo history head via 11 B maintenance mode=1." },
+  { tag: "0x08", name: "InitCompactMemoPage", lane: "Vault", cu: "5k–8k init; up to 35k catch-up", summary: "Permissionlessly open the next 8,256 B CompactMemoPage for 55 B self-backups, repeat contact channels, and DeFi recovery records (10 B), or advance PoolConfig's rolling SHA-256 memo history head via 11 B maintenance mode=1." },
   { tag: "0x09", name: "WriteProofChunk", lane: "Proof Buffer", cu: "2k–12k", summary: "Auto-create deterministic ProofBuf PDA on offset 0 and upload proof chunks (adaptive 4 kB / 8 kB / 12 kB; auto-closed on settlement with 100% rent refund)." },
   { tag: "0x0A", name: "CloseProofBuf", lane: "Proof Buffer", cu: "<1k", summary: "Close an abandoned ProofBuf PDA and refund 100% of temporary Solana rent back to the payer." },
   { tag: "0x0B", name: "InitLeafPage", lane: "Vault", cu: "3k–5k", summary: "Permissionlessly open the next 8,256 B LeafPage (256 note commitments per page) for zero-indexer gMA wallet sync." },
@@ -74,10 +74,10 @@ export const INSTRUCTIONS: readonly InstructionRow[] = [
   { tag: "0x10", name: "AdminControl", lane: "Governance", cu: "~2k", summary: "Instant Guardian Soft Pause (whole-note exits stay open within each mint's caps), instant Authority Hard Pause, 2-step timelocked unpause & authority handover, VaultGuard & TVL-cap updates, and checkpoint interval governance." },
   { tag: "0x11", name: "CardReclaim", lane: "Spending Card", cu: "48k–59k", summary: "Close a Spending Card via instant 576 B stateless cold-seed signature (578 B mode=0 ix) or inactivity timeout (mode=1), sweeping remaining balance to the immutable reclaim destination (minus applicable Token-2022 transfer fees; excess token ATA/Card PDA rent refunds to the reclaim payer, retaining 16 B tombstone rent)." },
   { tag: "0x12", name: "CardSwap", lane: "Spending Card", cu: "~55k", summary: "1-TX everyday card swap through any compatible Solana DEX router (~1.34M CU free) with strict post-CPI balance and firewall checks." },
-  { tag: "0x13", name: "StartResumableSpend", lane: "Vault", cu: "1,156k–1,163k", summary: "Stage 1 of zero-conjecture 2-in/2-out verification (SUITE_2IN_UNION): verifies proof stage 1/2 against RootHistory or CheckpointRing, enforces optional user-set validUntilSlot (clamping ProofState expiry), and writes a 4,288 B ProofState PDA (verification completes in 0x14)." },
-  { tag: "0x14", name: "FinishResumableSpend", lane: "Vault", cu: "819k–847k", summary: "Stage 2 of zero-conjecture 2-in/2-out verification: completes verification, inserts fresh Depth-30 IMT witnesses & NullifierPages, settles outputs/memos, closes ProofState unconditionally, and auto-closes ProofBuf (100% rent refunded when AUTO_CLOSE_PROOF is set)." },
+  { tag: "0x13", name: "StartResumableSpend", lane: "Vault", cu: "1,156k–1,164k", summary: "Stage 1 of zero-conjecture 2-in/2-out verification (SUITE_2IN_UNION): verifies proof stage 1/2 against RootHistory or CheckpointRing, enforces optional user-set validUntilSlot (clamping ProofState expiry), and writes a 4,288 B ProofState PDA (verification completes in 0x14)." },
+  { tag: "0x14", name: "FinishResumableSpend", lane: "Vault", cu: "819k–848k", summary: "Stage 2 of zero-conjecture 2-in/2-out verification: completes verification, inserts fresh Depth-30 IMT witnesses & NullifierPages, settles outputs/memos, closes ProofState unconditionally, and auto-closes ProofBuf (100% rent refunded when AUTO_CLOSE_PROOF is set)." },
   { tag: "0x15", name: "CloseProofState", lane: "Proof Buffer", cu: "~2k", summary: "Close an expired or abandoned ProofState PDA and refund 100% of temporary rent back to its payer." },
-  { tag: "0x16", name: "PinCheckpoint", lane: "Vault", cu: "5.4k–5.7k", summary: "Permissionlessly pin the active forest peaks into CheckpointRing (9,952 B, 6 slots). A proof bound to a pinned snapshot stays valid through a deposit burst until later pins evict that entry." },
+  { tag: "0x16", name: "PinCheckpoint", lane: "Vault", cu: "5.4k–5.8k", summary: "Permissionlessly pin the active forest peaks into CheckpointRing (9,952 B, 6 slots). A proof bound to a pinned snapshot stays valid through a deposit burst until later pins evict that entry." },
 ] as const;
 
 interface AccountRow {
@@ -153,8 +153,8 @@ export const QUANTUM_MATRIX: readonly QuantumRow[] = [
   },
   {
     layer: "Solana outer transaction signature",
-    primitive: "Solana Ed25519 envelope (ML-DSA-44 SIMD-0759 ready)",
+    primitive: "Solana Ed25519 envelope (SIMD-0759 ML-DSA-44 draft-ready)",
     status: "Solana L1",
-    notes: "Outer Solana transaction fee-payer signatures transition from Ed25519 to ML-DSA-44 via SIMD-0759; Audren spend soundness uses zero elliptic curves today.",
+    notes: "Outer Solana transaction fee-payer signatures currently use Ed25519; SIMD-0759 proposes ML-DSA-44 typed signers (unscheduled for mainnet activation). Audren spend soundness uses zero elliptic curves today.",
   },
 ] as const;

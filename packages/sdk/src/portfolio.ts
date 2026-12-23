@@ -257,6 +257,8 @@ export async function syncLedgerFromGateway(
     commitment?: string;
     pageLimit?: number;
     maxRequests?: number;
+    /** Base backoff delay (ms) after a `409 SNAPSHOT_CHANGED` before restarting pagination (default `350`, scales linearly up to `2500`). */
+    snapshotRetryDelayMs?: number;
     verifyTouchedShards?: boolean;
     /** High-water marks persisted from an earlier verified sync; a snapshot behind any of them is rejected as stale. */
     floors?: LedgerFloors;
@@ -308,6 +310,9 @@ export async function syncLedgerFromGateway(
 
   let completedPagination = false;
   let lastSnapshotShiftError: Error | null = null;
+  let snapshotShifts = 0;
+  const maxSnapshotShifts = 12;
+  const baseRetryDelayMs = Math.max(0, Math.min(5_000, opts?.snapshotRetryDelayMs ?? 350));
   for (let reqNum = 0; reqNum < maxReqs; reqNum++) {
     let resp: Awaited<ReturnType<Pick<AudrenGatewayClient, "ledgerPages">["ledgerPages"]>>;
     try {
@@ -324,9 +329,14 @@ export async function syncLedgerFromGateway(
       const status = typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : 0;
       const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
       const isShift = status === 409 && (code === "SNAPSHOT_CHANGED" || code === "" || /snapshot/i.test(String(err)));
-      if (isShift && pinnedSnapshotId !== undefined && reqNum + 1 < maxReqs) {
+      if (isShift && pinnedSnapshotId !== undefined && snapshotShifts < maxSnapshotShifts && reqNum + 1 < maxReqs) {
+        snapshotShifts += 1;
         lastSnapshotShiftError = err instanceof Error ? err : new Error(String(err));
         resetPagination();
+        const delayMs = Math.min(2_500, baseRetryDelayMs * snapshotShifts);
+        if (delayMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        }
         continue;
       }
       throw err;

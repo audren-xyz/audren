@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.23.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.24.1`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,7 +8,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.23.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
+| TypeScript `@audren-xyz/sdk@1.24.1` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
 | Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, Spending Card matching & cold reclaim without rebuilding the signing tree, local DeFi ticket matching (`match_defi_tickets`) & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
 | Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, Card matching & cold reclaim without rebuilding the signing tree, outbound Claim Link scanning, local DeFi ticket matching (`audrenMatchDefiTickets`), Channels, authenticated ledger recovery from **caller-supplied account data** with persisted `floors` and typed read errors, and Mode 3 verification against the relying party's own `FfiGrantExpectations` |
@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.23.0`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.24.1`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -163,7 +163,7 @@ For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk
 
 ### 3b. One-Call Portfolio Recovery (Vault + Cards + Claim Links + Open DeFi Escrows)
 
-Apps never have to stitch together five recovery loops or require a Gateway or indexer. Call **`recoverWalletPortfolio`** with ONLY a 32-byte seed (or `AudrenWallet`) and any Solana RPC:
+Apps never have to stitch together five recovery loops or require a Gateway or indexer. Call **`recoverWalletPortfolio`** with ONLY a 32-byte seed (or `AudrenWallet`) and any Solana RPC (note: Vault notes, Claim Links, and `cardMode: "gma"` Card discovery use pure `getMultipleAccounts`, whereas unrestricted `cardMode: "gpa"` and open DeFi ticket discovery rely on `getProgramAccounts` and surface explicit warnings if an RPC disables `gPA`):
 
 ```ts
 import { AudrenWallet, SolanaRpcClient, recoverWalletPortfolio } from "@audren-xyz/sdk";
@@ -172,7 +172,7 @@ const rpc = new SolanaRpcClient("https://api.mainnet-beta.solana.com");
 const portfolio = await recoverWalletPortfolio(wallet, rpc, {
   cluster: "mainnet-beta",
   ownerPubkey, // optional: verifies registered aud1… StealthDir; also needed to look Cards up by address (cardMode: "gma")
-  // gatewayClient, // optional: loads public pages via GET /v1/ledger/pages; leaf & nullifier pages are verified against roots read from `rpc` (§7b)
+  // gatewayClient, // optional: loads public pages via GET /v1/ledger/pages; verified against RPC roots & PoolConfig rolling SHA-256 heads (§7b)
 });
 
 portfolio.vault.balancesByAsset;   // exact bigint totals across SOL, SPL & Token-2022 (+ incomingChannels)

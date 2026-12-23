@@ -146,9 +146,31 @@ jobs:
         with:
           node-version: 22
       - run: CI=1 pnpm --dir packages/sdk install --frozen-lockfile
-      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk test
+      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk build && CI=1 pnpm --dir packages/sdk test
       - run: CI=1 pnpm --dir apps/web install --frozen-lockfile
       - run: CI=1 pnpm --dir apps/web check
       - run: CI=1 pnpm --dir apps/web deploy:dry-run
       - run: node --check scripts/live-cluster-e2e.mjs && node --check scripts/bootstrap-cluster.mjs
+      - name: Verify ESM named imports in operational scripts resolve against built SDK
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import * as sdk from "./packages/sdk/dist/index.js";
+            import * as prover from "./packages/sdk/dist/prover-entry.js";
+            const checkFile = (file) => {
+              const src = fs.readFileSync(file, "utf8");
+              for (const m of src.matchAll(/import\s*\{([\s\S]*?)\}\s*from\s*["\x27]([^"\x27]+)["\x27]/g)) {
+                const modPath = m[2];
+                const ns = modPath.endsWith("/dist/index.js") ? sdk : modPath.endsWith("/dist/prover-entry.js") ? prover : null;
+                if (!ns) continue;
+                const names = m[1].split(",").map((s) => s.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean);
+                for (const name of names) {
+                  if (!(name in ns)) throw new Error(`${file} imports missing symbol "${name}" from ${modPath}`);
+                }
+              }
+            };
+            checkFile("scripts/bootstrap-cluster.mjs");
+            checkFile("scripts/live-cluster-e2e.mjs");
+            console.log("Verified all ESM named imports in scripts/bootstrap-cluster.mjs and scripts/live-cluster-e2e.mjs.");
+          '
       - run: python3 idl/verify-idl.py

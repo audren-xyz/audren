@@ -7,7 +7,7 @@ Audren is an open-source, neutral protocol for **private payments on Solana**, o
 - **Capacity:** `889,192,448` notes per epoch (212 sealed depth-11 4-ary subtrees + 44 active peaks in a `16×16` Redundant Forest), with unlimited sequential epochs (`epoch = 0, 1, 2, …`).
 - **`O(1)` Deposits (`0x03 DepositMasp`):** Appending a note hashes at most **1** Plonky3 `Poseidon2-KoalaBear-t32` node (`42k–74k CU`), settling in a single Solana transaction today and under `ML-DSA-44` (`SIMD-0759`). Note that deposits are public-to-private shielding and carry the recipient `owner_pk` in instruction data; private spends (`0x04`/`0x14`) derive unlinkable stealth notes.
 - **Shared Multi-Asset Anonymity Set:** Native SOL, Classic SPL tokens, and Token-2022 mints matching the program's safe 7-extension allowlist (`TransferFeeConfig`, `MetadataPointer`, `TokenMetadata`, `GroupPointer`, `TokenGroup`, `GroupMemberPointer`, `TokenGroupMember`) share one unified forest; each `asset_id` is derived via the canonical domain-separated SHA-256 helper (`asset_id_from_mint` / `deriveAssetId`) and stays hidden inside private transfers. Spend and 1-step DeFi proofs (`0x04`, `0x05`, `0x13`/`0x14`) support optional user-set on-chain slot expiry (`validUntilSlot`), and 2-TX Heavy-DeFi escrows (`0x0D`) bind a required `expirySlot` into Fiat-Shamir `domain_ctx`.
-- **Concurrent Appends & Deposit Bursts (`RootHistory` + `CheckpointRing`):** Dual-Ring `10,048 B` root history keeps a proof valid through **`>= 168` later appends** (`256` typical). A `9,952 B` `CheckpointRing` holds the `6` most recent active-peaks snapshots, pinned permissionlessly via `0x16 PinCheckpoint` in `5.4k–5.7k CU`. A proof survives a larger burst only if its exact snapshot was pinned and later pins have not evicted that entry; otherwise the sender re-proves, with no funds at risk.
+- **Concurrent Appends & Deposit Bursts (`RootHistory` + `CheckpointRing`):** Dual-Ring `10,048 B` root history keeps a proof valid through **`>= 168` later appends** (`256` typical). A `9,952 B` `CheckpointRing` holds the `6` most recent active-peaks snapshots, pinned permissionlessly via `0x16 PinCheckpoint` in `5.4k–5.8k CU`. A proof survives a larger burst only if its exact snapshot was pinned and later pins have not evicted that entry; otherwise the sender re-proves, with no funds at risk.
 
 ## 2. Zero-Setup, Zero-Conjecture SmallWood+GKR Spend Proofs (`0 B` Proving Key)
 
@@ -15,8 +15,8 @@ Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curve
 
 | Suite | ID | Proof Size | Worst-Case Depth-30 IMT CU | Today (`4 kB`) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | If `12 kB` (Ed25519 / `ML-DSA-44`) |
 |---|---:|---:|---:|---|---|---|
-| `SUITE_1IN_UNION` (1-in/2-out, 0-conjecture) | `1` | `~15.1 KB` | `1,222k–1,269k CU` | `5 TX` | `2` / `4 TX` | `2` / `2 TX` |
-| `SUITE_2IN_UNION` (2-in/2-out, 0-conjecture, 2-stage resumable) | `3` | `~18.3 KB` | TX A `1,156k–1,163k` · TX B `819k–847k CU` | `7 TX` | `5` / `7 TX` | `4` / `5 TX` |
+| `SUITE_1IN_UNION` (1-in/2-out, 0-conjecture) | `1` | `~15.1 KB` | `1,222k–1,271k CU` | `5 TX` | `2` / `4 TX` | `2` / `2 TX` |
+| `SUITE_2IN_UNION` (2-in/2-out, 0-conjecture, 2-stage resumable) | `3` | `~18.3 KB` | TX A `1,156k–1,164k` · TX B `819k–848k CU` | `7 TX` | `5` / `7 TX` | `4` / `5 TX` |
 
 > **Compute Budget Note:** Every ZK verification instruction (`0x04`, `0x05`, `0x0D`, `0x13`, `0x14`) requires a **`256 KiB` (`262,144 B`) heap frame** (via Tx v1 `heapSize` or `ComputeBudget::RequestHeapFrame`). In-circuit split viewing keys (`pk = H_PK(spend_sk, nk)`, `nf = H_NF(nk, rho, pos)`) enable a strict 3-tier hierarchy (Cold `spend_sk`, Watch-only `audfvk1…`, Merchant `audivk1…`) at `0` extra hashes.
 

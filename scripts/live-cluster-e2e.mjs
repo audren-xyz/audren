@@ -632,7 +632,6 @@ if (useGw1) {
     proofInline: new Uint8Array(0),
     boundRelayer: gwInfo.feePayer,
   });
-  const proofBufIdx = spendIxGw.keys.findIndex((k) => k.pubkey === placeholderBuf);
   const relayRes = await gw.relayVault({
     kind: "spend",
     suiteId: SUITE_1IN_UNION,
@@ -640,7 +639,6 @@ if (useGw1) {
     proofBase64: bytesToBase64(proofUnion.proofBytes),
     settlementIxBase64: bytesToBase64(spendIxGw.data),
     settlementAccounts: spendIxGw.keys,
-    proofBufAccountIndex: proofBufIdx >= 0 ? proofBufIdx : undefined,
     computeUnitLimit: 1_400_000,
   });
   sigUnion = await relayedSignature(relayRes);
@@ -863,7 +861,6 @@ if (useGwMerge) {
     startAccounts: startIxGw.keys,
     settlementIxBase64: bytesToBase64(finIxGw.data),
     settlementAccounts: finIxGw.keys,
-    proofBufAccountIndex: 5,
     resumableNullifiers: {
       nf1Hex: bytesToHex(bn1.nullifierBytes),
       nf2Hex: bytesToHex(bn2.nullifierBytes),

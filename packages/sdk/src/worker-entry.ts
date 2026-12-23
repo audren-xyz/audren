@@ -184,7 +184,12 @@ export class AudrenWorkerProverClient {
       if (!slot || slot.gen !== g.gen) return;
       this.pending.delete(id);
       if (ok) {
-        slot.onProgress?.("proved");
+        try {
+          slot.onProgress?.("proved");
+        } catch (cbErr) {
+          slot.reject(cbErr instanceof Error ? cbErr : new Error(String(cbErr)));
+          return;
+        }
         slot.resolve({ proofBytes, pubOutBytes, proveMs });
       } else {
         slot.reject(new Error(error ?? "Worker proving failed"));
@@ -279,21 +284,47 @@ export class AudrenWorkerProverClient {
       }
       assertValidProverSeed(seed);
 
-      const g = await this.ensureReadyWorker(opts?.signal);
+      let g: WorkerGeneration;
+      try {
+        g = await this.ensureReadyWorker(opts?.signal);
+      } catch (initErr) {
+        if (opts?.signal?.aborted) {
+          try {
+            opts.onProgress?.("cancelled");
+          } catch {
+            // Preserve cancellation error even if progress listener throws.
+          }
+        }
+        throw initErr;
+      }
       if (opts?.signal?.aborted) {
         opts.onProgress?.("cancelled");
         throw new Error("Proving cancelled before start");
       }
+      if (this.terminated || g.retired || this.active !== g) {
+        throw new Error(this.terminated ? "Worker prover client has been terminated" : "Prover worker retired before dispatch");
+      }
 
       const id = this.reqId++;
       opts?.onProgress?.("proving");
+      if (opts?.signal?.aborted) {
+        opts.onProgress?.("cancelled");
+        throw new Error("Proving cancelled before start");
+      }
+      if (this.terminated || g.retired || this.active !== g) {
+        throw new Error(this.terminated ? "Worker prover client has been terminated" : "Prover worker retired before dispatch");
+      }
       return await new Promise((resolve, reject) => {
         const onAbort = () => {
           const slot = this.pending.get(id);
           if (!slot || slot.gen !== g.gen) return;
           this.pending.delete(id);
           opts?.signal?.removeEventListener("abort", onAbort);
-          slot.onProgress?.("cancelled");
+          try {
+            slot.onProgress?.("cancelled");
+          } catch {
+            // Always retire & settle rejection even if progress callback throws.
+          }
           // Settle cancellation and retire this generation; a fresh worker is created lazily on the next job.
           this.retireGeneration(g, new Error("Proving cancelled"), false);
           reject(new Error("Proving cancelled before submission"));

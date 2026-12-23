@@ -236,8 +236,8 @@ export function DemoPermissionsView(props: {
     return keepVisibleOnRotation([report]);
   }, [activeResult]);
 
-  // Default to the maximum currently 2-note provable amount (not total across 3+ notes)
-  // so 3-note vaults never fail immediately or fall back silently to a synthetic sample.
+  // Default to a clean, rounded threshold strictly below the 2-note provable balance so the
+  // default lower bound never exposes the user's exact Vault balance.
   const maxProvableLive = useMemo(() => {
     if (!activeAsset) return 0n;
     const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
@@ -245,9 +245,19 @@ export function DemoPermissionsView(props: {
     return matching.length > 0 ? largestTwoTotal(matching) : 0n;
   }, [activeAsset, shieldedNotes]);
 
+  const defaultRoundedThreshold = useMemo(() => {
+    if (!activeAsset || maxProvableLive <= 0n) return "";
+    const half = maxProvableLive / 2n;
+    if (half <= 0n) return formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals);
+    const digits = half.toString();
+    const magnitude = 10n ** BigInt(digits.length - 1);
+    const rounded = BigInt(digits[0]) * magnitude;
+    return formatTokenAmount(rounded > 0n ? rounded : half, activeAsset.decimals, activeAsset.decimals);
+  }, [activeAsset, maxProvableLive]);
+
   const effectiveThresholdInput =
     !thresholdDirty && activeAsset && maxProvableLive > 0n
-      ? formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals)
+      ? defaultRoundedThreshold
       : minThresholdInput;
 
   // Determine whether the user's LIVE shielded Vault covers the requested threshold!
@@ -316,6 +326,7 @@ export function DemoPermissionsView(props: {
     if (busy) return;
     setBusy(true);
     setError(null);
+    setActiveResult(null);
     setReceiptResult(null);
     await yieldToPaint();
     try {
@@ -597,7 +608,7 @@ export function DemoPermissionsView(props: {
       const prover = await loadVerifiedProver();
       const demoW = AudrenWallet.fromSeed(randomBytes(32));
       const solAid = assetIdForToken(WSOL_MINT, true);
-      const usdcAid = assetIdForToken(USDC_MINT, false);
+      const usdcAid = assetIdForToken(usdcMint, false);
       const solAmt = 42_800_000_000n; // 42.8 SOL
       const usdcAmt = 18_400_000_000n; // 18,400 USDC
       const rhoSol = digestFromSeed("AUDR-DUAL-SOL|", randomBytes(32));
@@ -653,7 +664,7 @@ export function DemoPermissionsView(props: {
         epoch: 0,
         recipient: rec,
         purpose: usdcPurp,
-        mint: USDC_MINT,
+        mint: usdcMint,
         minAmount: 10_000_000_000n,
         validFromSec: nowSec - 10,
         validUntilSec: nowSec + 7 * 86_400,
@@ -670,7 +681,7 @@ export function DemoPermissionsView(props: {
         minAmount: 20_000_000_000n,
         purpose: solPurp,
       });
-      verifier.registerGrant(grantUsdc, { ...dualTerms, mint: USDC_MINT, minAmount: 10_000_000_000n, purpose: usdcPurp });
+      verifier.registerGrant(grantUsdc, { ...dualTerms, mint: usdcMint, minAmount: 10_000_000_000n, purpose: usdcPurp });
       const reqSol = verifier.issueRequest({ grantId: grantSol.grantId, nowSec, snapshot, requestNonce: solNonce });
       const reqUsdc = verifier.issueRequest({ grantId: grantUsdc.grantId, nowSec, snapshot, requestNonce: usdcNonce });
       const ansSol = controller.answerRequest({
@@ -796,10 +807,10 @@ export function DemoPermissionsView(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ padding: "10px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span style={{ color: "var(--ink)" }}>
-              <strong>Mode 1 Payment Receipt sample:</strong> Verify a single payment&apos;s exact amount without exposing the rest of your Vault.
+              <strong>Single-payment receipt sample:</strong> Verify a single payment&apos;s exact amount without exposing the rest of your Vault.
             </span>
             <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy} onClick={() => void runMode1ReceiptDemo()}>
-              Verify Mode 1 receipt sample
+              Verify receipt sample
             </button>
           </div>
           {receiptResult && (
@@ -871,7 +882,7 @@ export function DemoPermissionsView(props: {
             borderBottom: "1px solid var(--rule)",
           }}
         >
-          <strong style={{ fontSize: 15, fontWeight: 600 }}>Share proof of funds</strong>
+          <strong style={{ fontSize: 15, fontWeight: 600 }}>Test a proof-of-funds permission</strong>
           <span
             style={{
               fontFamily: "var(--font-mono)",
@@ -908,12 +919,20 @@ export function DemoPermissionsView(props: {
           }}
         >
           <strong>
-            {isLiveBacked ? "Live Vault:" : needsNoteConsolidation ? "Combine notes first:" : "Sample mode:"}
+            {isLiveBacked
+              ? "Live Vault:"
+              : parsedThreshold <= 0n && activeAsset && activeAsset.shieldedBalance > 0n
+                ? "Enter a positive amount:"
+                : needsNoteConsolidation
+                  ? "Combine notes first:"
+                  : "Sample mode:"}
           </strong>{" "}
           {isLiveBacked
-            ? `Backed by your shielded ${tokenLabel(activeAsset!)} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — exact balance stays hidden).`
+            ? `Backed by your shielded ${tokenLabel(activeAsset!)} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — proves >= your chosen minimum while keeping exact excess hidden).`
             : !activeAsset && sampleSymbol
               ? `Use sample ${sampleSymbol} while wallet data is unavailable. This check does not use a live balance.`
+            : parsedThreshold <= 0n && activeAsset && activeAsset.shieldedBalance > 0n
+              ? `Enter a threshold greater than 0 (up to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} provable right now; pick a round number below your full balance so your exact total stays hidden).`
             : needsNoteConsolidation && activeAsset
               ? `Your ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} spans 3+ notes (max 2-note proof right now: ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}). Lower the threshold to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)}, combine notes in Private Send, or try an offline sample.`
               : activeAsset && activeAsset.shieldedBalance > 0n
@@ -924,10 +943,10 @@ export function DemoPermissionsView(props: {
         {initialSample === "receipt" && (
           <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span style={{ color: "var(--ink)" }}>
-              <strong>Mode 1 Payment Receipt sample:</strong> Prove a single payment&apos;s exact amount without exposing the rest of your Vault.
+              <strong>Single-payment receipt sample:</strong> Prove a single payment&apos;s exact amount without exposing the rest of your Vault.
             </span>
             <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy} onClick={() => void runMode1ReceiptDemo()}>
-              Verify Mode 1 receipt sample
+              Verify receipt sample
             </button>
           </div>
         )}
@@ -1041,7 +1060,7 @@ export function DemoPermissionsView(props: {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12, alignItems: "end" }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
             <span style={{ color: "var(--muted)" }}>
-              Minimum {activeAsset ? tokenLabel(activeAsset) : sampleSymbol ?? "asset"} threshold (exact balance hidden)
+              Minimum {activeAsset ? tokenLabel(activeAsset) : sampleSymbol ?? "asset"} threshold (verifier learns &ge; this minimum; excess stays hidden)
             </span>
             <input
               name="permissionMinThreshold"
@@ -1051,6 +1070,8 @@ export function DemoPermissionsView(props: {
               onChange={(e) => {
                 setMinThresholdInput(e.target.value);
                 setThresholdDirty(true);
+                setActiveResult(null);
+                setError(null);
               }}
               style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
             />
@@ -1082,7 +1103,7 @@ export function DemoPermissionsView(props: {
                 ["24h", "24 hours"],
                 ["7d", "7 days"],
                 ["30d", "30 days"],
-                ["scheduled", "Starts tomorrow"],
+                ["scheduled", "Starts tomorrow (simulated)"],
                 ["until_revoked", "Until revoked"],
               ] as const
             ).map(([id, label]) => (
@@ -1199,7 +1220,7 @@ export function DemoPermissionsView(props: {
                 </>
               ) : (
                 <>
-                  <ShieldCheck size={15} /> Try sample proof (offline fixture)
+                  <ShieldCheck size={15} /> Try sample proof (offline sample)
                 </>
               )}
             </button>
@@ -1208,6 +1229,7 @@ export function DemoPermissionsView(props: {
 
         {error && (
           <div
+            role="alert"
             style={{
               display: "flex",
               gap: 8,
@@ -1252,10 +1274,10 @@ export function DemoPermissionsView(props: {
               color: "var(--ink-secondary)",
             }}
           >
-            Click <strong style={{ color: "var(--ink)" }}>Prove my live balance</strong> (or{" "}
-            <strong style={{ color: "var(--ink)" }}>Try sample proof</strong>) to generate a real zero-knowledge proof
-            in your browser bound to your exact recipient, purpose, cadence, and validity window—then test replay,
-            expiration, wrong recipient, post-spend invalidation, and revocation live.
+            Click <strong style={{ color: "var(--ink)" }}>{isLiveBacked ? "Prove my live balance" : "Try sample proof"}</strong> to generate a real zero-knowledge proof
+            in your browser bound to your chosen recipient, purpose, cadence, and validity window—then test replay,
+            expiration, wrong recipient, post-spend invalidation, and revocation against a local verifier simulation
+            (nothing is sent to an external party).
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1433,7 +1455,7 @@ export function DemoPermissionsView(props: {
                     })
                   }
                 >
-                  {busy ? "Proving…" : `Sample ≥ ${sampleLabel} ${sampleSym} (fixture)`}
+                  {busy ? "Proving…" : `Sample ≥ ${sampleLabel} ${sampleSym} (offline)`}
                 </button>
               );
             })()}
@@ -1444,7 +1466,7 @@ export function DemoPermissionsView(props: {
               style={{ fontSize: 12.5, padding: "8px 12px" }}
               onClick={runMode1ReceiptDemo}
             >
-              <Check size={12} /> Mode 1 Payment Receipt (fixture)
+              <Check size={12} /> Single-Payment Receipt (offline sample)
             </button>
             <button
               type="button"
@@ -1453,7 +1475,7 @@ export function DemoPermissionsView(props: {
               style={{ fontSize: 12.5, padding: "8px 12px" }}
               onClick={runMultiTxBundleDemo}
             >
-              <ShieldCheck size={12} /> {wallet && ledger && shieldedNotes.length > 0 ? "Multi-TX Disclosure Bundle (live)" : "Multi-TX Disclosure Bundle (fixture)"}
+              <ShieldCheck size={12} /> {wallet && ledger && shieldedNotes.length > 0 ? "Multi-TX Disclosure Bundle (live)" : "Multi-TX Disclosure Bundle (offline sample)"}
             </button>
           </div>
         </details>

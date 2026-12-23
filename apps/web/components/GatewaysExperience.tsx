@@ -76,11 +76,29 @@ export function GatewaysExperience() {
   const [generatedKey, setGeneratedKey] = useState<{
     publicKey: string;
     secretJson: string;
-    savedAck: boolean;
+    exported: boolean;
+    confirmedSaved: boolean;
   } | null>(null);
   const [operatorBalanceSol, setOperatorBalanceSol] = useState<string | null>(null);
   const [operatorBalanceError, setOperatorBalanceError] = useState<string | null>(null);
   const [checkingBal, setCheckingBal] = useState(false);
+
+  // Mainnet built-in natively priced assets (SOL + verified USD stablecoins); any other token needs LIVE_PRICE_MINTS or MINT_RATES_JSON.
+  const BUILTIN_PRICED_MINTS = new Set<string>([
+    SYSTEM_PROGRAM_ID,
+    WSOL_MINT,
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+    "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", // PYUSD
+    "USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA", // USDS
+    "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", // USDG
+  ]);
+  const [livePricedMints, setLivePricedMints] = useState<string[]>(() =>
+    getWellKnownTokens("mainnet-beta")
+      .slice(0, 10)
+      .map((t) => t.mint)
+      .filter((m) => !BUILTIN_PRICED_MINTS.has(m)),
+  );
 
   // Advanced overrides (all optional — only written to generated config when non-default!)
   const [feeOwner, setFeeOwner] = useState("");
@@ -121,8 +139,8 @@ export function GatewaysExperience() {
   const effectiveMarginPct = marginBps / 100;
   const parsedMarginRaw = Number(marginPct.trim());
   const marginClamped = marginPct.trim().length > 0 && (!Number.isFinite(parsedMarginRaw) || parsedMarginRaw < 0 || parsedMarginRaw > 50);
-  // Peak transient rent per concurrent 2-in resumable proof: (18,293 + 48 + 128 + 4,288 + 128) * 2,575 ≈ 0.059 SOL, plus gas/ATA buffer
-  const suggestedStartSol = Math.max(0.1, maxConcurrentProofs * 0.065 + 0.05).toFixed(2);
+  // Working SOL balance: ~0.10 SOL covers 1 active relay + next ledger page, plus ~0.06 SOL per extra concurrent relay (matches docs/DEPLOY_YOUR_OWN_RELAY.md).
+  const suggestedStartSol = (0.1 + Math.max(0, maxConcurrentProofs - 1) * 0.06).toFixed(2);
   const balSeqRef = useRef(0);
 
   async function copyText(id: string, text: string): Promise<boolean> {
@@ -145,7 +163,8 @@ export function GatewaysExperience() {
     setGeneratedKey({
       publicKey: signer.publicKey,
       secretJson: JSON.stringify(Array.from(secretKey64)),
-      savedAck: false,
+      exported: false,
+      confirmedSaved: false,
     });
     setOperatorBalanceSol(null);
     setOperatorBalanceError(null);
@@ -153,14 +172,15 @@ export function GatewaysExperience() {
 
   function handleDownloadKeypair() {
     if (!generatedKey) return;
+    const targetPubkey = generatedKey.publicKey;
     const blob = new Blob([generatedKey.secretJson], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `audren-gateway-operator-${generatedKey.publicKey.slice(0, 6)}.json`;
+    a.download = `audren-gateway-operator-${targetPubkey.slice(0, 6)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setGeneratedKey((prev) => (prev ? { ...prev, savedAck: true } : null));
+    setGeneratedKey((prev) => (prev && prev.publicKey === targetPubkey ? { ...prev, exported: true } : prev));
   }
 
   async function handleCheckOperatorBalance() {
@@ -228,7 +248,7 @@ export function GatewaysExperience() {
   const parsedDailyCapSol = Number(dailyCapSol.trim());
   const invalidDailyCap =
     Boolean(dailyCapSol.trim()) &&
-    (!Number.isFinite(parsedDailyCapSol) || parsedDailyCapSol <= 0 || parsedDailyCapSol > 1000);
+    (!Number.isFinite(parsedDailyCapSol) || parsedDailyCapSol < 0 || parsedDailyCapSol > 1000);
 
   const probeSeqRef = useRef(0);
   const vars: Record<string, string> = {
@@ -258,10 +278,21 @@ export function GatewaysExperience() {
       vars.SOL_PRICE_USD = "<set-current-SOL-USD-price>";
     }
   }
-  if (!invalidDailyCap && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
+  if (!invalidDailyCap && dailyCapSol.trim() !== "" && Number(dailyCapSol.trim()) !== 0.25) {
     vars.MAX_DAILY_SPONSORED_SOL = dailyCapSol.trim();
   }
-  if (customRates.length > 0) {
+  const customRateMints = new Set(customRates.map((r) => r.mint));
+  if (pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle === "jupiter") {
+    const effectiveLivePriceMints = (
+      mintPolicy === "allowlist"
+        ? selectedMints.filter((m) => !BUILTIN_PRICED_MINTS.has(m) && !customRateMints.has(m))
+        : livePricedMints.filter((m) => !BUILTIN_PRICED_MINTS.has(m) && !customRateMints.has(m))
+    );
+    if (effectiveLivePriceMints.length > 0) {
+      vars.LIVE_PRICE_MINTS = effectiveLivePriceMints.join(",");
+    }
+  }
+  if (pricingMode === "cost-recovery" && customRates.length > 0) {
     const rateObj: Record<string, { usdPrice: number }> = {};
     for (const r of customRates) rateObj[r.mint] = { usdPrice: Number(r.usdPrice) };
     vars.MINT_RATES_JSON = JSON.stringify(rateObj);
@@ -361,15 +392,20 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
             ? `${(Number(health.operatorBalanceLamports) / 1e9).toFixed(4)} SOL`
             : "unchecked";
         const isReady = health.ready !== undefined ? health.ready : health.ok && info.relayMode === "operator-signed";
+        const blockerText = health.blockers?.join(" ") ?? "";
+        const contextualFix =
+          blockerText.length > 0
+            ? `Resolve the blocker(s) reported by /v1/health above (for example, check RELAYER_SECRET_KEY, operator SOL balance >= ${suggestedStartSol} SOL, GatewayState Durable Object binding, or config vars).`
+            : `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`;
         results.push({
           label: "Operator signer, balance & zero-lockup relay",
           ok: Boolean(isReady),
           detail: gatewayReported(
             isReady
               ? `ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · nextSeq=${health.nextSeq} · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"} · checkpoints=${health.checkpointSeqs?.length ?? 0})`
-              : health.blockers?.join(" ") || `relay mode is ${info.relayMode ?? "passthrough"}`,
+              : blockerText || `relay mode is ${info.relayMode ?? "passthrough"}`,
           ),
-          fix: `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`,
+          fix: contextualFix,
         });
       } catch (healthErr) {
         if (seq !== probeSeqRef.current) return;
@@ -451,7 +487,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="gateways" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={s.hero}>
           <div className="container">
             <div className={s.heroSingle}>
@@ -547,9 +583,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             type="button"
                             className="btn-secondary"
                             onClick={async () => {
+                              const targetPubkey = generatedKey.publicKey;
                               const ok = await copyText("secret-json", generatedKey.secretJson);
                               if (ok) {
-                                setGeneratedKey((p) => (p ? { ...p, savedAck: true } : null));
+                                setGeneratedKey((p) => (p && p.publicKey === targetPubkey ? { ...p, exported: true } : p));
                               } else {
                                 setCopyFallbackNotice("Clipboard access was blocked by the browser — click Download keypair .json to save your key safely.");
                               }
@@ -565,7 +602,24 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           <span style={{ fontSize: 12.5, color: "var(--vermilion)" }}>{copyFallbackNotice}</span>
                         )}
 
-                        {generatedKey.savedAck ? (
+                        {generatedKey.exported && (
+                          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--ink)", cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={generatedKey.confirmedSaved}
+                              onChange={(e) => {
+                                const targetPubkey = generatedKey.publicKey;
+                                const checked = e.target.checked;
+                                setGeneratedKey((p) => (p && p.publicKey === targetPubkey ? { ...p, confirmedSaved: checked } : p));
+                              }}
+                            />
+                            <span>
+                              I have saved the secret JSON for <code>{shortMintLabel(generatedKey.publicKey)}</code> offline before funding it.
+                            </span>
+                          </label>
+                        )}
+
+                        {generatedKey.exported && generatedKey.confirmedSaved ? (
                           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
                             <span className={s.compareLabel}>Fund this operator address with at least {suggestedStartSol} SOL ({cluster})</span>
                             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -592,12 +646,12 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               <span role="alert" style={{ fontSize: 12.5, color: "var(--vermilion)" }}>{operatorBalanceError}</span>
                             )}
                             <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                              Covers {maxConcurrentProofs} relay{maxConcurrentProofs === 1 ? "" : "s"} at the same time: mostly proof-account rent that comes back when each one settles, plus fees. One relay at a time needs 0.07 SOL.
+                              Covers {maxConcurrentProofs} relay{maxConcurrentProofs === 1 ? "" : "s"} at the same time: mostly proof-account rent that comes back when each one settles, plus fees. One relay at a time needs 0.10 SOL (0.065 SOL minimum without page openings).
                             </span>
                           </div>
                         ) : (
                           <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                            Copy or download the secret JSON above first to reveal the deposit address safely.
+                            Copy or download the secret JSON above and confirm you saved it to reveal the deposit address safely.
                           </span>
                         )}
                       </div>
@@ -650,6 +704,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                                     .slice(0, c === "devnet" ? 2 : 3)
                                     .map((t) => t.mint),
                                 );
+                                setCustomRates([]);
+                                setRateError(null);
                                 setPriceOracle(c === "devnet" ? "static" : "jupiter");
                                 if (c === "mainnet-beta") setStaticSolUsd("");
                               }}
@@ -680,7 +736,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               Recover costs{effectiveMarginPct > 0 ? ` + ${effectiveMarginPct}%` : ""}
                             </div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
-                              Recommended. Prices SOL, stablecoins &amp; liquid tokens; rejects underpaid proofs before upload.
+                              Recommended. Prices SOL, verified USD stablecoins, and opted-in liquid tokens (<code>LIVE_PRICE_MINTS</code>) or fixed rates; rejects underpaid proofs before upload.
                             </div>
                           </button>
                           <button
@@ -696,9 +752,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               cursor: "pointer",
                             }}
                           >
-                            <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "subsidized" ? "var(--vault)" : "var(--ink)" }}>Free / Subsidized ($0)</div>
+                            <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "subsidized" ? "var(--vault)" : "var(--ink)" }}>Free / Subsidized ($0 user fee)</div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
-                              Relays compatible SPL or Token-2022 mints at $0 user fee. You spend at most {invalidDailyCap || !dailyCapSol.trim() ? "0.25" : dailyCapSol.trim()} SOL a day: two fifths each for relays and new ledger pages, one fifth for free Card payments. A relay that needs a used-up part is refused until 00:00 UTC.
+                              Relays compatible SPL or Token-2022 mints at $0 fee (heavy 2-step swaps still cover their refundable escrow/ticket rent). You spend at most {invalidDailyCap || dailyCapSol.trim() === "" ? "0.25" : dailyCapSol.trim()} SOL a day: two fifths each for relays and new ledger pages, one fifth for free Card payments. A relay that needs a used-up part is refused until 00:00 UTC.
                             </div>
                           </button>
                         </div>
@@ -730,14 +786,17 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                               {clusterTokens.slice(0, 10).map((tok) => {
                                 const on = selectedMints.includes(tok.mint);
+                                const isLastSelected = on && selectedMints.length <= 1;
                                 return (
                                   <button
                                     key={tok.mint}
                                     type="button"
                                     aria-pressed={on}
+                                    disabled={isLastSelected}
+                                    title={isLastSelected ? "Keep at least one token selected in allowlist mode." : undefined}
                                     onClick={() => toggleAllowlistMint(tok.mint)}
                                     className={on ? "btn-ink" : "btn-secondary"}
-                                    style={{ padding: "5px 10px", fontSize: 12 }}
+                                    style={{ padding: "5px 10px", fontSize: 12, opacity: isLastSelected ? 0.8 : 1 }}
                                   >
                                     {on ? "✓ " : ""}
                                     {tok.symbol}
@@ -746,18 +805,23 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               })}
                               {selectedMints
                                 .filter((m) => !clusterTokens.slice(0, 10).some((t) => t.mint === m))
-                                .map((m) => (
-                                  <button
-                                    key={m}
-                                    type="button"
-                                    aria-label={`Remove custom mint ${m}`}
-                                    onClick={() => toggleAllowlistMint(m)}
-                                    className="btn-ink"
-                                    style={{ padding: "5px 10px", fontSize: 12, fontFamily: "var(--font-mono)" }}
-                                  >
-                                    ✓ {shortMintLabel(m)} ×
-                                  </button>
-                                ))}
+                                .map((m) => {
+                                  const isLastSelected = selectedMints.length <= 1;
+                                  return (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      disabled={isLastSelected}
+                                      title={isLastSelected ? "Keep at least one token selected in allowlist mode." : undefined}
+                                      aria-label={`Remove custom mint ${m}`}
+                                      onClick={() => toggleAllowlistMint(m)}
+                                      className="btn-ink"
+                                      style={{ padding: "5px 10px", fontSize: 12, fontFamily: "var(--font-mono)", opacity: isLastSelected ? 0.8 : 1 }}
+                                    >
+                                      ✓ {shortMintLabel(m)} {isLastSelected ? "" : "×"}
+                                    </button>
+                                  );
+                                })}
                             </div>
                             <div style={{ display: "flex", gap: 6, alignItems: "stretch" }}>
                               <input
@@ -849,7 +913,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           <input
                             name="dailyCapSol"
                             type="number"
-                            min={0.01}
+                            min={0}
                             max={1000}
                             step={0.05}
                             value={dailyCapSol}
@@ -858,7 +922,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           />
                           {invalidDailyCap && (
                             <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
-                              Daily cap must be between 0.01 and 1000 SOL.
+                              Daily cap must be between 0 and 1000 SOL (0 pauses all relays).
                             </span>
                           )}
                         </label>
@@ -927,6 +991,40 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               </span>
                             )}
                           </label>
+                        </div>
+                      )}
+
+                      {pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle === "jupiter" && mintPolicy === "any" && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <span className={s.compareLabel}>Opt-In Live-Priced Tokens (<code>LIVE_PRICE_MINTS</code>)</span>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {clusterTokens
+                              .slice(0, 10)
+                              .filter((t) => !BUILTIN_PRICED_MINTS.has(t.mint))
+                              .map((tok) => {
+                                const on = livePricedMints.includes(tok.mint);
+                                return (
+                                  <button
+                                    key={tok.mint}
+                                    type="button"
+                                    aria-pressed={on}
+                                    className={on ? "btn-ink" : "btn-secondary"}
+                                    style={{ padding: "4px 9px", fontSize: 12 }}
+                                    onClick={() =>
+                                      setLivePricedMints((prev) =>
+                                        prev.includes(tok.mint) ? prev.filter((m) => m !== tok.mint) : [...prev, tok.mint],
+                                      )
+                                    }
+                                  >
+                                    {on ? "✓ " : ""}
+                                    {tok.symbol}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                          <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                            SOL and verified USD stablecoins (USDC, USDT, PYUSD, USDS, USDG) price automatically; selected tokens above are written to <code>LIVE_PRICE_MINTS</code>.
+                          </span>
                         </div>
                       )}
 
@@ -1047,13 +1145,18 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   </pre>
                 </div>
 
-                <div style={{ marginTop: 18, display: "flex", flexWrap: "wrap", gap: 10 }}>
-                  <a href={AUDREN.cloudflareDeployGatewayUrl} target="_blank" rel="noreferrer" className="btn-ink">
-                    Deploy Starter on Cloudflare <ArrowUpRight size={14} />
-                  </a>
-                  <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer" className="btn-secondary">
-                    Gateway Source <ArrowUpRight size={14} />
-                  </a>
+                <div style={{ marginTop: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                    <a href={AUDREN.cloudflareDeployGatewayUrl} target="_blank" rel="noreferrer" className="btn-ink">
+                      Deploy Default Template on Cloudflare <ArrowUpRight size={14} />
+                    </a>
+                    <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer" className="btn-secondary">
+                      Gateway Source <ArrowUpRight size={14} />
+                    </a>
+                  </div>
+                  <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                    The one-click button deploys the repository&apos;s default template. To apply custom builder settings above, paste the generated <code>wrangler.prod.jsonc</code> into <code>cloudflare/</code> and deploy with Wrangler.
+                  </span>
                 </div>
               </div>
             </div>

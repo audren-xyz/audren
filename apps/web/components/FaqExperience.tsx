@@ -40,7 +40,7 @@ export function FaqExperience() {
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="faq" />
-      <main>
+      <main id="main" tabIndex={-1}>
         <section className={s.hero}>
           <div className="container">
             <div className={s.heroSingle}>

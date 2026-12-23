@@ -6,12 +6,10 @@ import { fileURLToPath } from "node:url";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { shake256 } from "@noble/hashes/sha3.js";
-import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
   ASSET_KIND,
   CARD_ACCOUNT_SIZE,
-  CARD_NUMBERS,
   CARD_TOMBSTONE_SIZE,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_ENTRY,
@@ -45,7 +43,6 @@ import {
   POOL_CFG_CT_HEAD_OFF,
   POOL_CFG_MEMO_HEAD_OFF,
   POOL_CONFIG_SIZE,
-  SPL_TOKEN_PROGRAM_ID,
   STEALTH_XWING_MAIL_LEN,
   SUITE_1IN_UNION,
   WSOL_MINT,
@@ -59,8 +56,6 @@ import {
   assertValidProverSeed,
   base58Decode,
   base58Encode,
-  bytesEqual,
-  bytesToHex,
   cardPda,
   clearSenderBearerScanCache,
   clearVerifiedLedgerPageCache,
@@ -88,6 +83,7 @@ import {
   maspPoolPda,
   memoPagePda,
   nfPagePda,
+  parseMaspPool,
   parsePoolConfig,
   poolConfigPda,
   scanSenderBearerLinks,
@@ -656,11 +652,11 @@ test("Item 3: findNextFreshCardNonce (wrap, tombstones, active skip, RPC error, 
     const data = new Uint8Array(CARD_ACCOUNT_SIZE);
     data.set(utf8(MAGIC.CARD), 0);
     const dv = new DataView(data.buffer);
-    data[8] = ASSET_KIND.NATIVE_SOL;
-    data[9] = 9;
-    data.set(cardId, 16);
-    data.set(signer.root, 48);
-    data.set(signer.recoveryRoot, 80);
+    data.set(cardId, 8);
+    data.set(signer.root, 40);
+    data[72] = ASSET_KIND.NATIVE_SOL;
+    data[73] = 9;
+    data.set(signer.recoveryRoot, 144);
     data.set(base58Decode(reclaimDest), 176);
     dv.setBigUint64(208, inactivity, true);
     data.set(cfgHash, 256);
@@ -1063,4 +1059,203 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
   assert.equal(cuCt.data.length, 11);
   assert.equal(cuCt.data[10], 1);
   assert.equal(cuCt.keys.length, 3);
+});
+
+test("Hardening regression: worker lifecycle never leaves promises pending on terminate, proving-abort, or proved-callback throw", async () => {
+  const origWorker = globalThis.Worker;
+  class MockWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+      this.terminated = false;
+      this.posted = [];
+    }
+    postMessage(msg) {
+      this.posted.push(msg);
+      if (msg.type === "init") {
+        queueMicrotask(() => {
+          if (!this.terminated) this.onmessage?.({ data: { type: "ready", gen: msg.gen } });
+        });
+      } else if (msg.type === "prove_spend") {
+        queueMicrotask(() => {
+          if (!this.terminated) {
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                gen: msg.gen,
+                ok: true,
+                proofBytes: new Uint8Array([1, 2, 3]),
+                pubOutBytes: new Uint8Array(128),
+                proveMs: 1.5,
+              },
+            });
+          }
+        });
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+  const fakeReq = {
+    suiteId: SUITE_1IN_UNION,
+    domainCtx: new Uint8Array(32),
+    forestRoots: Array.from({ length: 256 }, () => new Uint32Array(8)),
+    forestBasePos: new Uint32Array(256),
+    in1: {
+      spendSk: new Uint32Array(8),
+      nk: new Uint32Array(8),
+      rho: new Uint32Array(8),
+      amount: 100n,
+      assetId: [1, 2],
+      treeIdx: 0,
+      basePos: 0,
+      localPath: 0,
+      siblings: Array.from({ length: 11 }, () => [new Uint32Array(8), new Uint32Array(8), new Uint32Array(8)]),
+    },
+    chgOwnerPk: new Uint32Array(8),
+    chgRho: new Uint32Array(8),
+    chgAmount: 100n,
+    hasChg: true,
+    bobOwnerPk: new Uint32Array(8),
+    bobRho: new Uint32Array(8),
+    bobAmount: 0n,
+    hasBob: false,
+    pubTotal: 0n,
+    pubAsset: [0, 0],
+    seed: new Uint8Array(32).fill(7),
+  };
+  globalThis.Worker = MockWorker;
+  try {
+    // 1. Terminate inside onProgress("proving") after ready worker -> must reject, not hang
+    const c1 = new AudrenWorkerProverClient("/wasm/prover-worker.js", "/wasm/audren_prover.wasm");
+    await c1.proveSpend(fakeReq); // warm ready worker
+    await assert.rejects(
+      () => c1.proveSpend(fakeReq, { onProgress: (st) => { if (st === "proving") c1.terminate(); } }),
+      /terminated/i,
+    );
+
+    // 2. Abort inside onProgress("proving") -> must cancel before dispatch, not resolve
+    const c2 = new AudrenWorkerProverClient("/wasm/prover-worker.js", "/wasm/audren_prover.wasm");
+    await c2.proveSpend(fakeReq);
+    const ac2 = new AbortController();
+    const events2 = [];
+    await assert.rejects(
+      () => c2.proveSpend(fakeReq, {
+        signal: ac2.signal,
+        onProgress: (st) => { events2.push(st); if (st === "proving") ac2.abort(); },
+      }),
+      /cancelled/i,
+    );
+    assert.ok(events2.includes("cancelled"));
+    c2.terminate();
+
+    // 3. Throw inside onProgress("proved") -> must reject cleanly, not hang
+    const c3 = new AudrenWorkerProverClient("/wasm/prover-worker.js", "/wasm/audren_prover.wasm");
+    await assert.rejects(
+      () => c3.proveSpend(fakeReq, { onProgress: (st) => { if (st === "proved") throw new Error("ui-callback-boom"); } }),
+      /ui-callback-boom/,
+    );
+    c3.terminate();
+
+    // 4. Abort during init emits "cancelled"
+    const c4 = new AudrenWorkerProverClient("/wasm/prover-worker.js", "/wasm/audren_prover.wasm");
+    const ac4 = new AbortController();
+    const events4 = [];
+    const p4 = c4.proveSpend(fakeReq, { signal: ac4.signal, onProgress: (st) => events4.push(st) });
+    ac4.abort();
+    await assert.rejects(() => p4, /cancelled/i);
+    assert.ok(events4.includes("cancelled"));
+    c4.terminate();
+  } finally {
+    globalThis.Worker = origWorker;
+  }
+});
+
+test("Hardening regression: syncFromRpc maxAttempts=1 evicts bad cached epoch & syncLedgerFromGateway backs off on 409", async () => {
+  clearVerifiedLedgerPageCache();
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x71));
+  const asset = deriveAssetId(WSOL_MINT);
+  const leaves = [];
+  const memos = [];
+  for (let i = 0; i < 130; i++) {
+    const nonce = new Uint8Array(12);
+    new DataView(nonce.buffer).setUint32(0, i + 1, true);
+    const sb = sealBearerFundingMemo(alice, BigInt(1000 + i), asset, nonce);
+    leaves.push(sb.cm);
+    memos.push({ globalPos: i, flags: MEMO_FLAG.DEPOSIT_SB, viewTag: sb.viewTag, payload: sb.backup55 });
+  }
+  const fixture = buildMockLedgerAccounts({ leaves, nullifiers: [], memos, mails: [] });
+  const makeRpc = (accountsMap) => ({
+    async getAccountInfo(k) { return accountsMap.get(k) ?? null; },
+    async getMultipleAccountsRich(ks) { return ks.map((k) => accountsMap.get(k) ?? null); },
+  });
+  const scope = "test-max-attempts-1";
+  const goodRpc = makeRpc(fixture.accounts);
+  await AudrenLedgerState.syncFromRpc(goodRpc, { epoch: 0, cacheScope: scope, usePageCache: true });
+  assert.ok(getVerifiedLedgerPageCacheStats().pages > 0, "cache must populate after verified sync");
+
+  // Tamper PoolConfig memoChainHead so cached page 0 fails verification on a maxAttempts: 1 call
+  const badAccounts = new Map(fixture.accounts);
+  const cfgKey = poolConfigPda(DEFAULT_PROGRAM_ID, 0).address;
+  const badCfg = new Uint8Array(fixture.cfgData);
+  badCfg[POOL_CFG_MEMO_HEAD_OFF] ^= 0x01;
+  badAccounts.set(cfgKey, { data: badCfg, owner: DEFAULT_PROGRAM_ID, lamports: 2_000_000n });
+  const badRpc = makeRpc(badAccounts);
+  await assert.rejects(
+    () => AudrenLedgerState.syncFromRpc(badRpc, { epoch: 0, cacheScope: scope, usePageCache: true, maxAttempts: 1 }),
+  );
+  assert.equal(getVerifiedLedgerPageCacheStats().pages, 0, "maxAttempts: 1 must still evict bad cached epoch");
+
+  // 409 SNAPSHOT_CHANGED backoff: verify delay is applied and shift retries are bounded
+  const b64 = (u8) => Buffer.from(u8).toString("base64");
+  const snapId = computeLedgerSnapshotId(
+    DEFAULT_PROGRAM_ID,
+    parseMaspPool(fixture.poolData),
+    parsePoolConfig(fixture.cfgData),
+  );
+  let calls = 0;
+  const timestamps = [];
+  const shiftingGw = {
+    async ledgerPages(q) {
+      calls++;
+      timestamps.push(Date.now());
+      if (q.fromLeafPage === 0) {
+        return {
+          protocol: "audren-gateway/v1",
+          epoch: 0,
+          programId: DEFAULT_PROGRAM_ID,
+          cluster: "mainnet-beta",
+          snapshotNextSeq: parseMaspPool(fixture.poolData).nextSeq,
+          snapshotId: snapId,
+          nextSeq: parseMaspPool(fixture.poolData).nextSeq,
+          nfCount: parseMaspPool(fixture.poolData).nfCount,
+          leafPageCount: fixture.leafPages.length,
+          nfPageCount: fixture.nfPages.length,
+          memoPageCount: fixture.memoPages.length,
+          ctPageCount: fixture.ctPages.length,
+          poolBase64: b64(fixture.poolData),
+          configBase64: b64(fixture.cfgData),
+          checkpointRingBase64: null,
+          leafPages: [{ pageId: 0, dataBase64: b64(fixture.leafPages[0]) }],
+          nfPages: [],
+          memoPages: [],
+          ctPages: [],
+          hasMore: true,
+          nextCursor: { fromLeafPage: 1, fromNfPage: 0, fromMemoPage: 0, fromCtPage: 0 },
+        };
+      }
+      const err = new Error("Snapshot changed");
+      err.status = 409;
+      err.code = "SNAPSHOT_CHANGED";
+      throw err;
+    },
+  };
+  await assert.rejects(
+    () => syncLedgerFromGateway(shiftingGw, { rpc: goodRpc, maxRequests: 6, snapshotRetryDelayMs: 15 }),
+    /Snapshot changed|Pagination did not complete/i,
+  );
+  assert.ok(calls >= 4 && calls <= 6, `expected bounded retries, got ${calls}`);
+  assert.ok(timestamps[timestamps.length - 1] - timestamps[0] >= 20, "409 retry must apply backoff delay");
 });

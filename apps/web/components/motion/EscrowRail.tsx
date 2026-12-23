@@ -22,10 +22,10 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "dex",
     tab: "DEX aggregator",
     stops: ["One-time escrow", "DEX aggregator"],
-    stopNotes: ["Temporary account", "Jupiter by default"],
+    stopNotes: ["Temporary account", "Auto (Jupiter ready out of the box)"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
-      "In this example a temporary account swaps 100 USDC for SOL. Audren checks your minimum and returns the proceeds to your vault. The app uses Jupiter by default.",
+      "In this example a temporary account swaps 100 USDC for SOL. Audren checks your minimum and returns the proceeds to your vault. The app defaults to Auto across configured aggregators (using Jupiter out of the box).",
   },
   {
     id: "card-swap",

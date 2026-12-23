@@ -103,11 +103,16 @@ def discover_mutants(target: str) -> list[Mutant]:
                     continue
             if rel == "program/src/lib.rs":
                 # Scope to 0x06 RegisterStealthDir FIPS 203 check + 0x07/0x08 catch-up maintenance checks
-                if not (640 <= i + 1 <= 1030):
+                if target == "program-unit":
+                    if not (1362 <= i + 1 <= 1388):
+                        continue
+                elif not ((640 <= i + 1 <= 1030) or (1362 <= i + 1 <= 1388)):
                     continue
             if rel == "program/src/helpers.rs":
+                if target == "program-unit":
+                    continue
                 # Scope to rolling-chain append/catch-up validation helpers
-                if not (1685 <= i + 1 <= 1920):
+                if not (1685 <= i + 1 <= 1988):
                     continue
 
             m_inline = INLINE_CHECK_RE.match(line)
@@ -188,6 +193,13 @@ def run_mutants(target: str, max_mutants: int | None, timeout_sec: int, test_fil
             if test_filter:
                 base_cmd.append("--")
                 base_cmd.extend(test_filter.split())
+        elif target == "program-unit":
+            base_cmd = [
+                "cargo", "+1.97.1", "test", "--manifest-path", "program/Cargo.toml",
+            ]
+            if test_filter:
+                base_cmd.append("--")
+                base_cmd.extend(test_filter.split())
         else:
             base_cmd = [
                 "cargo", "+1.97.1", "test", "-p", "audren-client",
@@ -240,17 +252,25 @@ def run_mutants(target: str, max_mutants: int | None, timeout_sec: int, test_fil
                         status = "invalid"
                     else:
                         r = subprocess.run(base_cmd, cwd=work, env=env, capture_output=True, text=True, timeout=timeout_sec)
-                        status = "killed" if r.returncode != 0 else "survived"
+                        combined = r.stdout + "\n" + r.stderr
+                        if r.returncode != 0:
+                            if "test result: FAILED" in combined or "failures:" in combined:
+                                status = "killed"
+                            else:
+                                status = "invalid"
+                        else:
+                            status = "survived"
                         counts[status] += 1
                 else:
                     r = subprocess.run(base_cmd, cwd=work, env=env, capture_output=True, text=True, timeout=timeout_sec)
+                    combined = r.stdout + "\n" + r.stderr
                     if r.returncode != 0:
-                        if "error[E" in r.stderr:
-                            counts["invalid"] += 1
-                            status = "invalid"
-                        else:
+                        if "test result: FAILED" in combined or "failures:" in combined:
                             counts["killed"] += 1
                             status = "killed"
+                        else:
+                            counts["invalid"] += 1
+                            status = "invalid"
                     else:
                         counts["survived"] += 1
                         status = "survived"
@@ -278,17 +298,23 @@ def run_mutants(target: str, max_mutants: int | None, timeout_sec: int, test_fil
             f"timeout={counts['timeout']}, survived={counts['survived']} "
             f"(justified={len(justified_hits)}, unjustified={len(unjustified_survivors)})"
         )
-        if unjustified_survivors:
-            print("UNJUSTIFIED SURVIVORS:", file=sys.stderr)
-            for s in unjustified_survivors:
-                print(f"  - {s}", file=sys.stderr)
+        if unjustified_survivors or counts["timeout"] > 0 or counts["invalid"] > 0:
+            if unjustified_survivors:
+                print("UNJUSTIFIED SURVIVORS:", file=sys.stderr)
+                for s in unjustified_survivors:
+                    print(f"  - {s}", file=sys.stderr)
+            if counts["timeout"] > 0 or counts["invalid"] > 0:
+                print(
+                    f"FAIL CLOSED: incomplete mutation run (invalid={counts['invalid']}, timeout={counts['timeout']}).",
+                    file=sys.stderr,
+                )
             return 1
         return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--target", choices=["stark-core", "program"], default="stark-core")
+    ap.add_argument("--target", choices=["stark-core", "program", "program-unit"], default="stark-core")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--max-mutants", type=int, default=None)
     ap.add_argument("--timeout-sec", type=int, default=90)

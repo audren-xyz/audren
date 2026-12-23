@@ -876,7 +876,7 @@ export function LandingExperience() {
                   <span className={styles.linkGroupLabel}>Open-source &amp; specifications</span>
                   <div className={styles.proofLinks}>
                     <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer">
-                      Cloudflare Gateway <ArrowUpRight size={13} />
+                      Self-Hosted Gateway <ArrowUpRight size={13} />
                     </a>
                     <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
                       SDK examples <ArrowUpRight size={13} />

@@ -48,14 +48,24 @@ git commit                                   # the program change
 git commit --amend -a --no-edit
 git push origin main
 ```
-Wait for **Audren CI** (`.github/workflows/ci.yml`) to finish `success` across all 4 jobs (which builds `audren.so` inside the exact pinned Docker image and runs all LiteSVM, cross-SDK, Swift, Kotlin, TypeScript, and Web checks).
+Wait for BOTH **Audren CI** (`.github/workflows/ci.yml`, all 4 jobs) AND **Verifier Assurance** (`.github/workflows/verifier-assurance.yml`: nightly Miri, check-disabling mutations, fuzz, and verifiable-ELF continuity) to finish `success` on `COMMIT_1`.
 
-### Step 2 — Deterministic Docker Build (`build-verifiable`)
+### Step 2 — Deterministic Docker Build (`build-verifiable`) & Live-State Continuity Receipt
 ```bash
 COMMIT_1="$(git rev-parse HEAD)"
 ./scripts/upgrade-program.sh build-verifiable
+# Generate the manifest-bound LiteSVM continuity receipt (`program/target/deploy/audren.continuity.json`)
+# required by `upgrade-program.sh devnet` / `mainnet` (with optional `AUDREN_BASELINE_V1_0_0_ELF`):
+AUDREN_VERIFIABLE_ELF=program/target/deploy/audren.so \
+AUDREN_VERIFIABLE_MANIFEST=program/target/deploy/audren.verifiable.json \
+AUDREN_WRITE_CONTINUITY_RECEIPT=1 \
+  cargo +1.97.1 test -p audren-client --release --test litesvm_e2e -- --nocapture
+AUDREN_VERIFIABLE_ELF=program/target/deploy/audren.so \
+AUDREN_VERIFIABLE_MANIFEST=program/target/deploy/audren.verifiable.json \
+AUDREN_WRITE_CONTINUITY_RECEIPT=1 \
+  cargo +1.97.1 test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 ```
-Run it again for the pushed commit: the manifest it writes names the commit that is deployed and attested, and its hashes must equal the ones just pinned. It clones committed `HEAD` into a clean temp checkout, builds `program/target/deploy/audren.so` inside the pinned `solanafoundation/solana-verifiable-build` container, validates the sBPFv3 ELF64 header, embedded `.security.txt`, and zero-curve gate, and writes `program/target/deploy/audren.verifiable.json`.
+Run `build-verifiable` again for the pushed commit: the manifest it writes names the commit that is deployed and attested, and its hashes must equal the ones just pinned. It clones committed `HEAD` into a clean temp checkout, builds `program/target/deploy/audren.so` inside the pinned `solanafoundation/solana-verifiable-build` container, validates the sBPFv3 ELF64 header, embedded `.security.txt`, and zero-curve gate, and writes `program/target/deploy/audren.verifiable.json`. Both LiteSVM suites then stamp `program/target/deploy/audren.continuity.json` bound to that exact manifest and commit.
 
 ### Step 3 — Deploy Devnet First & Smoke-Test
 ```bash

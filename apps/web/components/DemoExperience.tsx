@@ -26,7 +26,6 @@ import {
   Wallet,
 } from "lucide-react";
 import {
-  CARD_MAX_TAPS,
   ASSET_KIND,
   AudrenLedgerState,
   AudrenSwapRouter,
@@ -102,7 +101,6 @@ import {
   extractTxViewKeyFromUrl,
   fetchBounded,
   findNextFreshCardNonce,
-  findNextUnusedCardNonce,
   formatTokenAmount,
   generateEd25519Signer,
   hashNoteU64,
@@ -187,7 +185,6 @@ import {
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
-  CARD_TAP_FLOOR_PREFIX,
   SAVED_BEARER_LINKS_KEY,
   advanceWalletRestoreGeneration,
   canReuseWithdrawalPreview,
@@ -211,7 +208,6 @@ import {
   mutateBearerLinksLocked,
   parseStrictWebAmount,
   planScopedBackupContactsRestore,
-  readCardTapFloor,
   readWalletRestoreGeneration,
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
@@ -870,6 +866,7 @@ export function DemoExperience() {
     setSyncError(null);
     setOpError(null);
     setOpSuccess(null);
+    setSettlementNotice(null);
     setUnjudgeable([]);
   }
 
@@ -3124,7 +3121,6 @@ export function DemoExperience() {
     const burner = session.signer;
     const nonce = session.nonce;
     const bufAddr = session.bufferAddress;
-    const pstateAddr = session.proofStateAddress;
     let curRec: PersistedDirectBurner = session.record;
     /** Slot of the last transaction of this payment that Solana confirmed. */
     let lastSlot: number | undefined;
@@ -3790,6 +3786,11 @@ export function DemoExperience() {
     const next = customMints.includes(m) ? customMints : [...customMints, m];
     setCustomMints(next);
     if (!overrideMint) {
+      invalidateSwapQuote();
+      setSendFeePreview(null);
+      setLinkCreateFeePreview(null);
+      setExitPreview(null);
+      setExitPreviewCtx(null);
       setSelectedAssetKey(m);
       setCustomMintInput("");
     }
@@ -8075,7 +8076,7 @@ export function DemoExperience() {
                         );
                       })()
                     ) : (
-                      <span>Already claimed or empty on {cluster}.</span>
+                      <span>Already claimed or empty on {cluster === "devnet" ? "Devnet" : "Mainnet"}.</span>
                     )}
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
@@ -8263,7 +8264,7 @@ export function DemoExperience() {
                         {showEmptyAssets ? "Hide empty & dust" : `Show all (${hiddenEmptyAssetCount} empty/dust)`}
                       </button>
                     ) : (
-                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Discovered dynamically</span>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Loaded from your wallet</span>
                     )}
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
@@ -9215,10 +9216,12 @@ export function DemoExperience() {
                               })()
                             ) : (
                               <span style={{ color: "var(--muted)" }}>
-                                Already claimed or unfunded on {cluster}
+                                Already claimed or unfunded on {cluster === "devnet" ? "Devnet" : "Mainnet"}
                                 {claimLinkInput.includes("cluster=devnet") && cluster !== "devnet"
                                   ? " (this link URL specifies Devnet — switch network to Devnet above)."
-                                  : "."}
+                                  : !claimLinkInput.includes("cluster=devnet") && cluster === "devnet" && claimLinkInput.includes("http")
+                                    ? " (if this link was created on Mainnet, switch network to Mainnet above)."
+                                    : "."}
                               </span>
                             )}
                           </div>
@@ -9362,7 +9365,7 @@ export function DemoExperience() {
                       </div>
                       {clusterSavedBearerLinks.length === 0 ? (
                         <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "10px 12px", borderRadius: 4, border: "1px dashed var(--rule)" }}>
-                          No active Claim Links on {cluster === "devnet" ? "Devnet" : "Mainnet"} yet. Links you create appear here until claimed or archived.
+                          No saved Claim Links on {cluster === "devnet" ? "Devnet" : "Mainnet"} yet. Links you create appear here with live status until you archive them.
                         </div>
                       ) : (
                         clusterSavedBearerLinks.map((item) => {
@@ -9406,9 +9409,16 @@ export function DemoExperience() {
                                     type="button"
                                     className="btn-secondary"
                                     style={{ fontSize: 12, padding: "6px 10px" }}
-                                    onClick={() => setClaimLinkInput(item.link)}
+                                    onClick={() => {
+                                      setClaimLinkInput(item.link);
+                                      const input = document.querySelector<HTMLInputElement>('input[aria-label="Paste audb1 claim link or URL"]');
+                                      if (input) {
+                                        input.scrollIntoView({ behavior: "smooth", block: "center" });
+                                        input.focus();
+                                      }
+                                    }}
                                   >
-                                    Claim back into my Vault
+                                    Load into Claim form
                                   </button>
                                 )}
                                 {confirmRemoveLink === item.link ? (
@@ -10330,7 +10340,11 @@ export function DemoExperience() {
                         type="text"
                         inputMode="decimal"
                         value={exitAmount}
-                        onChange={(e) => setExitAmount(e.target.value)}
+                        onChange={(e) => {
+                          setExitAmount(e.target.value);
+                          setExitPreview(null);
+                          setExitPreviewCtx(null);
+                        }}
                         placeholder="Maximum available now"
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />

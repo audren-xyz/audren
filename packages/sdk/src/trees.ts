@@ -1698,12 +1698,13 @@ export class AudrenLedgerState {
       try {
         return await AudrenLedgerState.syncFromRpcOnce(rpc, opts, scope, allowCache, seen);
       } catch (err) {
-        if (attempt >= maxAttempts) throw err;
         if (seen.usedCache) {
           defaultLedgerPageCache.evictEpoch(scope, pid, epoch);
           allowCache = false;
+          if (attempt >= maxAttempts) throw err;
           continue;
         }
+        if (attempt >= maxAttempts) throw err;
         if (!seen.poolData || !seen.cfgData) throw err;
         let nowPool: Uint8Array | null = null;
         let nowCfg: Uint8Array | null = null;

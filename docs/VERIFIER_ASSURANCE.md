@@ -89,7 +89,7 @@ Empirically measured on stock `LiteSVM 0.18.3` against the immutable `v1.0.0` EL
 | Pre-upgrade `v1.0.0` `DefiTicket` settled post-upgrade (`0x0E`) | `68,235 CU` | Seamless in-flight DeFi swap completion before catch-up |
 | Permissionless `0x08` Memo Catch-Up (incremental / worst-case 128-entry page) | `6,666 CU` / `34,749 CU` | `< 60,000 CU` budget; gap & out-of-order rejected (`7142`), idempotent replay, 1-bit tamper rejected (`InconsistentSnapshot`) |
 | Permissionless `0x07` Ciphertext Catch-Up | `9,402 CU` | Exact rolling SHA-256 `ct_chain_head` parity & 1-bit tamper rejection |
-| `0x06 RegisterStealthDir` (create / rotate / prefunded PDA) | `21,948 CU` / `20,839 CU` / `15,451 CU` | FIPS 203 §7.2 `EncapsulationKeyCheck` across all 768 coeffs (`7110`), fits inside legacy `25,000 CU` & `40,000 CU` SDK budget |
+| `0x06 RegisterStealthDir` (create / rotate / prefunded PDA) | `12,948–21,948 CU` / `11,839–20,839 CU` / `15,451 CU` | FIPS 203 §7.2 `EncapsulationKeyCheck` across all 768 coeffs (`7110`), fits inside legacy `25,000 CU` & `40,000 CU` SDK budget |
 | Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL / SPL / T22) | `46,578 CU` / `74,938 CU` / `60,126 CU` | Atomic card replacement + permanent `AUDRCDCL` tombstone + full rollback when `0x0C` fails |
 | `0x05 ExecViaEscrowMasp` high-water mark (USDC -> T22 2.5% fee + partial refund) | `1,354,128 CU` | Cleanly under `1,400,000 CU` ceiling with rolling-history memo auth |
 | Worst-case Depth-30 IMT (`n = 1,073,741,823`, `act_d = 30`) `1-in` / `2-in` TX A / `2-in` TX B | `1,232,524 CU` / `1,158,152 CU` / `848,247 CU` | Full `167k–552k CU` headroom under Solana's `1.4M CU` cap |
