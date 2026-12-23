@@ -9,7 +9,7 @@ Enforces:
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
 5. Byte-identical `audren_prover.wasm` mirrors across `target/`, `packages/sdk/wasm/`, and `apps/web/public/wasm/`
-6. Version `1.0.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
+6. Version `1.1.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
 7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `APEX`, `APX8`, `v8.3`, `LMS_H10`, etc.)
 """
 
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TS_CONSTANTS = ROOT / "packages" / "sdk" / "src" / "constants.ts"
-EXPECTED_VERSION = "1.0.0"
+EXPECTED_VERSION = "1.1.0"
 EXPECTED_VERIFY_BASE_IMAGE = (
     "solanafoundation/solana-verifiable-build@sha256:"
     "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
@@ -211,6 +211,24 @@ def check_idl_parity(gen) -> list[str]:
                 f"IDL instruction {ix['name']} declares {len(ix['accounts'])} accounts, "
                 f"below on-chain program minimum {min_req}"
             )
+    # Variant-specific checks for 0x07 / 0x08 (legacy 10 B / 4-acc init + versioned 11 B / 3-acc mode=1 catch-up) & PoolConfig[176..256]
+    for ix_name, chain_field in (("initCiphertextPage", "ct_chain_head"), ("initCompactMemoPage", "memo_chain_head")):
+        a_ix = next(i for i in anchor_obj["instructions"] if i["name"] == ix_name)
+        c_ix = next(i for i in codama_obj["program"]["instructions"] if i["name"] == ix_name)
+        if len(a_ix["accounts"]) != 4 or [a["name"] for a in a_ix["args"]] != ["epoch", "pageId", "bump"]:
+            errs.append(f"Legacy 10 B / 4-account schema drifted for {ix_name}")
+        for label, doc_list in (("Anchor", a_ix["docs"]), ("Codama", c_ix["docs"])):
+            doc_str = " ".join(doc_list)
+            if "mode:u8=1" not in doc_str or chain_field not in doc_str:
+                errs.append(f"{label} IDL {ix_name} missing 11 B mode=1 catch-up documentation ({chain_field})")
+    for label, doc_list in (
+        ("Anchor", next(t["docs"] for t in anchor_obj["types"] if t["name"] == "PoolConfig")),
+        ("Codama", next(a["docs"] for a in codama_obj["program"]["accounts"] if a["name"] == "poolConfig")),
+    ):
+        doc_str = " ".join(doc_list)
+        for field in ("memo_chain_head", "ct_chain_head", "auth_memo_count", "auth_ct_count", "auth_version"):
+            if field not in doc_str:
+                errs.append(f"{label} IDL PoolConfig missing rolling history field {field}")
 
     card_pda_node = next(p for p in codama_obj["program"]["pdas"] if p["name"] == "card")
     card_var_seeds = [s["name"] for s in card_pda_node["seeds"] if s.get("kind") == "variablePdaSeedNode"]
@@ -238,6 +256,17 @@ def check_idl_parity(gen) -> list[str]:
     for name in sorted(ts_consts.keys() & consts.keys()):
         if ts_consts[name] is None or ts_consts[name] != consts[name]:
             errs.append(f"TypeScript {name} = {ts_consts[name]} but Rust {name} = {consts[name]} (None: not an expression this check can evaluate)")
+
+    # Rust-vs-TS CU limit parity for key hardened maintenance & directory instructions
+    ts_cu = {k: int(v.replace("_", "")) for k, v in ts_object(ts_src, "CU_LIMITS", r"([0-9_]+)")}
+    for rust_name, ts_name in (
+        ("CU_LIMIT_REGISTER_STEALTH_DIR", "REGISTER_STEALTH_DIR"),
+        ("CU_LIMIT_HISTORY_CATCH_UP", "HISTORY_CATCH_UP"),
+    ):
+        r_val = consts.get(rust_name)
+        t_val = ts_cu.get(ts_name)
+        if r_val is None or t_val is None or r_val != t_val:
+            errs.append(f"CU limit drift: Rust {rust_name}={r_val} != TS CU_LIMITS.{ts_name}={t_val}")
 
     if canonical_pid not in (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text(encoding="utf-8"):
         errs.append(f"apps/web/lib/protocol.ts does not reference canonical program ID {canonical_pid}")
@@ -330,8 +359,43 @@ def check_wasm_mirrors_and_versions() -> list[str]:
             if not m_len or int(m_len.group(1).replace("_", "")) != actual_bytes:
                 errs.append(f"packages/sdk/src/constants.ts CANONICAL_WASM_BYTES mismatch: pinned={m_len.group(1) if m_len else None} != actual={actual_bytes}")
             pw = ROOT / "apps" / "web" / "public" / "wasm" / "prover-worker.js"
-            if actual_sha not in pw.read_text(encoding="utf-8"):
+            pw_txt = pw.read_text(encoding="utf-8")
+            if actual_sha not in pw_txt:
                 errs.append(f"apps/web/public/wasm/prover-worker.js does not pin actual WASM SHA-256 {actual_sha}")
+            m_pw_bytes = re.search(r"EXPECTED_BYTES\s*=\s*([0-9_]+)", pw_txt)
+            if not m_pw_bytes or int(m_pw_bytes.group(1).replace("_", "")) != actual_bytes:
+                errs.append(f"apps/web/public/wasm/prover-worker.js EXPECTED_BYTES mismatch: != {actual_bytes}")
+            if f"?v={actual_sha[:8]}" not in pw_txt:
+                errs.append(f"apps/web/public/wasm/prover-worker.js DEFAULT_WASM_URL missing ?v={actual_sha[:8]}")
+            proto_txt = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text(encoding="utf-8")
+            m_proto_sha = re.search(r'wasmSha256:\s*"([0-9a-f]{64})"', proto_txt)
+            m_proto_bytes = re.search(r"wasmBytes:\s*([0-9_]+)", proto_txt)
+            if not m_proto_sha or m_proto_sha.group(1) != actual_sha:
+                errs.append(f"apps/web/lib/protocol.ts wasmSha256 mismatch: != {actual_sha}")
+            if not m_proto_bytes or int(m_proto_bytes.group(1).replace("_", "")) != actual_bytes:
+                errs.append(f"apps/web/lib/protocol.ts wasmBytes mismatch: != {actual_bytes}")
+            formatted_bytes = f"{actual_bytes:,}"
+            for llm_rel in ("apps/web/public/llms.txt", "apps/web/public/llms-full.txt"):
+                llm_txt = (ROOT / llm_rel).read_text(encoding="utf-8")
+                if actual_sha not in llm_txt or formatted_bytes not in llm_txt:
+                    errs.append(f"{llm_rel} missing actual WASM size ({formatted_bytes}) or SHA-256 ({actual_sha})")
+
+    # DECS soundness documentation consistency check (Item 1)
+    decs_doc_files = [
+        ROOT / "crates" / "audren-stark-core" / "src" / "smallwood.rs",
+        ROOT / "crates" / "audren-stark-core" / "src" / "gkr.rs",
+        ROOT / "docs" / "ARCHITECTURE.md",
+        ROOT / "docs" / "CRYPTOGRAPHIC_RESPONSE.md",
+        ROOT / "apps" / "web" / "lib" / "protocol.ts",
+        ROOT / "apps" / "web" / "public" / "llms-full.txt",
+    ]
+    for p in decs_doc_files:
+        txt = p.read_text(encoding="utf-8")
+        if "136.99" in txt or "EVERY interactive & batching event is >= 128.10" in txt:
+            errs.append(f"Stale DECS soundness claim found in {p.relative_to(ROOT)}")
+        for req_num in ("133.60", "127.47", "125.99", "126.07"):
+            if req_num not in txt:
+                errs.append(f"Missing updated DECS soundness figure {req_num} in {p.relative_to(ROOT)}")
 
     root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'version\s*=\s*"([^"]+)"', root_toml)

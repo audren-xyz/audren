@@ -44,9 +44,20 @@ test("llms.txt and llms-full.txt match crates/audren-core, the package versions,
     assert.match(text, /https:\/\/devnet-gateway\.audren\.xyz/, `${name} missing Devnet Gateway URL`);
   }
 
-  // 2. Canonical WASM digest present in both llms.txt and llms-full.txt
-  assert.match(llms, /149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15/);
-  assert.match(llmsFull, /149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15/);
+  // 2. Canonical WASM digest & DECS soundness framing present in both llms.txt and llms-full.txt
+  assert.match(llms, /52c3a69d6b70a5f5fd3837beaf3744d1024eb7b47759011171e292dde50091c3/);
+  assert.match(llmsFull, /52c3a69d6b70a5f5fd3837beaf3744d1024eb7b47759011171e292dde50091c3/);
+  assert.doesNotMatch(llmsFull, /136\.99|EVERY interactive & batching event is >= 128\.10/);
+  assert.match(llmsFull, /133\.60 b/);
+  assert.match(llmsFull, /127\.47 b/);
+  assert.match(llmsFull, /125\.99 b/);
+  assert.match(llmsFull, /126\.07 b/);
+  const protocolSrc = fs.readFileSync(path.join(webDir, "lib/protocol.ts"), "utf8");
+  assert.doesNotMatch(protocolSrc, /136\.99/);
+  assert.match(protocolSrc, /133\.60 b/);
+  assert.match(protocolSrc, /127\.47 b/);
+  assert.match(protocolSrc, /125\.99 b/);
+  assert.match(protocolSrc, /126\.07 b/);
 
   // 3. Every single one of the 22 instructions (0x01..=0x16) appears in llms-full.txt
   for (let tag = 0x01; tag <= 0x16; tag++) {
@@ -125,7 +136,7 @@ test("Pages show no version badge, and every Program ID they show can be copied 
   ];
   for (const rel of uiFiles) {
     const src = fs.readFileSync(path.join(webDir, rel), "utf8");
-    assert.doesNotMatch(src, /\bv1\.0\.0\b|v\{AUDREN\.version\}/, `${rel} must not render v1.0.0 badge/version copy`);
+    assert.doesNotMatch(src, /\bv1\.(?:0|1)\.0\b|v\{AUDREN\.version\}/, `${rel} must not render release version badge copy`);
   }
   for (const rel of [
     "components/SiteFooter.tsx",

@@ -1,18 +1,24 @@
 //! **100% Post-Quantum Hash-Based Spending Card (`0x0C InitSpendingCard` + `0x0F CardPay` + `0x11 CardReclaim`)**
 //!
 //! - Tweaked-SHA-256 WOTS+ (`W = 16, N = 16 B, 35` chains, **Depth-10 Merkle tree = `1,024` taps**, `896 B` proof,
-//!   monotonic skip-forward `leaf_idx >= next_tap` + `expiry_slot` — **OTS-reuse-proof!**).
+//!   monotonic skip-forward `leaf_idx >= next_tap` + `expiry_slot` prevents on-chain replay of consumed tap indices;
+//!   preventing multi-signature WOTS+ leaf reuse requires exclusive durable local signing state on a single device,
+//!   with independent cards per device for multi-device use).
 //! - **Immutable PDA Seed `["audren_crd", card_id, config_hash]`**, canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`,
 //!   validated `reclaim_dest`, and permanent `16 B` `MAGIC_CARD_CLOSED` tombstone —
 //!   zero init squatting, zero `card_ata` front-running, zero substitute-ATA hijack, zero post-close re-init.
 //! - **1 TX EVEN TODAY on Solana's `4,096 B` cap (`~1.3 KB` wire)**, `< 65,000 CU`, **ZERO per-coffee nullifier rent**,
 //!   funded PRIVATELY & unlinkably from the `889M` `MaspPool` via a single `0x04 SpendMasp`!
 //! - **Lost-Phone Recovery (`0x11 CardReclaim`):**
-//!   - `mode = 0`: Instant **100% Deterministic Stateless Cold-Seed WOTS+ Reclaim** (`576 B` sig over immutable `(card_pda, reclaim_dest)`,
-//!     rebuilding from seed produces bit-for-bit identical signature -> mathematically ZERO OTS reuse possible!)
-//!     -> sweeps 100% strictly to `reclaim_dest` & tombstones card immediately!
+//!   - `mode = 0`: Zero-wait **100% Deterministic Stateless Cold-Seed WOTS+ Reclaim** (`576 B` signature inside a `578 B`
+//!     instruction over immutable `(card_pda, reclaim_dest)`; rebuilding from seed produces the identical signature,
+//!     and the signature is payer-agnostic while SOL/token proceeds route strictly to `reclaim_dest`)
+//!     -> sweeps remaining balance to `reclaim_dest` (subject to applicable Token-2022 transfer fees and retained `16 B`
+//!     tombstone rent; for SPL/Token-2022, closed `card_ata` and excess PDA rent refund to reclaim payer `accounts[0]`)
+//!     and permanently tombstones the card!
 //!   - `mode = 1`: Permissionless Inactivity Timeout Reclaim after `reclaim_after_slot`
-//!     -> sweeps 100% strictly to `reclaim_dest` & tombstones card!
+//!     -> sweeps remaining balance to `reclaim_dest` under the same fee, tombstone-rent, and SPL/Token-2022 excess-rent rules
+//!     and permanently tombstones the card!
 
 use audren_core::MAX_ROUTER_ACCOUNTS;
 use audren_stark_core::{
@@ -275,7 +281,8 @@ pub(crate) fn ix_card_pay(
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
         let next_tap = read_u16_le(&d, 76);
-        // Monotonic skip-forward (`next_tap <= leaf_idx < CARD_MAX_TAPS`) -> ZERO OTS reuse on retry!
+        // On-chain monotonic skip-forward (`next_tap <= leaf_idx < CARD_MAX_TAPS`) blocks replay of consumed indices;
+        // single-device durable local state enforces exclusive leaf allocation across retries.
         if leaf_idx < next_tap || leaf_idx >= CARD_MAX_TAPS {
             return Err(ProgramError::Custom(ERR_CARD_REPLAY));
         }
@@ -456,15 +463,17 @@ pub(crate) fn ix_card_pay(
     Ok(())
 }
 
-/// `0x11 CardReclaim` — **Lost-Phone Spending Card Recovery** (Sweeps 100% strictly to `card.reclaim_dest` & tombstones card!):
-/// - `mode == 0` (**Instant 100% Deterministic Stateless Cold-Seed WOTS+ Reclaim**!):
-///   - Data (`578 B`): `[0x11, 0, sig(576)]`
-///   - Enforces `dest == card.reclaim_dest` and verifies deterministic WOTS+ sig over immutable `(card_pda, reclaim_dest)`
-///     -> sweeps 100% of remaining balance to `card.reclaim_dest` & tombstones card!
+/// `0x11 CardReclaim` — **Lost-Phone Spending Card Recovery** (Sweeps remaining funds to immutable `card.reclaim_dest`
+/// & permanently tombstones the card, retaining `16 B` tombstone rent; SPL/Token-2022 transfers remain subject to
+/// applicable Token-2022 transfer fees, and closed `card_ata` + excess PDA rent refund to reclaim payer `accounts[0]`):
+/// - `mode == 0` (**Zero-Wait Deterministic Stateless Cold-Seed WOTS+ Reclaim**):
+///   - Data (`578 B`): `[0x11, 0, sig(576)]` (payer-agnostic `576 B` signature over immutable `(card_pda, reclaim_dest)`)
+///   - Enforces `dest == card.reclaim_dest` and verifies the deterministic WOTS+ signature over `(card_pda, reclaim_dest)`
+///     -> sweeps remaining balance to `card.reclaim_dest` & tombstones card immediately!
 /// - `mode == 1` (**Permissionless Inactivity Timeout Reclaim**):
 ///   - Data (`2 B`): `[0x11, 1]`
 ///   - Requires `inactivity_slots > 0 && Clock::slot >= reclaim_after_slot && dest == card.reclaim_dest`!
-///   - Sweeps 100% of remaining balance strictly to `card.reclaim_dest` and tombstones card!
+///   - Sweeps remaining balance to `card.reclaim_dest` under the same fee/tombstone/excess-rent rules and tombstones card!
 ///
 /// Accounts:
 /// - SOL:     `[payer (signer, wr), card_pda (wr), dest (wr)]` (3)
@@ -574,7 +583,8 @@ pub(crate) fn ix_card_reclaim(
         return Err(ProgramError::Custom(ERR_CARD_RECLAIM_TOO_EARLY));
     }
 
-    // Sweep 100% of remaining funds to `reclaim_dest` & permanently tombstone CardAccount (+ close `card_ata` for SPL/T22)!
+    // Sweep remaining balance to `reclaim_dest` (subject to T22 transfer fees and retained `16 B` tombstone rent;
+    // SPL/T22 closed `card_ata` + excess PDA rent refund to `accounts[0]`) & permanently tombstone CardAccount!
     if asset_kind == ASSET_NATIVE_SOL {
         if accounts[dest_idx].address() == accounts[1].address() {
             return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));

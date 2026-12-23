@@ -3,7 +3,7 @@
 Audren is a **neutral protocol**: users can pay Solana gas directly (`Direct Self-Pay`) or relay through any permissionless third-party Gateway implementing `audren-gateway/v1`. No Gateway can steal funds, forge a proof, or alter a payment destination — every destination, amount, fee, and router account list is bound inside the user's SmallWood+GKR `domain_ctx` or WOTS+ signature.
 
 Canonical standalone Gateway repository: **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**
-Published npm packages: **`@audren-xyz/gateway-core@1.14.0`** · **`@audren-xyz/gateway-conformance@1.5.1`**
+Published npm packages: **`@audren-xyz/gateway-core@1.15.0`** · **`@audren-xyz/gateway-conformance@1.6.0`**
 
 ## Zero-Lockup Ephemeral Architecture
 
@@ -32,8 +32,8 @@ Or use the interactive zero-code policy builder at **[https://audren.xyz/gateway
 Verify any live Gateway (Mainnet or Devnet) with the open-source conformance harness:
 
 ```bash
-npx --yes @audren-xyz/gateway-conformance@1.5.1 --require-ready https://gateway.audren.xyz
-npx --yes @audren-xyz/gateway-conformance@1.5.1 --require-ready https://devnet-gateway.audren.xyz
+npx --yes @audren-xyz/gateway-conformance@1.6.0 --require-ready https://gateway.audren.xyz
+npx --yes @audren-xyz/gateway-conformance@1.6.0 --require-ready https://devnet-gateway.audren.xyz
 ```
 
 Checks enforced:

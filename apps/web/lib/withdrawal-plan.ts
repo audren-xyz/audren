@@ -1,23 +1,37 @@
 import {
+  ASSET_KIND,
+  CARD_MAX_TAPS,
+  DEFAULT_PROGRAM_ID,
   PAUSE_STATE,
+  PqSpendingCard,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   WSOL_MINT,
+  bytesEqual,
+  cardAtaPda,
+  cardPda,
+  compileLegacyMessage,
+  computeCardConfigHash,
   computeToken2022TransferFee,
   deriveAssetId,
+  deriveCardId,
+  deriveCardSeedsFromMaster,
   formatTokenAmount,
   parseTokenAmount,
   parseU64Decimal,
+  pubkeyBytes,
   selectSpendableNotes,
   type AssetIdKb,
   type GatewayQuoteRequest,
   type AudrenLedgerState,
   type NoteSelectionResult,
+  type ParsedCardAccount,
   type ProofSuiteId,
   type RecoveredNote,
+  type SolanaInstruction,
 } from "@audren-xyz/sdk";
 import { NoteQuotes, largestTwoNotes, largestTwoTotal, notesOfAsset, quotePayment, refusesThisKind, selectionOf, totalOf, type CountNewShards, type QuotedNotes } from "./note-quotes";
-import { runExclusive } from "./named-lock";
+import { hasOriginWebLocks, runExclusive } from "./named-lock";
 
 type ResolvedWithdrawalRoute =
   | "full_exit"
@@ -960,7 +974,16 @@ export function verifySendFeeConfirmation(params: {
 // =============================================================================
 
 export const CARD_TAP_FLOOR_PREFIX = "audren_demo_card_tap_floor_v1:";
+/** Separate local-only sealed key recording whether this browser created the card locally or imported it. NEVER exported in backups. */
+export const CARD_PROVENANCE_PREFIX = "audren_demo_card_prov_v1:";
+/** Sealed wallet-local restore generation incremented on every raw-seed or backup restore to invalidate prior local card provenance. */
+export const WALLET_RESTORE_GEN_KEY = "audren_demo_wallet_restore_gen_v1";
 export const SAVED_BEARER_LINKS_KEY = "audren_demo_bearer_links_v1";
+
+/** Wallet-level restore-generation lock name (MUST be acquired outermost, BEFORE vault lock and per-card locks). */
+export function walletRestoreGenLockName(walletId: string): string {
+  return `audren-wallet-restore-gen:${walletId}`;
+}
 const PENDING_DEFI_TICKETS_KEY = "audren_demo_defi_tickets_v2";
 
 /**
@@ -1073,41 +1096,515 @@ export function planScopedBackupContactsRestore(params: { permissionsState: unkn
   return { byCluster };
 }
 
-export function readCardTapFloor(storage: Storage | null, cardAddress: string): number {
-  if (!storage) return 0;
+export interface InspectableCardStorage extends Pick<Storage, "getItem" | "setItem" | "removeItem"> {
+  readonly length?: number;
+  key?(index: number): string | null;
+  hasEntry?(name: string): boolean;
+}
+
+const CANONICAL_UINT_RE = /^(0|[1-9]\d*)$/;
+
+export type CardTapFloorRead =
+  | { status: "absent"; floor: 0 }
+  | { status: "valid"; floor: number }
+  | { status: "malformed" }
+  | { status: "unreadable" };
+
+/**
+ * Inspects a Spending Card's persisted numeric tap floor (`CARD_TAP_FLOOR_PREFIX`), distinguishing
+ * absent, unreadable/indeterminate (sealed entry present but undecryptable or throwing), malformed,
+ * and valid canonical decimal integers in `0..=1024`.
+ */
+export function inspectCardTapFloor(storage: InspectableCardStorage | null, cardAddress: string): CardTapFloorRead {
+  if (!storage) return { status: "unreadable" };
+  const key = `${CARD_TAP_FLOOR_PREFIX}${cardAddress}`;
   try {
-    const raw = Number(storage.getItem(`${CARD_TAP_FLOOR_PREFIX}${cardAddress}`) ?? "0");
-    return Number.isInteger(raw) && raw >= 0 ? raw : 0;
+    const raw = storage.getItem(key);
+    if (raw === null) {
+      if (typeof storage.hasEntry === "function" && storage.hasEntry(key)) {
+        return { status: "unreadable" };
+      }
+      return { status: "absent", floor: 0 };
+    }
+    if (!CANONICAL_UINT_RE.test(raw)) return { status: "malformed" };
+    const val = Number(raw);
+    if (!Number.isSafeInteger(val) || val < 0 || val > CARD_MAX_TAPS) return { status: "malformed" };
+    return { status: "valid", floor: val };
   } catch {
-    return 0;
+    return { status: "unreadable" };
+  }
+}
+
+export function readCardTapFloor(storage: InspectableCardStorage | null, cardAddress: string): number {
+  const res = inspectCardTapFloor(storage, cardAddress);
+  return res.status === "valid" ? res.floor : 0;
+}
+
+export type WalletRestoreGenerationRead =
+  | { status: "absent"; generation: 0 }
+  | { status: "valid"; generation: number }
+  | { status: "unreadable" };
+
+export function readWalletRestoreGeneration(storage: InspectableCardStorage | null): WalletRestoreGenerationRead {
+  if (!storage) return { status: "unreadable" };
+  try {
+    const raw = storage.getItem(WALLET_RESTORE_GEN_KEY);
+    if (raw === null) {
+      if (typeof storage.hasEntry === "function" && storage.hasEntry(WALLET_RESTORE_GEN_KEY)) {
+        return { status: "unreadable" };
+      }
+      return { status: "absent", generation: 0 };
+    }
+    if (!CANONICAL_UINT_RE.test(raw)) return { status: "unreadable" };
+    const val = Number(raw);
+    if (!Number.isSafeInteger(val) || val < 0) return { status: "unreadable" };
+    return { status: "valid", generation: val };
+  } catch {
+    return { status: "unreadable" };
   }
 }
 
 /**
- * Fail-closed WOTS+ one-time tap reservation: persists `Math.max(chainNextTap, storedFloor) + 1`
- * and reads it back BEFORE returning the leaf index to sign. Throws if storage is unavailable
- * or refuses writes so a failed tap retry can NEVER reuse a WOTS+ leaf index.
+ * Advances and reads back the wallet-local restore generation BEFORE activating a restored seed,
+ * atomically invalidating all prior local Spending Card signing provenance for that wallet (including
+ * cards omitted from older backups). Fails closed if storage cannot persist or read back the update.
  */
-export function reserveCardTapFloor(storage: Storage | null, cardAddress: string, nextTapToPersist: number): void {
+export function advanceWalletRestoreGeneration(
+  storage: InspectableCardStorage | null,
+): { ok: true; generation: number } | { ok: false; reason: string } {
+  if (!storage) return { ok: false, reason: "Browser storage is unavailable." };
+  const cur = readWalletRestoreGeneration(storage);
+  const next = cur.status === "valid" || cur.status === "absent" ? cur.generation + 1 : Math.max(1, Date.now());
+  const nextStr = String(next);
+  try {
+    storage.setItem(WALLET_RESTORE_GEN_KEY, nextStr);
+    const verify = storage.getItem(WALLET_RESTORE_GEN_KEY);
+    if (verify !== nextStr) {
+      return { ok: false, reason: "Restore generation read-back mismatch." };
+    }
+    return { ok: true, generation: next };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type CardProvenanceRead =
+  | { status: "absent" }
+  | { status: "local"; generation: number }
+  | { status: "imported" }
+  | { status: "unreadable" };
+
+export function readCardProvenance(storage: InspectableCardStorage | null, cardAddress: string): CardProvenanceRead {
+  if (!storage) return { status: "unreadable" };
+  const key = `${CARD_PROVENANCE_PREFIX}${cardAddress}`;
+  try {
+    const raw = storage.getItem(key);
+    if (raw === null) {
+      if (typeof storage.hasEntry === "function" && storage.hasEntry(key)) {
+        return { status: "unreadable" };
+      }
+      return { status: "absent" };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { status: "unreadable" };
+    const rec = parsed as { kind?: unknown; generation?: unknown };
+    if (rec.kind === "imported") return { status: "imported" };
+    if (
+      rec.kind === "local" &&
+      typeof rec.generation === "number" &&
+      Number.isSafeInteger(rec.generation) &&
+      rec.generation >= 0
+    ) {
+      return { status: "local", generation: rec.generation };
+    }
+    return { status: "unreadable" };
+  } catch {
+    return { status: "unreadable" };
+  }
+}
+
+/**
+ * Records local Spending Card creation under `audren-card-tap:${cardAddress}`: preserves `max(existingValidFloor, 0)`,
+ * writes and reads back the plain decimal floor FIRST, then writes and reads back `"local"` provenance bound to the
+ * current restore generation LAST so an interrupted write leaves the card fail-closed (reclaim-only).
+ */
+export function markCardLocalCreated(
+  storage: InspectableCardStorage | null,
+  cardAddress: string,
+  generation: number,
+): { ok: true; floor: number } | { ok: false; reason: string } {
+  if (!storage) return { ok: false, reason: "Browser storage is unavailable." };
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    return { ok: false, reason: "Invalid restore generation." };
+  }
+  const existing = inspectCardTapFloor(storage, cardAddress);
+  if (existing.status === "unreadable" || existing.status === "malformed") {
+    return { ok: false, reason: "Existing card tap floor is unreadable or malformed." };
+  }
+  const floor = Math.max(existing.floor, 0);
+  const floorKey = `${CARD_TAP_FLOOR_PREFIX}${cardAddress}`;
+  const provKey = `${CARD_PROVENANCE_PREFIX}${cardAddress}`;
+  const floorStr = String(floor);
+  const provStr = JSON.stringify({ kind: "local", generation });
+  try {
+    storage.setItem(floorKey, floorStr);
+    if (storage.getItem(floorKey) !== floorStr) {
+      return { ok: false, reason: "Tap floor read-back mismatch." };
+    }
+    storage.setItem(provKey, provStr);
+    if (storage.getItem(provKey) !== provStr) {
+      return { ok: false, reason: "Card provenance read-back mismatch." };
+    }
+    return { ok: true, floor };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Exports all valid numeric Spending Card tap floors (`0..=1024`, preserving explicit `"0"`) plus
+ * `__nonce__:` entries for encrypted vault backups. Local-only provenance and restore generation
+ * keys are intentionally excluded from portable backups.
+ */
+export function exportCardTapFloorsStrict(
+  storage: InspectableCardStorage | null,
+  nonceMap: Record<string, number>,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (storage && typeof storage.length === "number" && typeof storage.key === "function") {
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.startsWith(CARD_TAP_FLOOR_PREFIX)) {
+        const cardAddr = k.slice(CARD_TAP_FLOOR_PREFIX.length);
+        const r = inspectCardTapFloor(storage, cardAddr);
+        if (r.status === "valid" && r.floor >= 0) {
+          out[cardAddr] = r.floor;
+        }
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(nonceMap)) {
+    if (Number.isInteger(v) && v >= 0) out[`__nonce__:${k}`] = v;
+  }
+  return out;
+}
+
+/**
+ * Restores Spending Card tap floors from an encrypted backup under per-card locks (`audren-card-tap:${cardPda}`).
+ * Persists `"imported"` provenance BEFORE merging each numeric floor via `max`, and writes explicit `"0"` when
+ * no prior floor exists so zero-floor backups round-trip cleanly without marking cards locally exclusive.
+ */
+export async function restoreCardTapFloorsLocked(
+  storage: InspectableCardStorage | null,
+  raw: Record<string, number> | undefined,
+  withCardLock: <T>(cardPdaAddress: string, fn: () => T | Promise<T>) => Promise<T>,
+): Promise<{
+  nonces: Record<string, number>;
+  attemptedFloors: number;
+  failedFloors: number;
+}> {
+  const nonces: Record<string, number> = {};
+  let attemptedFloors = 0;
+  let failedFloors = 0;
+  if (!raw || typeof raw !== "object") {
+    return { nonces, attemptedFloors, failedFloors };
+  }
+  for (const [k, v] of Object.entries(raw)) {
+    if (!Number.isInteger(v) || v < 0) continue;
+    if (k.startsWith("__nonce__:")) {
+      nonces[k.slice("__nonce__:".length)] = v;
+      continue;
+    }
+    if (v > CARD_MAX_TAPS) continue;
+    attemptedFloors += 1;
+    if (!storage) {
+      failedFloors += 1;
+      continue;
+    }
+    try {
+      await withCardLock(k, () => {
+        const provKey = `${CARD_PROVENANCE_PREFIX}${k}`;
+        const provStr = JSON.stringify({ kind: "imported" });
+        storage.setItem(provKey, provStr);
+        if (storage.getItem(provKey) !== provStr) {
+          throw new Error("provenance read-back mismatch");
+        }
+        const existing = inspectCardTapFloor(storage, k);
+        if (existing.status === "unreadable") {
+          throw new Error("existing floor unreadable");
+        }
+        const target = existing.status === "valid" ? Math.max(existing.floor, v) : v;
+        const shouldWrite = existing.status !== "valid" || target > existing.floor;
+        if (shouldWrite) {
+          const floorKey = `${CARD_TAP_FLOOR_PREFIX}${k}`;
+          const targetStr = String(target);
+          storage.setItem(floorKey, targetStr);
+          if (storage.getItem(floorKey) !== targetStr) {
+            throw new Error("floor read-back mismatch");
+          }
+        }
+      });
+    } catch {
+      failedFloors += 1;
+    }
+  }
+  return { nonces, attemptedFloors, failedFloors };
+}
+
+export type CardTapEligibilityStatus =
+  | "exclusive"
+  | "exhausted"
+  | "no_storage"
+  | "no_web_locks"
+  | "imported"
+  | "stale_generation"
+  | "legacy_unknown"
+  | "unreadable_state";
+
+export interface CardTapEligibility {
+  exclusive: boolean;
+  status: CardTapEligibilityStatus;
+  safeNextTap: number;
+  remainingTaps: number;
+  reason?: string;
+}
+
+/**
+ * Fail-closed Spending Card signing-provenance state machine.
+ * Tapping (`0x0F` / `0x12`) requires:
+ *   1. Working durable storage (`storage !== null`) and readable restore generation,
+ *   2. Enforceable origin-wide Web Locks (`navigator.locks.request`),
+ *   3. A valid canonical numeric floor (`0..=1024`, including `"0"`),
+ *   4. A verified `"local"` provenance record matching the current wallet-local restore generation,
+ *   5. Remaining taps (`Math.max(chainNextTap, floor) < 1024`).
+ * All other states remain reclaim-only via zero-wait deterministic `0x11 CardReclaim mode=0`.
+ */
+export function evaluateCardTapEligibility(params: {
+  storage: InspectableCardStorage | null;
+  cardAddress: string;
+  chainNextTap: number;
+  originWebLocks?: boolean;
+}): CardTapEligibility {
+  const chainTap = Math.max(0, Math.min(CARD_MAX_TAPS, Math.trunc(params.chainNextTap)));
+  if (!params.storage) {
+    return {
+      exclusive: false,
+      status: "no_storage",
+      safeNextTap: chainTap,
+      remainingTaps: Math.max(0, CARD_MAX_TAPS - chainTap),
+      reason:
+        "Protected browser storage is unavailable, so this Card is reclaim-only here. Reclaim funds back to your wallet and open a fresh Card in a browser with durable storage and Web Locks.",
+    };
+  }
+  const webLocksOk = params.originWebLocks ?? hasOriginWebLocks();
+  const floorRead = inspectCardTapFloor(params.storage, params.cardAddress);
+  const effectiveFloor = floorRead.status === "valid" ? floorRead.floor : 0;
+  const safeNextTap = Math.max(chainTap, effectiveFloor);
+  const remainingTaps = Math.max(0, CARD_MAX_TAPS - safeNextTap);
+
+  if (!webLocksOk) {
+    return {
+      exclusive: false,
+      status: "no_web_locks",
+      safeNextTap,
+      remainingTaps,
+      reason:
+        "This browser does not support origin-wide Web Locks to prevent concurrent tabs from reusing a one-time signature. Reclaim this Card and open a fresh Card in a browser with durable storage and Web Locks.",
+    };
+  }
+
+  const genRead = readWalletRestoreGeneration(params.storage);
+  const provRead = readCardProvenance(params.storage, params.cardAddress);
+  if (
+    genRead.status === "unreadable" ||
+    floorRead.status === "unreadable" ||
+    floorRead.status === "malformed" ||
+    provRead.status === "unreadable"
+  ) {
+    return {
+      exclusive: false,
+      status: "unreadable_state",
+      safeNextTap,
+      remainingTaps,
+      reason:
+        "This Card's local signing state could not be verified safely, so tapping is disabled. Reclaim remaining funds via instant cold-seed recovery and open a fresh Card.",
+    };
+  }
+
+  if (provRead.status === "imported") {
+    return {
+      exclusive: false,
+      status: "imported",
+      safeNextTap,
+      remainingTaps,
+      reason:
+        "This Card was restored from a backup or another device and is reclaim-only to prevent one-time signature reuse. Reclaim remaining funds (instant, zero wait) and open a fresh Card.",
+    };
+  }
+
+  if (provRead.status === "absent" || floorRead.status === "absent") {
+    return {
+      exclusive: false,
+      status: "legacy_unknown",
+      safeNextTap,
+      remainingTaps,
+      reason:
+        "This Card lacks verified exclusive local provenance in this browser, so tapping is disabled to protect its one-time signatures. Reclaim remaining funds (instant, zero wait) and open a fresh Card.",
+    };
+  }
+
+  if (provRead.generation !== genRead.generation) {
+    return {
+      exclusive: false,
+      status: "stale_generation",
+      safeNextTap,
+      remainingTaps,
+      reason:
+        "This wallet seed was restored in this browser after this Card was created, so this Card is now reclaim-only to prevent cross-device signature reuse. Reclaim remaining funds and open a fresh Card.",
+    };
+  }
+
+  if (safeNextTap >= CARD_MAX_TAPS) {
+    return {
+      exclusive: false,
+      status: "exhausted",
+      safeNextTap: CARD_MAX_TAPS,
+      remainingTaps: 0,
+      reason: "All 1,024 one-time taps on this Card have been used. Reclaim remaining funds and open a fresh Card.",
+    };
+  }
+
+  return {
+    exclusive: true,
+    status: "exclusive",
+    safeNextTap,
+    remainingTaps,
+  };
+}
+
+/**
+ * Verifies full wallet-derived ownership binding of an on-chain 288-byte active Spending Card:
+ * exact `cardId`, `wotsRoot` (signing root), `recoveryRoot`, `configHash`, canonical `cardPda`,
+ * and canonical `cardAtaPda`. Must run before cold reclaim (when uncached), funding, or tapping
+ * so a look-alike account carrying this wallet's `cardId`/`recoveryRoot` with a foreign `wotsRoot`
+ * can never be mistaken for this wallet's card.
+ */
+export function verifyDiscoveredCardOwnership(params: {
+  masterSeed32: Uint8Array;
+  effectiveCardNonce: number;
+  parsedCard: ParsedCardAccount;
+  cardPdaAddress: string;
+  programId?: string;
+}): { ok: true; signer: PqSpendingCard } | { ok: false; reason: string } {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const p = params.parsedCard;
+  const isSol = p.assetKind === ASSET_KIND.NATIVE_SOL;
+  const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(p.mintKey);
+  const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(params.masterSeed32, params.effectiveCardNonce);
+  const expectedCardId = deriveCardId({
+    cardSeed,
+    recoverySeed,
+    nonce32,
+    assetKind: p.assetKind,
+    mintKey,
+    reclaimDest: p.reclaimDest,
+    inactivitySlots: p.inactivitySlots,
+  });
+  if (!bytesEqual(expectedCardId, p.cardId)) {
+    return { ok: false, reason: "On-chain cardId does not match this wallet's derived Spending Card." };
+  }
+  const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, expectedCardId, p.nextTap);
+  if (!bytesEqual(signer.recoveryRoot, p.recoveryRoot)) {
+    return { ok: false, reason: "On-chain recoveryRoot does not match this wallet's recovery key." };
+  }
+  if (!bytesEqual(signer.root, p.wotsRoot)) {
+    return { ok: false, reason: "On-chain signing root (wotsRoot) belongs to a different key — look-alike Card rejected." };
+  }
+  const expectedCfgHash = computeCardConfigHash({
+    assetKind: p.assetKind,
+    mintKey,
+    wotsRoot: signer.root,
+    recoveryRoot: signer.recoveryRoot,
+    reclaimDest: p.reclaimDest,
+    inactivitySlots: p.inactivitySlots,
+  });
+  if (!bytesEqual(expectedCfgHash, p.configHash)) {
+    return { ok: false, reason: "On-chain configHash does not match derived Card parameters." };
+  }
+  const expectedPda = cardPda(pid, expectedCardId, expectedCfgHash).address;
+  if (expectedPda !== params.cardPdaAddress) {
+    return { ok: false, reason: "Card address does not match canonical PDA for these parameters." };
+  }
+  if (!isSol && p.cardAtaKey !== cardAtaPda(pid, expectedPda).address) {
+    return { ok: false, reason: "Card token account does not match canonical card_ata PDA." };
+  }
+  return { ok: true, signer };
+}
+
+/**
+ * Preflights exact serialized wire size for optional atomic `[...(ataIx), 0x11 CardReclaim, 0x0C InitSpendingCard]`,
+ * returning `"atomic"` when the complete signed legacy transaction fits `<= 1,232 B` (or `"split_2tx"` otherwise).
+ */
+export function selectAtomicOrSplitReclaimPlan(params: {
+  feePayer: string;
+  recentBlockhash: string;
+  reclaimIxs: readonly SolanaInstruction[];
+  replaceIxs: readonly SolanaInstruction[];
+  maxLegacyBytes?: number;
+}): { mode: "atomic"; wireBytes: number } | { mode: "split_2tx"; combinedWireBytes: number } {
+  const maxBytes = params.maxLegacyBytes ?? 1_232;
+  const combined = [...params.reclaimIxs, ...params.replaceIxs];
+  const compiled = compileLegacyMessage({
+    feePayer: params.feePayer,
+    recentBlockhash: params.recentBlockhash,
+    instructions: combined,
+  });
+  const sigCountBytes = compiled.numRequiredSignatures < 128 ? 1 : 2;
+  const wireBytes = sigCountBytes + compiled.numRequiredSignatures * 64 + compiled.messageBytes.byteLength;
+  if (wireBytes <= maxBytes) {
+    return { mode: "atomic", wireBytes };
+  }
+  return { mode: "split_2tx", combinedWireBytes: wireBytes };
+}
+
+/**
+ * Fail-closed WOTS+ one-time tap reservation: persists `Math.max(chainNextTap, storedFloor) + 1`
+ * as a canonical decimal string and reads it back BEFORE returning the leaf index to sign.
+ * Throws if storage is unavailable, unreadable, or refuses writes so a failed tap retry can NEVER
+ * reuse a WOTS+ leaf index (only valid on locally exclusive cards guarded by origin-wide Web Locks).
+ */
+export function reserveCardTapFloor(
+  storage: InspectableCardStorage | null,
+  cardAddress: string,
+  nextTapToPersist: number,
+): void {
   if (!storage) {
     throw new Error("Browser storage is unavailable — cannot safely advance one-time Spending Card counter without risking signature reuse.");
   }
   const key = `${CARD_TAP_FLOOR_PREFIX}${cardAddress}`;
-  const prev = readCardTapFloor(storage, cardAddress);
+  const inspected = inspectCardTapFloor(storage, cardAddress);
+  if (inspected.status === "unreadable" || inspected.status === "malformed") {
+    throw new Error(
+      "Stored Spending Card counter is unreadable or malformed — tapping disabled to prevent one-time signature reuse. Reclaim remaining funds and open a fresh Card.",
+    );
+  }
+  const prev = inspected.floor;
   if (prev >= nextTapToPersist) {
     throw new Error(
       `One-time Spending Card tap #${nextTapToPersist - 1} was already reserved (stored floor is ${prev}) — possibly in another tab. Refresh Card status before retrying.`,
     );
   }
+  const expectedStr = String(nextTapToPersist);
   try {
-    storage.setItem(key, String(nextTapToPersist));
-    const readBack = Number(storage.getItem(key) ?? "-1");
-    if (!Number.isInteger(readBack) || readBack < nextTapToPersist) {
+    storage.setItem(key, expectedStr);
+    const readBackRaw = storage.getItem(key);
+    const readBack = readBackRaw !== null && CANONICAL_UINT_RE.test(readBackRaw) ? Number(readBackRaw) : -1;
+    if (!Number.isSafeInteger(readBack) || readBack < nextTapToPersist) {
       throw new Error("read-back mismatch");
     }
   } catch (err) {
     throw new Error(
-      `Could not durably save Spending Card tap counter (${err instanceof Error ? err.message : String(err)}). Enable browser storage before tapping.`,
+      `Could not durably save Spending Card tap counter (${err instanceof Error ? err.message : String(err)}). Reclaim this Card and open a fresh one in a browser with durable storage and Web Locks.`,
     );
   }
 }

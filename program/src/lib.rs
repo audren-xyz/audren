@@ -286,6 +286,7 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
         cd[32..64].copy_from_slice(&auth_key);
         cd[64..96].copy_from_slice(&guardian);
         cd[168..176].copy_from_slice(&min_ckpt_interval.to_le_bytes());
+        cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
     }
     Ok(())
 }
@@ -681,9 +682,10 @@ fn ix_register_stealth_dir(program_id: &Address, accounts: &mut [AccountView], d
     }
     let pk_b: [u8; 32] = data[3..35].try_into().unwrap();
     let xwing_pk = &data[35..35 + XWING_PK_BYTES];
-    if is_all_zero(&pk_b) || is_all_zero(xwing_pk) {
+    if is_all_zero(&pk_b) {
         return Err(ProgramError::Custom(ERR_BAD_NOTE));
     }
+    validate_xwing_pk_onchain(xwing_pk)?;
     let _ = digest_from_bytes(&pk_b).map_err(ProgramError::Custom)?;
     let mut owner_key = [0u8; 32];
     owner_key.copy_from_slice(accounts[0].address().as_ref());
@@ -712,12 +714,17 @@ fn ix_register_stealth_dir(program_id: &Address, accounts: &mut [AccountView], d
 }
 
 // =============================================================================
-// 0x07 InitCiphertextPage (`9,600 B`, sequential `page_id <= active_ct_page + 2`, idempotent!):
-//   data: [disc(1), epoch(4), page_id(4), bump(1)] = 10 B
-//   accounts: [payer, pool_config, ct_page, system_prog] (4)
+// 0x07 InitCiphertextPage (`9,600 B`, sequential `page_id <= active_ct_page + 2`, idempotent!)
+//   Init form (10 B):    [disc(1), epoch(4), page_id(4), bump(1)]
+//     accounts (4):      [payer (SW), pool_config (R), ct_page (W), system_prog (R)]
+//   Catch-up form (11 B): [disc(1), epoch(4), page_id(4), bump(1), mode=1(1)]
+//     accounts (3):      [payer (SW), pool_config (W), ct_page (R)]
 // =============================================================================
 #[inline(never)]
 fn ix_init_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() == 11 {
+        return ix_catch_up_ciphertext_page(program_id, accounts, data);
+    }
     if data.len() != 10 || accounts.len() < 4 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -760,13 +767,115 @@ fn ix_init_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], d
     Ok(())
 }
 
+#[inline(never)]
+fn ix_catch_up_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data[10] != HISTORY_CATCH_UP_MODE || accounts.len() < 3 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !accounts[1].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[2].owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+    let epoch = read_u32_le(data, 1);
+    let page_id = read_u32_le(data, 5);
+    let bump = data[9];
+    let cfg = read_pool_config(program_id, &accounts[1], epoch)?;
+    if page_id > cfg.active_ct_page {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    let ep_b = epoch.to_le_bytes();
+    let pg_b = page_id.to_le_bytes();
+    check_canonical_pda(program_id, &accounts[2], &[b"audren_ct", &ep_b, &pg_b], bump)?;
+
+    let (auth_count, mut head) = {
+        let cd = accounts[1].try_borrow()?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32]);
+        (read_u32_le(&cd, POOL_CFG_AUTH_CT_COUNT_OFF), h)
+    };
+
+    let d = accounts[2].try_borrow()?;
+    if d.len() != CT_PAGE_SIZE || d[0..8] != MAGIC_CTP || read_u32_le(&d, 8) != epoch || d[20] != bump {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    if read_u32_le(&d, 12) != page_id {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    let write_off = read_u16_le(&d, 16) as usize;
+    let count = read_u16_le(&d, 18) as usize;
+    if count > CT_PAGE_CAP || write_off != CT_PAGE_HDR + count * CT_REC_TOTAL {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    if page_id < cfg.active_ct_page {
+        if count != CT_PAGE_CAP {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+        }
+    } else if count >= CT_PAGE_CAP {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    let base_ord = page_id
+        .checked_mul(CT_PAGE_CAP as u32)
+        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+    let end_ord = base_ord
+        .checked_add(count as u32)
+        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+    if auth_count < base_ord {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    if page_id == cfg.active_ct_page && auth_count > end_ord {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    for i in 0..count {
+        let off = CT_PAGE_HDR + i * CT_REC_TOTAL;
+        if read_u16_le(&d, off) as usize != STEALTH_XWING_MAIL_BYTES
+            || d[off + 2] != 0
+            || d[off + 3] != KEM_MODE_XWING
+            || d[off + 11] != 0
+            || d[off + 8..off + 11] != d[off + CT_REC_HDR + 1_120..off + CT_REC_HDR + 1_123]
+        {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+        }
+    }
+    if auth_count >= end_ord {
+        return Ok(());
+    }
+    let start_idx = (auth_count - base_ord) as usize;
+    for i in start_idx..count {
+        let off = CT_PAGE_HDR + i * CT_REC_TOTAL;
+        head = hash_history_step(
+            DOM_MAIL_CHAIN,
+            program_id,
+            epoch,
+            base_ord + i as u32,
+            &head,
+            &d[off..off + CT_REC_TOTAL],
+        );
+    }
+    drop(d);
+    let mut cd = accounts[1].try_borrow_mut()?;
+    cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32].copy_from_slice(&head);
+    cd[POOL_CFG_AUTH_CT_COUNT_OFF..POOL_CFG_AUTH_CT_COUNT_OFF + 4].copy_from_slice(&end_ord.to_le_bytes());
+    cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+    Ok(())
+}
+
 // =============================================================================
-// 0x08 InitCompactMemoPage (`8,256 B`, sequential `page_id <= active_memo_page + 2`, idempotent!):
-//   data: [disc(1), epoch(4), page_id(4), bump(1)] = 10 B
-//   accounts: [payer, pool_config, memo_page, system_prog] (4)
+// 0x08 InitCompactMemoPage (`8,256 B`, sequential `page_id <= active_memo_page + 2`, idempotent!)
+//   Init form (10 B):    [disc(1), epoch(4), page_id(4), bump(1)]
+//     accounts (4):      [payer (SW), pool_config (R), memo_page (W), system_prog (R)]
+//   Catch-up form (11 B): [disc(1), epoch(4), page_id(4), bump(1), mode=1(1)]
+//     accounts (3):      [payer (SW), pool_config (W), memo_page (R)]
 // =============================================================================
 #[inline(never)]
 fn ix_init_compact_memo_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() == 11 {
+        return ix_catch_up_compact_memo_page(program_id, accounts, data);
+    }
     if data.len() != 10 || accounts.len() < 4 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -805,6 +914,97 @@ fn ix_init_compact_memo_page(program_id: &Address, accounts: &mut [AccountView],
     d[8..12].copy_from_slice(&ep_b);
     d[12..16].copy_from_slice(&pg_b);
     d[18] = bump;
+    Ok(())
+}
+
+#[inline(never)]
+fn ix_catch_up_compact_memo_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data[10] != HISTORY_CATCH_UP_MODE || accounts.len() < 3 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !accounts[1].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[2].owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+    let epoch = read_u32_le(data, 1);
+    let page_id = read_u32_le(data, 5);
+    let bump = data[9];
+    let cfg = read_pool_config(program_id, &accounts[1], epoch)?;
+    if page_id > cfg.active_memo_page {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    let ep_b = epoch.to_le_bytes();
+    let pg_b = page_id.to_le_bytes();
+    check_canonical_pda(program_id, &accounts[2], &[b"audren_memo", &ep_b, &pg_b], bump)?;
+
+    let (auth_count, mut head) = {
+        let cd = accounts[1].try_borrow()?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32]);
+        (read_u32_le(&cd, POOL_CFG_AUTH_MEMO_COUNT_OFF), h)
+    };
+
+    let d = accounts[2].try_borrow()?;
+    if d.len() != COMPACT_MEMO_PAGE_SIZE || d[0..8] != MAGIC_CMP || read_u32_le(&d, 8) != epoch || d[18] != bump {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    if read_u32_le(&d, 12) != page_id {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    let count = read_u16_le(&d, 16) as usize;
+    if count > COMPACT_MEMO_CAP {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    if page_id < cfg.active_memo_page {
+        if count != COMPACT_MEMO_CAP {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+        }
+    } else if count >= COMPACT_MEMO_CAP {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    let base_ord = page_id
+        .checked_mul(COMPACT_MEMO_CAP as u32)
+        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+    let end_ord = base_ord
+        .checked_add(count as u32)
+        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+    if auth_count < base_ord {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    if page_id == cfg.active_memo_page && auth_count > end_ord {
+        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+    }
+    for i in 0..count {
+        let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+        if d[off] != 0 || d[off + 5] > MEMO_FLAG_CONTACT_CH {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+        }
+    }
+    if auth_count >= end_ord {
+        return Ok(());
+    }
+    let start_idx = (auth_count - base_ord) as usize;
+    for i in start_idx..count {
+        let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+        head = hash_history_step(
+            DOM_MEMO_CHAIN,
+            program_id,
+            epoch,
+            base_ord + i as u32,
+            &head,
+            &d[off..off + COMPACT_MEMO_ENTRY],
+        );
+    }
+    drop(d);
+    let mut cd = accounts[1].try_borrow_mut()?;
+    cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32].copy_from_slice(&head);
+    cd[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&end_ord.to_le_bytes());
+    cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
     Ok(())
 }
 
@@ -1159,6 +1359,33 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
     }
 }
 
+#[inline(always)]
+fn validate_xwing_pk_onchain(xwing_pk: &[u8]) -> ProgramResult {
+    if xwing_pk.len() != XWING_PK_BYTES {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    // Authoritative FIPS 203 §7.2 `EncapsulationKeyCheck` over all 384 3-byte groups (768 packed 12-bit
+    // coefficients `< 3329` in `xwing_pk[0..1152]`), combined in one pass with Audren's whole-key nonzero policy.
+    let mut nonzero: u16 = 0;
+    let mut i = 0usize;
+    while i < 1_152 {
+        let x = xwing_pk[i];
+        let y = xwing_pk[i + 1];
+        let z = xwing_pk[i + 2];
+        let a = (x as u16) | (((y & 0x0f) as u16) << 8);
+        let b = ((y >> 4) as u16) | ((z as u16) << 4);
+        if a >= 3329 || b >= 3329 {
+            return Err(ProgramError::Custom(ERR_BAD_NOTE));
+        }
+        nonzero |= a | b;
+        i += 3;
+    }
+    if nonzero == 0 && is_all_zero(&xwing_pk[1_152..XWING_PK_BYTES]) {
+        return Err(ProgramError::Custom(ERR_BAD_NOTE));
+    }
+    Ok(())
+}
+
 // =============================================================================
 // 0x16 PinCheckpoint (Permissionless time-spaced 1.6 KB Active-Peaks Pin):
 //   data: [0x16] (1 B)
@@ -1172,4 +1399,93 @@ fn ix_pin_checkpoint(program_id: &Address, accounts: &mut [AccountView], data: &
     let (left, right) = accounts.split_at_mut(2);
     let _ = pin_checkpoint_ring(program_id, &left[0], &left[1], &mut right[0])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_coeff12(pk: &mut [u8], idx: usize, val: u16) {
+        let pair = idx / 2;
+        let off = pair * 3;
+        if idx % 2 == 0 {
+            pk[off] = (val & 0xff) as u8;
+            pk[off + 1] = (pk[off + 1] & 0xf0) | (((val >> 8) & 0x0f) as u8);
+        } else {
+            pk[off + 1] = (pk[off + 1] & 0x0f) | (((val & 0x0f) as u8) << 4);
+            pk[off + 2] = ((val >> 4) & 0xff) as u8;
+        }
+    }
+
+    #[test]
+    fn fips203_0x06_all_768_boundaries_and_zero_panic_fuzz() {
+        // 1. All-zero rejected (`ERR_BAD_NOTE`)
+        assert_eq!(
+            validate_xwing_pk_onchain(&[0u8; XWING_PK_BYTES]),
+            Err(ProgramError::Custom(ERR_BAD_NOTE))
+        );
+        // 2. Nonzero only in rho/x25519 tail accepted
+        let mut tail_nz = [0u8; XWING_PK_BYTES];
+        tail_nz[XWING_PK_BYTES - 1] = 1;
+        assert_eq!(validate_xwing_pk_onchain(&tail_nz), Ok(()));
+        // 3. Every single one of 768 packed 12-bit coefficient positions: 3328 accepted, 3329 rejected!
+        for idx in 0..768 {
+            let mut pk = [0u8; XWING_PK_BYTES];
+            set_coeff12(&mut pk, idx, 3328);
+            assert_eq!(validate_xwing_pk_onchain(&pk), Ok(()), "coeff {idx}=3328 must pass");
+            set_coeff12(&mut pk, idx, 3329);
+            assert_eq!(
+                validate_xwing_pk_onchain(&pk),
+                Err(ProgramError::Custom(ERR_BAD_NOTE)),
+                "coeff {idx}=3329 must reject with ERR_BAD_NOTE"
+            );
+            set_coeff12(&mut pk, idx, 4095);
+            assert_eq!(
+                validate_xwing_pk_onchain(&pk),
+                Err(ProgramError::Custom(ERR_BAD_NOTE)),
+                "coeff {idx}=4095 must reject"
+            );
+        }
+        // 4. Zero-panic fuzz across arbitrary lengths and random bytes for 0x06 and PoolConfig history parser
+        let mut seed = 0x5151_9090_DEAD_BEEFu64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..512 {
+            let len = if i % 4 == 0 { XWING_PK_BYTES } else { (next_u64() as usize) % 1400 };
+            let mut buf = std::vec![0u8; len];
+            for b in &mut buf {
+                *b = (next_u64() & 0xff) as u8;
+            }
+            let _ = validate_xwing_pk_onchain(&buf);
+
+            let mut cfg = [0u8; POOL_CONFIG_SIZE];
+            cfg[0..8].copy_from_slice(&MAGIC_CFG);
+            for b in &mut cfg[POOL_CFG_MEMO_HEAD_OFF..POOL_CONFIG_SIZE] {
+                *b = (next_u64() & 0xff) as u8;
+            }
+            let _ = validate_pool_config_history(&cfg);
+        }
+        // 5. PoolConfig history invariants: v0 zero ok, v0 nonzero err, v1 zero ok, v1 bad tail err, v2 err
+        let mut cfg = [0u8; POOL_CONFIG_SIZE];
+        cfg[0..8].copy_from_slice(&MAGIC_CFG);
+        assert_eq!(validate_pool_config_history(&cfg), Ok(0));
+        cfg[POOL_CFG_MEMO_HEAD_OFF] = 1;
+        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
+        cfg[POOL_CFG_MEMO_HEAD_OFF] = 0;
+        cfg[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+        assert_eq!(validate_pool_config_history(&cfg), Ok(POOL_CFG_AUTH_VERSION_V1));
+        cfg[POOL_CFG_MEMO_HEAD_OFF] = 1; // count=0 with nonzero head -> reject
+        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
+        cfg[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(validate_pool_config_history(&cfg), Ok(POOL_CFG_AUTH_VERSION_V1));
+        cfg[POOL_CONFIG_SIZE - 1] = 1; // nonzero reserved tail -> reject
+        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
+        cfg[POOL_CONFIG_SIZE - 1] = 0;
+        cfg[POOL_CFG_AUTH_VERSION_OFF] = 2; // unsupported version -> reject
+        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
+    }
 }

@@ -47,10 +47,15 @@ jobs:
           COMMIT="$(git rev-parse HEAD)"
           echo "BUILT_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
           python3 - "$COMMIT" /tmp/elf-info.json <<'PY'
-          import datetime, json, os, pathlib, re, sys
+          import datetime, json, os, pathlib, re, subprocess, sys
           commit = sys.argv[1]
           info = json.loads(pathlib.Path(sys.argv[2]).read_text())
           base_image = "solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
+          prog_toml = pathlib.Path("program/Cargo.toml").read_text(encoding="utf-8")
+          m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', prog_toml)
+          if not m_ver:
+              sys.exit("Missing version in program/Cargo.toml")
+          version = m_ver.group(1)
           proto = pathlib.Path("apps/web/lib/protocol.ts").read_text(encoding="utf-8")
           m_sha = re.search(r'programSha256:\s*"([0-9a-f]{64})"', proto)
           m_exec = re.search(r'programExecutableHash:\s*"([0-9a-f]{64})"', proto)
@@ -62,26 +67,37 @@ jobs:
               sys.exit("Missing programExecutableHash pin in apps/web/lib/protocol.ts")
           if m_exec.group(1) != info["executable_hash"]:
               sys.exit(f"Built ELF executable hash ({info['executable_hash']}) != pinned protocol.ts ({m_exec.group(1)})")
+          git_obj = lambda spec: subprocess.check_output(["git", "rev-parse", spec], text=True).strip()
           meta = {
+              "schema_version": 2,
+              "version": version,
               "head_commit": commit,
-              "elf_bytes": info["elf_bytes"],
+              "program_tree": git_obj(f"{commit}:program"),
+              "core_tree": git_obj(f"{commit}:crates/audren-core"),
+              "stark_core_tree": git_obj(f"{commit}:crates/audren-stark-core"),
+              "root_cargo_toml_blob": git_obj(f"{commit}:Cargo.toml"),
               "elf_sha256": info["elf_sha256"],
               "executable_hash": info["executable_hash"],
-              "sbf_arch": "v3",
+              "elf_bytes": info["elf_bytes"],
+              "worktree_clean": True,
+              "agave_version": "4.3.0",
               "tools_version": "v1.57",
+              "sbf_arch": "v3",
               "base_image": base_image,
               "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }
           out_dir = pathlib.Path("program/target/deploy")
           (out_dir / "audren.verifiable.json").write_text(json.dumps(meta, indent=2) + "\n")
           (out_dir / "audren.so.sha256").write_text(
+              f"# Audren v{version} Deterministic sBPFv3 Verifiable Build\n"
               f"# Commit: {commit}\n"
               f"# Base Image: {base_image}\n"
               f"# solana-verify executable hash: {info['executable_hash']}\n"
+              f"# ELF bytes: {info['elf_bytes']}\n"
               f"{info['elf_sha256']}  audren.so\n"
           )
           summary = (
-              f"### Audren Deterministic Docker sBPFv3 Build\n\n"
+              f"### Audren Deterministic Docker sBPFv3 Build (v{version})\n\n"
               f"| Field | Value |\n|---|---|\n"
               f"| **Commit** | `{commit}` |\n"
               f"| **ELF Size** | `{info['elf_bytes']:,} B` |\n"

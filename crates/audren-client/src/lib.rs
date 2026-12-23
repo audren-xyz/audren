@@ -32,11 +32,12 @@ use audren_prover::{
         decode_bearer_link, decode_fvk, decode_ivk, encode_bearer_link, encode_compact_address,
         encode_full_address, encode_fvk, encode_ivk,
     },
-    compute_card_config_hash, derive_asset_id, derive_bearer_note_keys, derive_card_id,
+    compute_card_config_hash, ct_eq_3, derive_asset_id, derive_bearer_note_keys, derive_card_id,
     digest_to_bytes, hash_nullifier_checked, sha256_slices, AudrenIdentity, AudrenPublicAddress,
     ContactChannel, Digest, EphemeralDefiBundle, FullViewingKey, HostSha256, IncomingViewingKey,
     Kb, PqSpendingCard, XWingScanner, CH_DIR_INIT_TO_RESP,
 };
+pub use audren_prover::{DOM_CARD_SWAP_RAND16, DOM_CARD_TAP_RAND16};
 use audren_stark_core::wallet::pq_wallet::{send_stealth_xwing_deterministic, DecryptedNote};
 use sha2::{Digest as Sha2Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -701,9 +702,11 @@ impl AudrenWallet {
     /// [`AudrenLedgerState::reconstruct_imt_from_nf_pages`]; a link is reported claimable when at
     /// least one of its notes is absent from that set.
     ///
-    /// Discovery reads `CompactMemoPage` payloads, which are not committed on-chain: an RPC that
-    /// withholds memos can hide links and lower `next_unused_index`. A wallet that creates links
-    /// must persist the highest `link_index` it has used and never go below it.
+    /// Discovery reads `CompactMemoPage` payloads. Once caught up (`PoolConfig.auth_version == 1`),
+    /// `PoolConfig.memo_chain_head` authenticates the exact covered prefix `[0..auth_memo_count)`
+    /// when anchored to an honest RPC; uncovered active-page entries or a dishonest/stale RPC
+    /// supplying both anchors and pages can still hide links and lower `next_unused_index`. A wallet
+    /// that creates links must persist the highest `link_index` it has used and never go below it.
     #[allow(clippy::too_many_arguments)]
     pub fn scan_sender_bearer_links(
         &self,
@@ -741,7 +744,7 @@ impl AudrenWallet {
             for m in &candidate_memos {
                 let mut okm = Zeroizing::new([0u8; 67]);
                 hkdf_sha256_expand(&*self_bk, &m.payload[..12], b"AUDREN-SELF|", &mut *okm);
-                if m.view_tag == okm[64..67] {
+                if ct_eq_3(&m.view_tag, &[okm[64], okm[65], okm[66]]) {
                     view_tag_hit = true;
                     break;
                 }
@@ -1034,10 +1037,11 @@ fn card_chain_secret(seed: &[u8; 32], card_id: &[u8; 32], leaf_idx: u16, chain: 
     buf[42..74].copy_from_slice(card_id);
     buf[74..76].copy_from_slice(&leaf_idx.to_le_bytes());
     buf[76] = chain;
-    let d: [u8; 32] = Sha256::digest(buf).into();
+    let mut d: [u8; 32] = Sha256::digest(buf).into();
     buf.zeroize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[..16]);
+    d.zeroize();
     out
 }
 
@@ -1088,6 +1092,7 @@ pub fn derive_card_recovery_root(recovery_seed: &[u8; 32], card_id: &[u8; 32]) -
             cur = next;
         }
         pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+        cur.zeroize();
     }
     card_hash_wots_pk(card_id, CARD_REC_LEAF_DOMAIN, &pk_flat)
 }
@@ -1100,9 +1105,10 @@ pub fn sign_card_cold_reclaim_fast(
     card_pda: &[u8; 32],
     reclaim_dest: &[u8; 32],
 ) -> [u8; CARD_RECLAIM_SIG_LEN] {
-    let r_hash = sha256_slices(&[b"AUDR-REC-R16||", recovery_seed, card_id, card_pda, reclaim_dest]);
+    let mut r_hash = sha256_slices(&[b"AUDR-REC-R16||", recovery_seed, card_id, card_pda, reclaim_dest]);
     let mut rand16 = [0u8; 16];
     rand16.copy_from_slice(&r_hash[..16]);
+    r_hash.zeroize();
 
     let mut msg = [0u8; 94];
     msg[0..14].copy_from_slice(b"AUDR-CARD-REC|");
@@ -1117,7 +1123,9 @@ pub fn sign_card_cold_reclaim_fast(
     for ch in 0..WOTS_CHAINS {
         let mut cur = card_chain_secret(recovery_seed, card_id, CARD_REC_LEAF_DOMAIN, ch as u8);
         for s in 0..digits[ch] {
-            cur = card_wots_step(card_id, CARD_REC_LEAF_DOMAIN, ch as u8, s, &cur);
+            let next = card_wots_step(card_id, CARD_REC_LEAF_DOMAIN, ch as u8, s, &cur);
+            cur.zeroize();
+            cur = next;
         }
         sig[16 + ch * WOTS_N..16 + (ch + 1) * WOTS_N].copy_from_slice(&cur);
         cur.zeroize();
@@ -1125,19 +1133,7 @@ pub fn sign_card_cold_reclaim_fast(
     sig
 }
 
-/// Domain separator for the deterministic `rand16` of a `0x0F CardPay` tap signature.
-pub const DOM_CARD_TAP_RAND16: &[u8] = b"AUDR-TAP-R16||";
-/// Domain separator for the deterministic `rand16` of a `0x12 CardSwap` signature.
-pub const DOM_CARD_SWAP_RAND16: &[u8] = b"AUDR-SWP-R16||";
-
-/// Deterministic `rand16` for a `0x0F CardPay` tap: the first 16 bytes of
-/// `SHA256("AUDR-TAP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
-/// recipient || relayer || amount_le || fee_le || flags)`.
-///
-/// `rand16` is part of the signed WOTS+ message, so a fresh random value on every call would turn
-/// a retry of the *same* payment into a second, different signature under the same one-time leaf
-/// key. Deriving it from the card secret and the exact message makes signing a pure function:
-/// an identical retry, on any device restored from the same seed, yields the identical signature.
+/// Deterministic `rand16` for a `0x0F CardPay` tap (delegates to `audren_stark_core::wallet::card_pq::derive_card_tap_rand16`).
 #[allow(clippy::too_many_arguments)]
 pub fn derive_card_tap_rand16(
     card_seed: &[u8; 32],
@@ -1151,28 +1147,22 @@ pub fn derive_card_tap_rand16(
     fee: u64,
     flags: u8,
 ) -> [u8; 16] {
-    let d = Zeroizing::new(sha256_slices(&[
-        DOM_CARD_TAP_RAND16,
+    audren_prover::derive_card_tap_rand16(
+        HostSha256,
         card_seed,
         card_id,
         card_pda,
-        &leaf_idx.to_le_bytes(),
-        &expiry_slot.to_le_bytes(),
+        leaf_idx,
+        expiry_slot,
         recipient,
         relayer,
-        &amount.to_le_bytes(),
-        &fee.to_le_bytes(),
-        &[flags],
-    ]));
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d[..16]);
-    out
+        amount,
+        fee,
+        flags,
+    )
 }
 
-/// Deterministic `rand16` for a `0x12 CardSwap`: the first 16 bytes of
-/// `SHA256("AUDR-SWP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
-/// dst_ata || router_prog || bound_payer || max_in_le || min_out_le || flags || router_ix_hash ||
-/// router_accs_hash)`. Same purpose as [`derive_card_tap_rand16`].
+/// Deterministic `rand16` for a `0x12 CardSwap` (delegates to `audren_stark_core::wallet::card_pq::derive_card_swap_rand16`).
 #[allow(clippy::too_many_arguments)]
 pub fn derive_card_swap_rand16(
     card_seed: &[u8; 32],
@@ -1189,25 +1179,22 @@ pub fn derive_card_swap_rand16(
     router_ix_hash: &[u8; 32],
     router_accs_hash: &[u8; 32],
 ) -> [u8; 16] {
-    let d = Zeroizing::new(sha256_slices(&[
-        DOM_CARD_SWAP_RAND16,
+    audren_prover::derive_card_swap_rand16(
+        HostSha256,
         card_seed,
         card_id,
         card_pda,
-        &leaf_idx.to_le_bytes(),
-        &expiry_slot.to_le_bytes(),
+        leaf_idx,
+        expiry_slot,
         dst_ata,
         router_prog,
         bound_payer,
-        &max_in.to_le_bytes(),
-        &min_out.to_le_bytes(),
-        &[flags],
+        max_in,
+        min_out,
+        flags,
         router_ix_hash,
         router_accs_hash,
-    ]));
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d[..16]);
-    out
+    )
 }
 
 /// Sign a `0x0F CardPay` tap with the deterministic [`derive_card_tap_rand16`].
@@ -1234,19 +1221,7 @@ pub fn sign_card_tap<E, F: FnOnce(u16) -> Result<(), E>>(
     expiry_slot: u64,
     persist_next_tap: F,
 ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
-    let rand16 = derive_card_tap_rand16(
-        &card.card_seed,
-        &card.card_id,
-        card_pda,
-        leaf_idx,
-        expiry_slot,
-        recipient,
-        relayer,
-        amount,
-        fee,
-        flags,
-    );
-    card.sign_tap_persisted(
+    card.sign_tap_persisted_deterministic(
         HostSha256,
         card_pda,
         leaf_idx,
@@ -1256,7 +1231,6 @@ pub fn sign_card_tap<E, F: FnOnce(u16) -> Result<(), E>>(
         fee,
         flags,
         expiry_slot,
-        rand16,
         persist_next_tap,
     )
 }
@@ -1279,22 +1253,7 @@ pub fn sign_card_swap<E, F: FnOnce(u16) -> Result<(), E>>(
     router_accs_hash: &[u8; 32],
     persist_next_tap: F,
 ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
-    let rand16 = derive_card_swap_rand16(
-        &card.card_seed,
-        &card.card_id,
-        card_pda,
-        leaf_idx,
-        expiry_slot,
-        dst_ata,
-        router_prog,
-        bound_payer,
-        max_in,
-        min_out,
-        flags,
-        router_ix_hash,
-        router_accs_hash,
-    );
-    card.sign_swap_persisted(
+    card.sign_swap_persisted_deterministic(
         HostSha256,
         card_pda,
         leaf_idx,
@@ -1307,7 +1266,6 @@ pub fn sign_card_swap<E, F: FnOnce(u16) -> Result<(), E>>(
         expiry_slot,
         router_ix_hash,
         router_accs_hash,
-        rand16,
         persist_next_tap,
     )
 }

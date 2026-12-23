@@ -58,8 +58,8 @@
     "spend_ctx_hex": "0608d1b72b68047277abe5a30d62b163f72196bf02185a269ed6d665e8555feb",
     "sw_union_cm_chg_hex": "0520f7166ea2ed70df198f327ce06963747f8631a8247c25f3f4eb3d1de32938",
     "sw_union_nf1_hex": "e0e157078895862ffc2a9a67f8aaf448ef143d2063f8393a0c3c0d2f00db4a03",
-    "sw_union_proof_len": 14975,
-    "sw_union_proof_sha256_hex": "7629729c7db78963664668e8853b8023358234209eb3607205e770fb8286bf56"
+    "sw_union_proof_len": 15007,
+    "sw_union_proof_sha256_hex": "d6bde791ba38d7d1b58999ef90b84c9895661a53826308832333b3d9cd6c323f"
   },
   "imt_depth": 30,
   "merkle_depth_4ary": 11,

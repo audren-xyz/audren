@@ -54,7 +54,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "recovery",
     category: "Recovery",
     q: "If I lose my phone or close my browser, can I recover my money?",
-    a: "Before adding funds, open Seed & backup in your wallet. Store your recovery seed securely offline. Never share it. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, unclaimed seed-derived Claim Links, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels, Claim Links made from a random seed or more than 100 numbers after the last funded one, and local Spending Card counters so repeat transfers stay cheap and cards resume seamlessly.",
+    a: "Before adding funds, open Seed & backup in your wallet. Store your recovery seed securely offline. Never share it. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, unclaimed seed-derived Claim Links, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels, Claim Links made from a random seed or more than 100 numbers after the last funded one, and saved Spending Card counters. To prevent one-time signature reuse across devices, restored Spending Cards are reclaim-only: sweep their remaining funds immediately (zero wait) and open a fresh Card on the restored device.",
   },
   {
     id: "gateways",

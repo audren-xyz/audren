@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/sdk",
-  "version": "1.23.0",
+  "version": "1.24.0",
   "type": "module",
   "sideEffects": false,
   "description": "Optional TypeScript SDK for Audren — private payments on Solana: multi-asset Shielded Vault, Everyday Spending Cards, isolated DeFi escrows, Proof Permissions, Contact Channels, and direct Solana RPC recovery.",
@@ -58,7 +58,7 @@
   "dependencies": {
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
-    "@noble/post-quantum": "^0.8.0"
+    "@noble/post-quantum": "0.8.0"
   },
   "scripts": {
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.build.json",

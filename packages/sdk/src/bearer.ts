@@ -8,6 +8,7 @@
  * Matches `crates/audren-client/src/lib.rs::derive_bearer_note_keys` byte-for-byte.
  */
 
+import { sha256 } from "@noble/hashes/sha2.js";
 import { hkdfSha256 } from "./aead.js";
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
 import { DEFAULT_PROGRAM_ID, MEMO_FLAG, SELF_BACKUP_LEN, VIEW_TAG_LEN } from "./constants.js";
@@ -115,11 +116,70 @@ export function createSenderBearerClaimLink(
  */
 export const BEARER_LINK_GAP_LIMIT = 100;
 
+interface BearerNegCacheEntry {
+  prefixCount: number;
+  prefixHashHex: string;
+  /** Maps visited link index -> exact `candidateMemos` prefix count certified negative (no view-tag match). */
+  emptyIndices: Map<bigint, number>;
+}
+
+const BEARER_NEG_CACHE_MAX_SCOPES = 32;
+const BEARER_NEG_CACHE_MAX_INDICES_PER_SCOPE = 65_536;
+const bearerNegCache = new Map<string, BearerNegCacheEntry>();
+
+function bearerCacheScopeKey(masterSeed32: Uint8Array, scope: SenderBearerScope): string {
+  const seedHash = bytesToHex(sha256(masterSeed32));
+  const pidHex = bytesToHex(resolveProgramIdBytes(scope.programId));
+  return `${seedHash}|${scope.cluster.trim()}|${pidHex}|${scope.epoch ?? 0}`;
+}
+
+function hashCandidateMemoPrefix(
+  candidateMemos: ReadonlyArray<{ globalPos: number; flags: number; viewTag: Uint8Array; payload: Uint8Array }>,
+  prefixCount: number,
+): { prefixHashHex: string; fullHashHex: string } {
+  const hasher = sha256.create();
+  const flagBuf = new Uint8Array(1);
+  let prefixHashHex = "";
+  const clampedPrefix = Math.min(prefixCount, candidateMemos.length);
+  for (let i = 0; i < candidateMemos.length; i++) {
+    if (i === clampedPrefix) {
+      prefixHashHex = bytesToHex(hasher.clone().digest());
+    }
+    const m = candidateMemos[i];
+    hasher.update(u32le(m.globalPos));
+    flagBuf[0] = m.flags & 0xff;
+    hasher.update(flagBuf);
+    hasher.update(m.viewTag);
+    hasher.update(m.payload);
+  }
+  const fullHashHex = bytesToHex(hasher.digest());
+  if (clampedPrefix === candidateMemos.length) {
+    prefixHashHex = fullHashHex;
+  }
+  return { prefixHashHex, fullHashHex };
+}
+
+/** Clears the session-only negative-only Claim Link prefilter cache (call on wallet lock, seed switch, or ledger-floor reset). */
+export function clearSenderBearerScanCache(): void {
+  bearerNegCache.clear();
+}
+
+/** Returns diagnostic counters for the session-only Claim Link prefilter cache. */
+export function getSenderBearerScanCacheStats(): { scopes: number; emptyEntries: number } {
+  let emptyEntries = 0;
+  for (const v of bearerNegCache.values()) emptyEntries += v.emptyIndices.size;
+  return { scopes: bearerNegCache.size, emptyEntries };
+}
+
 /** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links funded via zero-KEM
  * `55 B` `SelfBackup` memos (`DEPOSIT_SB`, `SPEND_CHG_SB`, `CONTACT_CH`) using BIP-44 gap scanning,
  * scoped to `(programId, cluster, ledger.epoch)`.
  * Claimed links reset the gap counter so later unclaimed links are always found, and `truncated`
- * reports whether `maxScan` was reached before encountering `gapLimit` empty slots. */
+ * reports whether `maxScan` was reached before encountering `gapLimit` empty slots.
+ *
+ * Uses a dispensable session-only per-index negative-only view-tag prefilter cache that preserves
+ * exact cold-scan equivalence across arbitrary `startIndex`, `minNextIndex`, `gapLimit`, `maxScan`,
+ * and `spentNullifiers` calls. */
 export function scanSenderBearerLinks(
   masterSeed32: Uint8Array,
   ledger: AudrenLedgerState,
@@ -133,11 +193,14 @@ export function scanSenderBearerLinks(
     gapLimit?: number;
     /**
      * Highest link index this sender has already handed out, plus one, from the sender's own durable
-     * record. Unused indices below it do not count towards `gapLimit`. Funding memos carry no on-chain
-     * commitment, so a ledger source can hide them; with this floor a hidden memo can never make
-     * `nextUnusedIndex` point at an index that was already used.
+     * record. Unused indices below it do not count towards `gapLimit`. While `PoolConfig` authenticates
+     * covered memo prefixes via rolling SHA-256, mutable active pages, uncovered records, and unanchored
+     * or stale ledger sources can still omit an in-flight or recent funding memo; with this floor a
+     * hidden or pending memo can never make `nextUnusedIndex` point at an index that was already used.
      */
     minNextIndex?: number | bigint;
+    /** Enable session-only per-index negative-only prefilter cache (default `true`; set `false` for forced cold scan). */
+    useSessionCache?: boolean;
   },
 ): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint; truncated: boolean } {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
@@ -167,21 +230,67 @@ export function scanSenderBearerLinks(
       m.payload.length === SELF_BACKUP_LEN &&
       (m.flags === MEMO_FLAG.DEPOSIT_SB || m.flags === MEMO_FLAG.SPEND_CHG_SB || m.flags === MEMO_FLAG.CONTACT_CH),
   );
+
+  const useCache = opts.useSessionCache !== false;
+  let cacheEntry: BearerNegCacheEntry | null = null;
+  if (useCache) {
+    const scopeKey = bearerCacheScopeKey(masterSeed32, scope);
+    let existing = bearerNegCache.get(scopeKey);
+    if (existing) {
+      // Refresh LRU position.
+      bearerNegCache.delete(scopeKey);
+      bearerNegCache.set(scopeKey, existing);
+    } else {
+      if (bearerNegCache.size >= BEARER_NEG_CACHE_MAX_SCOPES) {
+        const oldest = bearerNegCache.keys().next().value;
+        if (oldest !== undefined) bearerNegCache.delete(oldest);
+      }
+      existing = { prefixCount: 0, prefixHashHex: "", emptyIndices: new Map() };
+      bearerNegCache.set(scopeKey, existing);
+    }
+
+    if (existing.prefixCount > candidateMemos.length || existing.prefixCount === 0) {
+      if (existing.prefixCount > candidateMemos.length) {
+        existing.emptyIndices.clear();
+        existing.prefixCount = 0;
+      }
+      const { fullHashHex } = hashCandidateMemoPrefix(candidateMemos, 0);
+      existing.prefixCount = candidateMemos.length;
+      existing.prefixHashHex = fullHashHex;
+    } else {
+      const { prefixHashHex, fullHashHex } = hashCandidateMemoPrefix(candidateMemos, existing.prefixCount);
+      if (prefixHashHex !== existing.prefixHashHex) {
+        existing.emptyIndices.clear();
+      }
+      existing.prefixCount = candidateMemos.length;
+      existing.prefixHashHex = fullHashHex;
+    }
+    cacheEntry = existing;
+  }
+
   for (let off = 0; off < maxScan; off++) {
     const linkIndex = start + BigInt(off);
     const bearerSeed = deriveSenderBearerSeed(masterSeed32, linkIndex, scope);
     const idSeed = sha256Slices(BEARER_ID_TAG, bearerSeed);
     const selfBackupKey = sha256Slices(SELF_BK_TAG, idSeed);
+    const certifiedCount = cacheEntry ? (cacheEntry.emptyIndices.get(linkIndex) ?? 0) : 0;
     let viewTagHit = false;
-    for (let mi = 0; mi < candidateMemos.length; mi++) {
+    for (let mi = certifiedCount; mi < candidateMemos.length; mi++) {
       const m = candidateMemos[mi];
       const okm = hkdfSha256(selfBackupKey, m.payload.subarray(0, 12), SELF_BACKUP_HKDF_INFO, 67);
-      if (m.viewTag[0] === okm[64] && m.viewTag[1] === okm[65] && m.viewTag[2] === okm[66]) {
+      if (((m.viewTag[0] ^ okm[64]) | (m.viewTag[1] ^ okm[65]) | (m.viewTag[2] ^ okm[66])) === 0) {
         viewTagHit = true;
         break;
       }
     }
     if (!viewTagHit) {
+      if (cacheEntry) {
+        if (!cacheEntry.emptyIndices.has(linkIndex) && cacheEntry.emptyIndices.size >= BEARER_NEG_CACHE_MAX_INDICES_PER_SCOPE) {
+          const oldestIdx = cacheEntry.emptyIndices.keys().next().value;
+          if (oldestIdx !== undefined) cacheEntry.emptyIndices.delete(oldestIdx);
+        }
+        cacheEntry.emptyIndices.set(linkIndex, candidateMemos.length);
+      }
       if (linkIndex >= floor) gap += 1;
       if (gap >= gapLimit) {
         hitGap = true;
@@ -189,6 +298,8 @@ export function scanSenderBearerLinks(
       }
       continue;
     }
+    // Positive hit (including false-positive view tag): NEVER cache `linkIndex`!
+    if (cacheEntry) cacheEntry.emptyIndices.delete(linkIndex);
     const { wallet } = deriveBearerNoteKeys(bearerSeed);
     const { notes: allNotes, unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers: spent });
     if (allNotes.length === 0) {

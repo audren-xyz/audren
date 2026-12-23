@@ -1,6 +1,6 @@
 # AudrenSDK for Swift (iOS 15+ / macOS 13+)
 
-Optional native Swift SDK for **Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`), generated via UniFFI `0.32.2` over `audren-ffi`: `72` functions, `40` records (the `12` that carry secrets print `<REDACTED>`), and one error type with `7` cases. Provides private Vault wallets, authenticated ledger recovery from caller-supplied Solana account data (note commitments checked against the `MaspPool` roots, spent nullifiers against the `ImtShard` roots), encrypted Contact Channels, Everyday Spending Cards, Mode 1 receipt and Mode 3 Proof Permission verification, and native local spend proofs. The SDK performs no network I/O: the host fetches accounts and passes their raw data.
+Optional native Swift SDK for **Audren** (`v1.1.0`, `PROTOCOL_VERSION = 1`), generated via UniFFI `0.32.2` over `audren-ffi`: `73` functions, `40` records (the `12` that carry secrets print `<REDACTED>`), and one error type with `7` cases. Provides private Vault wallets, authenticated ledger recovery from caller-supplied Solana account data (note commitments checked against the `MaspPool` roots, spent nullifiers against the `ImtShard` roots, and authenticated memo/mail history prefixes against the `PoolConfig` rolling SHA-256 chain heads), encrypted Contact Channels, Everyday Spending Cards, Mode 1 receipt and Mode 3 Proof Permission verification, and native local spend proofs. The SDK performs no network I/O: the host fetches accounts and passes their raw data.
 
 ```bash
 cargo +1.97.1 build -p audren-ffi --release
@@ -9,13 +9,20 @@ cargo +1.97.1 build -p audren-ffi --release
 
 ## Reading the ledger
 
-`audrenPlanLedgerFetch(poolData:cfgData:)` returns how many pages of each kind to fetch (it throws `PageBudgetExceeded` for a ledger above `maxPages`, by default `32,768` pages, before the host derives a single address); `audrenGmaRecoverWallet(masterSeed:ledger:maxChannelRotations:)` checks the leaf and nullifier pages against the on-chain roots and returns the wallet's notes plus `floors`. Memo and mail pages (`CompactMemoPage`, `CiphertextPage`) have no on-chain commitment and are checked for structure and completeness only, so a dishonest endpoint can hide an incoming payment until you read from an honest one. Every read names its `epoch` (default `0`): accounts that report another epoch are refused, so an endpoint cannot answer with a different epoch's ledger. Store `floors` per `(cluster, program, epoch)` and pass it back as `FfiLedgerAccounts.floors` on the next read of that epoch: an endpoint then cannot serve an older snapshot. `audrenVerifySelectiveDisclosureBundle` takes and returns the same `floors` record.
+`audrenPlanLedgerFetch(poolData:cfgData:)` returns how many pages of each kind to fetch (it throws `PageBudgetExceeded` for a ledger above `maxPages`, by default `32,768` pages, before the host derives a single address); `audrenGmaRecoverWallet(masterSeed:ledger:maxChannelRotations:)` (and `audrenGmaRecoverWalletForProgram(...)` for custom deployments) checks the leaf pages against the `MaspPool` roots, nullifier pages against the `ImtShard` roots, and the authenticated `CompactMemoPage` / `CiphertextPage` prefixes (`auth_memo_count` / `auth_ct_count`) against the `PoolConfig` rolling SHA-256 chain heads, returning the wallet's notes plus `floors`. Mutable active pages and any uncovered records beyond the authenticated prefix are checked for structure and completeness only (and Gateway-only reads without independent RPC anchors are self-consistency checks only — a dishonest RPC supplying both anchors and pages can still present a stale or forked view). Every read names its `epoch` (default `0`): accounts that report another epoch are refused, so an endpoint cannot answer with a different epoch's ledger. Store `floors` per `(cluster, program, epoch)` and pass it back as `FfiLedgerAccounts.floors` on the next read of that epoch: an endpoint then cannot serve an older snapshot. `audrenVerifySelectiveDisclosureBundle` takes and returns the same `floors` record.
 
-A failed read throws an error case that names the cause: `MalformedAccount` (an account is not what its address must hold), `InconsistentSnapshot` (the accounts do not describe one chain state, e.g. a deposit landed between two reads) or `StaleSnapshot` (older than `floors`). Read again only when the `MaspPool` bytes changed since they were read, at most `4` attempts in total; when they did not change, the same read cannot succeed:
+A failed read throws an error case that names the cause: `MalformedAccount` (an account is not what its address must hold), `InconsistentSnapshot` (the accounts do not describe one chain state, e.g. a deposit or history catch-up landed between two reads) or `StaleSnapshot` (older than `floors`). Read again only when either the `MaspPool` **or** `PoolConfig` bytes changed since they were read, at most `4` attempts in total; when neither changed, the same read cannot succeed:
 
 ```swift
-func shouldReadAgain(_ error: Error, poolAtRead: Data, poolNow: Data, attempt: Int) -> Bool {
-    guard attempt < 4, poolNow != poolAtRead else { return false }
+func shouldReadAgain(
+    _ error: Error,
+    poolAtRead: Data,
+    poolNow: Data,
+    cfgAtRead: Data,
+    cfgNow: Data,
+    attempt: Int
+) -> Bool {
+    guard attempt < 4, (poolNow != poolAtRead || cfgNow != cfgAtRead) else { return false }
     switch error {
     case AudrenFfiError.InconsistentSnapshot, AudrenFfiError.StaleSnapshot, AudrenFfiError.MalformedAccount:
         return true

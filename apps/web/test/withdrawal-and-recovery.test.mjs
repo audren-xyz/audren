@@ -8,8 +8,10 @@ import { Worker } from "node:worker_threads";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ACTIVE_SLOTS,
+  ASSET_KIND,
   AudrenLedgerState,
   AudrenWallet,
+  CARD_ACCOUNT_SIZE,
   COMPACT_MEMO_ENTRY,
   COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
@@ -24,14 +26,28 @@ import {
   MEMO_FLAG,
   PAUSE_STATE,
   POOL_CONFIG_SIZE,
+  PqSpendingCard,
   RedundantForestClient,
+  SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   USDC_MINT,
   WSOL_MINT,
+  associatedTokenAddress,
+  base58Decode,
+  base58Encode,
+  buildCreateAtaIdempotentIx,
+  cardAtaPda,
+  cardPda,
+  computeCardConfigHash,
   deriveAssetId,
+  deriveCardId,
+  deriveCardSeedsFromMaster,
   digestToBytes,
   generateEd25519Signer,
+  ixCardReclaim,
+  ixInitSpendingCard,
+  parseCardState,
   sealSelfBackupRandom,
   utf8,
   zeroDigest,
@@ -53,35 +69,50 @@ const {
   safelyClearEmptyDirectBurner,
 } = await loadLib("direct-recovery");
 const {
+  CARD_PROVENANCE_PREFIX,
+  CARD_TAP_FLOOR_PREFIX,
+  WALLET_RESTORE_GEN_KEY,
+  advanceWalletRestoreGeneration,
   canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
   clusterCardNonceOffset,
+  evaluateCardTapEligibility,
+  exportCardTapFloorsStrict,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
+  inspectCardTapFloor,
   isSendQuoteReusable,
   isWithdrawalQuoteReusable,
   claimLinkIsFunded,
   loadBearerLinks,
   loadPendingDefiTickets,
+  markCardLocalCreated,
   mergeBearerLinkLists,
   mergeRestoredBearerLinks,
   mutateBearerLinksLocked,
   parseStrictWebAmount,
   persistBearerLinksStrict,
+  readCardProvenance,
   readCardTapFloor,
+  readWalletRestoreGeneration,
   removePendingDefiTicket,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
+  restoreCardTapFloorsLocked,
+  selectAtomicOrSplitReclaimPlan,
   upsertBearerLinkStrictLocked,
   upsertPendingDefiTicket,
+  verifyDiscoveredCardOwnership,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
+  walletRestoreGenLockName,
   newImtShardsOf,
   quotedNotes,
   quotePreview,
 } = await loadLib("withdrawal-plan");
+const { runExclusive } = await loadLib("named-lock");
 const { notesOfAsset } = await loadLib("note-quotes");
 
 const PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
@@ -1284,7 +1315,7 @@ function buildVerifiedGmaWithDeposits(entries) {
     const gpos = forest.append(e.cm);
     lp.set(digestToBytes(e.cm), LEAF_PAGE_HDR + i * 32);
     const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-    mp[off] = 1;
+    mp[off] = 0;
     mdv.setUint32(off + 1, gpos, true);
     mp[off + 5] = MEMO_FLAG.DEPOSIT_SB;
     mp.set(e.viewTag, off + 6);
@@ -2138,4 +2169,322 @@ test("Direct Self-Pay: Recover SOL returns everything a session holds and keeps 
   const offline = start({}, { down: true });
   await assert.rejects(offline.recover(), /RPC down/);
   assert.ok(offline.kept());
+});
+
+test("Item 3: Fail-closed Spending Card provenance state machine, legacy migration, restore generation, look-alike guard, & atomic 0x11+0x0C", async () => {
+  const mkStore = (initial = {}, hiddenEntries = new Set()) => {
+    const map = new Map(Object.entries(initial));
+    return {
+      get length() { return map.size; },
+      key(i) { return Array.from(map.keys())[i] ?? null; },
+      getItem(k) { return map.has(k) ? map.get(k) : null; },
+      setItem(k, v) { map.set(k, String(v)); },
+      removeItem(k) { map.delete(k); },
+      clear() { map.clear(); },
+      hasEntry(k) { return map.has(k) || hiddenEntries.has(k); },
+      _map: map,
+    };
+  };
+
+  // 1. Legacy decimal string WITHOUT provenance record -> floor preserved, tapping DISABLED (legacy_unknown / reclaim-only)
+  const legacyStore = mkStore({ [`${CARD_TAP_FLOOR_PREFIX}LegacyCard`]: "7", unrelatedKey: "hello" });
+  assert.equal(readCardTapFloor(legacyStore, "LegacyCard"), 7);
+  const legacyElig = evaluateCardTapEligibility({
+    storage: legacyStore,
+    cardAddress: "LegacyCard",
+    chainNextTap: 0,
+    originWebLocks: true,
+  });
+  assert.equal(legacyElig.exclusive, false);
+  assert.equal(legacyElig.status, "legacy_unknown");
+  assert.equal(legacyElig.safeNextTap, 7);
+
+  // 2. Withheld first tap (`nextTap == 0`, no provenance) -> NOT exclusive!
+  const withheldElig = evaluateCardTapEligibility({
+    storage: mkStore(),
+    cardAddress: "WithheldCard",
+    chainNextTap: 0,
+    originWebLocks: true,
+  });
+  assert.equal(withheldElig.exclusive, false);
+  assert.equal(withheldElig.status, "legacy_unknown");
+
+  // 3. Local creation -> plain decimal `"0"` floor FIRST, then `"local"` provenance matching current generation LAST -> exclusive!
+  const localStore = mkStore();
+  const created = markCardLocalCreated(localStore, "CardA", 0);
+  assert.equal(created.ok, true);
+  assert.equal(localStore.getItem(`${CARD_TAP_FLOOR_PREFIX}CardA`), "0");
+  assert.deepEqual(readCardProvenance(localStore, "CardA"), { status: "local", generation: 0 });
+  const localElig = evaluateCardTapEligibility({
+    storage: localStore,
+    cardAddress: "CardA",
+    chainNextTap: 0,
+    originWebLocks: true,
+  });
+  assert.equal(localElig.exclusive, true);
+  assert.equal(localElig.remainingTaps, 1024);
+
+  // Missing origin Web Locks disables tapping while preserving floor/reclaim availability!
+  const noLocksElig = evaluateCardTapEligibility({
+    storage: localStore,
+    cardAddress: "CardA",
+    chainNextTap: 0,
+    originWebLocks: false,
+  });
+  assert.equal(noLocksElig.exclusive, false);
+  assert.equal(noLocksElig.status, "no_web_locks");
+
+  // 4. Zero-floor backup export & restore round-trip: `"0"` exported, provenance excluded, restored card becomes `"imported"` & reclaim-only!
+  const exported = exportCardTapFloorsStrict(localStore, { "mainnet-beta:SOL": 0 });
+  assert.equal(exported["CardA"], 0, "explicit 0 floor must be exported");
+  assert.equal(exported["__nonce__:mainnet-beta:SOL"], 0);
+  for (const k of Object.keys(exported)) {
+    assert.ok(!k.includes("prov") && !k.includes("gen"), "local-only provenance/gen must never be exported");
+  }
+
+  // Same-seed older-backup omitted-entry invalidation via wallet-local restore generation!
+  const genAdv = advanceWalletRestoreGeneration(localStore);
+  assert.equal(genAdv.ok, true);
+  assert.equal(genAdv.generation, 1);
+  assert.deepEqual(readWalletRestoreGeneration(localStore), { status: "valid", generation: 1 });
+  // CardA was NOT in an older backup, yet advancing restore generation invalidates its prior gen-0 local provenance!
+  const staleElig = evaluateCardTapEligibility({
+    storage: localStore,
+    cardAddress: "CardA",
+    chainNextTap: 0,
+    originWebLocks: true,
+  });
+  assert.equal(staleElig.exclusive, false);
+  assert.equal(staleElig.status, "stale_generation");
+  // Floor > chain, lower imported floor, and explicit "0" round-trip on fresh store
+  const freshStore = mkStore();
+  const restored = await restoreCardTapFloorsLocked(
+    freshStore,
+    { CardA: 0, CardHigh: 12, "__nonce__:mainnet-beta:SOL": 2 },
+    async (cPda, fn) => runExclusive(`audren-card-tap:${cPda}`, fn),
+  );
+  assert.equal(restored.failedFloors, 0);
+  assert.equal(freshStore.getItem(`${CARD_TAP_FLOOR_PREFIX}CardA`), "0");
+  assert.deepEqual(readCardProvenance(freshStore, "CardA"), { status: "imported" });
+  const importedElig = evaluateCardTapEligibility({
+    storage: freshStore,
+    cardAddress: "CardA",
+    chainNextTap: 0,
+    originWebLocks: true,
+  });
+  assert.equal(importedElig.exclusive, false);
+  assert.equal(importedElig.status, "imported");
+  // Lower imported floor never lowers an existing higher floor
+  await restoreCardTapFloorsLocked(
+    freshStore,
+    { CardHigh: 4 },
+    async (cPda, fn) => runExclusive(`audren-card-tap:${cPda}`, fn),
+  );
+  assert.equal(readCardTapFloor(freshStore, "CardHigh"), 12);
+
+  // 5. Unreadable/indeterminate (via hasEntry), malformed, exhausted 1024, blocked storage, interrupted write
+  const unreadableStore = mkStore({}, new Set([`${CARD_TAP_FLOOR_PREFIX}HiddenCard`]));
+  assert.deepEqual(inspectCardTapFloor(unreadableStore, "HiddenCard"), { status: "unreadable" });
+  assert.equal(
+    evaluateCardTapEligibility({ storage: unreadableStore, cardAddress: "HiddenCard", chainNextTap: 0, originWebLocks: true }).status,
+    "unreadable_state",
+  );
+  const malformedStore = mkStore({ [`${CARD_TAP_FLOOR_PREFIX}BadCard`]: "not-a-number" });
+  assert.deepEqual(inspectCardTapFloor(malformedStore, "BadCard"), { status: "malformed" });
+  assert.equal(
+    evaluateCardTapEligibility({ storage: malformedStore, cardAddress: "BadCard", chainNextTap: 0, originWebLocks: true }).status,
+    "unreadable_state",
+  );
+  // Exhausted 1024
+  const exStore = mkStore();
+  markCardLocalCreated(exStore, "FullCard", 0);
+  exStore.setItem(`${CARD_TAP_FLOOR_PREFIX}FullCard`, "1024");
+  const fullElig = evaluateCardTapEligibility({ storage: exStore, cardAddress: "FullCard", chainNextTap: 1024, originWebLocks: true });
+  assert.equal(fullElig.exclusive, false);
+  assert.equal(fullElig.status, "exhausted");
+  // Blocked storage / null storage
+  assert.equal(
+    evaluateCardTapEligibility({ storage: null, cardAddress: "CardA", chainNextTap: 0, originWebLocks: true }).status,
+    "no_storage",
+  );
+  // Interrupted local creation (floor written, provenance throws) stays fail-closed!
+  let writeCount = 0;
+  const flakyStore = {
+    map: new Map(),
+    getItem(k) { return this.map.get(k) ?? null; },
+    setItem(k, v) {
+      writeCount += 1;
+      if (writeCount === 2) throw new Error("QuotaExceededError");
+      this.map.set(k, v);
+    },
+    removeItem(k) { this.map.delete(k); },
+  };
+  assert.equal(markCardLocalCreated(flakyStore, "InterruptedCard", 0).ok, false);
+  assert.equal(
+    evaluateCardTapEligibility({ storage: flakyStore, cardAddress: "InterruptedCard", chainNextTap: 0, originWebLocks: true }).exclusive,
+    false,
+  );
+  // Concurrent restore vs tap reservation serialized cleanly under wallet-level restore-gen lock + per-card lock
+  const concStore = mkStore();
+  markCardLocalCreated(concStore, "RaceCard", 0);
+  const lockName = walletRestoreGenLockName("11".repeat(32));
+  const order = [];
+  await Promise.all([
+    runExclusive(lockName, async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      advanceWalletRestoreGeneration(concStore);
+      order.push("restore");
+    }),
+    runExclusive(lockName, async () => {
+      await runExclusive("audren-card-tap:RaceCard", () => {
+        const el = evaluateCardTapEligibility({ storage: concStore, cardAddress: "RaceCard", chainNextTap: 0, originWebLocks: true });
+        order.push(el.exclusive ? "tap-allowed" : `tap-blocked:${el.status}`);
+      });
+    }),
+  ]);
+  assert.deepEqual(order, ["restore", "tap-blocked:stale_generation"]);
+
+  // 6. Look-alike card spoof test: genuine closed card + foreign account carrying our cardId & recoveryRoot but foreign wotsRoot MUST be rejected!
+  const masterSeed = new Uint8Array(32).fill(0x37);
+  const owner = generateEd25519Signer().signer.publicKey;
+  const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed, 0);
+  const cardId = deriveCardId({
+    cardSeed,
+    recoverySeed,
+    nonce32,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  });
+  const genuineSigner = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
+  const genuineCfg = computeCardConfigHash({
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    wotsRoot: genuineSigner.root,
+    recoveryRoot: genuineSigner.recoveryRoot,
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  });
+  const genuinePda = cardPda(PROGRAM_ID, cardId, genuineCfg).address;
+  const fakeWotsRoot = new Uint8Array(32).fill(0xee);
+  const fakeCfg = computeCardConfigHash({
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    wotsRoot: fakeWotsRoot,
+    recoveryRoot: genuineSigner.recoveryRoot,
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  });
+  const fakePda = cardPda(PROGRAM_ID, cardId, fakeCfg).address;
+  const mkRawCard = (wotsRoot, cfgHash) => {
+    const raw = new Uint8Array(CARD_ACCOUNT_SIZE);
+    raw.set(utf8(MAGIC.CARD), 0);
+    raw.set(cardId, 8);
+    raw.set(wotsRoot, 40);
+    raw[72] = ASSET_KIND.NATIVE_SOL;
+    raw[73] = 9;
+    raw.set(genuineSigner.recoveryRoot, 144);
+    raw.set(base58Decode(owner), 176);
+    new DataView(raw.buffer).setBigUint64(208, 432_000n, true);
+    raw.set(cfgHash, 256);
+    return parseCardState(raw);
+  };
+  assert.equal(
+    verifyDiscoveredCardOwnership({
+      masterSeed32: masterSeed,
+      effectiveCardNonce: 0,
+      parsedCard: mkRawCard(genuineSigner.root, genuineCfg),
+      cardPdaAddress: genuinePda,
+      programId: PROGRAM_ID,
+    }).ok,
+    true,
+  );
+  const spoofCheck = verifyDiscoveredCardOwnership({
+    masterSeed32: masterSeed,
+    effectiveCardNonce: 0,
+    parsedCard: mkRawCard(fakeWotsRoot, fakeCfg),
+    cardPdaAddress: fakePda,
+    programId: PROGRAM_ID,
+  });
+  assert.equal(spoofCheck.ok, false, "look-alike card with foreign wotsRoot MUST be rejected");
+
+  // 7. Atomic 0x11 + 0x0C transaction wire-size preflight (SOL & SPL fit <= 1,232 B legacy; oversized splits cleanly!)
+  const bh = base58Encode(new Uint8Array(32).fill(9));
+  const coldSig = genuineSigner.signReclaim(genuinePda, owner);
+  const solReclaimIx = ixCardReclaim({
+    programId: PROGRAM_ID,
+    payer: owner,
+    cardPda: genuinePda,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    reclaimDest: owner,
+    coldSig,
+  });
+  const solInitIx = ixInitSpendingCard({
+    programId: PROGRAM_ID,
+    payer: owner,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    cardId: new Uint8Array(32).fill(2),
+    wotsRoot: new Uint8Array(32).fill(3),
+    recoveryRoot: new Uint8Array(32).fill(4),
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  }).instruction;
+  const solAtomic = selectAtomicOrSplitReclaimPlan({
+    feePayer: owner,
+    recentBlockhash: bh,
+    reclaimIxs: [solReclaimIx],
+    replaceIxs: [solInitIx],
+  });
+  assert.equal(solAtomic.mode, "atomic");
+  assert.ok(solAtomic.wireBytes <= 1_232, `SOL atomic wireBytes=${solAtomic.wireBytes} <= 1232`);
+
+  const ownerUsdcAta = associatedTokenAddress(owner, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address;
+  const splCardAta = cardAtaPda(PROGRAM_ID, genuinePda).address;
+  const splReclaimIx = ixCardReclaim({
+    programId: PROGRAM_ID,
+    payer: owner,
+    cardPda: genuinePda,
+    assetKind: ASSET_KIND.SPL_TOKEN,
+    cardAta: splCardAta,
+    mint: USDC_MINT,
+    tokenProg: SPL_TOKEN_PROGRAM_ID,
+    reclaimDest: ownerUsdcAta,
+    coldSig,
+  });
+  const splInitIx = ixInitSpendingCard({
+    programId: PROGRAM_ID,
+    payer: owner,
+    assetKind: ASSET_KIND.SPL_TOKEN,
+    allowFreezable: true,
+    mint: USDC_MINT,
+    tokenProg: SPL_TOKEN_PROGRAM_ID,
+    cardId: new Uint8Array(32).fill(5),
+    wotsRoot: new Uint8Array(32).fill(6),
+    recoveryRoot: new Uint8Array(32).fill(7),
+    reclaimDest: ownerUsdcAta,
+    inactivitySlots: 432_000n,
+  }).instruction;
+  const createAtaIx = buildCreateAtaIdempotentIx({
+    payer: owner,
+    owner,
+    mint: USDC_MINT,
+    tokenProgramId: SPL_TOKEN_PROGRAM_ID,
+  }).instruction;
+  const splAtomicWithAta = selectAtomicOrSplitReclaimPlan({
+    feePayer: owner,
+    recentBlockhash: bh,
+    reclaimIxs: [createAtaIx, splReclaimIx],
+    replaceIxs: [splInitIx],
+  });
+  assert.equal(splAtomicWithAta.mode, "atomic");
+  assert.ok(splAtomicWithAta.wireBytes <= 1_232, `SPL+ATA atomic wireBytes=${splAtomicWithAta.wireBytes} <= 1232`);
+  const forcedSplit = selectAtomicOrSplitReclaimPlan({
+    feePayer: owner,
+    recentBlockhash: bh,
+    reclaimIxs: [createAtaIx, splReclaimIx],
+    replaceIxs: [splInitIx],
+    maxLegacyBytes: 1_000,
+  });
+  assert.equal(forcedSplit.mode, "split_2tx");
 });

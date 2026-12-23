@@ -15,7 +15,7 @@ importers:
         specifier: ^2.4.0
         version: 2.5.0
       '@noble/post-quantum':
-        specifier: ^0.8.0
+        specifier: 0.8.0
         version: 0.8.0
     devDependencies:
       typescript:

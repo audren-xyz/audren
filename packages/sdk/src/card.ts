@@ -755,10 +755,11 @@ export class PqSpendingCard {
  * `SHA256("AUDR-TAP-R16||" ‖ cardSeed ‖ cardId ‖ cardPda ‖ leafIdx_le16 ‖ expirySlot_le64 ‖ recipient ‖
  * relayer ‖ amount_le64 ‖ fee_le64 ‖ flags)`. Byte-identical to `derive_card_tap_rand16` in the Rust client.
  *
- * Signing the same payment again (a retry, a second device, another SDK) yields the identical
- * signature, so one leaf never carries two different signatures for one payment. Signing a
- * DIFFERENT payment on the same leaf is still a one-time-signature reuse; `persistNextTap` and the
- * host's durable tap counter are what prevent that.
+ * Signing the exact same payment parameters again yields the identical signature, so an exact retry never
+ * produces two distinct signatures on one leaf. Signing ANY different payment on the same leaf still reuses
+ * a WOTS+ one-time signature; each active Spending Card therefore requires exclusive single-device durable
+ * tap state (`persistNextTap` + origin-wide lock), while recovered or multi-device wallets reclaim via
+ * stateless `0x11 CardReclaim mode=0` and open a fresh card.
  */
 export function deriveCardTapRand16(
   cardSeed: Uint8Array,

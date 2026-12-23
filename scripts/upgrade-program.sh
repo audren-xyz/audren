@@ -4,12 +4,12 @@ set -euo pipefail
 # Audren Repeatable Verifiable Build, Cluster Deploy, Program Metadata & OtterSec Attestation Script.
 #
 # Usage:
-#   ./scripts/upgrade-program.sh build-verifiable
+#   ./scripts/upgrade-program.sh build-verifiable [--commit <sha>]
 #   ./scripts/upgrade-program.sh devnet [--commit <sha>]
 #   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
-#   ./scripts/upgrade-program.sh metadata <devnet|mainnet>
-#   ./scripts/upgrade-program.sh security <devnet|mainnet>
-#   ./scripts/upgrade-program.sh idl <devnet|mainnet>
+#   ./scripts/upgrade-program.sh metadata <devnet|mainnet> [--commit <sha>]
+#   ./scripts/upgrade-program.sh security <devnet|mainnet> [--commit <sha>]
+#   ./scripts/upgrade-program.sh idl <devnet|mainnet> [--commit <sha>]
 #   ./scripts/upgrade-program.sh verify <mainnet|devnet> [--commit <sha>] [--wait]
 #   ./scripts/upgrade-program.sh check <mainnet|devnet>
 #   ./scripts/upgrade-program.sh release [--commit <sha>]
@@ -26,7 +26,7 @@ set -euo pipefail
 #   AUDREN_SUBMIT_REMOTE=1     Also submit devnet builds to verify.osec.io; without it `verify devnet --wait` has nothing to wait for
 #   AUDREN_WAIT_VERIFY=0       Do not wait for verify.osec.io after a mainnet deploy (default: 1)
 #   AUDREN_VERIFY_POLL_ATTEMPTS Number of 15 s polls of verify.osec.io before giving up (default: 60)
-#   ALLOW_UNVERIFIED_DEPLOY=1  Allow deploying a local non-Docker ELF on devnet only (never mainnet)
+#   AUDREN_CONTINUITY_RECEIPT  Path to continuity test receipt JSON (default: program/target/deploy/audren.continuity.json)
 #
 # NEVER commit operator keypairs, private RPC URLs, or secrets to git!
 
@@ -60,6 +60,7 @@ PRIORITY_FEE="${AUDREN_PRIORITY_FEE:-100000}"
 
 VERIFIABLE_SO_PATH="$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.so"
 VERIFIABLE_META_PATH="$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.verifiable.json"
+CONTINUITY_RECEIPT_PATH="${AUDREN_CONTINUITY_RECEIPT:-$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.continuity.json}"
 LOCAL_SO_PATH="$ROOT/target/deploy/${PROGRAM_LIB_NAME}.so"
 IDL_PATH="$ROOT/idl/audren.codama.json"
 ANCHOR_IDL_PATH="$ROOT/idl/audren.anchor.json"
@@ -77,17 +78,39 @@ trap cleanup EXIT
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  ./scripts/upgrade-program.sh build-verifiable
+  ./scripts/upgrade-program.sh build-verifiable [--commit <sha>]
   ./scripts/upgrade-program.sh devnet [--commit <sha>]
   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
-  ./scripts/upgrade-program.sh metadata <devnet|mainnet>
-  ./scripts/upgrade-program.sh security <devnet|mainnet>
-  ./scripts/upgrade-program.sh idl <devnet|mainnet>
+  ./scripts/upgrade-program.sh metadata <devnet|mainnet> [--commit <sha>]
+  ./scripts/upgrade-program.sh security <devnet|mainnet> [--commit <sha>]
+  ./scripts/upgrade-program.sh idl <devnet|mainnet> [--commit <sha>]
   ./scripts/upgrade-program.sh verify <mainnet|devnet> [--commit <sha>] [--wait]
   ./scripts/upgrade-program.sh check <mainnet|devnet>
   ./scripts/upgrade-program.sh release [--commit <sha>]
 EOF
   exit 1
+}
+
+resolve_commit() {
+  local raw="${1:-HEAD}"
+  local full
+  if ! full="$(git rev-parse --verify "${raw}^{commit}" 2>/dev/null)"; then
+    echo "Error: cannot resolve commit '${raw}'." >&2
+    exit 1
+  fi
+  echo "$full"
+}
+
+read_version_at_commit() {
+  local commit="$1"
+  python3 - "$commit" <<'PY'
+import re, subprocess, sys
+text = subprocess.check_output(["git", "show", f"{sys.argv[1]}:program/Cargo.toml"], text=True)
+m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+if not m:
+    sys.exit("Error: could not read version from committed program/Cargo.toml")
+print(m.group(1))
+PY
 }
 
 sha256_file() {
@@ -186,25 +209,29 @@ resolve_rpc() {
 }
 
 build_verifiable() {
+  local target_ref="${1:-HEAD}"
   require_solana_verify
   command -v docker >/dev/null 2>&1 || { echo "Error: docker is required for verifiable builds." >&2; exit 1; }
   docker info >/dev/null 2>&1 || { echo "Error: Docker daemon is not running. Start Docker Desktop and retry." >&2; exit 1; }
 
-  python3 "$ROOT/idl/verify-idl.py" --skip-elf-check
+  local head_commit
+  head_commit="$(resolve_commit "$target_ref")"
 
-  if [[ -n "$(git status --porcelain -- program crates/audren-core crates/audren-stark-core Cargo.toml)" ]]; then
-    echo "Error: uncommitted changes exist in program/, crates/audren-core/, crates/audren-stark-core/, or Cargo.toml." >&2
-    echo "Commit cleanly before running build-verifiable so the Docker ELF matches committed HEAD." >&2
-    exit 1
+  if [[ "$head_commit" == "$(git rev-parse HEAD)" ]]; then
+    python3 "$ROOT/idl/verify-idl.py" --skip-elf-check
+    if [[ -n "$(git status --porcelain -- program crates/audren-core crates/audren-stark-core Cargo.toml)" ]]; then
+      echo "Error: uncommitted changes exist in program/, crates/audren-core/, crates/audren-stark-core/, or Cargo.toml." >&2
+      echo "Commit cleanly before running build-verifiable so the Docker ELF matches committed HEAD." >&2
+      exit 1
+    fi
   fi
 
-  local head_commit program_tree core_tree stark_core_tree root_cargo_blob version
-  head_commit="$(git rev-parse HEAD)"
-  program_tree="$(git rev-parse HEAD:program)"
-  core_tree="$(git rev-parse HEAD:crates/audren-core)"
-  stark_core_tree="$(git rev-parse HEAD:crates/audren-stark-core)"
-  root_cargo_blob="$(git rev-parse HEAD:Cargo.toml)"
-  version="$(read_program_version)"
+  local program_tree core_tree stark_core_tree root_cargo_blob version
+  program_tree="$(git rev-parse "${head_commit}:program")"
+  core_tree="$(git rev-parse "${head_commit}:crates/audren-core")"
+  stark_core_tree="$(git rev-parse "${head_commit}:crates/audren-stark-core")"
+  root_cargo_blob="$(git rev-parse "${head_commit}:Cargo.toml")"
+  version="$(read_version_at_commit "$head_commit")"
 
   local build_dir
   build_dir="$(mktemp -d "${TMPDIR:-/tmp}/audren-verifiable-build-XXXXXX")"
@@ -212,7 +239,7 @@ build_verifiable() {
   git clone --quiet --no-hardlinks "$ROOT" "$build_dir"
   git -C "$build_dir" checkout --quiet --detach "$head_commit"
 
-  echo "Building deterministic sBPFv3 ELF from committed HEAD ${head_commit:0:12} (Agave ${AGAVE_VERSION}, tools ${TOOLS_VERSION}, arch ${SBF_ARCH})..."
+  echo "Building deterministic sBPFv3 ELF from committed ${head_commit:0:12} (Agave ${AGAVE_VERSION}, tools ${TOOLS_VERSION}, arch ${SBF_ARCH})..."
   (
     cd "$build_dir"
     solana-verify build \
@@ -235,7 +262,7 @@ build_verifiable() {
 
   echo "Validating sBPFv3 ELF header, zero-curve gate, and embedded .security.txt..."
   python3 "$ROOT/scripts/build-sbf.py" --check-elf "$VERIFIABLE_SO_PATH"
-  python3 "$ROOT/idl/verify-idl.py" --require-elf "$VERIFIABLE_SO_PATH"
+  (cd "$build_dir" && python3 "$build_dir/idl/verify-idl.py" --require-elf "$VERIFIABLE_SO_PATH")
 
   local exec_hash
   exec_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
@@ -252,7 +279,11 @@ import datetime, hashlib, json, pathlib, sys
 ) = sys.argv[1:]
 elf = pathlib.Path(so_path).read_bytes()
 elf_sha256 = hashlib.sha256(elf).hexdigest()
+trimmed_sha = hashlib.sha256(elf.rstrip(b"\x00")).hexdigest()
+if trimmed_sha != exec_hash:
+    sys.exit(f"Error: trimmed ELF SHA-256 ({trimmed_sha}) != solana-verify executable hash ({exec_hash})")
 meta = {
+    "schema_version": 2,
     "version": version,
     "head_commit": head_commit,
     "program_tree": program_tree,
@@ -279,30 +310,43 @@ PY
 
 verify_verifiable_elf_freshness() {
   local expected_commit="$1" expected_version="$2"
+  require_solana_verify
   if [[ ! -f "$VERIFIABLE_SO_PATH" || ! -f "$VERIFIABLE_META_PATH" ]]; then
     echo "Error: deterministic ELF or freshness manifest missing ($VERIFIABLE_META_PATH)." >&2
-    echo "Run ./scripts/upgrade-program.sh build-verifiable on clean committed HEAD first." >&2
+    echo "Run ./scripts/upgrade-program.sh build-verifiable --commit ${expected_commit} first." >&2
     exit 1
   fi
-  if [[ -n "$(git status --porcelain -- program crates/audren-core crates/audren-stark-core Cargo.toml)" ]]; then
+  if [[ "$expected_commit" == "$(git rev-parse HEAD)" && -n "$(git status --porcelain -- program crates/audren-core crates/audren-stark-core Cargo.toml)" ]]; then
     echo "Error: working tree has uncommitted program/core changes." >&2
     exit 1
   fi
-  local exp_prog exp_core exp_stark exp_root
+  local exp_prog exp_core exp_stark exp_root actual_exec_hash
   exp_prog="$(git rev-parse "${expected_commit}:program")"
   exp_core="$(git rev-parse "${expected_commit}:crates/audren-core")"
   exp_stark="$(git rev-parse "${expected_commit}:crates/audren-stark-core")"
   exp_root="$(git rev-parse "${expected_commit}:Cargo.toml")"
+  actual_exec_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
 
-  python3 - "$VERIFIABLE_META_PATH" "$VERIFIABLE_SO_PATH" "$expected_commit" "$exp_prog" "$exp_core" "$exp_stark" "$exp_root" "$expected_version" <<'PY'
+  python3 - \
+    "$VERIFIABLE_META_PATH" "$VERIFIABLE_SO_PATH" "$expected_commit" \
+    "$exp_prog" "$exp_core" "$exp_stark" "$exp_root" "$expected_version" \
+    "$actual_exec_hash" "$AGAVE_VERSION" "$TOOLS_VERSION" "$SBF_ARCH" "$VERIFY_BASE_IMAGE" <<'PY'
 import hashlib, json, pathlib, sys
-meta_path, so_path, exp_commit, exp_prog, exp_core, exp_stark, exp_root, exp_ver = sys.argv[1:]
+(
+    meta_path, so_path, exp_commit, exp_prog, exp_core, exp_stark, exp_root,
+    exp_ver, actual_exec_hash, exp_agave, exp_tools, exp_arch, exp_img,
+) = sys.argv[1:]
 meta = json.loads(pathlib.Path(meta_path).read_text())
 elf = pathlib.Path(so_path).read_bytes()
 actual_sha = hashlib.sha256(elf).hexdigest()
+trimmed_sha = hashlib.sha256(elf.rstrip(b"\x00")).hexdigest()
+if trimmed_sha != actual_exec_hash:
+    sys.exit(f"Error: trimmed ELF SHA-256 ({trimmed_sha}) != recomputed executable hash ({actual_exec_hash})")
 checks = [
+    ("schema_version", meta.get("schema_version"), 2),
     ("worktree_clean", meta.get("worktree_clean"), True),
     ("elf_sha256", meta.get("elf_sha256"), actual_sha),
+    ("executable_hash", meta.get("executable_hash"), actual_exec_hash),
     ("elf_bytes", meta.get("elf_bytes"), len(elf)),
     ("version", meta.get("version"), exp_ver),
     ("head_commit", meta.get("head_commit"), exp_commit),
@@ -310,12 +354,110 @@ checks = [
     ("core_tree", meta.get("core_tree"), exp_core),
     ("stark_core_tree", meta.get("stark_core_tree"), exp_stark),
     ("root_cargo_toml_blob", meta.get("root_cargo_toml_blob"), exp_root),
+    ("agave_version", meta.get("agave_version"), exp_agave),
+    ("tools_version", meta.get("tools_version"), exp_tools),
+    ("sbf_arch", meta.get("sbf_arch"), exp_arch),
+    ("base_image", meta.get("base_image"), exp_img),
 ]
 for k, got, exp in checks:
     if got != exp:
-        sys.exit(f"Error: stale verifiable ELF ({k}: got={got!r} != expected={exp!r}). Re-run build-verifiable.")
-print(f"Verified fresh Docker ELF: v{exp_ver}, {len(elf)} B, exec_hash={meta['executable_hash']}, commit={exp_commit[:12]}")
+        sys.exit(f"Error: stale or mismatched verifiable ELF ({k}: got={got!r} != expected={exp!r}). Re-run build-verifiable.")
+print(f"Verified fresh Docker ELF: v{exp_ver}, {len(elf)} B, raw_sha256={actual_sha[:16]}..., exec_hash={actual_exec_hash}, commit={exp_commit[:12]}")
 PY
+}
+
+verify_release_assurance() {
+  local commit="$1"
+  local actual_sha actual_exec actual_bytes
+  actual_sha="$(sha256_file "$VERIFIABLE_SO_PATH")"
+  actual_exec="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
+  actual_bytes="$(wc -c < "$VERIFIABLE_SO_PATH" | tr -d '[:space:]')"
+
+  # 1. Require local or CI continuity receipt bound to this exact commit and ELF digests
+  if [[ ! -f "$CONTINUITY_RECEIPT_PATH" ]]; then
+    echo "Error: missing continuity receipt ($CONTINUITY_RECEIPT_PATH) proving live-state upgrade continuity on this exact verifiable ELF." >&2
+    echo "Run litesvm_e2e and cross_sdk_litesvm against $VERIFIABLE_SO_PATH to generate the continuity receipt first." >&2
+    exit 1
+  fi
+  python3 - "$CONTINUITY_RECEIPT_PATH" "$commit" "$actual_bytes" "$actual_sha" "$actual_exec" <<'PY'
+import json, pathlib, sys
+receipt_path, commit, exp_bytes, exp_sha, exp_exec = sys.argv[1:]
+d = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
+for k, exp in [
+    ("head_commit", commit),
+    ("elf_bytes", int(exp_bytes)),
+    ("elf_sha256", exp_sha),
+    ("executable_hash", exp_exec),
+]:
+    if d.get(k) != exp:
+        sys.exit(f"Error: continuity receipt mismatch for {k}: got={d.get(k)!r} != expected={exp!r}")
+for suite in ("litesvm_e2e", "cross_sdk_litesvm"):
+    if d.get("suites", {}).get(suite) != "passed":
+        sys.exit(f"Error: continuity receipt missing passed suite '{suite}': {d.get('suites')}")
+print(f"Verified continuity receipt for {commit[:12]} (litesvm_e2e + cross_sdk_litesvm passed on {exp_sha[:16]}...)")
+PY
+
+  # 2. Require green GitHub Actions verifier-assurance.yml and ci.yml runs for this exact commit
+  if [[ "${AUDREN_SKIP_CI_GATE:-0}" == "1" ]]; then
+    echo "Error: AUDREN_SKIP_CI_GATE is disallowed for coordinated Audren releases." >&2
+    exit 1
+  fi
+  command -v gh >/dev/null 2>&1 || { echo "Error: GitHub CLI (gh) is required to verify CI assurance runs for commit ${commit}." >&2; exit 1; }
+  local wf runs_json
+  for wf in "ci.yml" "verifier-assurance.yml"; do
+    runs_json="$(gh run list -R "$REPO_OWNER_NAME" --workflow "$wf" --commit "$commit" --limit 10 --json databaseId,status,conclusion,headSha 2>/dev/null || echo '[]')"
+    python3 - "$wf" "$commit" "$runs_json" <<'PY'
+import json, sys
+wf, commit, raw = sys.argv[1:]
+runs = json.loads(raw)
+ok = [r for r in runs if r.get("headSha") == commit and r.get("status") == "completed" and r.get("conclusion") == "success"]
+if not ok:
+    sys.exit(f"Error: no completed successful GitHub Actions run of {wf} found for commit {commit}.")
+print(f"Verified green GitHub Actions {wf} run #{ok[0]['databaseId']} for commit {commit[:12]}.")
+PY
+  done
+}
+
+verify_committed_metadata_files() {
+  local commit="$1"
+  python3 - "$commit" "$ROOT" "$IDL_PATH" "$ANCHOR_IDL_PATH" "$SECURITY_PATH" "$WASM_PATH" <<'PY'
+import hashlib, pathlib, subprocess, sys
+commit, root, codama, anchor, security, wasm = sys.argv[1:]
+pairs = [
+    ("idl/audren.codama.json", codama),
+    ("idl/audren.anchor.json", anchor),
+    ("idl/security.json", security),
+    ("packages/sdk/wasm/audren_prover.wasm", wasm),
+]
+for rel, local_path in pairs:
+    committed = subprocess.check_output(["git", "-C", root, "show", f"{commit}:{rel}"])
+    disk = pathlib.Path(local_path).read_bytes()
+    if committed != disk:
+        sys.exit(
+            f"Error: working-tree {rel} ({hashlib.sha256(disk).hexdigest()[:16]}...) != "
+            f"committed {commit[:12]}:{rel} ({hashlib.sha256(committed).hexdigest()[:16]}...)."
+        )
+print(f"Verified working-tree IDLs, security.json, and WASM match committed {commit[:12]} byte-for-byte.")
+PY
+}
+
+verify_cluster_ready_for_artifact() {
+  local cluster="$1" rpc_url="$2" commit="$3"
+  local version local_hash chain_hash
+  version="$(read_version_at_commit "$commit")"
+  verify_verifiable_elf_freshness "$commit" "$version"
+  verify_release_assurance "$commit"
+  verify_committed_metadata_files "$commit"
+  python3 "$ROOT/scripts/build-sbf.py" --check-elf "$VERIFIABLE_SO_PATH" >/dev/null
+  python3 "$ROOT/idl/verify-idl.py" --require-elf "$VERIFIABLE_SO_PATH" >/dev/null
+
+  local_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
+  chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
+  if [[ "$local_hash" != "$chain_hash" ]]; then
+    echo "Error: live $cluster executable hash ($chain_hash) != tested ELF executable hash ($local_hash) for commit ${commit}." >&2
+    exit 1
+  fi
+  echo "Verified live $cluster executable hash ($chain_hash) matches tested commit ${commit:0:12}."
 }
 
 verify_metadata_roundtrip() {
@@ -355,9 +497,11 @@ PY
 }
 
 publish_security() {
-  local cluster="$1" rpc_url="$2"
+  local cluster="$1" rpc_url="$2" commit="$3"
   require_keypair
-  echo "Publishing canonical security metadata ($SECURITY_PATH) for $PROGRAM_ID on $cluster..."
+  commit="$(resolve_commit "$commit")"
+  verify_cluster_ready_for_artifact "$cluster" "$rpc_url" "$commit"
+  echo "Publishing canonical security metadata ($SECURITY_PATH) for $PROGRAM_ID on $cluster (commit ${commit:0:12})..."
   npx --yes "$PROGRAM_METADATA_PKG" write security \
     "$PROGRAM_ID" \
     "$SECURITY_PATH" \
@@ -368,8 +512,10 @@ publish_security() {
 }
 
 publish_idl() {
-  local cluster="$1" rpc_url="$2"
+  local cluster="$1" rpc_url="$2" commit="$3"
   require_keypair
+  commit="$(resolve_commit "$commit")"
+  verify_cluster_ready_for_artifact "$cluster" "$rpc_url" "$commit"
   local tmp_dir min_idl write_log
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/audren-idl-XXXXXX")"
   _CLEANUP_PATHS+=("$tmp_dir")
@@ -423,6 +569,8 @@ verify_onchain_build() {
   local cluster="$1" rpc_url="$2" commit="$3" wait_remote="${4:-0}"
   require_solana_verify
   require_keypair
+  commit="$(resolve_commit "$commit")"
+  verify_cluster_ready_for_artifact "$cluster" "$rpc_url" "$commit"
 
   local uploader
   uploader="$(solana-keygen pubkey "$KEYPAIR")"
@@ -505,18 +653,20 @@ deploy_cluster() {
   local cluster="$1" commit="$2"
   require_keypair
   require_solana_verify
+  if [[ "${ALLOW_UNVERIFIED_DEPLOY:-0}" == "1" ]]; then
+    echo "Error: ALLOW_UNVERIFIED_DEPLOY is disallowed for coordinated Audren releases. Build and verify via build-verifiable." >&2
+    exit 1
+  fi
+  commit="$(resolve_commit "$commit")"
   local rpc_url version so_path
   rpc_url="$(resolve_rpc "$cluster" 0)"
-  version="$(read_program_version)"
+  version="$(read_version_at_commit "$commit")"
   python3 "$ROOT/idl/verify-idl.py" --skip-elf-check
 
-  if [[ "$cluster" == "mainnet" || "${ALLOW_UNVERIFIED_DEPLOY:-0}" != "1" ]]; then
-    verify_verifiable_elf_freshness "$commit" "$version"
-    so_path="$VERIFIABLE_SO_PATH"
-  else
-    so_path="$LOCAL_SO_PATH"
-    [[ -f "$so_path" ]] || { echo "Error: missing $so_path" >&2; exit 1; }
-  fi
+  verify_verifiable_elf_freshness "$commit" "$version"
+  verify_release_assurance "$commit"
+  verify_committed_metadata_files "$commit"
+  so_path="$VERIFIABLE_SO_PATH"
 
   python3 "$ROOT/scripts/build-sbf.py" --check-elf "$so_path"
   python3 "$ROOT/idl/verify-idl.py" --require-elf "$so_path"
@@ -597,8 +747,8 @@ deploy_cluster() {
   echo "Confirmed live $cluster on-chain executable hash: $chain_hash"
 
   echo "Step 3/4: Publishing & verifying Solana Program Metadata (security + idl) on $cluster..."
-  publish_security "$cluster" "$rpc_url"
-  publish_idl "$cluster" "$rpc_url"
+  publish_security "$cluster" "$rpc_url" "$commit"
+  publish_idl "$cluster" "$rpc_url" "$commit"
 
   if [[ "$cluster" == "mainnet" || "${AUDREN_RUN_VERIFY:-0}" == "1" ]]; then
     echo "Step 4/4: Writing Otter Verify PDA & submitting OtterSec remote attestation..."
@@ -670,16 +820,25 @@ publish_github_release() {
   local commit="$1"
   command -v gh >/dev/null 2>&1 || { echo "Error: GitHub CLI (gh) is required." >&2; exit 1; }
   require_solana_verify
-  [[ -f "$VERIFIABLE_SO_PATH" ]] || { echo "Error: missing $VERIFIABLE_SO_PATH; run build-verifiable first." >&2; exit 1; }
+  commit="$(resolve_commit "$commit")"
 
-  local version tag exec_hash raw_sha elf_bytes wasm_sha
-  version="$(read_program_version)"
+  local version tag exec_hash raw_sha elf_bytes wasm_sha codama_sha anchor_sha security_sha
+  version="$(read_version_at_commit "$commit")"
   tag="v${version}"
+
+  verify_verifiable_elf_freshness "$commit" "$version"
+  verify_release_assurance "$commit"
+  verify_committed_metadata_files "$commit"
+
   exec_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
   raw_sha="$(sha256_file "$VERIFIABLE_SO_PATH")"
   elf_bytes="$(wc -c < "$VERIFIABLE_SO_PATH" | tr -d '[:space:]')"
   wasm_sha="$(sha256_file "$WASM_PATH")"
+  codama_sha="$(sha256_file "$IDL_PATH")"
+  anchor_sha="$(sha256_file "$ANCHOR_IDL_PATH")"
+  security_sha="$(sha256_file "$SECURITY_PATH")"
 
+  # Verify OtterSec remote attestation for this exact commit & hashes BEFORE creating any tag or release
   poll_ottersec_verified "$commit"
 
   local tmp_dir sha_file notes_file
@@ -696,6 +855,9 @@ publish_github_release() {
 # ELF bytes: ${elf_bytes}
 ${raw_sha}  audren.so
 ${wasm_sha}  audren_prover.wasm
+${codama_sha}  audren.codama.json
+${anchor_sha}  audren.anchor.json
+${security_sha}  security.json
 EOF
 
   cat >"$notes_file" <<EOF
@@ -709,7 +871,7 @@ EOF
 | **\`solana-verify\` Executable Hash** | \`${exec_hash}\` |
 | **OtterSec Attestation** | [verify.osec.io/status/${PROGRAM_ID}](https://verify.osec.io/status/${PROGRAM_ID}) · [Solana Explorer Verified Build](https://explorer.solana.com/address/${PROGRAM_ID}/verified-build) |
 | **Browser/Node WASM Prover** | \`audren_prover.wasm\` · SHA-256 \`${wasm_sha}\` (\`0 B\` proving key) |
-| **On-Chain Program Metadata** | Published via \`${PROGRAM_METADATA_PKG}\` (\`idl\` + \`security\` PDAs on Mainnet & Devnet) |
+| **Codama / Anchor IDLs & Security Metadata** | \`audren.codama.json\` (\`${codama_sha:0:16}…\`), \`audren.anchor.json\` (\`${anchor_sha:0:16}…\`), \`security.json\` (\`${security_sha:0:16}…\`) — published via \`${PROGRAM_METADATA_PKG}\` on Mainnet & Devnet |
 
 ## Independent Reproduction
 
@@ -726,30 +888,73 @@ solana-verify verify-from-repo -um \\
 \`\`\`
 EOF
 
-  git tag -f "$tag" "$commit"
-  git push -f origin "refs/tags/${tag}"
+  # Immutable tag check: never force-move an existing local or remote tag!
+  if git rev-parse --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+    local existing_local
+    existing_local="$(git rev-parse "${tag}^{commit}")"
+    if [[ "$existing_local" != "$commit" ]]; then
+      echo "Error: local tag ${tag} already points to ${existing_local} (refusing to move to ${commit})." >&2
+      exit 1
+    fi
+  else
+    git tag "$tag" "$commit"
+  fi
+
+  local remote_tag_sha=""
+  remote_tag_sha="$(git ls-remote --tags origin "refs/tags/${tag}^{}" "refs/tags/${tag}" | awk 'END {print $1}')"
+  if [[ -n "$remote_tag_sha" ]]; then
+    if [[ "$remote_tag_sha" != "$commit" ]]; then
+      echo "Error: remote tag ${tag} already points to ${remote_tag_sha} (refusing to force-move to ${commit})." >&2
+      exit 1
+    fi
+  else
+    git push origin "refs/tags/${tag}"
+  fi
 
   if gh release view "$tag" -R "$REPO_OWNER_NAME" >/dev/null 2>&1; then
-    gh release edit "$tag" -R "$REPO_OWNER_NAME" --title "Audren ${tag}" --notes-file "$notes_file"
-    gh release upload "$tag" -R "$REPO_OWNER_NAME" --clobber \
-      "$VERIFIABLE_SO_PATH" \
-      "$sha_file" \
-      "$WASM_PATH" \
-      "$IDL_PATH" \
-      "$ANCHOR_IDL_PATH" \
-      "$SECURITY_PATH"
-  else
-    gh release create "$tag" -R "$REPO_OWNER_NAME" \
-      --title "Audren ${tag}" \
-      --notes-file "$notes_file" \
-      "$VERIFIABLE_SO_PATH" \
-      "$sha_file" \
-      "$WASM_PATH" \
-      "$IDL_PATH" \
-      "$ANCHOR_IDL_PATH" \
-      "$SECURITY_PATH"
+    echo "Release ${tag} already exists on ${REPO_OWNER_NAME}; verifying byte-for-byte idempotency..."
+    local dl_dir="${tmp_dir}/existing-assets"
+    mkdir -p "$dl_dir"
+    gh release download "$tag" -R "$REPO_OWNER_NAME" --dir "$dl_dir"
+    python3 - "$dl_dir" \
+      "$VERIFIABLE_SO_PATH" "$sha_file" "$WASM_PATH" "$IDL_PATH" "$ANCHOR_IDL_PATH" "$SECURITY_PATH" <<'PY'
+import hashlib, pathlib, sys
+dl_dir = pathlib.Path(sys.argv[1])
+expected_files = {
+    "audren.so": pathlib.Path(sys.argv[2]),
+    "audren.so.sha256": pathlib.Path(sys.argv[3]),
+    "audren_prover.wasm": pathlib.Path(sys.argv[4]),
+    "audren.codama.json": pathlib.Path(sys.argv[5]),
+    "audren.anchor.json": pathlib.Path(sys.argv[6]),
+    "security.json": pathlib.Path(sys.argv[7]),
+}
+actual_names = {p.name for p in dl_dir.iterdir() if p.is_file()}
+if actual_names != set(expected_files.keys()):
+    sys.exit(f"Error: existing release assets {sorted(actual_names)} != expected {sorted(expected_files.keys())}; refusing to replace release.")
+for name, exp_path in expected_files.items():
+    got = (dl_dir / name).read_bytes()
+    exp = exp_path.read_bytes()
+    if got != exp:
+        sys.exit(
+            f"Error: existing release asset {name} ({hashlib.sha256(got).hexdigest()[:16]}...) != "
+            f"candidate ({hashlib.sha256(exp).hexdigest()[:16]}...); refusing to clobber immutable release."
+        )
+print("Existing GitHub Release matches commit and all 6 assets byte-for-byte (idempotent).")
+PY
+    return 0
   fi
-  echo "Published GitHub Release ${tag} (${REPO_URL}/releases/tag/${tag})."
+
+  gh release create "$tag" -R "$REPO_OWNER_NAME" \
+    --target "$commit" \
+    --title "Audren ${tag}" \
+    --notes-file "$notes_file" \
+    "$VERIFIABLE_SO_PATH" \
+    "$sha_file" \
+    "$WASM_PATH" \
+    "$IDL_PATH" \
+    "$ANCHOR_IDL_PATH" \
+    "$SECURITY_PATH"
+  echo "Published immutable GitHub Release ${tag} (${REPO_URL}/releases/tag/${tag})."
 }
 
 CMD="${1:-help}"
@@ -782,31 +987,35 @@ done
 
 case "$CMD" in
   build-verifiable)
-    build_verifiable
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
+    build_verifiable "$COMMIT_ARG"
     ;;
   devnet|mainnet)
-    COMMIT_ARG="${COMMIT_ARG:-$(git rev-parse HEAD)}"
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     deploy_cluster "$CMD" "$COMMIT_ARG"
     ;;
   metadata)
     [[ -n "$CLUSTER_ARG" ]] || usage
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    publish_security "$CLUSTER_ARG" "$RPC_URL"
-    publish_idl "$CLUSTER_ARG" "$RPC_URL"
+    publish_security "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
+    publish_idl "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
     ;;
   security)
     [[ -n "$CLUSTER_ARG" ]] || usage
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    publish_security "$CLUSTER_ARG" "$RPC_URL"
+    publish_security "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
     ;;
   idl)
     [[ -n "$CLUSTER_ARG" ]] || usage
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    publish_idl "$CLUSTER_ARG" "$RPC_URL"
+    publish_idl "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
     ;;
   verify)
     [[ -n "$CLUSTER_ARG" ]] || usage
-    COMMIT_ARG="${COMMIT_ARG:-$(git rev-parse HEAD)}"
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
     verify_onchain_build "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG" "$WAIT_FLAG"
     ;;
@@ -815,7 +1024,7 @@ case "$CMD" in
     check_compliance "$CLUSTER_ARG"
     ;;
   release)
-    COMMIT_ARG="${COMMIT_ARG:-$(git rev-parse HEAD)}"
+    COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     publish_github_release "$COMMIT_ARG"
     ;;
   *)

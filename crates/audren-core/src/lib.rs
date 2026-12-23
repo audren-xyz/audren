@@ -55,8 +55,8 @@ pub const HIST_MERGES_CAP: usize = 64;
 pub const FOREST_UNDO_DELTA_LEN: usize = 148;
 
 /// Supported Proof Suites (100% ZERO proximity-gap conjecture, Perfect-ZK SmallWood+GKR over verbatim Plonky3 `Poseidon2-KoalaBear-t32`):
-/// - `SUITE_1IN_UNION` (`1`): 1-in/2-out zero-conjecture union bound (`eta = 26`, `sec_open = 128.30b`, `sec_dec = 136.99b`, single-TX verify `<= 1.4M CU`).
-/// - `SUITE_2IN_UNION` (`3`): 2-in/2-out zero-conjecture direct payment, note merge & Mode 3 sum permission (`eta = 26`, 2-stage resumable verify via `ProofState` PDA).
+/// - `SUITE_1IN_UNION` (`1`): 1-in/2-out zero-conjecture union bound (`eta = 26`, `sec_dec = 133.60b`, `sec_open = 127.47b` under `r = 0, s = 26, A = 48` bound; `125.99b` combined classical per-attempt union bound; single-TX verify `<= 1.4M CU`).
+/// - `SUITE_2IN_UNION` (`3`): 2-in/2-out zero-conjecture direct payment, note merge & Mode 3 sum permission (`eta = 26`, `sec_dec = 133.60b`, `sec_open = 127.47b`; `126.07b` combined classical per-attempt union bound; 2-stage resumable verify via `ProofState` PDA).
 pub const SUITE_1IN_UNION: u8 = 1;
 pub const SUITE_2IN_UNION: u8 = 3;
 
@@ -109,6 +109,15 @@ pub const MAGIC_CMP: [u8; 8] = *b"AUDRMEM1";
 pub const MAGIC_PRF: [u8; 8] = *b"AUDRPBF1";
 
 pub const POOL_CONFIG_SIZE: usize = 256;
+pub const POOL_CFG_MEMO_HEAD_OFF: usize = 176;
+pub const POOL_CFG_CT_HEAD_OFF: usize = 208;
+pub const POOL_CFG_AUTH_MEMO_COUNT_OFF: usize = 240;
+pub const POOL_CFG_AUTH_CT_COUNT_OFF: usize = 244;
+pub const POOL_CFG_AUTH_VERSION_OFF: usize = 248;
+pub const POOL_CFG_AUTH_VERSION_V1: u8 = 1;
+pub const HISTORY_CATCH_UP_MODE: u8 = 1;
+pub const DOM_MEMO_CHAIN: &[u8] = b"AUDREN-MEMO-V1|";
+pub const DOM_MAIL_CHAIN: &[u8] = b"AUDREN-MAIL-V1|";
 pub const IMT_SHARD_SIZE: usize = 1056;
 pub const MASP_POOL_HDR: usize = 64;
 pub const MASP_ACT_BP_OFF: usize = 64;
@@ -161,6 +170,30 @@ pub const XWING_PK_LEN: usize = MLKEM768_EK_LEN + X25519_LEN; // 1,216 B
 pub const XWING_CT_LEN: usize = MLKEM768_CT_LEN + X25519_LEN; // 1,120 B
 pub const XWING_SS_LEN: usize = 32;
 pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
+
+/// FIPS 203 §7.2 `EncapsulationKeyCheck` for ML-KEM-768:
+/// verifies exact length `1,184 B` and that all `768` packed 12-bit coefficients in `[0..1152]`
+/// satisfy `< 3329` (`q = 3329`), leaving the 32-byte seed `rho` (`[1152..1184]`) unconstrained.
+/// Checks canonical encoding only; does not prove secret-key possession.
+#[inline]
+pub fn is_valid_mlkem768_pk(pk_m: &[u8]) -> bool {
+    if pk_m.len() != MLKEM768_EK_LEN {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 1_152 {
+        let x = pk_m[i];
+        let y = pk_m[i + 1];
+        let z = pk_m[i + 2];
+        let a = (x as u16) | (((y & 0x0f) as u16) << 8);
+        let b = ((y >> 4) as u16) | ((z as u16) << 4);
+        if a >= 3329 || b >= 3329 {
+            return false;
+        }
+        i += 3;
+    }
+    true
+}
 pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 27 + 16; // 1,166 B
 
 pub const STEALTH_DIR_HDR: usize = 80;
@@ -169,6 +202,8 @@ pub const STEALTH_DIR_SIZE: usize = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,296 B
 pub const CT_PAGE_HDR: usize = 48;
 pub const CT_PAGE_SIZE: usize = 9_600;
 pub const CT_REC_HDR: usize = 12;
+pub const CT_REC_TOTAL: usize = CT_REC_HDR + STEALTH_XWING_MAIL_LEN; // 1,178 B
+pub const CT_PAGE_CAP: usize = (CT_PAGE_SIZE - CT_PAGE_HDR) / CT_REC_TOTAL; // 8 mails/page
 
 pub const ASSET_VAULT_SIZE: usize = 288;
 pub const CARD_ACCOUNT_SIZE: usize = 288;
@@ -491,6 +526,7 @@ pub const CU_LIMIT_INIT_EPOCH: u32 = 90_000;
 pub const CU_LIMIT_REGISTER_VAULT: u32 = 80_000;
 pub const CU_LIMIT_DEPOSIT: u32 = 120_000;
 pub const CU_LIMIT_INIT_PAGE: u32 = 30_000;
+pub const CU_LIMIT_HISTORY_CATCH_UP: u32 = 60_000;
 pub const CU_LIMIT_UPLOAD_CHUNK: u32 = 20_000;
 pub const CU_LIMIT_SPEND_UNION: u32 = 1_380_000;
 pub const CU_LIMIT_START_RESUMABLE: u32 = 1_300_000;
@@ -499,7 +535,7 @@ pub const CU_LIMIT_PIN_CHECKPOINT: u32 = 25_000;
 pub const CU_LIMIT_EXEC_ESCROW_MAX: u32 = 1_400_000;
 pub const CU_LIMIT_OPEN_TICKET: u32 = 1_390_000;
 pub const CU_LIMIT_SETTLE_TICKET_MAX: u32 = 1_400_000;
-pub const CU_LIMIT_REGISTER_STEALTH_DIR: u32 = 25_000;
+pub const CU_LIMIT_REGISTER_STEALTH_DIR: u32 = 40_000;
 pub const CU_LIMIT_INIT_CARD: u32 = 60_000;
 pub const CU_LIMIT_CARD_PAY: u32 = 90_000;
 pub const CU_LIMIT_CARD_RECLAIM: u32 = 90_000;

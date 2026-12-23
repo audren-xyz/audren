@@ -3,6 +3,7 @@ use audren_core::MAX_ROUTER_ACCOUNTS;
 use audren_stark_core::{
     field::{digest_from_bytes, digest_to_bytes, Digest, Kb, Kb4},
     gkr::{AudrenVerifyScratch, FOREST_SUBTREES, MERKLE_DEPTH_4ARY},
+    sha_backend::Sha256Backend,
     smallwood::{MAX_SW_COLS, MAX_SW_ROWS},
     wallet::{
         build_full_base_pos,
@@ -259,8 +260,22 @@ pub fn invoke_router_cpi_buf<'a>(
 /// - `[160..164]` active_memo_page (u32 — enforces sequential CompactMemoPage discovery!)
 /// - `[164..168]` active_ct_page (u32 — enforces sequential CiphertextPage discovery!)
 /// - `[168..176]` min_ckpt_interval_slots (u64 — minimum slot spacing between permissionless checkpoints!)
-/// - `[176..256]` reserved
-pub const POOL_CONFIG_SIZE: usize = 256;
+/// - `[176..208]` memo_chain_head (32 B — rolling SHA-256 head over CompactMemoPage prefix `[0..auth_memo_count)`)
+/// - `[208..240]` ct_chain_head (32 B — rolling SHA-256 head over CiphertextPage prefix `[0..auth_ct_count)`)
+/// - `[240..244]` auth_memo_count (u32 LE — contiguous authenticated CompactMemoPage prefix starting at ordinal 0)
+/// - `[244..248]` auth_ct_count (u32 LE — contiguous authenticated CiphertextPage prefix starting at ordinal 0)
+/// - `[248]`      auth_version (u8: `0` = all-zero pre-upgrade reservation, `1` = rolling SHA-256 history active)
+/// - `[249..256]` reserved (`[0u8; 7]`)
+pub const POOL_CONFIG_SIZE: usize = audren_core::POOL_CONFIG_SIZE;
+pub const POOL_CFG_MEMO_HEAD_OFF: usize = audren_core::POOL_CFG_MEMO_HEAD_OFF;
+pub const POOL_CFG_CT_HEAD_OFF: usize = audren_core::POOL_CFG_CT_HEAD_OFF;
+pub const POOL_CFG_AUTH_MEMO_COUNT_OFF: usize = audren_core::POOL_CFG_AUTH_MEMO_COUNT_OFF;
+pub const POOL_CFG_AUTH_CT_COUNT_OFF: usize = audren_core::POOL_CFG_AUTH_CT_COUNT_OFF;
+pub const POOL_CFG_AUTH_VERSION_OFF: usize = audren_core::POOL_CFG_AUTH_VERSION_OFF;
+pub const POOL_CFG_AUTH_VERSION_V1: u8 = audren_core::POOL_CFG_AUTH_VERSION_V1;
+pub const HISTORY_CATCH_UP_MODE: u8 = audren_core::HISTORY_CATCH_UP_MODE;
+pub const DOM_MEMO_CHAIN: &[u8] = audren_core::DOM_MEMO_CHAIN;
+pub const DOM_MAIL_CHAIN: &[u8] = audren_core::DOM_MAIL_CHAIN;
 pub const PAUSE_LIVE: u8 = 0;
 pub const PAUSE_SOFT: u8 = 1;
 pub const PAUSE_HARD: u8 = 2;
@@ -373,6 +388,8 @@ pub const STEALTH_DIR_SIZE: usize = STEALTH_DIR_HDR + XWING_PK_BYTES; // 1,296 B
 pub const CT_PAGE_HDR: usize = 48;
 pub const CT_PAGE_SIZE: usize = 9_600;
 pub const CT_REC_HDR: usize = 12;
+pub const CT_REC_TOTAL: usize = CT_REC_HDR + STEALTH_XWING_MAIL_BYTES; // 1,178 B
+pub const CT_PAGE_CAP: usize = (CT_PAGE_SIZE - CT_PAGE_HDR) / CT_REC_TOTAL; // 8 mails/page
 
 pub const PROOF_BUF_HDR: usize = 48; // magic[8] + authority[32] + total_len[2] + rsv[6]
 /// Solana `200 ms` target slot time (`5 slots/sec = 432,000 slots/day`)!
@@ -592,6 +609,7 @@ pub fn read_pool_config(
     let cfg_bump = d[12];
     let ep_b = epoch.to_le_bytes();
     check_pda(program_id, cfg_acc, &[b"audren_cfg", &ep_b, &[cfg_bump]])?;
+    let _ = validate_pool_config_history(&d)?;
     let mut authority = [0u8; 32];
     let mut guardian = [0u8; 32];
     authority.copy_from_slice(&d[32..64]);
@@ -1680,9 +1698,57 @@ pub fn read_asset_vault(program_id: &Address, vault_acc: &AccountView, expected_
     })
 }
 
+/// Validate `PoolConfig[176..256]` rolling-history invariants:
+/// - `auth_version == 0`: all 80 reservation bytes `[176..256]` must be zero.
+/// - `auth_version == 1`: reserved bytes `[249..256]` must be zero, and any zero-count stream must have a zero head.
+/// - `auth_version > 1`: rejected (`ERR_BAD_MAGIC`).
+#[inline]
+pub fn validate_pool_config_history(cd: &[u8]) -> Result<u8, ProgramError> {
+    let ver = cd[POOL_CFG_AUTH_VERSION_OFF];
+    if ver == 0 {
+        if !is_all_zero(&cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CONFIG_SIZE]) {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        return Ok(0);
+    }
+    if ver != POOL_CFG_AUTH_VERSION_V1 {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    if !is_all_zero(&cd[POOL_CFG_AUTH_VERSION_OFF + 1..POOL_CONFIG_SIZE]) {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    let auth_memo = read_u32_le(cd, POOL_CFG_AUTH_MEMO_COUNT_OFF);
+    let auth_ct = read_u32_le(cd, POOL_CFG_AUTH_CT_COUNT_OFF);
+    if auth_memo == 0 && !is_all_zero(&cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32]) {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    if auth_ct == 0 && !is_all_zero(&cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32]) {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    Ok(POOL_CFG_AUTH_VERSION_V1)
+}
+
+/// One rolling SHA-256 history step (5 input slices):
+/// `SHA256(stream_tag || program_id || (epoch_le32 || ordinal_le32) || prev_head || serialized_record)`.
+#[inline(always)]
+pub fn hash_history_step(
+    stream_tag: &[u8],
+    program_id: &Address,
+    epoch: u32,
+    ordinal: u32,
+    prev_head: &[u8; 32],
+    record: &[u8],
+) -> [u8; 32] {
+    let mut ep_ord = [0u8; 8];
+    ep_ord[0..4].copy_from_slice(&epoch.to_le_bytes());
+    ep_ord[4..8].copy_from_slice(&ordinal.to_le_bytes());
+    SolSha256.hash_slices(&[stream_tag, program_id.as_ref(), &ep_ord, prev_head, record])
+}
+
 /// Append one `55 B` encrypted memo (carrying 88-bit encrypted `inv_ref`!) + `3 B` 24-bit view tag
 /// into the STRICTLY SEQUENTIAL active `CompactMemoPage` (`0` wasted padding bytes in `64 B` entry)!
-/// Enforces `page_id == cfg.active_memo_page` and canonical PDA, and auto-advances `cfg.active_memo_page` when full (`128`)!
+/// Enforces `page_id == cfg.active_memo_page` and canonical PDA, advances `cfg.active_memo_page` when full (`128`),
+/// and atomically advances the rolling SHA-256 `memo_chain_head` when `auth_memo_count == ordinal`!
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn append_compact_memo(
@@ -1695,15 +1761,25 @@ pub fn append_compact_memo(
     view_tag: &[u8; VIEW_TAG_BYTES],
     payload_55: &[u8],
 ) -> ProgramResult {
-    if !page_acc.owned_by(program_id) || payload_55.len() != SELF_BACKUP_BYTES {
+    if !page_acc.owned_by(program_id)
+        || payload_55.len() != SELF_BACKUP_BYTES
+        || flags > MEMO_FLAG_CONTACT_CH
+    {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    let active_page = {
+    let (active_page, auth_memo_count, memo_head) = {
         let cd = cfg_acc.try_borrow()?;
         if cd.len() != POOL_CONFIG_SIZE || cd[0..8] != MAGIC_CFG || read_u32_le(&cd, 8) != epoch {
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
-        read_u32_le(&cd, 160)
+        let _ = validate_pool_config_history(&cd)?;
+        let mut head = [0u8; 32];
+        head.copy_from_slice(&cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32]);
+        (
+            read_u32_le(&cd, 160),
+            read_u32_le(&cd, POOL_CFG_AUTH_MEMO_COUNT_OFF),
+            head,
+        )
     };
     let bump = {
         let d = page_acc.try_borrow()?;
@@ -1719,11 +1795,18 @@ pub fn append_compact_memo(
     let pg_b = active_page.to_le_bytes();
     check_pda(program_id, page_acc, &[b"audren_memo", &ep_b, &pg_b, &[bump]])?;
 
-    let new_count = {
+    let (new_count, next_head_opt, next_auth_count) = {
         let mut d = page_acc.try_borrow_mut()?;
         let count = read_u16_le(&d, 16) as usize;
         if count >= COMPACT_MEMO_CAP {
             return Err(ProgramError::Custom(ERR_MEMO_FULL));
+        }
+        let ordinal = active_page
+            .checked_mul(COMPACT_MEMO_CAP as u32)
+            .and_then(|b| b.checked_add(count as u32))
+            .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+        if auth_memo_count > ordinal {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
         }
         let off = COMPACT_MEMO_HDR + count * COMPACT_MEMO_ENTRY;
         d[off] = 0;
@@ -1733,11 +1816,37 @@ pub fn append_compact_memo(
         d[off + 9..off + 9 + SELF_BACKUP_BYTES].copy_from_slice(payload_55);
         let nc = count + 1;
         d[16..18].copy_from_slice(&(nc as u16).to_le_bytes());
-        nc
+        let nh = if auth_memo_count == ordinal {
+            Some(hash_history_step(
+                DOM_MEMO_CHAIN,
+                program_id,
+                epoch,
+                ordinal,
+                &memo_head,
+                &d[off..off + COMPACT_MEMO_ENTRY],
+            ))
+        } else {
+            None
+        };
+        let next_ac = ordinal
+            .checked_add(1)
+            .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+        (nc, nh, next_ac)
     };
-    if new_count == COMPACT_MEMO_CAP {
+    if new_count == COMPACT_MEMO_CAP || next_head_opt.is_some() {
         let mut cd = cfg_acc.try_borrow_mut()?;
-        cd[160..164].copy_from_slice(&(active_page + 1).to_le_bytes());
+        if new_count == COMPACT_MEMO_CAP {
+            let next_pg = active_page
+                .checked_add(1)
+                .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+            cd[160..164].copy_from_slice(&next_pg.to_le_bytes());
+        }
+        if let Some(nh) = next_head_opt {
+            cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32].copy_from_slice(&nh);
+            cd[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4]
+                .copy_from_slice(&next_auth_count.to_le_bytes());
+            cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+        }
     }
     Ok(())
 }
@@ -1771,8 +1880,9 @@ pub fn append_defi_dyn_memo(
     append_compact_memo(program_id, cfg_acc, page_acc, epoch, global_pos, flag, view_tag, &payload)
 }
 
-/// Append one `1,155 B` Hybrid X-Wing stealth mail into the STRICTLY SEQUENTIAL active `CiphertextPage`!
-/// Enforces `page_id == cfg.active_ct_page` and canonical PDA, and auto-advances `cfg.active_ct_page` when full!
+/// Append one `1,166 B` Hybrid X-Wing stealth mail into the STRICTLY SEQUENTIAL active `CiphertextPage`!
+/// Enforces `page_id == cfg.active_ct_page` and canonical PDA, advances `cfg.active_ct_page` when full (`8`),
+/// and atomically advances the rolling SHA-256 `ct_chain_head` when `auth_ct_count == ordinal`!
 #[inline(never)]
 pub fn append_ciphertext_mail(
     program_id: &Address,
@@ -1785,12 +1895,19 @@ pub fn append_ciphertext_mail(
     if !page_acc.owned_by(program_id) || mail.len() != STEALTH_XWING_MAIL_BYTES {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    let active_page = {
+    let (active_page, auth_ct_count, ct_head) = {
         let cd = cfg_acc.try_borrow()?;
         if cd.len() != POOL_CONFIG_SIZE || cd[0..8] != MAGIC_CFG || read_u32_le(&cd, 8) != epoch {
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
-        read_u32_le(&cd, 164)
+        let _ = validate_pool_config_history(&cd)?;
+        let mut head = [0u8; 32];
+        head.copy_from_slice(&cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32]);
+        (
+            read_u32_le(&cd, 164),
+            read_u32_le(&cd, POOL_CFG_AUTH_CT_COUNT_OFF),
+            head,
+        )
     };
     let bump = {
         let d = page_acc.try_borrow()?;
@@ -1806,13 +1923,22 @@ pub fn append_ciphertext_mail(
     let pg_b = active_page.to_le_bytes();
     check_pda(program_id, page_acc, &[b"audren_ct", &ep_b, &pg_b, &[bump]])?;
 
-    let rec_total = CT_REC_HDR + STEALTH_XWING_MAIL_BYTES;
-    let next_off = {
+    let (next_off, next_head_opt, next_auth_count) = {
         let mut d = page_acc.try_borrow_mut()?;
         let write_off = read_u16_le(&d, 16) as usize;
-        let count = read_u16_le(&d, 18);
-        if write_off < CT_PAGE_HDR || write_off + rec_total > CT_PAGE_SIZE {
+        let count = read_u16_le(&d, 18) as usize;
+        if write_off < CT_PAGE_HDR || write_off + CT_REC_TOTAL > CT_PAGE_SIZE {
             return Err(ProgramError::Custom(ERR_MEMO_FULL));
+        }
+        if count >= CT_PAGE_CAP || write_off != CT_PAGE_HDR + count * CT_REC_TOTAL {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
+        }
+        let ordinal = active_page
+            .checked_mul(CT_PAGE_CAP as u32)
+            .and_then(|b| b.checked_add(count as u32))
+            .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+        if auth_ct_count > ordinal {
+            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
         }
         d[write_off..write_off + 2].copy_from_slice(&(STEALTH_XWING_MAIL_BYTES as u16).to_le_bytes());
         d[write_off + 2] = 0;
@@ -1821,15 +1947,42 @@ pub fn append_ciphertext_mail(
         // Copy 24-bit view_tag from `mail[1120..1123]` into header `[8..11]`!
         d[write_off + 8..write_off + 11].copy_from_slice(&mail[1_120..1_123]);
         d[write_off + 11] = 0;
-        d[write_off + CT_REC_HDR..write_off + rec_total].copy_from_slice(mail);
-        let no = write_off + rec_total;
+        d[write_off + CT_REC_HDR..write_off + CT_REC_TOTAL].copy_from_slice(mail);
+        let no = write_off + CT_REC_TOTAL;
         d[16..18].copy_from_slice(&(no as u16).to_le_bytes());
-        d[18..20].copy_from_slice(&(count + 1).to_le_bytes());
-        no
+        d[18..20].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+        let nh = if auth_ct_count == ordinal {
+            Some(hash_history_step(
+                DOM_MAIL_CHAIN,
+                program_id,
+                epoch,
+                ordinal,
+                &ct_head,
+                &d[write_off..write_off + CT_REC_TOTAL],
+            ))
+        } else {
+            None
+        };
+        let next_ac = ordinal
+            .checked_add(1)
+            .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+        (no, nh, next_ac)
     };
-    if next_off + rec_total > CT_PAGE_SIZE {
+    let page_full = next_off + CT_REC_TOTAL > CT_PAGE_SIZE;
+    if page_full || next_head_opt.is_some() {
         let mut cd = cfg_acc.try_borrow_mut()?;
-        cd[164..168].copy_from_slice(&(active_page + 1).to_le_bytes());
+        if page_full {
+            let next_pg = active_page
+                .checked_add(1)
+                .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+            cd[164..168].copy_from_slice(&next_pg.to_le_bytes());
+        }
+        if let Some(nh) = next_head_opt {
+            cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32].copy_from_slice(&nh);
+            cd[POOL_CFG_AUTH_CT_COUNT_OFF..POOL_CFG_AUTH_CT_COUNT_OFF + 4]
+                .copy_from_slice(&next_auth_count.to_le_bytes());
+            cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+        }
     }
     Ok(())
 }

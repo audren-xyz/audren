@@ -2,6 +2,7 @@
 
 import {
   AudrenWasmProver,
+  AudrenWorkerInitError,
   AudrenWorkerProverClient,
   base58Decode,
   deriveAssetId,
@@ -273,13 +274,19 @@ function getWorkerClient(): AudrenWorkerProverClient | null {
 }
 
 export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<WasmSpendResult> {
-  const client = getWorkerClient();
-  if (client) {
-    try {
+  try {
+    const client = getWorkerClient();
+    if (client) {
       return await client.proveSpend(req);
-    } catch {
-      // Fallback to verified main-thread WASM prover
     }
+  } catch (err) {
+    // Permit main-thread fallback STRICTLY for pre-dispatch worker constructor, script-load,
+    // or initialization failures — NEVER replay a dispatched proving request!
+    if (!(err instanceof AudrenWorkerInitError)) {
+      throw err;
+    }
+    try { cachedWorkerClient?.terminate(); } catch { /* ignore */ }
+    cachedWorkerClient = null;
   }
   await yieldToPaint();
   const prover = await loadVerifiedProver();

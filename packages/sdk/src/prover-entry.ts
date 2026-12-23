@@ -2,7 +2,7 @@
  * `@audren-xyz/sdk/prover` — Standalone zero-knowledge `SmallWood+GKR` WASM prover,
  * Verifier, Mode-3 Proof Permissions Prover/Verifier, and Isolated Sandbox (`0 B` proving key!).
  *
- * Verifies exact byte length (`636,513 B`) and SHA-256 integrity of `audren_prover.wasm` before instantiating.
+ * Verifies exact byte length (`652,586 B`) and SHA-256 integrity of `audren_prover.wasm` before instantiating.
  * Matches `crates/audren-prover/src/wasm.rs` byte-for-byte.
  */
 
@@ -21,52 +21,92 @@ import {
   ZERO_NOTE_DIGEST,
   assetIdToBytes,
   digestToBytes,
-  zeroDigest,
   type AssetIdKb,
   type DigestKb,
 } from "./poseidon2.js";
 import type { AudrenInputWitness } from "./trees.js";
 
+const FOREST_SNAPSHOT_WIRE_LEN = FOREST_SUBTREES * 36; // 9,216 B
+const INPUT_WITNESS_WIRE_LEN = 32 + 32 + 32 + 8 + 8 + 2 + 4 + 4 + MERKLE_DEPTH_4ARY * 3 * 32; // 1,178 B
+
+function writeDigestLe(dv: DataView, offset: number, d: DigestKb): number {
+  for (let i = 0; i < 8; i++) {
+    dv.setUint32(offset + i * 4, d[i] >>> 0, true);
+  }
+  return offset + 32;
+}
+
+function writeAssetIdLe(dv: DataView, offset: number, a: AssetIdKb): number {
+  dv.setUint32(offset, a[0] >>> 0, true);
+  dv.setUint32(offset + 4, a[1] >>> 0, true);
+  return offset + 8;
+}
+
+function writeForestSnapshotInto(
+  dv: DataView,
+  offset: number,
+  forestRoots: readonly DigestKb[],
+  forestBasePos: Uint32Array,
+): number {
+  if (forestRoots.length !== FOREST_SUBTREES || forestBasePos.length !== FOREST_SUBTREES) {
+    throw new RangeError(`Expected ${FOREST_SUBTREES} forest roots and base_pos entries`);
+  }
+  let p = offset;
+  for (let i = 0; i < FOREST_SUBTREES; i++) {
+    p = writeDigestLe(dv, p, forestRoots[i]);
+  }
+  for (let i = 0; i < FOREST_SUBTREES; i++) {
+    dv.setUint32(p, forestBasePos[i] >>> 0, true);
+    p += 4;
+  }
+  return p;
+}
+
 function serializeForestSnapshot(
   forestRoots: readonly DigestKb[],
   forestBasePos: Uint32Array,
 ): Uint8Array {
-  if (forestRoots.length !== FOREST_SUBTREES || forestBasePos.length !== FOREST_SUBTREES) {
-    throw new RangeError(`Expected ${FOREST_SUBTREES} forest roots and base_pos entries`);
-  }
-  const out = new Uint8Array(FOREST_SUBTREES * 36);
-  for (let i = 0; i < FOREST_SUBTREES; i++) {
-    out.set(digestToBytes(forestRoots[i]), i * 32);
-  }
-  const dv = new DataView(out.buffer, FOREST_SUBTREES * 32, FOREST_SUBTREES * 4);
-  for (let i = 0; i < FOREST_SUBTREES; i++) {
-    dv.setUint32(i * 4, forestBasePos[i] >>> 0, true);
-  }
+  const out = new Uint8Array(FOREST_SNAPSHOT_WIRE_LEN);
+  writeForestSnapshotInto(new DataView(out.buffer), 0, forestRoots, forestBasePos);
   return out;
 }
 
-function serializeInputWitness(w: AudrenInputWitness): Uint8Array {
-  const out = new Uint8Array(32 + 32 + 32 + 8 + 8 + 2 + 4 + 4 + MERKLE_DEPTH_4ARY * 3 * 32); // 1,178 B
-  const dv = new DataView(out.buffer);
-  let p = 0;
-  out.set(digestToBytes(w.spendSk), p); p += 32;
-  out.set(digestToBytes(w.nk), p); p += 32;
-  out.set(digestToBytes(w.rho), p); p += 32;
+function writeInputWitnessInto(out: Uint8Array, dv: DataView, offset: number, w: AudrenInputWitness): number {
+  let p = offset;
+  p = writeDigestLe(dv, p, w.spendSk);
+  p = writeDigestLe(dv, p, w.nk);
+  p = writeDigestLe(dv, p, w.rho);
   dv.setBigUint64(p, w.amount, true); p += 8;
-  out.set(assetIdToBytes(w.assetId), p); p += 8;
+  p = writeAssetIdLe(dv, p, w.assetId);
   out[p++] = w.slot & 0xff;
   out[p++] = w.height & 0xff;
   dv.setUint32(p, w.basePos >>> 0, true); p += 4;
   dv.setUint32(p, w.localPath >>> 0, true); p += 4;
-  const zeroB = digestToBytes(zeroDigest());
   for (let lvl = 0; lvl < MERKLE_DEPTH_4ARY; lvl++) {
     const row = w.siblings[lvl];
     for (let s = 0; s < 3; s++) {
-      out.set(row?.[s] ? digestToBytes(row[s]) : zeroB, p);
-      p += 32;
+      const sib = row?.[s];
+      if (sib) {
+        p = writeDigestLe(dv, p, sib);
+      } else {
+        out.fill(0, p, p + 32);
+        p += 32;
+      }
     }
   }
-  return out;
+  return p;
+}
+
+/** Validates that a prover seed is 32 bytes and not all-zero. */
+export function assertValidProverSeed(seed: Uint8Array): void {
+  if (seed.length !== WASM_SEED_LEN) {
+    throw new RangeError("prover seed must be exactly 32 bytes");
+  }
+  let acc = 0;
+  for (let i = 0; i < WASM_SEED_LEN; i++) acc |= seed[i];
+  if (acc === 0) {
+    throw new Error("prover seed must not be all-zero");
+  }
 }
 
 export interface WasmSpendRequest {
@@ -158,30 +198,47 @@ export interface WasmMode3VerifyRequest {
   proofBytes: Uint8Array;
 }
 
+/**
+ * Serializes a spend witness directly into one owned buffer with zero intermediate secret buffers.
+ * On any serialization error the allocated buffer is wiped before rethrowing; caller inputs are never mutated.
+ */
 export function serializeSpendWitnessWire(req: WasmSpendRequest): Uint8Array {
-  const z = digestToBytes(zeroDigest());
-  const parts: Uint8Array[] = [
-    serializeForestSnapshot(req.forestRoots, req.forestBasePos),
-    u16le(req.domainCtx.length),
-    req.domainCtx,
-    serializeInputWitness(req.in1),
-    new Uint8Array([req.in2 ? 1 : 0]),
-  ];
-  if (req.in2) parts.push(serializeInputWitness(req.in2));
-  parts.push(
-    req.chgOwnerPk ? digestToBytes(req.chgOwnerPk) : z,
-    req.chgRho ? digestToBytes(req.chgRho) : z,
-    u64le(req.chgAmount ?? 0n),
-    new Uint8Array([req.hasChg ? 1 : 0]),
-    req.bobOwnerPk ? digestToBytes(req.bobOwnerPk) : z,
-    req.bobRho ? digestToBytes(req.bobRho) : z,
-    u64le(req.bobAmount ?? 0n),
-    new Uint8Array([req.hasBob ? 1 : 0]),
-    u64le(req.pubTotal ?? 0n),
-    assetIdToBytes(req.pubAsset ?? [0, 0]),
-    u16le(req.targetAuthCap ?? 0),
-  );
-  return concatBytes(...parts);
+  const ctxLen = req.domainCtx.length;
+  const totalLen =
+    FOREST_SNAPSHOT_WIRE_LEN +
+    2 +
+    ctxLen +
+    INPUT_WITNESS_WIRE_LEN +
+    1 +
+    (req.in2 ? INPUT_WITNESS_WIRE_LEN : 0) +
+    32 + 32 + 8 + 1 +
+    32 + 32 + 8 + 1 +
+    8 + 8 + 2;
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  try {
+    let p = writeForestSnapshotInto(dv, 0, req.forestRoots, req.forestBasePos);
+    dv.setUint16(p, ctxLen, true); p += 2;
+    out.set(req.domainCtx, p); p += ctxLen;
+    p = writeInputWitnessInto(out, dv, p, req.in1);
+    out[p++] = req.in2 ? 1 : 0;
+    if (req.in2) p = writeInputWitnessInto(out, dv, p, req.in2);
+    if (req.chgOwnerPk) p = writeDigestLe(dv, p, req.chgOwnerPk); else p += 32;
+    if (req.chgRho) p = writeDigestLe(dv, p, req.chgRho); else p += 32;
+    dv.setBigUint64(p, req.chgAmount ?? 0n, true); p += 8;
+    out[p++] = req.hasChg ? 1 : 0;
+    if (req.bobOwnerPk) p = writeDigestLe(dv, p, req.bobOwnerPk); else p += 32;
+    if (req.bobRho) p = writeDigestLe(dv, p, req.bobRho); else p += 32;
+    dv.setBigUint64(p, req.bobAmount ?? 0n, true); p += 8;
+    out[p++] = req.hasBob ? 1 : 0;
+    dv.setBigUint64(p, req.pubTotal ?? 0n, true); p += 8;
+    p = writeAssetIdLe(dv, p, req.pubAsset ?? [0, 0]);
+    dv.setUint16(p, (req.targetAuthCap ?? 0) & 0xffff, true);
+    return out;
+  } catch (err) {
+    out.fill(0);
+    throw err;
+  }
 }
 
 export function serializeSpendPublicWire(req: Omit<WasmVerifySpendRequest, "suiteId" | "proofBytes">): Uint8Array {
@@ -202,23 +259,42 @@ export function serializeSpendPublicWire(req: Omit<WasmVerifySpendRequest, "suit
   );
 }
 
+/**
+ * Serializes a Mode-3 proof request directly into one owned buffer with zero intermediate secret buffers.
+ * On any serialization error the allocated buffer is wiped before rethrowing; caller inputs are never mutated.
+ */
 export function serializeMode3ProveWire(req: WasmMode3ProveRequest): Uint8Array {
-  const parts: Uint8Array[] = [
-    pubkeyBytes(req.programId),
-    u32le(req.epoch),
-    serializeForestSnapshot(req.forestRoots, req.forestBasePos),
-    serializeInputWitness(req.in1),
-    new Uint8Array([req.in2 ? 1 : 0]),
-  ];
-  if (req.in2) parts.push(serializeInputWitness(req.in2));
-  parts.push(
-    u64le(req.minThreshold),
-    u64le(req.expiresAtSlot),
-    req.verifierId,
-    u32le(req.scopeId),
-    req.verifierChallenge,
-  );
-  return concatBytes(...parts);
+  const pid = pubkeyBytes(req.programId);
+  if (req.verifierId.length !== 32) throw new RangeError("verifierId must be 32 bytes");
+  if (req.verifierChallenge.length !== 32) throw new RangeError("verifierChallenge must be 32 bytes");
+  const totalLen =
+    32 +
+    4 +
+    FOREST_SNAPSHOT_WIRE_LEN +
+    INPUT_WITNESS_WIRE_LEN +
+    1 +
+    (req.in2 ? INPUT_WITNESS_WIRE_LEN : 0) +
+    8 + 8 + 32 + 4 + 32;
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  try {
+    let p = 0;
+    out.set(pid, p); p += 32;
+    dv.setUint32(p, req.epoch >>> 0, true); p += 4;
+    p = writeForestSnapshotInto(dv, p, req.forestRoots, req.forestBasePos);
+    p = writeInputWitnessInto(out, dv, p, req.in1);
+    out[p++] = req.in2 ? 1 : 0;
+    if (req.in2) p = writeInputWitnessInto(out, dv, p, req.in2);
+    dv.setBigUint64(p, req.minThreshold, true); p += 8;
+    dv.setBigUint64(p, req.expiresAtSlot, true); p += 8;
+    out.set(req.verifierId, p); p += 32;
+    dv.setUint32(p, req.scopeId >>> 0, true); p += 4;
+    out.set(req.verifierChallenge, p);
+    return out;
+  } catch (err) {
+    out.fill(0);
+    throw err;
+  }
 }
 
 export function serializeMode3VerifyWire(req: Omit<WasmMode3VerifyRequest, "suiteId" | "proofBytes">): Uint8Array {
@@ -275,10 +351,39 @@ const WASM_MAX_PUB_LEN = 12 * 1024;
 const WASM_MAX_FETCH_BYTES = 8 * 1024 * 1024;
 
 export class AudrenWasmProver {
-  private readonly ex: AudrenWasmExports;
+  private readonly wasmModule: WebAssembly.Module | null;
+  private ex: AudrenWasmExports;
 
-  private constructor(ex: AudrenWasmExports) {
+  private constructor(ex: AudrenWasmExports, wasmModule: WebAssembly.Module | null) {
     this.ex = ex;
+    this.wasmModule = wasmModule;
+  }
+
+  /** Reinstantiates fresh zeroed WASM exports from the retained verified module after a WASM trap. */
+  private recreateAfterTrap(): void {
+    if (!this.wasmModule) return;
+    const fresh = new WebAssembly.Instance(this.wasmModule, {});
+    this.ex = fresh.exports as unknown as AudrenWasmExports;
+  }
+
+  /** Reacquires `memory.buffer` (surviving any `memory.grow` detachment) and wipes written secret buffers. */
+  private wipeWasmInputs(writtenWitLen: number): void {
+    try {
+      const mem = new Uint8Array(this.ex.memory.buffer);
+      const sOff = this.ex.seed_ptr();
+      if (sOff >= 0 && sOff + WASM_SEED_LEN <= mem.byteLength) {
+        mem.fill(0, sOff, sOff + WASM_SEED_LEN);
+      }
+      if (writtenWitLen > 0) {
+        const wOff = this.ex.witness_ptr();
+        const clamped = Math.min(writtenWitLen, WASM_MAX_WITNESS_LEN);
+        if (wOff >= 0 && wOff + clamped <= mem.byteLength) {
+          mem.fill(0, wOff, wOff + clamped);
+        }
+      }
+    } catch {
+      /* ignore if trapped instance memory is unusable */
+    }
   }
 
   /**
@@ -294,7 +399,7 @@ export class AudrenWasmProver {
 
   static async fromModule(wasmModule: WebAssembly.Module): Promise<AudrenWasmProver> {
     const instance = await WebAssembly.instantiate(wasmModule, {});
-    return new AudrenWasmProver(instance.exports as unknown as AudrenWasmExports);
+    return new AudrenWasmProver(instance.exports as unknown as AudrenWasmExports, wasmModule);
   }
 
   static async fromBytes(wasmBytes: Uint8Array, verifyIntegrity = true): Promise<AudrenWasmProver> {
@@ -309,8 +414,8 @@ export class AudrenWasmProver {
     }
     const copy = new Uint8Array(wasmBytes.byteLength);
     copy.set(wasmBytes);
-    const { instance } = await WebAssembly.instantiate(copy, {});
-    return new AudrenWasmProver(instance.exports as unknown as AudrenWasmExports);
+    const wasmModule = await WebAssembly.compile(copy);
+    return AudrenWasmProver.fromModule(wasmModule);
   }
 
   static async fromUrl(url: string, verifyIntegrity = true): Promise<AudrenWasmProver> {
@@ -330,26 +435,44 @@ export class AudrenWasmProver {
 
   proveSpend(req: WasmSpendRequest): WasmSpendResult {
     const suiteId = req.suiteId ?? SUITE_1IN_UNION;
-    const wire = serializeSpendWitnessWire(req);
-    const seed = req.seed ?? crypto.getRandomValues(new Uint8Array(32));
-    if (seed.length !== WASM_SEED_LEN) throw new RangeError("prover seed must be exactly 32 bytes");
-    this.put(seed, this.ex.seed_ptr(), WASM_SEED_LEN, "prover seed");
-    this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "spend witness");
-    const t0 = performance.now();
-    const proofLen = this.ex.prove_spend_wasm(suiteId, wire.length);
-    const proveMs = performance.now() - t0;
-    if (proofLen === 0) throw new Error(`SmallWood+GKR WASM prover returned 0 for suite=${suiteId}`);
-    const post = new Uint8Array(this.ex.memory.buffer);
-    const pOff = this.ex.proof_ptr();
-    const pubOff = this.ex.pub_out_ptr();
-    return {
-      proofBytes: post.slice(pOff, pOff + proofLen),
-      nf1: post.slice(pubOff, pubOff + 32),
-      nf2: post.slice(pubOff + 32, pubOff + 64),
-      cmChg: post.slice(pubOff + 64, pubOff + 96),
-      cmBob: post.slice(pubOff + 96, pubOff + 128),
-      proveMs,
-    };
+    const seed = req.seed ? new Uint8Array(req.seed) : crypto.getRandomValues(new Uint8Array(WASM_SEED_LEN));
+    let wire: Uint8Array | null = null;
+    let writtenWitLen = 0;
+    try {
+      assertValidProverSeed(seed);
+      wire = serializeSpendWitnessWire(req);
+      this.put(seed, this.ex.seed_ptr(), WASM_SEED_LEN, "prover seed");
+      this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "spend witness");
+      writtenWitLen = wire.length;
+      const t0 = performance.now();
+      let proofLen: number;
+      try {
+        proofLen = this.ex.prove_spend_wasm(suiteId, wire.length);
+      } catch (err) {
+        if (err instanceof WebAssembly.RuntimeError) {
+          this.wipeWasmInputs(writtenWitLen);
+          this.recreateAfterTrap();
+        }
+        throw err;
+      }
+      const proveMs = performance.now() - t0;
+      if (proofLen === 0) throw new Error(`SmallWood+GKR WASM prover returned 0 for suite=${suiteId}`);
+      const post = new Uint8Array(this.ex.memory.buffer);
+      const pOff = this.ex.proof_ptr();
+      const pubOff = this.ex.pub_out_ptr();
+      return {
+        proofBytes: post.slice(pOff, pOff + proofLen),
+        nf1: post.slice(pubOff, pubOff + 32),
+        nf2: post.slice(pubOff + 32, pubOff + 64),
+        cmChg: post.slice(pubOff + 64, pubOff + 96),
+        cmBob: post.slice(pubOff + 96, pubOff + 128),
+        proveMs,
+      };
+    } finally {
+      seed.fill(0);
+      if (wire) wire.fill(0);
+      this.wipeWasmInputs(writtenWitLen);
+    }
   }
 
   verifySpend(req: WasmVerifySpendRequest): boolean {
@@ -357,29 +480,52 @@ export class AudrenWasmProver {
     if (req.proofBytes.length === 0 || req.proofBytes.length > WASM_MAX_PROOF_LEN) return false;
     this.put(pubWire, this.ex.pub_out_ptr(), WASM_MAX_PUB_LEN, "spend public inputs");
     this.put(req.proofBytes, this.ex.proof_ptr(), WASM_MAX_PROOF_LEN, "spend proof");
-    return this.ex.verify_spend_wasm(req.suiteId, pubWire.length, req.proofBytes.length) === 1;
+    try {
+      return this.ex.verify_spend_wasm(req.suiteId, pubWire.length, req.proofBytes.length) === 1;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) this.recreateAfterTrap();
+      throw err;
+    }
   }
 
   proveMode3(req: WasmMode3ProveRequest): WasmMode3ProveResult {
-    const wire = serializeMode3ProveWire(req);
-    const seed = req.seed ?? crypto.getRandomValues(new Uint8Array(32));
-    if (seed.length !== WASM_SEED_LEN) throw new RangeError("prover seed must be exactly 32 bytes");
-    this.put(seed, this.ex.seed_ptr(), WASM_SEED_LEN, "prover seed");
-    this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "Mode-3 request");
-    const t0 = performance.now();
-    const proofLen = this.ex.prove_mode3_wasm(req.suiteId, wire.length);
-    const proveMs = performance.now() - t0;
-    if (proofLen === 0) throw new Error(`Mode-3 Proof Permission WASM prover failed for suite=${req.suiteId}`);
-    const post = new Uint8Array(this.ex.memory.buffer);
-    const pOff = this.ex.proof_ptr();
-    const pubOff = this.ex.pub_out_ptr();
-    return {
-      proofBytes: post.slice(pOff, pOff + proofLen),
-      nf1: post.slice(pubOff, pubOff + 32),
-      nf2: post.slice(pubOff + 32, pubOff + 64),
-      remCm: post.slice(pubOff + 64, pubOff + 96),
-      proveMs,
-    };
+    const seed = req.seed ? new Uint8Array(req.seed) : crypto.getRandomValues(new Uint8Array(WASM_SEED_LEN));
+    let wire: Uint8Array | null = null;
+    let writtenWitLen = 0;
+    try {
+      assertValidProverSeed(seed);
+      wire = serializeMode3ProveWire(req);
+      this.put(seed, this.ex.seed_ptr(), WASM_SEED_LEN, "prover seed");
+      this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "Mode-3 request");
+      writtenWitLen = wire.length;
+      const t0 = performance.now();
+      let proofLen: number;
+      try {
+        proofLen = this.ex.prove_mode3_wasm(req.suiteId, wire.length);
+      } catch (err) {
+        if (err instanceof WebAssembly.RuntimeError) {
+          this.wipeWasmInputs(writtenWitLen);
+          this.recreateAfterTrap();
+        }
+        throw err;
+      }
+      const proveMs = performance.now() - t0;
+      if (proofLen === 0) throw new Error(`Mode-3 Proof Permission WASM prover failed for suite=${req.suiteId}`);
+      const post = new Uint8Array(this.ex.memory.buffer);
+      const pOff = this.ex.proof_ptr();
+      const pubOff = this.ex.pub_out_ptr();
+      return {
+        proofBytes: post.slice(pOff, pOff + proofLen),
+        nf1: post.slice(pubOff, pubOff + 32),
+        nf2: post.slice(pubOff + 32, pubOff + 64),
+        remCm: post.slice(pubOff + 64, pubOff + 96),
+        proveMs,
+      };
+    } finally {
+      seed.fill(0);
+      if (wire) wire.fill(0);
+      this.wipeWasmInputs(writtenWitLen);
+    }
   }
 
   verifyMode3(req: WasmMode3VerifyRequest): boolean {
@@ -387,26 +533,41 @@ export class AudrenWasmProver {
     if (req.proofBytes.length === 0 || req.proofBytes.length > WASM_MAX_PROOF_LEN) return false;
     this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "Mode-3 request");
     this.put(req.proofBytes, this.ex.proof_ptr(), WASM_MAX_PROOF_LEN, "Mode-3 proof");
-    return this.ex.verify_mode3_wasm(req.suiteId, wire.length, req.proofBytes.length) === 1;
+    try {
+      return this.ex.verify_mode3_wasm(req.suiteId, wire.length, req.proofBytes.length) === 1;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) this.recreateAfterTrap();
+      throw err;
+    }
   }
 
   /** Run isolated self-contained sandbox suite (`0` live wallet state touched). */
   runSandboxSuite(suiteId: ProofSuiteId, hasBob = false): { proofLen: number; verified: boolean; proveMs: number } {
-    this.ex.wasm_init();
-    const r = new Uint32Array(8);
-    crypto.getRandomValues(r);
-    const t0 = performance.now();
-    const proofLen = this.ex.wasm_prove_suite(suiteId, 0, hasBob ? 1 : 0, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-    const proveMs = performance.now() - t0;
-    const verified = proofLen > 0 && this.ex.wasm_verify_last() === 1;
-    return { proofLen, verified, proveMs };
+    try {
+      this.ex.wasm_init();
+      const r = new Uint32Array(8);
+      crypto.getRandomValues(r);
+      const t0 = performance.now();
+      const proofLen = this.ex.wasm_prove_suite(suiteId, 0, hasBob ? 1 : 0, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+      const proveMs = performance.now() - t0;
+      const verified = proofLen > 0 && this.ex.wasm_verify_last() === 1;
+      return { proofLen, verified, proveMs };
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) this.recreateAfterTrap();
+      throw err;
+    }
   }
 
   runSandboxWalletOp(opId: 1 | 2 | 3 | 4 | 5 | 6): boolean {
-    this.ex.wasm_init();
-    const r = new Uint32Array(8);
-    crypto.getRandomValues(r);
-    return this.ex.wasm_wallet_op(opId, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) === 1;
+    try {
+      this.ex.wasm_init();
+      const r = new Uint32Array(8);
+      crypto.getRandomValues(r);
+      return this.ex.wasm_wallet_op(opId, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) === 1;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) this.recreateAfterTrap();
+      throw err;
+    }
   }
 
   clearSecrets(): void {

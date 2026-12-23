@@ -674,46 +674,46 @@ mod tests {
                 .expect("PPT Perfect-ZK Simulator MUST pass all 5 verifier stages!");
             assert_eq!(sim_gkr.len(), gkr_kb4_count(n_halves, sw_p.b_col));
 
-            // RED-TEAM NEGATIVES
+            // RED-TEAM NEGATIVES (exact error codes — never bare `.is_err()`, so deleted checks cannot hide!)
             let mut bad_pub = pub_in;
             bad_pub.domain_ctx = b"TAMPERED-RELAYER";
-            assert!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc).is_err());
+            assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8390));
 
             let (slot1, _, _) = forest.find_peak_for(gp1).unwrap();
             let mut bad_roots = wit.forest_roots;
             bad_roots[slot1 as usize][0] = bad_roots[slot1 as usize][0].add(Kb::ONE);
             bad_pub = pub_in;
             bad_pub.forest_roots = &bad_roots;
-            assert!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc).is_err());
+            assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8390));
 
             let mut bad_bp = wit.forest_base_pos;
             bad_bp[slot1 as usize] = bad_bp[slot1 as usize].wrapping_add(1);
             bad_pub = pub_in;
             bad_pub.forest_base_pos = &bad_bp;
-            assert!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc).is_err());
+            assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8390));
 
             bad_pub = pub_in;
             bad_pub.pub_total = pub_tot + 1;
-            assert!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc).is_err());
+            assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8390));
 
             if pub_tot > 0 {
                 bad_pub = pub_in;
                 bad_pub.pub_asset = sol_asset;
-                assert!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc).is_err());
+                assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8390));
             } else {
                 bad_pub = pub_in;
                 bad_pub.pub_asset = usdc_asset;
-                assert!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc).is_err());
+                assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8302));
             }
 
             let pow_off = 48 + sw_p.decs_bytes_len() + crate::field::packed31_len(gkr_kb4_count(n_halves, sw_p.b_col) * 4);
             let mut bad_pow = proof.clone();
             bad_pow[pow_off] ^= 0x01;
-            assert!(verify_audren_proof(HostSha256, &pub_in, &bad_pow, &mut sc).is_err());
+            assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_pow, &mut sc), Err(8390));
 
             let mut bad_pf = proof.clone();
             bad_pf[60] ^= 0x01;
-            assert!(verify_audren_proof(HostSha256, &pub_in, &bad_pf, &mut sc).is_err());
+            assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_pf, &mut sc), Err(8390));
         }
 
         // 2. Spend HEIGHT-0 leaf + verify Mode 3 Proof Permissions (`1-in` AND `2-in` zero-conjecture sum + expiry + scope)!
@@ -1182,5 +1182,489 @@ mod tests {
         assert_eq!(nf_pos0, hash_nullifier(&bob.nk(), &rs, 42));
         assert_ne!(nf_pos0, nf_pos1);
         assert_eq!(hash_pk(&bob.spend_sk, &bob.nk()), bob.owner_pk);
+    }
+
+    /// Disjoint 40-code Verifier Error-Code Regression Matrix (Class 1: 20 public entrypoint codes,
+    /// Class 2: 13 public helper codes — paired with `gkr::tests` for internal helpers `8303`, `8391`,
+    /// Class 3 transcript-exceptional `8311..8313`, and Class 4 structural invariants `8225`, `8399`).
+    /// Every assertion isolates a single refusal condition and checks its exact `Err(code)`.
+    #[test]
+    fn verifier_error_code_40_matrix() {
+        use crate::field::{digest_from_bytes, pack_kb31, pack_kb4, packed31_len, unpack_kb31, unpack_kb4, Kb, Kb4, KB_P};
+        use crate::gkr::prover::{prove_audren_proof, prove_mode3_permission, AudrenSpendWitness};
+        use crate::gkr::{
+            gkr_kb4_count, gkr_pow_bytes, suite_params, verify_audren_proof, verify_audren_stage1,
+            verify_audren_stage2, verify_mode3_permission, AudrenPublicInputs, AudrenVerifyScratch,
+            SUITE_1IN_UNION, SUITE_2IN_UNION, ZERO_NOTE_DIGEST,
+        };
+        use crate::poseidon2::hash_note;
+        use crate::sha_backend::FsTranscript;
+        use crate::smallwood::{
+            verify_decs_prefix, verify_lvcs_open, verify_merkle_multiproof, SwParams,
+            SwVerifyScratch, MAX_SW_AUTH, MAX_SW_COLS, MAX_SW_ELL, MAX_SW_ETA, MAX_SW_ROWS,
+            SW_1IN_UNION,
+        };
+        use crate::wallet::card_pq::{
+            verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, PqSpendingCard,
+            CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
+        };
+        use crate::wallet::asset_id_from_mint;
+
+        let alice = AudrenIdentity::from_seed([0x21u8; 32]);
+        let usdc = asset_id_from_mint(HostSha256, &[0x55u8; 32]);
+        let rho1 = [Kb(11), Kb(12), Kb(13), Kb(14), Kb(15), Kb(16), Kb(17), Kb(18)];
+        let cm1 = hash_note(&alice.owner_pk, &rho1, Kb(1_000_000), Kb::ZERO, Kb::ZERO, usdc);
+        let mut forest = RedundantForestClient::new();
+        let gp1 = forest.append(cm1);
+        let roots = forest.forest_roots();
+        let base_pos = forest.forest_base_pos();
+        let wit = AudrenSpendWitness {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: b"ERR-MATRIX-CTX".to_vec(),
+            forest_roots: roots,
+            forest_base_pos: base_pos,
+            in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 1_000_000, usdc, gp1),
+            in2: None,
+            chg_owner_pk: alice.owner_pk,
+            chg_rho: [Kb(21), Kb(22), Kb(23), Kb(24), Kb(25), Kb(26), Kb(27), Kb(28)],
+            chg_amount: 400_000,
+            has_chg: true,
+            bob_owner_pk: ZERO_NOTE_DIGEST,
+            bob_rho: ZERO_NOTE_DIGEST,
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: 600_000,
+            pub_asset: usdc,
+            rng_seed: [0x99u8; 32],
+            target_auth_cap: None,
+        };
+        let (proof, pub_c) = prove_audren_proof(HostSha256, &wit).expect("base 1-in proof");
+        let (sw_p, n_halves) = suite_params(SUITE_1IN_UNION).unwrap();
+        let pub_in = AudrenPublicInputs {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: &wit.domain_ctx,
+            forest_roots: &roots,
+            forest_base_pos: &base_pos,
+            nf1: pub_c.nf1,
+            nf2: pub_c.nf2,
+            cm_chg: pub_c.cm_chg,
+            has_chg: true,
+            cm_bob: pub_c.cm_bob,
+            has_bob: false,
+            pub_total: 600_000,
+            pub_asset: usdc,
+        };
+        let mut sc = Box::new(AudrenVerifyScratch::zeroed());
+        let ckpt = verify_audren_stage1(HostSha256, &pub_in, &proof, &mut sc).expect("stage1");
+        let rw = sc.row_weights[..sw_p.data_rows].to_vec();
+        let cw = sc.col_weights[..sw_p.row_len].to_vec();
+        verify_audren_stage2(HostSha256, &ckpt, &rw, &cw, &proof, &mut sc).expect("stage2");
+
+        // --- CLASS 1: 20 Public Verifier Entrypoint Codes ---
+        // 8300: invalid suite_id
+        let mut bad_pub = pub_in;
+        bad_pub.suite_id = 99;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8300));
+
+        // 8301: verify_mode3_permission zero threshold OR expired slot
+        let prog = [0x11u8; 32];
+        let vid = [0x22u8; 32];
+        let chal = [0x33u8; 32];
+        let (m3_pf, m3_nf1, m3_nf2, m3_rem) = prove_mode3_permission(
+            HostSha256, SUITE_1IN_UNION, &prog, 0, roots, base_pos,
+            forest.witness_for(alice.spend_sk, alice.nk(), rho1, 1_000_000, usdc, gp1),
+            None, 500_000, 1_000, &vid, 1, &chal, [0x77u8; 32],
+        ).expect("mode3");
+        assert_eq!(
+            verify_mode3_permission(
+                HostSha256, SUITE_1IN_UNION, &prog, 0, &roots, &base_pos,
+                m3_nf1, m3_nf2, m3_rem, 0, usdc, 1_000, 999, &vid, 1, &chal, &m3_pf, &mut sc
+            ),
+            Err(8301),
+            "8301 zero threshold"
+        );
+        assert_eq!(
+            verify_mode3_permission(
+                HostSha256, SUITE_1IN_UNION, &prog, 0, &roots, &base_pos,
+                m3_nf1, m3_nf2, m3_rem, 500_000, usdc, 1_000, 1_001, &vid, 1, &chal, &m3_pf, &mut sc
+            ),
+            Err(8301),
+            "8301 expired slot"
+        );
+
+        // 8102: non-canonical field element in public inputs or packed slice
+        bad_pub = pub_in;
+        bad_pub.pub_asset = [Kb(KB_P), Kb::ZERO];
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8102));
+        bad_pub = pub_in;
+        bad_pub.nf1[0] = Kb(KB_P);
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8102));
+        let mut bad_bp = base_pos;
+        bad_bp[0] = KB_P;
+        bad_pub = pub_in;
+        bad_pub.forest_base_pos = &bad_bp;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8102));
+
+        // 8103: non-zero trailing padding bits in packed DECS slice
+        let decs_len = sw_p.decs_bytes_len();
+        let mut bad_pad_pf = proof.clone();
+        // DECS has `eta * dp1 = 26 * 45 = 1170` 31-bit values => `1170 * 31 = 36270` bits => 2 trailing unused bits in last byte
+        bad_pad_pf[48 + decs_len - 1] |= 0x80;
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_pad_pf, &mut sc), Err(8103));
+
+        // 8302: pub_total==0 with nonzero asset, short proof, Stage-2 weight/tail_offset/short-proof, and checkpoint read_from
+        bad_pub = pub_in;
+        bad_pub.pub_total = 0;
+        bad_pub.pub_asset = usdc;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8302));
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &proof[..100], &mut sc), Err(8302));
+        assert_eq!(verify_audren_stage2(HostSha256, &ckpt, &rw[..1], &cw, &proof, &mut sc), Err(8302));
+        let mut bad_ckpt = ckpt;
+        bad_ckpt.tail_offset = bad_ckpt.tail_offset.wrapping_add(1);
+        assert_eq!(verify_audren_stage2(HostSha256, &bad_ckpt, &rw, &cw, &proof, &mut sc), Err(8302));
+        assert_eq!(
+            verify_audren_stage2(HostSha256, &ckpt, &rw, &cw, &proof[..ckpt.tail_offset as usize + 4], &mut sc),
+            Err(8302)
+        );
+        assert_eq!(crate::gkr::AudrenStage1Checkpoint::read_from(&[0u8; 10]), Err(8302));
+        let mut ckpt_bytes = [0u8; crate::gkr::AudrenStage1Checkpoint::SERIALIZED_LEN];
+        ckpt.write_to(&mut ckpt_bytes);
+        ckpt_bytes[147..151].copy_from_slice(&KB_P.to_le_bytes());
+        assert_eq!(crate::gkr::AudrenStage1Checkpoint::read_from(&ckpt_bytes), Err(8102));
+
+        // 8304: zero nf1 (`[Kb::ZERO; 8]`)
+        bad_pub = pub_in;
+        bad_pub.nf1 = [Kb::ZERO; 8];
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8304));
+
+        // 8305: non-zero nf2 on 1-in OR zero/duplicate nf2 on 2-in
+        bad_pub = pub_in;
+        bad_pub.nf2 = pub_c.nf1;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8305));
+        bad_pub = pub_in;
+        bad_pub.suite_id = SUITE_2IN_UNION;
+        bad_pub.nf2 = [Kb::ZERO; 8];
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8305));
+        bad_pub.nf2 = pub_c.nf1;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8305));
+
+        // 8306: has_chg == false with non-zero cm_chg
+        bad_pub = pub_in;
+        bad_pub.has_chg = false;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8306));
+
+        // 8307: has_bob == false with non-zero cm_bob
+        bad_pub = pub_in;
+        bad_pub.has_bob = false;
+        bad_pub.cm_bob = pub_c.cm_chg;
+        assert_eq!(verify_audren_proof(HostSha256, &bad_pub, &proof, &mut sc), Err(8307));
+
+        // Tail offsets for 8211, 8212, 8213, 8203, 8204, 8206, 8390
+        let gkr_cnt = gkr_kb4_count(n_halves, sw_p.b_col);
+        let gkr_bytes_len = packed31_len(gkr_cnt * 4);
+        let pow_len = gkr_pow_bytes(n_halves, sw_p.b_col);
+        let tail_off = 48 + decs_len + gkr_bytes_len + pow_len;
+        let ctr_off = tail_off + 2 + sw_p.lvcs_bytes_len() + sw_p.cols_bytes_len() + sw_p.ell * 32;
+        let auth_nodes_off = ctr_off + 4;
+
+        // 8211: auth_nodes > max_auth_nodes OR mismatched auth_slice byte length
+        let mut bad_8211 = proof.clone();
+        bad_8211[auth_nodes_off] = (sw_p.max_auth_nodes + 1) as u8;
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_8211, &mut sc), Err(8211));
+        let mut bad_8211_len = proof.clone();
+        bad_8211_len.push(0xAA);
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_8211_len, &mut sc), Err(8211));
+
+        // 8212: zero col_weights forwarded via public verify_audren_stage2
+        let zero_cw = vec![Kb4::ZERO; sw_p.row_len];
+        assert_eq!(verify_audren_stage2(HostSha256, &ckpt, &rw, &zero_cw, &proof, &mut sc), Err(8212));
+
+        // 8213: tampered opening PoW counter `ctr` fails DECS PoW grinding check
+        let mut bad_8213 = proof.clone();
+        bad_8213[ctr_off] ^= 0x01;
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_8213, &mut sc), Err(8213));
+
+        // 8203: valid auth_nodes header with 1 fewer sibling than Merkle multiproof needs
+        let mut bad_8203 = proof.clone();
+        assert!(bad_8203[auth_nodes_off] >= 1);
+        bad_8203[auth_nodes_off] -= 1;
+        bad_8203.truncate(bad_8203.len() - 32);
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_8203, &mut sc), Err(8203));
+
+        // 8204: valid auth_nodes header with 1 extra trailing unused sibling
+        let mut bad_8204 = proof.clone();
+        assert!((bad_8204[auth_nodes_off] as usize) < sw_p.max_auth_nodes);
+        bad_8204[auth_nodes_off] += 1;
+        bad_8204.extend_from_slice(&[0x55u8; 32]);
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_8204, &mut sc), Err(8204));
+
+        // 8206: flipped Merkle sibling byte fails root reconstruction (exact auth count, valid PoW!)
+        let mut bad_8206 = proof.clone();
+        let last_idx = bad_8206.len() - 1;
+        bad_8206[last_idx] ^= 0x01;
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_8206, &mut sc), Err(8206));
+
+        // 8390: isolated PoW sites AND Stage-2 salt / root / post_decs_tr_state checkpoints
+        let mut bad_salt_ckpt = ckpt;
+        bad_salt_ckpt.salt[0] ^= 0x01;
+        assert_eq!(verify_audren_stage2(HostSha256, &bad_salt_ckpt, &rw, &cw, &proof, &mut sc), Err(8390));
+        let mut bad_root_ckpt = ckpt;
+        bad_root_ckpt.merkle_root[0] ^= 0x01;
+        assert_eq!(verify_audren_stage2(HostSha256, &bad_root_ckpt, &rw, &cw, &proof, &mut sc), Err(8390));
+        let mut bad_decs_ckpt = ckpt;
+        bad_decs_ckpt.post_decs_tr_state[0] ^= 0x01;
+        assert_eq!(verify_audren_stage2(HostSha256, &bad_decs_ckpt, &rw, &cw, &proof, &mut sc), Err(8390));
+        let mut bad_rho_pow = proof.clone();
+        bad_rho_pow[tail_off] ^= 0x01; // SW_YB PoW u16 nonce
+        assert_eq!(verify_audren_proof(HostSha256, &pub_in, &bad_rho_pow, &mut sc), Err(8390));
+        // Direct absorb_pow_u32 refusal check (kills sha_backend.rs absorb_pow_u32 mutant)
+        let mut saw_pow32_err = false;
+        for nonce in 0u32..8 {
+            let mut tr_try = FsTranscript::new(HostSha256, b"POW32-TEST|");
+            if tr_try.absorb_pow_u32(b"P32|", b"payload", nonce, 16) == Err(8390) {
+                saw_pow32_err = true;
+                break;
+            }
+        }
+        assert!(saw_pow32_err, "absorb_pow_u32 must return Err(8390) on bad nonce");
+        let mut tr_pow32 = FsTranscript::new(HostSha256, b"POW32-TEST|");
+        tr_pow32.absorb_pow_u32(b"P32|", b"payload", 0, 0).unwrap();
+
+        // 8600..8603: Spending Card WOTS+ verifiers (pay, swap, reclaim) + isolated checksum reference fixture!
+        let mut card = PqSpendingCard::from_persisted_state(HostSha256, [0x31u8; 32], [0x32u8; 32], [0x33u8; 32], 0);
+        let card_pda = [0x44u8; 32];
+        let dest = [0x55u8; 32];
+        let relayer = [0x66u8; 32];
+        let tap_pf = card
+            .sign_tap_persisted_deterministic(HostSha256, &card_pda, 0, &dest, &relayer, 1_000, 10, 0, 500, |_| Ok::<(), ()>(()))
+            .unwrap();
+        verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf).unwrap();
+        assert_eq!(
+            verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, CARD_MAX_TAPS, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf),
+            Err(8600)
+        );
+        assert_eq!(
+            verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf[..CARD_PROOF_LEN - 1]),
+            Err(8600)
+        );
+        // Isolated 8601 checksum-chain tamper (chains 32..35 carry the WOTS+ checksum nibbles) AND root-mismatch tamper!
+        let mut bad_tap_csum = tap_pf;
+        bad_tap_csum[16 + 33 * 16] ^= 0x01; // tamper strictly inside checksum chain 33!
+        assert_eq!(
+            verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &dest, &relayer, 1_000, 10, 0, &bad_tap_csum),
+            Err(8601)
+        );
+        let mut bad_root = card.root;
+        bad_root[0] ^= 0x01;
+        assert_eq!(
+            verify_card_sig(HostSha256, &card.card_id, &card_pda, &bad_root, 0, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf),
+            Err(8601)
+        );
+        let router_prog = [0x77u8; 32];
+        let rix_h = [0x88u8; 32];
+        let raccs_h = [0x99u8; 32];
+        let swap_pf = card
+            .sign_swap_persisted_deterministic(HostSha256, &card_pda, 1, &dest, &router_prog, &relayer, 1_000, 900, 0, 500, &rix_h, &raccs_h, |_| Ok::<(), ()>(()))
+            .unwrap();
+        verify_card_swap_sig(HostSha256, &card.card_id, &card_pda, &card.root, 1, 500, &dest, &router_prog, &relayer, 1_000, 900, 0, &rix_h, &raccs_h, &swap_pf).unwrap();
+        assert_eq!(
+            verify_card_swap_sig(HostSha256, &card.card_id, &card_pda, &card.root, CARD_MAX_TAPS, 500, &dest, &router_prog, &relayer, 1_000, 900, 0, &rix_h, &raccs_h, &swap_pf),
+            Err(8600)
+        );
+        let mut bad_swap_pf = swap_pf;
+        bad_swap_pf[16 + 34 * 16] ^= 0x01; // checksum chain 34
+        assert_eq!(
+            verify_card_swap_sig(HostSha256, &card.card_id, &card_pda, &card.root, 1, 500, &dest, &router_prog, &relayer, 1_000, 900, 0, &rix_h, &raccs_h, &bad_swap_pf),
+            Err(8601)
+        );
+        let rec_sig = card.sign_reclaim(HostSha256, &card_pda, &dest);
+        verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &dest, &rec_sig).unwrap();
+        assert_eq!(
+            verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &dest, &rec_sig[..CARD_RECLAIM_SIG_LEN - 1]),
+            Err(8602)
+        );
+        let mut bad_rec_sig = rec_sig;
+        bad_rec_sig[16 + 34 * 16] ^= 0x01;
+        assert_eq!(
+            verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &dest, &bad_rec_sig),
+            Err(8603)
+        );
+
+        // --- CLASS 2: 13 Public Helper-Reachable Codes (paired with gkr::tests for internal 8303 & 8391) ---
+        // 8101, 8102 (tail loops), 8103 (tail padding): unpack_kb31 / unpack_kb4
+        let mut kb_out = [Kb::ZERO; 3];
+        assert_eq!(unpack_kb31(&[0u8; 4], 2, &mut kb_out[..2]), Err(8101));
+        let mut kb4_out = [Kb4::ZERO; 1];
+        assert_eq!(unpack_kb4(&[0u8; 4], 1, &mut kb4_out), Err(8101));
+        let mut packed_one = Vec::new();
+        pack_kb31(&[Kb(1), Kb(2)], &mut packed_one);
+        assert_eq!(unpack_kb31(&packed_one, 2, &mut kb_out[..1]), Err(8101));
+        let mut packed_kb4 = Vec::new();
+        pack_kb4(&[Kb4::ONE], &mut packed_kb4);
+        assert_eq!(unpack_kb4(&packed_kb4, 1, &mut kb4_out[..0]), Err(8101));
+        // Tail-loop non-canonical limb (`>= KB_P`) for unpack_kb31 (count = 3) & unpack_kb4 (count = 1)
+        let mut bad_tail31 = vec![0u8; packed31_len(3)];
+        bad_tail31[0..4].copy_from_slice(&KB_P.to_le_bytes());
+        assert_eq!(unpack_kb31(&bad_tail31, 3, &mut kb_out), Err(8102));
+        let mut bad_tail4 = vec![0u8; packed31_len(4)];
+        bad_tail4[0..4].copy_from_slice(&KB_P.to_le_bytes());
+        assert_eq!(unpack_kb4(&bad_tail4, 1, &mut kb4_out), Err(8102));
+        // Non-zero trailing padding bit for unpack_kb4 (count = 1 -> 124 bits -> 4 trailing padding bits in byte 15)
+        let mut bad_pad4 = packed_kb4.clone();
+        *bad_pad4.last_mut().unwrap() |= 0x80;
+        assert_eq!(unpack_kb4(&bad_pad4, 1, &mut kb4_out), Err(8103));
+
+        // 8105: digest_from_bytes wrong slice length (`!= 32`), plus 8102 non-canonical limb
+        assert_eq!(digest_from_bytes(&[0u8; 31]), Err(8105));
+        let mut bad_dig = [0u8; 32];
+        bad_dig[0..4].copy_from_slice(&KB_P.to_le_bytes());
+        assert_eq!(digest_from_bytes(&bad_dig), Err(8102));
+
+        // 8200, 8201, 8202: verify_merkle_multiproof direct checks
+        let mut sw_sc = Box::new(SwVerifyScratch::zeroed());
+        let valid_idx = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        let dummy_leaves = [[0u8; 32]; 8];
+        assert_eq!(
+            verify_merkle_multiproof(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &valid_idx[..7], &dummy_leaves, &[], &mut sw_sc),
+            Err(8200)
+        );
+        let dup_idx = [0usize, 1, 1, 3, 4, 5, 6, 7];
+        assert_eq!(
+            verify_merkle_multiproof(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &dup_idx, &dummy_leaves, &[], &mut sw_sc),
+            Err(8200)
+        );
+        assert_eq!(
+            verify_merkle_multiproof(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &valid_idx, &dummy_leaves, &[0u8; 31], &mut sw_sc),
+            Err(8201)
+        );
+        let too_many_auth = vec![0u8; (SW_1IN_UNION.max_auth_nodes + 1) * 32];
+        assert_eq!(
+            verify_merkle_multiproof(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &valid_idx, &dummy_leaves, &too_many_auth, &mut sw_sc),
+            Err(8202)
+        );
+
+        // 8210: verify_decs_prefix & verify_lvcs_open slice/weight-length checks
+        let mut tr = FsTranscript::new(HostSha256, b"TEST-DECS|");
+        assert_eq!(verify_decs_prefix(&SW_1IN_UNION, &[0u8; 10], &mut tr, &mut sw_sc), Err(8210));
+        assert_eq!(
+            verify_lvcs_open(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &rw[..1], &cw, Kb4::ZERO, &mut tr, &proof[tail_off..], &mut sw_sc),
+            Err(8210)
+        );
+        assert_eq!(
+            verify_lvcs_open(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &rw, &cw, Kb4::ZERO, &mut tr, &[0u8; 10], &mut sw_sc),
+            Err(8210)
+        );
+
+        // 8220..8224, 8226, 8227: SwParams::validate individual boundary checks
+        let mut p = SW_1IN_UNION;
+        p.log_n = 15;
+        assert_eq!(p.validate(), Err(8220));
+        let mut p = SW_1IN_UNION;
+        p.row_len = MAX_SW_COLS + 1;
+        assert_eq!(p.validate(), Err(8221));
+        let mut p = SW_1IN_UNION;
+        p.b_col = 0;
+        p.row_len = p.data_cols;
+        assert_eq!(p.validate(), Err(8221));
+        let mut p = SW_1IN_UNION;
+        p.data_rows = MAX_SW_ROWS;
+        assert_eq!(p.validate(), Err(8222));
+        let mut p = SW_1IN_UNION;
+        p.ell = MAX_SW_ELL + 1;
+        assert_eq!(p.validate(), Err(8223));
+        let mut p = SW_1IN_UNION;
+        p.eta = MAX_SW_ETA + 1;
+        assert_eq!(p.validate(), Err(8224));
+        let mut p = SW_1IN_UNION;
+        p.pow_bits = 29;
+        assert_eq!(p.validate(), Err(8226));
+        let mut p = SW_1IN_UNION;
+        p.max_auth_nodes = MAX_SW_AUTH + 1;
+        assert_eq!(p.validate(), Err(8227));
+
+        // --- CLASS 4: Structural Invariant Verification (`8225` implied by MAX_SW_COLS + MAX_SW_ELL <= 64) ---
+        const { assert!(MAX_SW_COLS + MAX_SW_ELL <= 64, "8225 structural invariant: 37 + 8 = 45 <= 64"); }
+        let _valid_p: SwParams = SW_1IN_UNION;
+        assert_eq!(_valid_p.validate(), Ok(()));
+    }
+
+    /// Miri-targeted test exercising every verifier-path `unsafe` block and volatile cleanup helper
+    /// (`field.rs` dot/poly/add_scaled, `sha_backend.rs` squeeze_kb, `poseidon2.rs`, `smallwood.rs`,
+    /// `gkr.rs` forest/kb4 absorption + zeroizers, `wallet.rs` zeroizers + WOTS+ verifiers).
+    #[test]
+    fn miri_verifier_unsafe_paths_and_cleanups() {
+        use crate::field::{dot_kb4_base, dot_kb4_kb4, dot_kb_base, Kb, Kb4};
+        use crate::gkr::{hash_gkr_forest_snapshot, validate_public_inputs, AudrenPublicInputs, FOREST_SUBTREES, SUITE_1IN_UNION, ZERO_NOTE_DIGEST};
+        use crate::poseidon2::{hash_note, poseidon2_trace};
+        use crate::sha_backend::FsTranscript;
+        use crate::smallwood::{verify_decs_prefix, verify_merkle_multiproof, SwVerifyScratch, SW_1IN_UNION};
+        use crate::wallet::card_pq::{verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig};
+
+        // 1. field.rs ALL unsafe paths: dot_kb_base (n<=508 AND n>508), dot_kb4_base (n<=252 AND n>252 + tail), dot_kb4_kb4
+        let a_short: Vec<Kb> = (1..=37u32).map(Kb).collect();
+        let a_long: Vec<Kb> = (1..=525u32).map(Kb).collect();
+        let b_short: Vec<Kb4> = (1..=37u32).map(|i| Kb4([Kb(i), Kb(i + 1), Kb(i + 2), Kb(i + 3)])).collect();
+        let b_long: Vec<Kb4> = (1..=261u32).map(|i| Kb4([Kb(i), Kb(i + 1), Kb(i + 2), Kb(i + 3)])).collect();
+        assert_ne!(dot_kb_base(&a_short, &a_short), Kb::ZERO);
+        assert_ne!(dot_kb_base(&a_long, &a_long), Kb::ZERO);
+        assert_ne!(dot_kb4_base(&b_short, &a_short), Kb4::ZERO);
+        assert_ne!(dot_kb4_base(&b_long, &a_long[..261]), Kb4::ZERO);
+        assert_ne!(dot_kb4_kb4(&b_short, &b_short), Kb4::ZERO);
+
+        // 2. sha_backend.rs:260 unsafe squeeze_kb
+        let mut tr = FsTranscript::new(HostSha256, b"MIRI-TR|");
+        let mut sq = [Kb::ZERO; 64];
+        tr.squeeze_kb(b"SQ|", &mut sq);
+        assert!(sq.iter().all(|x| x.0 < crate::field::KB_P));
+
+        // 3. poseidon2.rs trace + Drop volatile zeroizers (lines 472..482)
+        let p2_tr = poseidon2_trace(&[Kb(1); 32], 0);
+        assert_ne!(p2_tr.out_digest, ZERO_NOTE_DIGEST);
+        drop(p2_tr);
+        let cm = hash_note(&[Kb(2); 8], &[Kb(3); 8], Kb(100), Kb::ZERO, Kb::ZERO, [Kb(4), Kb(5)]);
+        assert_ne!(cm, ZERO_NOTE_DIGEST);
+
+        // 4. gkr.rs canonical forest snapshot unsafe byte view + validate_public_inputs
+        let roots = [cm; FOREST_SUBTREES];
+        let base_pos = [0u32; FOREST_SUBTREES];
+        let fh = hash_gkr_forest_snapshot(HostSha256, &roots, &base_pos);
+        assert_ne!(fh, [0u8; 32]);
+        let pub_in = AudrenPublicInputs {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: b"MIRI-PUB",
+            forest_roots: &roots,
+            forest_base_pos: &base_pos,
+            nf1: cm,
+            nf2: [Kb::ZERO; 8],
+            cm_chg: cm,
+            has_chg: true,
+            cm_bob: ZERO_NOTE_DIGEST,
+            has_bob: false,
+            pub_total: 100,
+            pub_asset: [Kb(4), Kb(5)],
+        };
+        assert!(validate_public_inputs(&pub_in).is_ok());
+
+        // 5. smallwood.rs verify_decs_prefix + verify_merkle_multiproof + SwVerifyScratch
+        let mut sw_sc = Box::new(SwVerifyScratch::zeroed());
+        let decs_zeros = vec![0u8; SW_1IN_UNION.decs_bytes_len()];
+        assert_eq!(verify_decs_prefix(&SW_1IN_UNION, &decs_zeros, &mut tr, &mut sw_sc), Ok(()));
+        let valid_idx = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        let dummy_leaves = [[0u8; 32]; 8];
+        assert_eq!(
+            verify_merkle_multiproof(HostSha256, &SW_1IN_UNION, &[0u8; 16], &[0u8; 32], &valid_idx, &dummy_leaves, &[], &mut sw_sc),
+            Err(8203)
+        );
+
+        // 6. wallet.rs::card_pq verifiers + zeroize cleanup helpers
+        let card_pda = [0x12u8; 32];
+        let dest = [0x34u8; 32];
+        let relayer = [0x56u8; 32];
+        assert_eq!(verify_card_reclaim_sig(HostSha256, &[0x9au8; 32], &card_pda, &[0xbbu8; 32], &dest, &[0u8; 576]), Err(8603));
+        assert_eq!(verify_card_sig(HostSha256, &[0x9au8; 32], &card_pda, &[0xbbu8; 32], 0, 100, &dest, &relayer, 10, 0, 0, &[0u8; 896]), Err(8601));
+        assert_eq!(
+            verify_card_swap_sig(HostSha256, &[0x9au8; 32], &card_pda, &[0xbbu8; 32], 0, 100, &dest, &[0x11u8; 32], &relayer, 10, 5, 0, &[0x22u8; 32], &[0x33u8; 32], &[0u8; 896]),
+            Err(8601)
+        );
     }
 }

@@ -76,6 +76,24 @@ export function decodeInvRefUtf8(invRef: Uint8Array): string {
   return new TextDecoder().decode(invRef.subarray(0, end));
 }
 
+/**
+ * FIPS 203 §7.2 `EncapsulationKeyCheck` for ML-KEM-768 (`1,184 B`):
+ * verifies all 768 packed 12-bit polynomial coefficients in `pkM[0..1152]` are strictly `< 3329`.
+ * Note: checks canonical encoding only and does not prove secret-key possession.
+ */
+export function isValidMlKem768PublicKey(pkM: Uint8Array): boolean {
+  if (pkM.length !== MLKEM768_EK_LEN) return false;
+  for (let i = 0; i < 1152; i += 3) {
+    const x = pkM[i];
+    const y = pkM[i + 1];
+    const z = pkM[i + 2];
+    const a = x | ((y & 0x0f) << 8);
+    const b = (y >> 4) | (z << 4);
+    if (a >= 3329 || b >= 3329) return false;
+  }
+  return true;
+}
+
 export function xwingCombine(
   ssM: Uint8Array,
   ssX: Uint8Array,
@@ -170,18 +188,29 @@ export function deriveDefiViewKey(selfBackupKey32: Uint8Array): Uint8Array {
   return sha256Slices(utf8("AUDR-DEFI-VK|"), selfBackupKey32);
 }
 
-/** Reusable Hybrid X-Wing scanner caching the expanded ML-KEM-768 decapsulation key across batch scans. */
+/** Reusable Hybrid X-Wing scanner caching the precomputed ML-KEM-768 matrix expansion across batch scans. */
 export class XWingScanner {
   readonly ownerPk: DigestKb;
   readonly xwingPk: Uint8Array;
   private readonly dk768: Uint8Array;
+  private readonly pk768: Uint8Array;
+  private prepared768: ReturnType<typeof ml_kem768.prepare> | null = null;
   private readonly x25519Sk: Uint8Array;
 
   constructor(ownerPk: DigestKb, xwingPk: Uint8Array, kem768Seed64: Uint8Array, x25519Sk32: Uint8Array) {
     this.ownerPk = ownerPk.slice();
     this.xwingPk = xwingPk.slice();
-    this.dk768 = ml_kem768.keygen(kem768Seed64).secretKey;
+    const kp = ml_kem768.keygen(kem768Seed64);
+    this.dk768 = kp.secretKey;
+    this.pk768 = kp.publicKey;
     this.x25519Sk = x25519Sk32.slice();
+  }
+
+  private getPrepared768(): ReturnType<typeof ml_kem768.prepare> {
+    if (!this.prepared768) {
+      this.prepared768 = ml_kem768.prepare(this.pk768);
+    }
+    return this.prepared768;
   }
 
   scanMail(
@@ -201,7 +230,7 @@ export class XWingScanner {
     }
     if (isZero32(ssX)) return null;
 
-    const ssM = ml_kem768.decapsulate(ctM, this.dk768);
+    const ssM = this.getPrepared768().decapsulate(ctM, this.dk768);
     const ssXwing = xwingCombine(ssM, ssX, ctX, pkX);
 
     const ctXwing = mail1166.subarray(0, XWING_CT_LEN);
@@ -787,7 +816,7 @@ export function openSelfBackupWithKey(
   }
   const nonce = backup55.subarray(0, 12);
   const okm = hkdfSha256(selfBackupKey32, nonce, utf8("AUDREN-SELF|"), 67);
-  if (viewTag3[0] !== okm[64] || viewTag3[1] !== okm[65] || viewTag3[2] !== okm[66]) return null;
+  if (!bytesEqual(viewTag3, okm.subarray(64, 67))) return null;
   const rho = digestFromSeed("AUDR-SELF-RHO|", okm.subarray(0, 32));
   const aeadKey = okm.subarray(32, 64);
 
@@ -1174,8 +1203,10 @@ export function sendStealthXwingSeedRecoverable(
     channelIndex?: number;
     /**
      * One past the highest channel index this sender has ever used, from the sender's own durable
-     * record. Mail pages carry no on-chain commitment, so a ledger source can hide an earlier first
-     * contact; with this floor a hidden mail can never cause an index (and its key and nonce) to be reused.
+     * record. While `PoolConfig` authenticates covered ciphertext prefixes via rolling SHA-256,
+     * mutable active pages, uncovered records, and unanchored or stale ledger sources can still omit
+     * an in-flight or recent first contact; with this floor a hidden or pending mail can never cause
+     * an index (and its key and nonce) to be reused.
      */
     minChannelIndex?: number;
   },

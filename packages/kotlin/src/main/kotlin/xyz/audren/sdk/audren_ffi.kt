@@ -732,6 +732,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet_for_program(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_hash_merkle_4ary(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_hash_note(
@@ -938,6 +940,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_audren_export_spend_key(`masterSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(`masterSeed`: RustBuffer.ByValue,`ledger`: RustBuffer.ByValue,`maxChannelRotations`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_gma_recover_wallet_for_program(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`ledger`: RustBuffer.ByValue,`maxChannelRotations`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_hash_merkle_4ary(`level`: Byte,`c0`: RustBuffer.ByValue,`c1`: RustBuffer.ByValue,`c2`: RustBuffer.ByValue,`c3`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1228,7 +1232,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_export_spend_key() and 0xFFFF) != 46288) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() and 0xFFFF) != 6641) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() and 0xFFFF) != 45831) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet_for_program() and 0xFFFF) != 11989) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_hash_merkle_4ary() and 0xFFFF) != 33578) {
@@ -1315,7 +1322,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_pda_vault_auth() and 0xFFFF) != 3231) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_plan_ledger_fetch() and 0xFFFF) != 49523) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_plan_ledger_fetch() and 0xFFFF) != 19380) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_protocol_constants() and 0xFFFF) != 52218) {
@@ -2483,28 +2490,32 @@ public object FfiConverterTypeFfiImtShardSnap: FfiConverterRustBuffer<FfiImtShar
  *
  * **Consistency.** Every account must describe the same chain state. Read `MaspPool` and
  * `PoolConfig` together in one `getMultipleAccounts` call, then every page the plan lists, at
- * one commitment. When a deposit or spend lands in between, the call that consumes this record
- * fails with `InconsistentSnapshot` instead of returning a partial result. What to do then:
+ * one commitment. When a deposit, spend, or history catch-up lands in between, the call that
+ * consumes this record fails with `InconsistentSnapshot` instead of returning a partial result.
+ * What to do then:
  *
- * 1. Read the `MaspPool` account again.
- * 2. Its bytes differ from `pool_data`: the ledger moved while it was being read. Fetch every
- * account again (start from `audren_plan_ledger_fetch`) and repeat the call. Stop after 4
- * attempts in total.
- * 3. Its bytes are identical: this is not a race, and repeating the same read cannot succeed.
- * Do not retry; report the error (the endpoint is serving pages that cannot belong together).
+ * 1. Read BOTH `MaspPool` and `PoolConfig` again.
+ * 2. Either account's bytes differ from `pool_data` / `cfg_data`: the ledger or `PoolConfig`
+ * history state moved while it was being read. Fetch every account again (start from
+ * `audren_plan_ledger_fetch`) and repeat the call. Stop after 4 attempts in total.
+ * 3. Neither account's bytes changed: this is not a race, and repeating the same read cannot
+ * succeed. Do not retry; report the error (the endpoint is serving pages that cannot belong
+ * together).
  *
- * The same rule applies to `StaleSnapshot` and `MalformedAccount`: repeat only when the pool
- * bytes changed.
+ * The same rule applies to `StaleSnapshot` and `MalformedAccount`: repeat only when `MaspPool` or
+ * `PoolConfig` bytes changed.
  *
  * **Ownership.** For each address pass the account's data only if its owner is the Audren
  * program; an address that does not exist, or that merely holds lamports, is "absent".
  *
  * **Trust.** `MaspPool`, `PoolConfig` and the `ImtShard` accounts are the trust anchors: they
- * are whatever the RPC endpoint reports. Leaves and nullifiers are authenticated against those
- * anchors; an endpoint that forges the anchors themselves is only bounded by `floors`.
- * Memo and mail payloads are not committed on-chain, so
- * an endpoint can withhold recent entries of the active page (notes then appear on a later
- * honest sync) but can never make the wallet credit a note that is not in the forest.
+ * are whatever the RPC endpoint reports. Leaves authenticate against `MaspPool`, nullifiers
+ * authenticate against `ImtShard`, and covered memo/mail prefixes authenticate against
+ * `PoolConfig` rolling SHA-256 heads (`auth_version == 1`); an endpoint supplying both forged or
+ * stale anchors and matching pages is only bounded by `floors`, and providers can refuse service.
+ * Uncovered active records remain RPC-supplied (notes then appear on a later honest sync), and
+ * on-chain commitments never make the wallet credit a note that is not in the forest (nor force a
+ * sender to encrypt a usable memo).
  */
 data class FfiLedgerAccounts (
     /**
@@ -4169,9 +4180,10 @@ data class FfiSenderBearerScanResult (
     var `links`: List<FfiDiscoveredBearerLink>
     , 
     /**
-     * One past the highest funded link index found. Link discovery reads memo pages, which are
-     * not committed on-chain: persist the highest index you have used and never create a link
-     * below `max(next_unused_index, persisted)`.
+     * One past the highest funded link index found. Link discovery reads memo pages (covered
+     * prefixes authenticate against `PoolConfig.memo_chain_head` when `auth_version == 1`, while
+     * uncovered active entries or a dishonest/stale RPC can still omit links): persist the
+     * highest index you have used and never create a link below `max(next_unused_index, persisted)`.
      */
     var `nextUnusedIndex`: kotlin.ULong
     , 
@@ -4626,10 +4638,10 @@ sealed class AudrenFfiException: kotlin.Exception() {
     
     /**
      * Every account is well formed, but together they do not describe one chain state. This is
-     * what a deposit or spend landing between two reads looks like, and also what an endpoint
-     * withholding or substituting pages looks like. Read the `MaspPool` account again: if its
-     * bytes changed, fetch everything again and retry (4 attempts in total); if they did not,
-     * do not retry.
+     * what a deposit, spend, or history catch-up landing between two reads looks like, and also
+     * what an endpoint withholding or substituting pages looks like. Read BOTH `MaspPool` and
+     * `PoolConfig` again: if either account's bytes changed, fetch everything again and retry
+     * (4 attempts in total); if neither changed, do not retry.
      */
     class InconsistentSnapshot(
         
@@ -5996,7 +6008,8 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
          * - the `NullifierPage`s reproduce the `ImtShard` root of every shard that holds a nullifier,
          * so substituting nullifiers in the pages, or hiding a shard account, cannot make a spent note
          * look unspent (the `ImtShard` accounts themselves are trust anchors, see `FfiLedgerAccounts`);
-         * - memo and mail pages are complete up to the active page and consistent with the pool;
+         * - memo and mail pages are complete up to the active page, consistent with the pool, and
+         * authenticated over the covered `PoolConfig` rolling SHA-256 prefix (`auth_version == 1`);
          * - every note's decrypted opening hashes to the authenticated leaf at its position;
          * - the snapshot is not behind `ledger.floors`.
          *
@@ -6004,8 +6017,8 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
          * names the cause: `MalformedAccount` (an account is not what its address must hold),
          * `InconsistentSnapshot` (the accounts do not describe one chain state) or `StaleSnapshot` (older
          * than `ledger.floors`). Whether to read again is decided by one test, described on
-         * `FfiLedgerAccounts`: repeat the whole read only when the `MaspPool` bytes changed since they
-         * were read, at most 4 attempts in total; when they did not change, do not retry.
+         * `FfiLedgerAccounts`: repeat the whole read only when either `MaspPool` or `PoolConfig` bytes
+         * changed since they were read, at most 4 attempts in total; when neither changed, do not retry.
          *
          * On success, store `floors` from the result in place of the previous value for this epoch.
          *
@@ -6019,6 +6032,25 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     
         
         FfiConverterByteArray.lower(`masterSeed`),
+        FfiConverterTypeFfiLedgerAccounts.lower(`ledger`),
+        FfiConverterUInt.lower(`maxChannelRotations`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Program-aware variant of `audren_gma_recover_wallet` for custom deployments whose rolling
+         * SHA-256 memo/mail history chains are bound to `program_id`.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenGmaRecoverWalletForProgram`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `ledger`: FfiLedgerAccounts, `maxChannelRotations`: kotlin.UInt): FfiGmaScanResult {
+            return FfiConverterTypeFfiGmaScanResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_gma_recover_wallet_for_program(
+    
+        
+        FfiConverterByteArray.lower(`masterSeed`),
+        FfiConverterString.lower(`programId`),
         FfiConverterTypeFfiLedgerAccounts.lower(`ledger`),
         FfiConverterUInt.lower(`maxChannelRotations`),_status)
 }
@@ -6484,7 +6516,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
          *
          * The ledger can move between this read and the page reads. The call that consumes the accounts
          * then fails with `InconsistentSnapshot`; `FfiLedgerAccounts` states exactly when to read again
-         * (the `MaspPool` bytes changed) and when not to (they did not).
+         * (either `MaspPool` or `PoolConfig` bytes changed) and when not to (neither changed).
          *
          * The page counts come from the RPC endpoint, so they are bounded before the host derives a
          * single address: `max_pages` is the most pages (leaf + nullifier + memo + mail) one read may

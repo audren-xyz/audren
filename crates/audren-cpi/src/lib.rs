@@ -7,11 +7,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub use audren_core;
+pub use audren_core::{self, is_valid_mlkem768_pk};
 
 use audren_core::{
-    IxTag, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, KEM_MODE_XWING, SELF_BACKUP_LEN,
-    STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN, XWING_PK_LEN,
+    IxTag, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, KB_P, KEM_MODE_XWING, MLKEM768_EK_LEN,
+    SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN, XWING_PK_LEN,
 };
 
 /// Stack-encoded `0x02 RegisterAssetVault` payload (`83 B`).
@@ -138,6 +138,34 @@ pub fn encode_register_stealth_dir(
     out[3..35].copy_from_slice(owner_pk);
     out[35..35 + XWING_PK_LEN].copy_from_slice(xwing_pk);
     out
+}
+
+/// Checked stack-encoded `0x06 RegisterStealthDir` (`1,251 B`) enforcing canonical nonzero
+/// `owner_pk` (8 LE KoalaBear limbs `< KB_P`), whole-`1,216 B` nonzero `xwing_pk`, and
+/// FIPS 203 §7.2 `EncapsulationKeyCheck` over `xwing_pk[0..1184]`.
+pub fn try_encode_register_stealth_dir(
+    bump: u8,
+    owner_pk: &[u8; 32],
+    xwing_pk: &[u8; XWING_PK_LEN],
+) -> Result<[u8; 35 + XWING_PK_LEN], &'static str> {
+    if owner_pk.iter().all(|&b| b == 0) {
+        return Err("owner_pk must be non-zero");
+    }
+    let mut off = 0usize;
+    while off < 32 {
+        let limb = u32::from_le_bytes([owner_pk[off], owner_pk[off + 1], owner_pk[off + 2], owner_pk[off + 3]]);
+        if limb >= KB_P {
+            return Err("non-canonical owner_pk digest limb");
+        }
+        off += 4;
+    }
+    if xwing_pk.iter().all(|&b| b == 0) {
+        return Err("xwing_pk must be non-zero");
+    }
+    if !is_valid_mlkem768_pk(&xwing_pk[..MLKEM768_EK_LEN]) {
+        return Err("invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 coefficient >= 3329)");
+    }
+    Ok(encode_register_stealth_dir(bump, owner_pk, xwing_pk))
 }
 
 /// Stack-encoded page initializer (`10 B`): works for `0x07 InitCiphertextPage`, `0x08 InitCompactMemoPage`, or `0x0B InitLeafPage`.
@@ -466,5 +494,46 @@ mod tests {
         assert_eq!(validate_optional_memo_pair::<u8, u8>(None, None), Ok(None));
         assert_eq!(validate_optional_memo_pair::<u8, u8>(Some(1), None), Err(IncompleteMemoPairError));
         assert_eq!(validate_optional_memo_pair::<u8, u8>(None, Some(2)), Err(IncompleteMemoPairError));
+    }
+
+    #[test]
+    fn fips203_encapsulation_key_check_all_768_positions() {
+        let mut pk_owner = [0u8; 32];
+        pk_owner[0] = 1;
+        // All 768 coefficients == 3328 (max valid) must pass
+        let mut xw_max = [0u8; XWING_PK_LEN];
+        for g in 0..384 {
+            let a: u16 = 3328;
+            let b: u16 = 3328;
+            xw_max[g * 3] = (a & 0xff) as u8;
+            xw_max[g * 3 + 1] = (((a >> 8) & 0x0f) | ((b & 0x0f) << 4)) as u8;
+            xw_max[g * 3 + 2] = (b >> 4) as u8;
+        }
+        assert!(is_valid_mlkem768_pk(&xw_max[..MLKEM768_EK_LEN]));
+        assert!(try_encode_register_stealth_dir(255, &pk_owner, &xw_max).is_ok());
+
+        // Every single one of the 768 positions (including index 767) set to 3329 must fail
+        for pos in 0..768 {
+            let mut xw = xw_max;
+            let g = pos / 2;
+            let (a, b) = if pos % 2 == 0 { (3329u16, 3328u16) } else { (3328u16, 3329u16) };
+            xw[g * 3] = (a & 0xff) as u8;
+            xw[g * 3 + 1] = (((a >> 8) & 0x0f) | ((b & 0x0f) << 4)) as u8;
+            xw[g * 3 + 2] = (b >> 4) as u8;
+            assert!(!is_valid_mlkem768_pk(&xw[..MLKEM768_EK_LEN]), "pos {pos} == 3329 must fail");
+            assert!(try_encode_register_stealth_dir(255, &pk_owner, &xw).is_err());
+        }
+
+        // All-zero xwing_pk and all-zero / non-canonical owner_pk must fail
+        assert!(try_encode_register_stealth_dir(255, &[0u8; 32], &xw_max).is_err());
+        assert!(try_encode_register_stealth_dir(255, &pk_owner, &[0u8; XWING_PK_LEN]).is_err());
+        let mut bad_owner = pk_owner;
+        bad_owner[0..4].copy_from_slice(&KB_P.to_le_bytes());
+        assert!(try_encode_register_stealth_dir(255, &bad_owner, &xw_max).is_err());
+
+        // Zero ML-KEM coefficients + nonzero rho/x25519 is valid under FIPS 203 + Audren nonzero policy
+        let mut xw_tail = [0u8; XWING_PK_LEN];
+        xw_tail[MLKEM768_EK_LEN] = 1;
+        assert!(try_encode_register_stealth_dir(255, &pk_owner, &xw_tail).is_ok());
     }
 }

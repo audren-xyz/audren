@@ -508,6 +508,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_export_spend_key(RustBuffer master_s
 RustBuffer uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(RustBuffer master_seed, RustBuffer ledger, uint32_t max_channel_rotations, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_GMA_RECOVER_WALLET_FOR_PROGRAM
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_GMA_RECOVER_WALLET_FOR_PROGRAM
+RustBuffer uniffi_audren_ffi_fn_func_audren_gma_recover_wallet_for_program(RustBuffer master_seed, RustBuffer program_id, RustBuffer ledger, uint32_t max_channel_rotations, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_MERKLE_4ARY
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_MERKLE_4ARY
 RustBuffer uniffi_audren_ffi_fn_func_audren_hash_merkle_4ary(uint8_t level, RustBuffer c0, RustBuffer c1, RustBuffer c2, RustBuffer c3, RustCallStatus *_Nonnull out_status
@@ -1155,6 +1160,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_export_spend_key(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_GMA_RECOVER_WALLET
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_GMA_RECOVER_WALLET
 uint16_t uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_GMA_RECOVER_WALLET_FOR_PROGRAM
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_GMA_RECOVER_WALLET_FOR_PROGRAM
+uint16_t uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet_for_program(void
     
 );
 #endif

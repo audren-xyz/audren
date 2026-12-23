@@ -98,10 +98,10 @@ pub enum AudrenFfiError {
     #[error("Malformed account: {reason}")]
     MalformedAccount { reason: String },
     /// Every account is well formed, but together they do not describe one chain state. This is
-    /// what a deposit or spend landing between two reads looks like, and also what an endpoint
-    /// withholding or substituting pages looks like. Read the `MaspPool` account again: if its
-    /// bytes changed, fetch everything again and retry (4 attempts in total); if they did not,
-    /// do not retry.
+    /// what a deposit, spend, or history catch-up landing between two reads looks like, and also
+    /// what an endpoint withholding or substituting pages looks like. Read BOTH `MaspPool` and
+    /// `PoolConfig` again: if either account's bytes changed, fetch everything again and retry
+    /// (4 attempts in total); if neither changed, do not retry.
     #[error("Inconsistent snapshot: {reason}")]
     InconsistentSnapshot { reason: String },
     /// The snapshot is older than the one recorded in the `floors` passed in: a rolled-back or
@@ -505,28 +505,32 @@ fn floors_to_ffi(f: SnapshotFloors) -> FfiSnapshotFloors {
 ///
 /// **Consistency.** Every account must describe the same chain state. Read `MaspPool` and
 /// `PoolConfig` together in one `getMultipleAccounts` call, then every page the plan lists, at
-/// one commitment. When a deposit or spend lands in between, the call that consumes this record
-/// fails with `InconsistentSnapshot` instead of returning a partial result. What to do then:
+/// one commitment. When a deposit, spend, or history catch-up lands in between, the call that
+/// consumes this record fails with `InconsistentSnapshot` instead of returning a partial result.
+/// What to do then:
 ///
-/// 1. Read the `MaspPool` account again.
-/// 2. Its bytes differ from `pool_data`: the ledger moved while it was being read. Fetch every
-///    account again (start from `audren_plan_ledger_fetch`) and repeat the call. Stop after 4
-///    attempts in total.
-/// 3. Its bytes are identical: this is not a race, and repeating the same read cannot succeed.
-///    Do not retry; report the error (the endpoint is serving pages that cannot belong together).
+/// 1. Read BOTH `MaspPool` and `PoolConfig` again.
+/// 2. Either account's bytes differ from `pool_data` / `cfg_data`: the ledger or `PoolConfig`
+///    history state moved while it was being read. Fetch every account again (start from
+///    `audren_plan_ledger_fetch`) and repeat the call. Stop after 4 attempts in total.
+/// 3. Neither account's bytes changed: this is not a race, and repeating the same read cannot
+///    succeed. Do not retry; report the error (the endpoint is serving pages that cannot belong
+///    together).
 ///
-/// The same rule applies to `StaleSnapshot` and `MalformedAccount`: repeat only when the pool
-/// bytes changed.
+/// The same rule applies to `StaleSnapshot` and `MalformedAccount`: repeat only when `MaspPool` or
+/// `PoolConfig` bytes changed.
 ///
 /// **Ownership.** For each address pass the account's data only if its owner is the Audren
 /// program; an address that does not exist, or that merely holds lamports, is "absent".
 ///
 /// **Trust.** `MaspPool`, `PoolConfig` and the `ImtShard` accounts are the trust anchors: they
-/// are whatever the RPC endpoint reports. Leaves and nullifiers are authenticated against those
-/// anchors; an endpoint that forges the anchors themselves is only bounded by `floors`.
-/// Memo and mail payloads are not committed on-chain, so
-/// an endpoint can withhold recent entries of the active page (notes then appear on a later
-/// honest sync) but can never make the wallet credit a note that is not in the forest.
+/// are whatever the RPC endpoint reports. Leaves authenticate against `MaspPool`, nullifiers
+/// authenticate against `ImtShard`, and covered memo/mail prefixes authenticate against
+/// `PoolConfig` rolling SHA-256 heads (`auth_version == 1`); an endpoint supplying both forged or
+/// stale anchors and matching pages is only bounded by `floors`, and providers can refuse service.
+/// Uncovered active records remain RPC-supplied (notes then appear on a later honest sync), and
+/// on-chain commitments never make the wallet credit a note that is not in the forest (nor force a
+/// sender to encrypt a usable memo).
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiLedgerAccounts {
     /// `MaspPool` PDA (`audren_pda_masp_pool`). The trust anchor of the whole snapshot.
@@ -1573,10 +1577,18 @@ struct VerifiedLedger {
 }
 
 fn verify_ledger(acc: &FfiLedgerAccounts) -> Result<VerifiedLedger, AudrenFfiError> {
+    verify_ledger_for_program(acc, &audren_core::DEFAULT_PROGRAM_ID)
+}
+
+fn verify_ledger_for_program(
+    acc: &FfiLedgerAccounts,
+    program_id: &[u8; 32],
+) -> Result<VerifiedLedger, AudrenFfiError> {
     let leaf_pages: Vec<&[u8]> = acc.leaf_pages.iter().map(|v| v.as_slice()).collect();
     let memo_pages: Vec<Option<&[u8]>> = acc.memo_pages.iter().map(|o| o.as_deref()).collect();
     let ct_pages: Vec<Option<&[u8]>> = acc.ct_pages.iter().map(|o| o.as_deref()).collect();
-    let mut ledger = AudrenLedgerState::from_gma_verified(
+    let mut ledger = AudrenLedgerState::from_gma_verified_for_program(
+        program_id,
         acc.epoch,
         &acc.pool_data,
         &acc.cfg_data,
@@ -1643,7 +1655,7 @@ pub const DEFAULT_MAX_LEDGER_PAGES: u32 = 32_768;
 ///
 /// The ledger can move between this read and the page reads. The call that consumes the accounts
 /// then fails with `InconsistentSnapshot`; `FfiLedgerAccounts` states exactly when to read again
-/// (the `MaspPool` bytes changed) and when not to (they did not).
+/// (either `MaspPool` or `PoolConfig` bytes changed) and when not to (neither changed).
 ///
 /// The page counts come from the RPC endpoint, so they are bounded before the host derives a
 /// single address: `max_pages` is the most pages (leaf + nullifier + memo + mail) one read may
@@ -1694,7 +1706,8 @@ pub fn audren_plan_ledger_fetch(
 /// - the `NullifierPage`s reproduce the `ImtShard` root of every shard that holds a nullifier,
 ///   so substituting nullifiers in the pages, or hiding a shard account, cannot make a spent note
 ///   look unspent (the `ImtShard` accounts themselves are trust anchors, see `FfiLedgerAccounts`);
-/// - memo and mail pages are complete up to the active page and consistent with the pool;
+/// - memo and mail pages are complete up to the active page, consistent with the pool, and
+///   authenticated over the covered `PoolConfig` rolling SHA-256 prefix (`auth_version == 1`);
 /// - every note's decrypted opening hashes to the authenticated leaf at its position;
 /// - the snapshot is not behind `ledger.floors`.
 ///
@@ -1702,8 +1715,8 @@ pub fn audren_plan_ledger_fetch(
 /// names the cause: `MalformedAccount` (an account is not what its address must hold),
 /// `InconsistentSnapshot` (the accounts do not describe one chain state) or `StaleSnapshot` (older
 /// than `ledger.floors`). Whether to read again is decided by one test, described on
-/// `FfiLedgerAccounts`: repeat the whole read only when the `MaspPool` bytes changed since they
-/// were read, at most 4 attempts in total; when they did not change, do not retry.
+/// `FfiLedgerAccounts`: repeat the whole read only when either `MaspPool` or `PoolConfig` bytes
+/// changed since they were read, at most 4 attempts in total; when neither changed, do not retry.
 ///
 /// On success, store `floors` from the result in place of the previous value for this epoch.
 ///
@@ -1718,6 +1731,31 @@ pub fn audren_gma_recover_wallet(
     wipe_on_drop!(master_seed);
     let w = wallet_from(&master_seed, "master_seed")?;
     let v = verify_ledger(&ledger)?;
+    let (notes, chans) = w.recover_all_from_gma(&v.ledger, None, max_channel_rotations);
+    let (unspent_notes, spent_notes) = partition_by_spentness(notes, &v.spent);
+    Ok(FfiGmaScanResult {
+        epoch: v.ledger.epoch,
+        floors: floors_to_ffi(v.ledger.floors()),
+        forest_snapshot_hash: v.ledger.forest_snapshot_hash().to_vec(),
+        discovered_channels: chans.len() as u32,
+        unspent_notes,
+        spent_notes,
+    })
+}
+
+/// Program-aware variant of `audren_gma_recover_wallet` for custom deployments whose rolling
+/// SHA-256 memo/mail history chains are bound to `program_id`.
+#[uniffi::export]
+pub fn audren_gma_recover_wallet_for_program(
+    master_seed: Vec<u8>,
+    program_id: String,
+    ledger: FfiLedgerAccounts,
+    max_channel_rotations: u32,
+) -> Result<FfiGmaScanResult, AudrenFfiError> {
+    wipe_on_drop!(master_seed);
+    let w = wallet_from(&master_seed, "master_seed")?;
+    let pid = parse_addr(&program_id, "program_id")?;
+    let v = verify_ledger_for_program(&ledger, pid.as_array())?;
     let (notes, chans) = w.recover_all_from_gma(&v.ledger, None, max_channel_rotations);
     let (unspent_notes, spent_notes) = partition_by_spentness(notes, &v.spent);
     Ok(FfiGmaScanResult {
@@ -2247,7 +2285,7 @@ pub fn audren_prove_mode3_threshold(
         return Err(err_in("expires_at_slot is before snapshot_slot: the proof would already be expired"));
     }
     let g = grant_from_ffi(&grant)?;
-    let v = verify_ledger(&ledger)?;
+    let v = verify_ledger_for_program(&ledger, &g.program_id)?;
     if v.ledger.epoch != g.epoch {
         return Err(err_state("ledger epoch does not match grant.epoch"));
     }
@@ -2749,9 +2787,10 @@ impl fmt::Debug for FfiDiscoveredBearerLink {
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiSenderBearerScanResult {
     pub links: Vec<FfiDiscoveredBearerLink>,
-    /// One past the highest funded link index found. Link discovery reads memo pages, which are
-    /// not committed on-chain: persist the highest index you have used and never create a link
-    /// below `max(next_unused_index, persisted)`.
+    /// One past the highest funded link index found. Link discovery reads memo pages (covered
+    /// prefixes authenticate against `PoolConfig.memo_chain_head` when `auth_version == 1`, while
+    /// uncovered active entries or a dishonest/stale RPC can still omit links): persist the
+    /// highest index you have used and never create a link below `max(next_unused_index, persisted)`.
     pub next_unused_index: u64,
     pub truncated: bool,
 }
@@ -2774,7 +2813,7 @@ pub fn audren_scan_sender_bearer_links(
     let wallet = wallet_from(&master_seed, "master_seed")?;
     let pid = parse_addr(&program_id, "program_id")?;
     let cl = valid_cluster(&cluster)?;
-    let v = verify_ledger(&ledger)?;
+    let v = verify_ledger_for_program(&ledger, pid.as_array())?;
     let res = wallet
         .scan_sender_bearer_links(&v.ledger, pid.as_array(), cl, &v.spent, start_index, max_scan, gap_limit)
         .map_err(err_in)?;

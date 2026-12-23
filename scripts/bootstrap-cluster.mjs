@@ -10,8 +10,15 @@
  *   5. `0x02 RegisterAssetVault` for Native SOL & USDC (plus any `--register-mint <mint>` flags)
  *   6. Relayer USDC ATA (idempotent) for Gateway fee settlement
  *
- * Flags: `--cluster <devnet|mainnet>`, `--epoch <n>`, `--timelock-slots <n>`, `--ckpt-interval-slots <n>`,
- * `--register-mint <mint>` (repeatable).
+ * Also supports idempotent permissionless rolling-history catch-up (`catch-up` / `--catch-up`):
+ *   - Submits bounded `0x08` (`CompactMemoPage`) and `0x07` (`CiphertextPage`) 11-byte `mode=1`
+ *     maintenance instructions (`CU_LIMITS.HISTORY_CATCH_UP = 60_000`, $0 persistent rent),
+ *     re-reading live cursors and counts until both authenticated prefixes cover all observed history,
+ *     and cross-checks computed off-chain rolling SHA-256 heads against `PoolConfig`.
+ *
+ * Flags: `[catch-up]`, `--catch-up`, `--cluster <devnet|mainnet>`, `--epoch <n>`,
+ * `--timelock-slots <n>`, `--ckpt-interval-slots <n>`, `--register-mint <mint>` (repeatable),
+ * `--expect-memo-prefix <count>:<sha256hex>`, `--expect-ct-prefix <count>:<sha256hex>`.
  *
  * Credentials strictly via env vars (NEVER hardcoded):
  *   DEVNET_RPC_URL / MAINNET_RPC_URL
@@ -22,7 +29,17 @@
 import fs from "node:fs";
 import {
   ASSET_KIND,
+  AudrenLedgerState,
+  COMPACT_MEMO_CAP,
+  COMPACT_MEMO_HDR,
+  COMPACT_MEMO_REC,
+  CT_PAGE_CAP,
+  CT_PAGE_HDR,
+  CT_REC_TOTAL,
+  CU_LIMITS,
   DEFAULT_PROGRAM_ID,
+  DOM_MAIL_CHAIN,
+  DOM_MEMO_CHAIN,
   MASP_POOL_SIZE,
   POOL_CONFIG_SIZE,
   SolanaRpcClient,
@@ -36,10 +53,14 @@ import {
   buildCreateAtaIdempotentIx,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
+  bytesToHex,
   checkpointRingPda,
+  computeHistoryChainStep,
   createEd25519Signer,
   ctPagePda,
   deriveAssetId,
+  ixCatchUpCiphertextPage,
+  ixCatchUpCompactMemoPage,
   ixInitCiphertextPage,
   ixInitCompactMemoPage,
   ixInitLeafPage,
@@ -49,6 +70,7 @@ import {
   maspPoolPda,
   memoPagePda,
   nfPagePda,
+  parsePoolConfig,
   poolConfigPda,
   rootHistPda,
   vaultAuthPda,
@@ -148,6 +170,212 @@ const progInfo = await rpc.getAccountInfo(programId, "confirmed");
 if (!progInfo || !progInfo.executable) {
   console.error(`ERROR: Program ${programId} is not deployed/executable on ${cluster}.`);
   process.exit(1);
+}
+
+const isCatchUp = process.argv.includes("catch-up") || process.argv.includes("--catch-up");
+if (isCatchUp) {
+  function readU16LE(bytes, off) {
+    return bytes[off] | (bytes[off + 1] << 8);
+  }
+  function parsePrefixExpectation(raw) {
+    if (!raw) return null;
+    const [countStr, hex] = raw.split(":");
+    const count = Number(countStr);
+    if (!Number.isInteger(count) || count < 0 || !/^[0-9a-f]{64}$/i.test(hex || "")) {
+      console.error(`ERROR: Invalid prefix expectation "${raw}". Expected "<count>:<64-hex>".`);
+      process.exit(1);
+    }
+    return { count, hex: hex.toLowerCase() };
+  }
+  const expectMemoPrefix = parsePrefixExpectation(argVal("--expect-memo-prefix", ""));
+  const expectCtPrefix = parsePrefixExpectation(argVal("--expect-ct-prefix", ""));
+
+  const catchUpReport = {
+    mode: "catch-up",
+    cluster,
+    epoch,
+    programId,
+    payer: payer.publicKey,
+    poolConfigPda: report.poolConfigPda,
+    transactions: [],
+  };
+
+  let finalCfg = null;
+  let totalMemos = 0;
+  let totalCts = 0;
+  for (let round = 0; round < 64; round++) {
+    const cfgRaw = await rpc.getAccountInfo(report.poolConfigPda, "confirmed");
+    if (!cfgRaw || cfgRaw.data.length !== POOL_CONFIG_SIZE) {
+      console.error(`ERROR: PoolConfig ${report.poolConfigPda} missing or invalid on ${cluster}.`);
+      process.exit(1);
+    }
+    const cfg = parsePoolConfig(cfgRaw.data);
+    finalCfg = cfg;
+    const [activeMemoRaw, activeCtRaw] = await rpc.getMultipleAccounts(
+      [
+        memoPagePda(programId, epoch, cfg.activeMemoPage).address,
+        ctPagePda(programId, epoch, cfg.activeCtPage).address,
+      ],
+      "confirmed",
+    );
+    totalMemos = cfg.activeMemoPage * COMPACT_MEMO_CAP + (activeMemoRaw ? readU16LE(activeMemoRaw, 16) : 0);
+    totalCts = cfg.activeCtPage * CT_PAGE_CAP + (activeCtRaw ? readU16LE(activeCtRaw, 18) : 0);
+
+    if (cfg.authMemoCount > totalMemos || cfg.authCtCount > totalCts) {
+      console.error(
+        `ERROR: PoolConfig auth counts (${cfg.authMemoCount}/${cfg.authCtCount}) exceed live totals (${totalMemos}/${totalCts}).`,
+      );
+      process.exit(1);
+    }
+
+    let submittedThisRound = 0;
+    if (cfg.authMemoCount < totalMemos) {
+      const startPage = Math.floor(cfg.authMemoCount / COMPACT_MEMO_CAP);
+      for (let pageId = startPage; pageId <= cfg.activeMemoPage; pageId++) {
+        const pageEnd = pageId < cfg.activeMemoPage ? (pageId + 1) * COMPACT_MEMO_CAP : totalMemos;
+        if (pageEnd <= cfg.authMemoCount) continue;
+        const r = await sendLegacy(
+          [ixCatchUpCompactMemoPage({ programId, payer: payer.publicKey, epoch, pageId })],
+          [],
+          CU_LIMITS.HISTORY_CATCH_UP,
+        );
+        catchUpReport.transactions.push({
+          step: `0x08 CatchUpCompactMemoPage (page ${pageId})`,
+          pageId,
+          ...r,
+        });
+        submittedThisRound++;
+      }
+    }
+    if (cfg.authCtCount < totalCts) {
+      const startPage = Math.floor(cfg.authCtCount / CT_PAGE_CAP);
+      for (let pageId = startPage; pageId <= cfg.activeCtPage; pageId++) {
+        const pageEnd = pageId < cfg.activeCtPage ? (pageId + 1) * CT_PAGE_CAP : totalCts;
+        if (pageEnd <= cfg.authCtCount) continue;
+        const r = await sendLegacy(
+          [ixCatchUpCiphertextPage({ programId, payer: payer.publicKey, epoch, pageId })],
+          [],
+          CU_LIMITS.HISTORY_CATCH_UP,
+        );
+        catchUpReport.transactions.push({
+          step: `0x07 CatchUpCiphertextPage (page ${pageId})`,
+          pageId,
+          ...r,
+        });
+        submittedThisRound++;
+      }
+    }
+
+    if (submittedThisRound === 0) break;
+  }
+
+  // Re-fetch PoolConfig + all pages & independently verify rolling SHA-256 chain heads + optional reference prefix
+  const verifyCfgRaw = await rpc.getAccountInfo(report.poolConfigPda, "confirmed");
+  if (!verifyCfgRaw) {
+    console.error("ERROR: PoolConfig vanished during verification.");
+    process.exit(1);
+  }
+  finalCfg = parsePoolConfig(verifyCfgRaw.data);
+  const memoAddrs = Array.from({ length: finalCfg.activeMemoPage + 1 }, (_, p) => memoPagePda(programId, epoch, p).address);
+  const ctAddrs = Array.from({ length: finalCfg.activeCtPage + 1 }, (_, p) => ctPagePda(programId, epoch, p).address);
+  const memoPages = await rpc.getMultipleAccounts(memoAddrs, "confirmed");
+  const ctPages = await rpc.getMultipleAccounts(ctAddrs, "confirmed");
+
+  let memoHead = new Uint8Array(32);
+  let memoOrd = 0;
+  let observedMemoPrefixHex = null;
+  for (let p = 0; p < memoPages.length; p++) {
+    const raw = memoPages[p];
+    if (!raw) break;
+    const count = readU16LE(raw, 16);
+    for (let i = 0; i < count && memoOrd < finalCfg.authMemoCount; i++) {
+      const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_REC;
+      memoHead = computeHistoryChainStep(
+        DOM_MEMO_CHAIN,
+        programId,
+        epoch,
+        memoOrd,
+        memoHead,
+        raw.subarray(off, off + COMPACT_MEMO_REC),
+      );
+      memoOrd++;
+      if (expectMemoPrefix && memoOrd === expectMemoPrefix.count) {
+        observedMemoPrefixHex = bytesToHex(memoHead);
+      }
+    }
+  }
+  let ctHead = new Uint8Array(32);
+  let ctOrd = 0;
+  let observedCtPrefixHex = null;
+  for (let p = 0; p < ctPages.length; p++) {
+    const raw = ctPages[p];
+    if (!raw) break;
+    const count = readU16LE(raw, 18);
+    for (let i = 0; i < count && ctOrd < finalCfg.authCtCount; i++) {
+      const off = CT_PAGE_HDR + i * CT_REC_TOTAL;
+      ctHead = computeHistoryChainStep(
+        DOM_MAIL_CHAIN,
+        programId,
+        epoch,
+        ctOrd,
+        ctHead,
+        raw.subarray(off, off + CT_REC_TOTAL),
+      );
+      ctOrd++;
+      if (expectCtPrefix && ctOrd === expectCtPrefix.count) {
+        observedCtPrefixHex = bytesToHex(ctHead);
+      }
+    }
+  }
+
+  const onChainMemoHead = bytesToHex(finalCfg.memoChainHead);
+  const onChainCtHead = bytesToHex(finalCfg.ctChainHead);
+  const computedMemoHead = bytesToHex(memoHead);
+  const computedCtHead = bytesToHex(ctHead);
+
+  if (memoOrd !== finalCfg.authMemoCount || computedMemoHead !== onChainMemoHead) {
+    console.error(
+      `ERROR: Memo chain head mismatch: computed (${memoOrd}) ${computedMemoHead} != on-chain (${finalCfg.authMemoCount}) ${onChainMemoHead}`,
+    );
+    process.exit(1);
+  }
+  if (ctOrd !== finalCfg.authCtCount || computedCtHead !== onChainCtHead) {
+    console.error(
+      `ERROR: Ciphertext chain head mismatch: computed (${ctOrd}) ${computedCtHead} != on-chain (${finalCfg.authCtCount}) ${onChainCtHead}`,
+    );
+    process.exit(1);
+  }
+  if (expectMemoPrefix && observedMemoPrefixHex !== expectMemoPrefix.hex) {
+    console.error(
+      `ERROR: Reference memo prefix (${expectMemoPrefix.count}) mismatch: got ${observedMemoPrefixHex} != expected ${expectMemoPrefix.hex}`,
+    );
+    process.exit(1);
+  }
+  if (expectCtPrefix && observedCtPrefixHex !== expectCtPrefix.hex) {
+    console.error(
+      `ERROR: Reference ciphertext prefix (${expectCtPrefix.count}) mismatch: got ${observedCtPrefixHex} != expected ${expectCtPrefix.hex}`,
+    );
+    process.exit(1);
+  }
+
+  // Also verify cold end-to-end RPC sync succeeds against the newly authenticated heads
+  const synced = await AudrenLedgerState.syncFromRpc(rpc, programId, epoch, { commitment: "confirmed" });
+
+  catchUpReport.authVersion = finalCfg.authVersion;
+  catchUpReport.authMemoCount = finalCfg.authMemoCount;
+  catchUpReport.authCtCount = finalCfg.authCtCount;
+  catchUpReport.memoChainHeadHex = onChainMemoHead;
+  catchUpReport.ctChainHeadHex = onChainCtHead;
+  catchUpReport.syncedNextSeq = synced.pool.nextSeq;
+  catchUpReport.syncedNfCount = synced.pool.nfCount;
+  if (expectMemoPrefix) {
+    catchUpReport.verifiedMemoPrefix = { count: expectMemoPrefix.count, hex: observedMemoPrefixHex };
+  }
+  if (expectCtPrefix) {
+    catchUpReport.verifiedCtPrefix = { count: expectCtPrefix.count, hex: observedCtPrefixHex };
+  }
+  console.log(JSON.stringify(catchUpReport, null, 2));
+  process.exit(0);
 }
 
 // 1. 0x01 InitMaspEpoch (PoolConfig + MaspPool + RootHistory + CheckpointRing)

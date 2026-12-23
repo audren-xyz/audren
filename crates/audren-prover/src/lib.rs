@@ -14,7 +14,7 @@ pub use audren_stark_core::field::{
     amount_to_limbs, digest_from_bytes, digest_to_bytes, Digest, Kb, Kb4, KB_P, MAX_NOTE_AMOUNT,
 };
 pub use audren_stark_core::gkr::{
-    audren_max_proof_len, gkr_kb4_count, gkr_pow_bytes,
+    audren_max_proof_len, gkr_kb4_count, gkr_pow_bytes, hash_gkr_forest_snapshot,
     prover::{
         prove_audren_proof, prove_audren_proof_random, prove_audren_proof_with_budget,
         prove_mode3_permission, simulate_zk_gkr_transcript, AudrenComputedPublic,
@@ -36,9 +36,10 @@ pub use audren_stark_core::smallwood::{
 pub use audren_stark_core::wallet::{
     asset_id_from_mint, build_full_base_pos,
     card_pq::{
-        compute_card_config_hash, derive_card_id, verify_card_reclaim_sig, verify_card_sig,
-        verify_card_swap_sig, PqSpendingCard, CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
-        CARD_TREE_HEIGHT, WOTS_CHAINS, WOTS_N, WOTS_SIG_LEN,
+        compute_card_config_hash, derive_card_id, derive_card_swap_rand16, derive_card_tap_rand16,
+        verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, PqSpendingCard,
+        CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CARD_TREE_HEIGHT,
+        DOM_CARD_SWAP_RAND16, DOM_CARD_TAP_RAND16, WOTS_CHAINS, WOTS_N, WOTS_SIG_LEN,
     },
     digest_from_seed,
     forest::RedundantForestClient,
@@ -49,7 +50,7 @@ pub use audren_stark_core::wallet::{
         IMT_DEPTH, IMT_INIT_ROOT, IMT_MAX_LEAVES_PER_SHARD, IMT_SENTINEL_LEAF, IMT_SHARDS,
     },
     pq_wallet::{
-        derive_defi_ephemeral, derive_defi_ephemeral_random, open_defi_dyn_memo,
+        ct_eq_3, derive_defi_ephemeral, derive_defi_ephemeral_random, open_defi_dyn_memo,
         receive_stealth_xwing, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
         send_stealth_xwing_random, zeroize_bytes, AudrenIdentity, AudrenPublicAddress,
         ContactChannel, DecryptedNote, EphemeralDefiBundle, FullViewingKey, IncomingViewingKey,

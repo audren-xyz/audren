@@ -7,6 +7,11 @@
  */
 const queues = new Map<string, Promise<unknown>>();
 
+/** Returns `true` iff enforceable origin-wide Web Locks (`navigator.locks.request`) are available in this runtime. */
+export function hasOriginWebLocks(): boolean {
+  return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";
+}
+
 export function runExclusive<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
   // The callback is async so that a throw inside it rejects the request and releases the lock.

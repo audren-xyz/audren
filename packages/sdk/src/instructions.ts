@@ -14,8 +14,11 @@ import {
   EXEC_EXT_FLAGS,
   EXEC_FLAGS,
   FINISH_FLAGS,
+  HISTORY_CATCH_UP_MODE,
   IX_TAG,
+  KB_P,
   KEM_MODE_XWING,
+  MLKEM768_EK_LEN,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
   SUITE_1IN_UNION,
@@ -58,6 +61,7 @@ import {
   vaultAuthPda,
 } from "./pda.js";
 import { digestToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
+import { isValidMlKem768PublicKey } from "./xwing.js";
 import type { AccountMeta, SolanaInstruction } from "./solana-tx.js";
 import { hashDefiRecBundle } from "./xwing.js";
 
@@ -727,7 +731,7 @@ export function ixExecViaEscrowMasp(p: {
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
-/** `0x06 RegisterStealthDir` (`1,251 B`) */
+/** `0x06 RegisterStealthDir` (`1,251 B`) — enforces canonical nonzero `ownerPk`, nonzero `xwingPk`, and FIPS 203 §7.2 `EncapsulationKeyCheck`. */
 export function ixRegisterStealthDir(params: {
   programId?: string;
   owner: string;
@@ -735,6 +739,20 @@ export function ixRegisterStealthDir(params: {
   xwingPk: Uint8Array;
 }): SolanaInstruction {
   if (params.xwingPk.length !== XWING_PK_LEN) throw new RangeError(`Expected ${XWING_PK_LEN} B xwingPk`);
+  if (params.ownerPk.length !== 8) throw new RangeError("Expected 8-limb canonical ownerPk");
+  let ownerNonZero = 0;
+  for (let i = 0; i < 8; i++) {
+    const limb = params.ownerPk[i] >>> 0;
+    if (limb >= KB_P) throw new RangeError(`Non-canonical ownerPk limb at index ${i}`);
+    ownerNonZero |= limb;
+  }
+  if (ownerNonZero === 0) throw new RangeError("ownerPk must not be all-zero");
+  if (!isValidMlKem768PublicKey(params.xwingPk.subarray(0, MLKEM768_EK_LEN))) {
+    throw new RangeError("Invalid ML-KEM-768 encapsulation key (failed FIPS 203 §7.2 EncapsulationKeyCheck)");
+  }
+  let xwingNonZero = 0;
+  for (let i = 0; i < params.xwingPk.length; i++) xwingNonZero |= params.xwingPk[i];
+  if (xwingNonZero === 0) throw new RangeError("xwingPk must not be all-zero");
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const sdir = stealthDirPda(pid, params.owner);
   return {
@@ -773,6 +791,31 @@ export function ixInitCiphertextPage(params: {
   };
 }
 
+/** `0x07` Maintenance Mode (`11 B`, `mode=1`, permissionless, idempotent): advance rolling SHA-256 `ct_chain_head` over `CiphertextPage`. */
+export function ixCatchUpCiphertextPage(params: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  pageId: number;
+}): SolanaInstruction {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const page = ctPagePda(pid, params.epoch, params.pageId);
+  return {
+    programId: pid,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: true },
+      { pubkey: page.address, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes(
+      new Uint8Array([IX_TAG.InitCiphertextPage]),
+      u32le(params.epoch),
+      u32le(params.pageId),
+      new Uint8Array([page.bump, HISTORY_CATCH_UP_MODE]),
+    ),
+  };
+}
+
 /** `0x08 InitCompactMemoPage` (`10 B`, idempotent) */
 export function ixInitCompactMemoPage(params: {
   programId?: string;
@@ -791,6 +834,31 @@ export function ixInitCompactMemoPage(params: {
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
     data: concatBytes(new Uint8Array([IX_TAG.InitCompactMemoPage]), u32le(params.epoch), u32le(params.pageId), new Uint8Array([page.bump])),
+  };
+}
+
+/** `0x08` Maintenance Mode (`11 B`, `mode=1`, permissionless, idempotent): advance rolling SHA-256 `memo_chain_head` over `CompactMemoPage`. */
+export function ixCatchUpCompactMemoPage(params: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  pageId: number;
+}): SolanaInstruction {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const page = memoPagePda(pid, params.epoch, params.pageId);
+  return {
+    programId: pid,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: true },
+      { pubkey: page.address, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes(
+      new Uint8Array([IX_TAG.InitCompactMemoPage]),
+      u32le(params.epoch),
+      u32le(params.pageId),
+      new Uint8Array([page.bump, HISTORY_CATCH_UP_MODE]),
+    ),
   };
 }
 

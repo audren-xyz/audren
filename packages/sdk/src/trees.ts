@@ -21,11 +21,15 @@ import {
   COMPACT_MEMO_ENTRY,
   COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
+  CT_PAGE_CAP,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
   CT_REC_HDR,
+  CT_REC_TOTAL,
   DEFAULT_PROGRAM_ID,
   DEFI_TICKET_SIZE,
+  DOM_MAIL_CHAIN,
+  DOM_MEMO_CHAIN,
   EPOCH_CAPACITY,
   FOREST_SUBTREES,
   IMT_DEPTH,
@@ -45,6 +49,12 @@ import {
   NF_PAGE_CAP,
   NF_PAGE_HDR,
   NF_PAGE_SIZE,
+  POOL_CFG_AUTH_CT_COUNT_OFF,
+  POOL_CFG_AUTH_MEMO_COUNT_OFF,
+  POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_AUTH_VERSION_V1,
+  POOL_CFG_CT_HEAD_OFF,
+  POOL_CFG_MEMO_HEAD_OFF,
   POOL_CONFIG_SIZE,
   PROOF_STATE_SIZE,
   SEALED_SLOTS,
@@ -54,6 +64,7 @@ import {
   STEALTH_XWING_MAIL_LEN,
   UNOCCUPIED_BASE_POS,
   VIEW_TAG_LEN,
+  XWING_CT_LEN,
   XWING_PK_LEN,
 } from "./constants.js";
 import { encodeCompactAddress, encodeFullAddress } from "./address.js";
@@ -72,7 +83,9 @@ import {
   memoPagePda,
   nfPagePda,
   poolConfigPda,
+  pubkeyBytes,
   sha256Slices,
+  u32le,
   utf8,
 } from "./pda.js";
 import {
@@ -545,6 +558,20 @@ export interface ParsedPoolConfig {
   activeMemoPage: number;
   activeCtPage: number;
   minCkptIntervalSlots: bigint;
+  /** Rolling SHA-256 head over authenticated `CompactMemoPage` records `[0..authMemoCount)`. */
+  memoChainHead: Uint8Array;
+  /** Rolling SHA-256 head over authenticated `CiphertextPage` records `[0..authCtCount)`. */
+  ctChainHead: Uint8Array;
+  authMemoCount: number;
+  authCtCount: number;
+  /** `0` = pre-upgrade all-zero reservation; `1` = rolling SHA-256 history authentication active. */
+  authVersion: number;
+}
+
+function isAllZeroSlice(bytes: Uint8Array, start = 0, end = bytes.length): boolean {
+  let acc = 0;
+  for (let i = start; i < end; i++) acc |= bytes[i];
+  return acc === 0;
 }
 
 export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
@@ -552,6 +579,30 @@ export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
     throw new Error("Invalid PoolConfig account");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const authVersion = data[POOL_CFG_AUTH_VERSION_OFF];
+  const authMemoCount = dv.getUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, true);
+  const authCtCount = dv.getUint32(POOL_CFG_AUTH_CT_COUNT_OFF, true);
+  const memoChainHead = data.slice(POOL_CFG_MEMO_HEAD_OFF, POOL_CFG_MEMO_HEAD_OFF + 32);
+  const ctChainHead = data.slice(POOL_CFG_CT_HEAD_OFF, POOL_CFG_CT_HEAD_OFF + 32);
+
+  if (authVersion === 0) {
+    if (!isAllZeroSlice(data, POOL_CFG_MEMO_HEAD_OFF, POOL_CONFIG_SIZE)) {
+      throw new Error("Invalid PoolConfig: authVersion=0 has non-zero reservation bytes");
+    }
+  } else if (authVersion === POOL_CFG_AUTH_VERSION_V1) {
+    if (!isAllZeroSlice(data, POOL_CFG_AUTH_VERSION_OFF + 1, POOL_CONFIG_SIZE)) {
+      throw new Error("Invalid PoolConfig: non-zero reserved tail bytes");
+    }
+    if (authMemoCount === 0 && !isAllZeroSlice(memoChainHead)) {
+      throw new Error("Invalid PoolConfig: non-zero memoChainHead with authMemoCount=0");
+    }
+    if (authCtCount === 0 && !isAllZeroSlice(ctChainHead)) {
+      throw new Error("Invalid PoolConfig: non-zero ctChainHead with authCtCount=0");
+    }
+  } else {
+    throw new Error(`Unsupported PoolConfig authVersion ${authVersion}`);
+  }
+
   return {
     epoch: dv.getUint32(8, true),
     cfgBump: data[12],
@@ -565,7 +616,65 @@ export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
     activeMemoPage: dv.getUint32(160, true),
     activeCtPage: dv.getUint32(164, true),
     minCkptIntervalSlots: dv.getBigUint64(168, true),
+    memoChainHead,
+    ctChainHead,
+    authMemoCount,
+    authCtCount,
+    authVersion,
   };
+}
+
+/**
+ * Single rolling SHA-256 history step matching `program/src/helpers.rs::hash_history_step`
+ * and `crates/audren-client/src/trees.rs::compute_history_chain_step` byte-for-byte:
+ * `SHA256(streamTag || programId || epoch_le32 || ordinal_le32 || prevHead || serializedRecord)`.
+ */
+export function computeHistoryChainStep(
+  streamTag: string,
+  programId: string | Uint8Array,
+  epoch: number,
+  ordinal: number,
+  prevHead: Uint8Array,
+  serializedRecord: Uint8Array,
+): Uint8Array {
+  return sha256Slices(
+    utf8(streamTag),
+    pubkeyBytes(programId),
+    u32le(epoch),
+    u32le(ordinal),
+    prevHead,
+    serializedRecord,
+  );
+}
+
+/**
+ * Versioned snapshot identity binding program, epoch, `nextSeq`, `nfCount`, active memo/ct page cursors,
+ * `authVersion`, authenticated memo/ct counts, and both rolling SHA-256 chain heads.
+ */
+export function computeLedgerSnapshotId(
+  programId: string | Uint8Array,
+  pool: Pick<ParsedMaspPool, "epoch" | "nextSeq" | "nfCount">,
+  config: Pick<
+    ParsedPoolConfig,
+    "activeMemoPage" | "activeCtPage" | "authVersion" | "authMemoCount" | "authCtCount" | "memoChainHead" | "ctChainHead"
+  >,
+): string {
+  return bytesToHex(
+    sha256Slices(
+      utf8("AUDREN-SNAP-V1|"),
+      pubkeyBytes(programId),
+      u32le(pool.epoch),
+      u32le(pool.nextSeq),
+      u32le(pool.nfCount),
+      u32le(config.activeMemoPage),
+      u32le(config.activeCtPage),
+      new Uint8Array([config.authVersion & 0xff]),
+      u32le(config.authMemoCount),
+      u32le(config.authCtCount),
+      config.memoChainHead,
+      config.ctChainHead,
+    ),
+  );
 }
 
 export interface ParsedCheckpointSlot {
@@ -1001,6 +1110,147 @@ function assertLedgerNotBehind(pool: ParsedMaspPool, config: ParsedPoolConfig | 
   }
 }
 
+export type LedgerPageKind = "leaf" | "nf" | "memo" | "ct";
+
+export interface CachedVerifiedLedgerPage {
+  data: Uint8Array;
+  startHead?: Uint8Array;
+  endHead?: Uint8Array;
+}
+
+interface InternalCachedPage {
+  data: Uint8Array;
+  byteLength: number;
+  startHead?: Uint8Array;
+  endHead?: Uint8Array;
+}
+
+const DEFAULT_PAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+const DEFAULT_PAGE_CACHE_MAX_PAGES = 4_096;
+
+/**
+ * Bounded session-only in-memory cache of cryptographically verified, owner-authenticated completed ledger pages.
+ * Stores private immutable copies so external buffers can never mutate cached pages, enforces both page-count
+ * and byte budgets, and supports epoch-scoped eviction on verification mismatch or `resetLedgerFloor`.
+ */
+export class VerifiedLedgerPageCache {
+  private readonly maxBytes: number;
+  private readonly maxPages: number;
+  private readonly entries = new Map<string, InternalCachedPage>();
+  private totalBytes = 0;
+
+  constructor(opts?: { maxBytes?: number; maxPages?: number }) {
+    this.maxBytes = Math.max(1024, opts?.maxBytes ?? DEFAULT_PAGE_CACHE_MAX_BYTES);
+    this.maxPages = Math.max(1, opts?.maxPages ?? DEFAULT_PAGE_CACHE_MAX_PAGES);
+  }
+
+  private static key(scope: string, programId: string, epoch: number, kind: LedgerPageKind, pageId: number): string {
+    return `${scope}|${programId}|${epoch}|${kind}|${pageId}`;
+  }
+
+  get(
+    scope: string,
+    programId: string,
+    epoch: number,
+    kind: LedgerPageKind,
+    pageId: number,
+  ): CachedVerifiedLedgerPage | null {
+    const k = VerifiedLedgerPageCache.key(scope, programId, epoch, kind, pageId);
+    const hit = this.entries.get(k);
+    if (!hit) return null;
+    // Refresh LRU order.
+    this.entries.delete(k);
+    this.entries.set(k, hit);
+    return {
+      data: hit.data.slice(),
+      ...(hit.startHead ? { startHead: hit.startHead.slice() } : {}),
+      ...(hit.endHead ? { endHead: hit.endHead.slice() } : {}),
+    };
+  }
+
+  set(
+    scope: string,
+    programId: string,
+    epoch: number,
+    kind: LedgerPageKind,
+    pageId: number,
+    data: Uint8Array,
+    heads?: { startHead: Uint8Array; endHead: Uint8Array },
+  ): void {
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(data);
+    const bytes = copy.byteLength + (heads ? 64 : 0);
+    if (bytes > this.maxBytes) return;
+    const k = VerifiedLedgerPageCache.key(scope, programId, epoch, kind, pageId);
+    const prev = this.entries.get(k);
+    if (prev) {
+      this.totalBytes -= prev.byteLength;
+      this.entries.delete(k);
+    }
+    while (this.entries.size >= this.maxPages || this.totalBytes + bytes > this.maxBytes) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey)!;
+      this.totalBytes -= oldest.byteLength;
+      this.entries.delete(oldestKey);
+    }
+    this.entries.set(k, {
+      data: copy,
+      byteLength: bytes,
+      ...(heads ? { startHead: heads.startHead.slice(), endHead: heads.endHead.slice() } : {}),
+    });
+    this.totalBytes += bytes;
+  }
+
+  evictEpoch(scope: string, programId: string, epoch: number): void {
+    const prefix = `${scope}|${programId}|${epoch}|`;
+    for (const [k, v] of Array.from(this.entries.entries())) {
+      if (k.startsWith(prefix)) {
+        this.totalBytes -= v.byteLength;
+        this.entries.delete(k);
+      }
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  stats(): { pages: number; bytes: number; maxPages: number; maxBytes: number } {
+    return {
+      pages: this.entries.size,
+      bytes: this.totalBytes,
+      maxPages: this.maxPages,
+      maxBytes: this.maxBytes,
+    };
+  }
+}
+
+const defaultLedgerPageCache = new VerifiedLedgerPageCache();
+const rpcScopeIds = new WeakMap<object, string>();
+let nextRpcScopeId = 1;
+
+function resolveRpcCacheScope(rpc: GmaRpcAccountReader): string {
+  const obj = rpc as unknown as object;
+  let id = rpcScopeIds.get(obj);
+  if (!id) {
+    id = `rpc-${nextRpcScopeId++}`;
+    rpcScopeIds.set(obj, id);
+  }
+  return id;
+}
+
+/** Clears the session-only authenticated completed-page cache (call on `resetLedgerFloor`, wallet lock, or cluster/epoch reset). */
+export function clearVerifiedLedgerPageCache(): void {
+  defaultLedgerPageCache.clear();
+}
+
+/** Returns diagnostic counters for the session-only authenticated completed-page cache. */
+export function getVerifiedLedgerPageCacheStats(): { pages: number; bytes: number; maxPages: number; maxBytes: number } {
+  return defaultLedgerPageCache.stats();
+}
+
 export class AudrenLedgerState {
   readonly epoch: number;
   readonly pool: ParsedMaspPool;
@@ -1040,6 +1290,7 @@ export class AudrenLedgerState {
 
   /** Reconstruct & cryptographically verify full epoch ledger (Forest + 256-Shard IMT + Memos + X-Wing Mails) purely from raw `gMA` account bytes. */
   static fromGmaVerified(params: {
+    programId?: string;
     poolData: Uint8Array;
     cfgData: Uint8Array;
     ckptData?: Uint8Array | null;
@@ -1050,7 +1301,19 @@ export class AudrenLedgerState {
     imtShardAccounts?: ReadonlyArray<{ shardId: number; data: Uint8Array }>;
     /** High-water marks persisted from an earlier verified sync; a snapshot behind any of them is rejected as stale. */
     floors?: LedgerFloors;
+    /** Optional session-verified page boundary heads supplied exclusively by `VerifiedLedgerPageCache`. */
+    verifiedBoundaryHeads?: {
+      memo?: ReadonlyMap<number, { startHead: Uint8Array; endHead: Uint8Array }>;
+      ct?: ReadonlyMap<number, { startHead: Uint8Array; endHead: Uint8Array }>;
+    };
+    /** Optional output collector populated with verified completed-page boundary heads after full chain verification passes. */
+    outBoundaryHeads?: {
+      memo: Map<number, { startHead: Uint8Array; endHead: Uint8Array }>;
+      ct: Map<number, { startHead: Uint8Array; endHead: Uint8Array }>;
+    };
   }): AudrenLedgerState {
+    const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+    const pidBytes = pubkeyBytes(pid);
     const pool = parseMaspPool(params.poolData);
     const config = parsePoolConfig(params.cfgData);
     assertLedgerNotBehind(pool, config, params.floors);
@@ -1067,23 +1330,23 @@ export class AudrenLedgerState {
     }
 
     const leaves: DigestKb[] = [];
-    for (let pid = 0; pid < params.leafPages.length; pid++) {
-      const d = params.leafPages[pid];
+    for (let pidIdx = 0; pidIdx < params.leafPages.length; pidIdx++) {
+      const d = params.leafPages[pidIdx];
       if (d.length !== LEAF_PAGE_SIZE || !magicMatches(d, MAGIC.LEAF)) {
-        throw new Error(`Invalid LeafPage #${pid}`);
+        throw new Error(`Invalid LeafPage #${pidIdx}`);
       }
       const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-      if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pid) {
-        throw new Error(`LeafPage #${pid} epoch/id mismatch`);
+      if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pidIdx) {
+        throw new Error(`LeafPage #${pidIdx} epoch/id mismatch`);
       }
       const count = dv.getUint16(16, true);
-      if (count > LEAF_PAGE_CAP) throw new Error(`Invalid LeafPage #${pid} count ${count}`);
-      if (pid + 1 < params.leafPages.length && count !== LEAF_PAGE_CAP) {
-        throw new Error(`Non-full interior LeafPage #${pid}`);
+      if (count > LEAF_PAGE_CAP) throw new Error(`Invalid LeafPage #${pidIdx} count ${count}`);
+      if (pidIdx + 1 < params.leafPages.length && count !== LEAF_PAGE_CAP) {
+        throw new Error(`Non-full interior LeafPage #${pidIdx}`);
       }
       for (let s = 0; s < count; s++) {
         const cm = digestFromBytes(d.subarray(LEAF_PAGE_HDR + s * 32, LEAF_PAGE_HDR + (s + 1) * 32));
-        if (!cm) throw new Error(`Non-canonical commitment at LeafPage #${pid} slot ${s}`);
+        if (!cm) throw new Error(`Non-canonical commitment at LeafPage #${pidIdx} slot ${s}`);
         leaves.push(cm);
       }
     }
@@ -1116,42 +1379,98 @@ export class AudrenLedgerState {
       );
     }
     const memos: CompactMemoEntry[] = [];
-    for (let pid = 0; pid < params.memoPages.length; pid++) {
-      const d = params.memoPages[pid];
+    const computedMemoHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
+    let memoChainHead: Uint8Array = new Uint8Array(32);
+    let memoHashedCount = 0;
+    let memoCacheContiguous = true;
+    const verifyMemoChain = config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authMemoCount > 0;
+    for (let pageId = 0; pageId < params.memoPages.length; pageId++) {
+      const d = params.memoPages[pageId];
       if (!d) {
-        if (pid === config.activeMemoPage) continue;
-        throw new Error(`Missing historical CompactMemoPage #${pid}`);
+        if (pageId === config.activeMemoPage) continue;
+        throw new Error(`Missing historical CompactMemoPage #${pageId}`);
       }
       if (d.length !== COMPACT_MEMO_PAGE_SIZE || !magicMatches(d, MAGIC.CMP)) {
-        throw new Error(`Invalid CompactMemoPage #${pid}`);
+        throw new Error(`Invalid CompactMemoPage #${pageId}`);
       }
       const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-      if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pid) {
-        throw new Error(`CompactMemoPage #${pid} epoch/id mismatch`);
+      if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
+        throw new Error(`CompactMemoPage #${pageId} epoch/id mismatch`);
       }
       const count = dv.getUint16(16, true);
-      if (count > COMPACT_MEMO_CAP) throw new Error(`Invalid CompactMemoPage #${pid} count ${count}`);
-      // The program advances `activeMemoPage` in the very instruction that fills a page: every page
-      // below the active one is full, and the active one never is (a full active page means the
-      // PoolConfig is older than the page, and later pages would be missing).
-      if (pid < config.activeMemoPage && count !== COMPACT_MEMO_CAP) {
-        throw new Error(`Non-full interior CompactMemoPage #${pid}`);
+      if (count > COMPACT_MEMO_CAP) throw new Error(`Invalid CompactMemoPage #${pageId} count ${count}`);
+      if (pageId < config.activeMemoPage && count !== COMPACT_MEMO_CAP) {
+        throw new Error(`Non-full interior CompactMemoPage #${pageId}`);
       }
-      if (pid === config.activeMemoPage && count === COMPACT_MEMO_CAP) {
-        throw new Error(`Active CompactMemoPage #${pid} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
+      if (pageId === config.activeMemoPage && count === COMPACT_MEMO_CAP) {
+        throw new Error(`Active CompactMemoPage #${pageId} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
       }
+      const baseOrd = pageId * COMPACT_MEMO_CAP;
+      const pageAuthEnd = verifyMemoChain ? Math.min(baseOrd + count, config.authMemoCount) : 0;
+      const isFullAuthenticatedPage =
+        verifyMemoChain &&
+        pageId < config.activeMemoPage &&
+        count === COMPACT_MEMO_CAP &&
+        pageAuthEnd === baseOrd + COMPACT_MEMO_CAP;
+      const cachedHead =
+        isFullAuthenticatedPage && memoCacheContiguous
+          ? params.verifiedBoundaryHeads?.memo?.get(pageId)
+          : undefined;
+      const useCachedPageHead = Boolean(cachedHead && bytesEqual(cachedHead.startHead, memoChainHead));
+      const pageStartHead = verifyMemoChain && isFullAuthenticatedPage ? memoChainHead.slice() : null;
+
       for (let i = 0; i < count; i++) {
         const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+        if (d[off] !== 0) {
+          throw new Error(`Invalid CompactMemoPage #${pageId} entry ${i}: non-zero tree_idx`);
+        }
         const globalPos = dv.getUint32(off + 1, true);
         if (globalPos >= pool.nextSeq) {
-          throw new Error(`CompactMemoPage #${pid} entry points past MaspPool.nextSeq (inconsistent snapshot)`);
+          throw new Error(`CompactMemoPage #${pageId} entry points past MaspPool.nextSeq (inconsistent snapshot)`);
+        }
+        const flags = d[off + 5];
+        if (flags > MEMO_FLAG.CONTACT_CH) {
+          throw new Error(`Invalid CompactMemoPage #${pageId} entry ${i}: unknown flags ${flags}`);
+        }
+        if (verifyMemoChain && !useCachedPageHead && baseOrd + i < config.authMemoCount) {
+          memoChainHead = computeHistoryChainStep(
+            DOM_MEMO_CHAIN,
+            pidBytes,
+            epoch,
+            baseOrd + i,
+            memoChainHead,
+            d.subarray(off, off + COMPACT_MEMO_ENTRY),
+          );
+          memoHashedCount += 1;
         }
         memos.push({
           globalPos,
-          flags: d[off + 5],
+          flags,
           viewTag: d.slice(off + 6, off + 6 + VIEW_TAG_LEN),
           payload: d.slice(off + 9, off + 9 + SELF_BACKUP_LEN),
         });
+      }
+      if (verifyMemoChain) {
+        if (useCachedPageHead && cachedHead) {
+          memoChainHead = cachedHead.endHead.slice();
+          memoHashedCount += count;
+          computedMemoHeads.set(pageId, { startHead: cachedHead.startHead.slice(), endHead: cachedHead.endHead.slice() });
+        } else {
+          memoCacheContiguous = false;
+          if (isFullAuthenticatedPage && pageStartHead) {
+            computedMemoHeads.set(pageId, { startHead: pageStartHead, endHead: memoChainHead.slice() });
+          }
+        }
+      }
+    }
+    if (config.authMemoCount > memos.length) {
+      throw new Error(
+        `PoolConfig.authMemoCount (${config.authMemoCount}) exceeds observed memos (${memos.length})`,
+      );
+    }
+    if (verifyMemoChain) {
+      if (memoHashedCount !== config.authMemoCount || !bytesEqual(memoChainHead, config.memoChainHead)) {
+        throw new Error("CompactMemoPage rolling SHA-256 history mismatch against PoolConfig.memoChainHead");
       }
     }
 
@@ -1161,36 +1480,80 @@ export class AudrenLedgerState {
       );
     }
     const mails: CiphertextMailEntry[] = [];
-    for (let pid = 0; pid < params.ctPages.length; pid++) {
-      const d = params.ctPages[pid];
+    const computedCtHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
+    let ctChainHead: Uint8Array = new Uint8Array(32);
+    let ctHashedCount = 0;
+    let ctCacheContiguous = true;
+    const verifyCtChain = config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authCtCount > 0;
+    for (let pageId = 0; pageId < params.ctPages.length; pageId++) {
+      const d = params.ctPages[pageId];
       if (!d) {
-        if (pid === config.activeCtPage) continue;
-        throw new Error(`Missing historical CiphertextPage #${pid}`);
+        if (pageId === config.activeCtPage) continue;
+        throw new Error(`Missing historical CiphertextPage #${pageId}`);
       }
       if (d.length !== CT_PAGE_SIZE || !magicMatches(d, MAGIC.CTP)) {
-        throw new Error(`Invalid CiphertextPage #${pid}`);
+        throw new Error(`Invalid CiphertextPage #${pageId}`);
       }
       const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-      if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pid) {
-        throw new Error(`CiphertextPage #${pid} epoch/id mismatch`);
+      if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
+        throw new Error(`CiphertextPage #${pageId} epoch/id mismatch`);
       }
       const writeOff = dv.getUint16(16, true);
       const count = dv.getUint16(18, true);
-      if (writeOff < CT_PAGE_HDR || writeOff > CT_PAGE_SIZE) {
-        throw new Error(`Invalid CiphertextPage #${pid} cursor`);
+      if (count > CT_PAGE_CAP || writeOff !== CT_PAGE_HDR + count * CT_REC_TOTAL) {
+        throw new Error(`Invalid CiphertextPage #${pageId} cursor`);
       }
-      let off = CT_PAGE_HDR;
+      if (pageId < config.activeCtPage && count !== CT_PAGE_CAP) {
+        throw new Error(`Non-full interior CiphertextPage #${pageId}`);
+      }
+      if (pageId === config.activeCtPage && count === CT_PAGE_CAP) {
+        throw new Error(`Active CiphertextPage #${pageId} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
+      }
+      const baseOrd = pageId * CT_PAGE_CAP;
+      const pageAuthEnd = verifyCtChain ? Math.min(baseOrd + count, config.authCtCount) : 0;
+      const isFullAuthenticatedPage =
+        verifyCtChain &&
+        pageId < config.activeCtPage &&
+        count === CT_PAGE_CAP &&
+        pageAuthEnd === baseOrd + CT_PAGE_CAP;
+      const cachedHead =
+        isFullAuthenticatedPage && ctCacheContiguous
+          ? params.verifiedBoundaryHeads?.ct?.get(pageId)
+          : undefined;
+      const useCachedPageHead = Boolean(cachedHead && bytesEqual(cachedHead.startHead, ctChainHead));
+      const pageStartHead = verifyCtChain && isFullAuthenticatedPage ? ctChainHead.slice() : null;
+
       for (let i = 0; i < count; i++) {
-        if (off + CT_REC_HDR > writeOff) throw new Error(`Truncated CiphertextPage #${pid} header`);
+        const off = CT_PAGE_HDR + i * CT_REC_TOTAL;
         const recLen = dv.getUint16(off, true);
+        const treeIdx = d[off + 2];
         const kemMode = d[off + 3];
         const globalPos = dv.getUint32(off + 4, true);
         const viewTag = d.slice(off + 8, off + 8 + VIEW_TAG_LEN);
-        if (kemMode !== KEM_MODE_XWING || recLen !== STEALTH_XWING_MAIL_LEN || off + CT_REC_HDR + recLen > writeOff) {
-          throw new Error(`Invalid CiphertextPage #${pid} record`);
+        const padByte = d[off + 11];
+        if (treeIdx !== 0 || kemMode !== KEM_MODE_XWING || recLen !== STEALTH_XWING_MAIL_LEN || padByte !== 0) {
+          throw new Error(`Invalid CiphertextPage #${pageId} record`);
         }
         if (globalPos >= pool.nextSeq) {
-          throw new Error(`CiphertextPage #${pid} record points past MaspPool.nextSeq (inconsistent snapshot)`);
+          throw new Error(`CiphertextPage #${pageId} record points past MaspPool.nextSeq (inconsistent snapshot)`);
+        }
+        const embeddedVt = d.subarray(
+          off + CT_REC_HDR + XWING_CT_LEN,
+          off + CT_REC_HDR + XWING_CT_LEN + VIEW_TAG_LEN,
+        );
+        if (!bytesEqual(viewTag, embeddedVt)) {
+          throw new Error(`Invalid CiphertextPage #${pageId} record: viewTag mismatch`);
+        }
+        if (verifyCtChain && !useCachedPageHead && baseOrd + i < config.authCtCount) {
+          ctChainHead = computeHistoryChainStep(
+            DOM_MAIL_CHAIN,
+            pidBytes,
+            epoch,
+            baseOrd + i,
+            ctChainHead,
+            d.subarray(off, off + CT_REC_TOTAL),
+          );
+          ctHashedCount += 1;
         }
         mails.push({
           globalPos,
@@ -1198,16 +1561,28 @@ export class AudrenLedgerState {
           viewTag,
           mail: d.slice(off + CT_REC_HDR, off + CT_REC_HDR + recLen),
         });
-        off += CT_REC_HDR + recLen;
       }
-      if (off !== writeOff) throw new Error(`CiphertextPage #${pid} cursor does not match its records`);
-      // The program advances `activeCtPage` in the very instruction after which no further record fits.
-      const hasRoom = writeOff + CT_REC_HDR + STEALTH_XWING_MAIL_LEN <= CT_PAGE_SIZE;
-      if (pid < config.activeCtPage && hasRoom) {
-        throw new Error(`Non-full interior CiphertextPage #${pid}`);
+      if (verifyCtChain) {
+        if (useCachedPageHead && cachedHead) {
+          ctChainHead = cachedHead.endHead.slice();
+          ctHashedCount += count;
+          computedCtHeads.set(pageId, { startHead: cachedHead.startHead.slice(), endHead: cachedHead.endHead.slice() });
+        } else {
+          ctCacheContiguous = false;
+          if (isFullAuthenticatedPage && pageStartHead) {
+            computedCtHeads.set(pageId, { startHead: pageStartHead, endHead: ctChainHead.slice() });
+          }
+        }
       }
-      if (pid === config.activeCtPage && !hasRoom) {
-        throw new Error(`Active CiphertextPage #${pid} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
+    }
+    if (config.authCtCount > mails.length) {
+      throw new Error(
+        `PoolConfig.authCtCount (${config.authCtCount}) exceeds observed ciphertext mails (${mails.length})`,
+      );
+    }
+    if (verifyCtChain) {
+      if (ctHashedCount !== config.authCtCount || !bytesEqual(ctChainHead, config.ctChainHead)) {
+        throw new Error("CiphertextPage rolling SHA-256 history mismatch against PoolConfig.ctChainHead");
       }
     }
 
@@ -1218,19 +1593,19 @@ export class AudrenLedgerState {
       if (nfPages.length !== pool.nfPageCount) {
         throw new Error(`Incomplete NullifierPage sequence: got ${nfPages.length}, expected ${pool.nfPageCount}`);
       }
-      for (let pid = 0; pid < nfPages.length; pid++) {
-        const d = nfPages[pid];
+      for (let pageId = 0; pageId < nfPages.length; pageId++) {
+        const d = nfPages[pageId];
         if (d.length !== NF_PAGE_SIZE || !magicMatches(d, MAGIC.NF_PAGE)) {
-          throw new Error(`Invalid NullifierPage #${pid}`);
+          throw new Error(`Invalid NullifierPage #${pageId}`);
         }
         const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-        if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pid) {
-          throw new Error(`NullifierPage #${pid} epoch/id mismatch`);
+        if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
+          throw new Error(`NullifierPage #${pageId} epoch/id mismatch`);
         }
         const count = dv.getUint16(16, true);
-        if (count > NF_PAGE_CAP) throw new Error(`Invalid NullifierPage #${pid} count ${count}`);
-        if (pid + 1 < nfPages.length && count !== NF_PAGE_CAP) {
-          throw new Error(`Non-full interior NullifierPage #${pid}`);
+        if (count > NF_PAGE_CAP) throw new Error(`Invalid NullifierPage #${pageId} count ${count}`);
+        if (pageId + 1 < nfPages.length && count !== NF_PAGE_CAP) {
+          throw new Error(`Non-full interior NullifierPage #${pageId}`);
         }
         for (let s = 0; s < count; s++) {
           const nf = d.slice(NF_PAGE_HDR + s * 32, NF_PAGE_HDR + (s + 1) * 32);
@@ -1268,6 +1643,10 @@ export class AudrenLedgerState {
         state.imtShards.set(shardId, parsed);
       }
     }
+    if (params.outBoundaryHeads) {
+      for (const [k, v] of computedMemoHeads) params.outBoundaryHeads.memo.set(k, v);
+      for (const [k, v] of computedCtHeads) params.outBoundaryHeads.ct.set(k, v);
+    }
     return state;
   }
 
@@ -1285,10 +1664,16 @@ export class AudrenLedgerState {
       maxPages?: number;
       /**
        * A ledger is read in several RPC calls, and every piece must describe the same chain state.
-       * When verification fails and the pool has moved since this sync read it, the read is repeated,
-       * up to this many attempts in total (default 4). A failure with an unchanged pool is not retried.
+       * When verification fails and either `MaspPool` or `PoolConfig` has moved since this sync read
+       * them (or a cached completed page fails verification, triggering cache eviction), the read is
+       * repeated, up to this many attempts in total (default 4). A cold failure with unchanged
+       * `MaspPool` and `PoolConfig` is not retried.
        */
       maxAttempts?: number;
+      /** Optional explicit session cache scope key (defaults to a per-RPC-instance token). */
+      cacheScope?: string;
+      /** Enable session-only authenticated completed-page reuse (default `true`; set `false` for forced cold fetch). */
+      usePageCache?: boolean;
     },
   ): Promise<AudrenLedgerState> {
     const requested = opts?.maxAttempts ?? 4;
@@ -1298,20 +1683,48 @@ export class AudrenLedgerState {
     const epoch = opts?.epoch ?? 0;
     const commitment = opts?.commitment ?? "confirmed";
     const poolKey = maspPoolPda(pid, epoch).address;
-    const seen: { poolData: Uint8Array | null } = { poolData: null };
+    const cfgKey = poolConfigPda(pid, epoch).address;
+    const scope = opts?.cacheScope ?? resolveRpcCacheScope(rpc);
+    let allowCache = opts?.usePageCache !== false;
+    const seen: { poolData: Uint8Array | null; cfgData: Uint8Array | null; usedCache: boolean } = {
+      poolData: null,
+      cfgData: null,
+      usedCache: false,
+    };
     for (let attempt = 1; ; attempt++) {
+      seen.poolData = null;
+      seen.cfgData = null;
+      seen.usedCache = false;
       try {
-        return await AudrenLedgerState.syncFromRpcOnce(rpc, opts, seen);
+        return await AudrenLedgerState.syncFromRpcOnce(rpc, opts, scope, allowCache, seen);
       } catch (err) {
-        if (attempt >= maxAttempts || !seen.poolData) throw err;
-        let now: Uint8Array | null = null;
+        if (attempt >= maxAttempts) throw err;
+        if (seen.usedCache) {
+          defaultLedgerPageCache.evictEpoch(scope, pid, epoch);
+          allowCache = false;
+          continue;
+        }
+        if (!seen.poolData || !seen.cfgData) throw err;
+        let nowPool: Uint8Array | null = null;
+        let nowCfg: Uint8Array | null = null;
         try {
-          const acc = await rpc.getAccountInfo(poolKey, commitment);
-          now = acc && (acc.owner === pid || acc.owner === "") ? acc.data : null;
+          if (rpc.getMultipleAccountsRich) {
+            const [pAcc, cAcc] = await rpc.getMultipleAccountsRich([poolKey, cfgKey], commitment);
+            nowPool = pAcc && pAcc.owner === pid ? pAcc.data : null;
+            nowCfg = cAcc && cAcc.owner === pid ? cAcc.data : null;
+          } else {
+            const [pAcc, cAcc] = await Promise.all([
+              rpc.getAccountInfo(poolKey, commitment),
+              rpc.getAccountInfo(cfgKey, commitment),
+            ]);
+            nowPool = pAcc && (pAcc.owner === pid || pAcc.owner === "") ? pAcc.data : null;
+            nowCfg = cAcc && (cAcc.owner === pid || cAcc.owner === "") ? cAcc.data : null;
+          }
         } catch {
           throw err;
         }
-        if (!now || bytesEqual(now, seen.poolData)) throw err;
+        if (!nowPool || !nowCfg) throw err;
+        if (bytesEqual(nowPool, seen.poolData) && bytesEqual(nowCfg, seen.cfgData)) throw err;
       }
     }
   }
@@ -1328,7 +1741,9 @@ export class AudrenLedgerState {
           maxPages?: number;
         }
       | undefined,
-    seen: { poolData: Uint8Array | null },
+    cacheScope: string,
+    allowCache: boolean,
+    seen: { poolData: Uint8Array | null; cfgData: Uint8Array | null; usedCache: boolean },
   ): Promise<AudrenLedgerState> {
     const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
     const epoch = opts?.epoch ?? 0;
@@ -1337,53 +1752,146 @@ export class AudrenLedgerState {
     const cfgKey = poolConfigPda(pid, epoch).address;
     const ckptKey = checkpointRingPda(pid, epoch).address;
 
-    const readMany = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
-      if (keys.length === 0) return [];
+    const readManyVerified = async (
+      keys: string[],
+    ): Promise<{ data: Array<Uint8Array | null>; ownerVerified: boolean }> => {
+      if (keys.length === 0) return { data: [], ownerVerified: true };
       const out: Array<Uint8Array | null> = [];
+      let allOwnerVerified = true;
       for (let off = 0; off < keys.length; off += 100) {
         const batch = keys.slice(off, off + 100);
         if (rpc.getMultipleAccountsRich) {
           const res = await rpc.getMultipleAccountsRich(batch, commitment);
           out.push(...res.map((a) => (a && a.owner === pid ? a.data : null)));
         } else if (rpc.getMultipleAccounts) {
+          allOwnerVerified = false;
           out.push(...(await rpc.getMultipleAccounts(batch, commitment)));
         } else {
-          out.push(...(await Promise.all(batch.map(async (k) => (await rpc.getAccountInfo(k, commitment))?.data ?? null))));
+          const res = await Promise.all(batch.map((k) => rpc.getAccountInfo(k, commitment)));
+          for (const a of res) {
+            if (!a) {
+              out.push(null);
+            } else if (a.owner === pid) {
+              out.push(a.data);
+            } else if (a.owner === "") {
+              allOwnerVerified = false;
+              out.push(a.data);
+            } else {
+              out.push(null);
+            }
+          }
         }
       }
-      return out;
+      return { data: out, ownerVerified: allOwnerVerified };
     };
 
-    const [poolData, cfgData, ckptData] = await readMany([poolKey, cfgKey, ckptKey]);
+    const hdrRead = await readManyVerified([poolKey, cfgKey, ckptKey]);
+    const [poolData, cfgData, ckptData] = hdrRead.data;
     if (!poolData || !cfgData) {
       throw new Error(`Audren epoch #${epoch} is not initialized on RPC (missing MaspPool or PoolConfig)`);
     }
     seen.poolData = poolData;
+    seen.cfgData = cfgData;
     const pool = parseMaspPool(poolData);
     const config = parsePoolConfig(cfgData);
-    // The accounts at the requested epoch's addresses must say they belong to that epoch.
     if (pool.epoch !== epoch || config.epoch !== epoch) throw new Error(`Audren epoch #${epoch} accounts report a different epoch`);
     assertLedgerNotBehind(pool, config, opts?.floors);
     assertSyncPageBudget(pool, config, opts?.maxPages);
 
-    const leafKeys = Array.from({ length: pool.leafPageCount }, (_, i) => leafPagePda(pid, epoch, i).address);
-    const nfKeys = Array.from({ length: pool.nfPageCount }, (_, i) => nfPagePda(pid, epoch, i).address);
-    const memoKeys = Array.from({ length: config.activeMemoPage + 1 }, (_, i) => memoPagePda(pid, epoch, i).address);
-    const ctKeys = Array.from({ length: config.activeCtPage + 1 }, (_, i) => ctPagePda(pid, epoch, i).address);
+    const canUseCache = allowCache && hdrRead.ownerVerified;
+    const verifyShards = opts?.verifyTouchedShards !== false;
 
-    const allData = await readMany([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys]);
-    let off = 0;
-    const leafPagesRaw = allData.slice(off, off + leafKeys.length);
-    off += leafKeys.length;
+    const leafPagesRaw: Array<Uint8Array | null> = new Array(pool.leafPageCount).fill(null);
+    const nfPagesRaw: Array<Uint8Array | null> = new Array(pool.nfPageCount).fill(null);
+    const memoPages: Array<Uint8Array | null> = new Array(config.activeMemoPage + 1).fill(null);
+    const ctPages: Array<Uint8Array | null> = new Array(config.activeCtPage + 1).fill(null);
+
+    const verifiedBoundaryHeads: {
+      memo: Map<number, { startHead: Uint8Array; endHead: Uint8Array }>;
+      ct: Map<number, { startHead: Uint8Array; endHead: Uint8Array }>;
+    } = { memo: new Map(), ct: new Map() };
+
+    const missingKeys: string[] = [];
+    const missingTargets: Array<{ kind: LedgerPageKind; pageId: number }> = [];
+
+    for (let i = 0; i < pool.leafPageCount; i++) {
+      const completed = i + 1 < pool.leafPageCount;
+      const cached = canUseCache && completed ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "leaf", i) : null;
+      if (cached) {
+        leafPagesRaw[i] = cached.data;
+        seen.usedCache = true;
+      } else {
+        missingKeys.push(leafPagePda(pid, epoch, i).address);
+        missingTargets.push({ kind: "leaf", pageId: i });
+      }
+    }
+    for (let i = 0; i < pool.nfPageCount; i++) {
+      const completed = i + 1 < pool.nfPageCount;
+      const cached =
+        canUseCache && completed && verifyShards
+          ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "nf", i)
+          : null;
+      if (cached) {
+        nfPagesRaw[i] = cached.data;
+        seen.usedCache = true;
+      } else {
+        missingKeys.push(nfPagePda(pid, epoch, i).address);
+        missingTargets.push({ kind: "nf", pageId: i });
+      }
+    }
+    for (let i = 0; i < config.activeMemoPage + 1; i++) {
+      const completedAuth =
+        config.authVersion === POOL_CFG_AUTH_VERSION_V1 &&
+        i < config.activeMemoPage &&
+        (i + 1) * COMPACT_MEMO_CAP <= config.authMemoCount;
+      const cached =
+        canUseCache && completedAuth ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "memo", i) : null;
+      if (cached && cached.startHead && cached.endHead) {
+        memoPages[i] = cached.data;
+        verifiedBoundaryHeads.memo.set(i, { startHead: cached.startHead, endHead: cached.endHead });
+        seen.usedCache = true;
+      } else {
+        missingKeys.push(memoPagePda(pid, epoch, i).address);
+        missingTargets.push({ kind: "memo", pageId: i });
+      }
+    }
+    for (let i = 0; i < config.activeCtPage + 1; i++) {
+      const completedAuth =
+        config.authVersion === POOL_CFG_AUTH_VERSION_V1 &&
+        i < config.activeCtPage &&
+        (i + 1) * CT_PAGE_CAP <= config.authCtCount;
+      const cached =
+        canUseCache && completedAuth ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "ct", i) : null;
+      if (cached && cached.startHead && cached.endHead) {
+        ctPages[i] = cached.data;
+        verifiedBoundaryHeads.ct.set(i, { startHead: cached.startHead, endHead: cached.endHead });
+        seen.usedCache = true;
+      } else {
+        missingKeys.push(ctPagePda(pid, epoch, i).address);
+        missingTargets.push({ kind: "ct", pageId: i });
+      }
+    }
+
+    const pagesRead = await readManyVerified(missingKeys);
+    for (let idx = 0; idx < missingTargets.length; idx++) {
+      const { kind, pageId } = missingTargets[idx];
+      const d = pagesRead.data[idx];
+      if (kind === "leaf") leafPagesRaw[pageId] = d;
+      else if (kind === "nf") nfPagesRaw[pageId] = d;
+      else if (kind === "memo") memoPages[pageId] = d;
+      else ctPages[pageId] = d;
+    }
+
     if (leafPagesRaw.some((x) => !x)) throw new Error("Missing LeafPage account on RPC");
-    const nfPagesRaw = allData.slice(off, off + nfKeys.length);
-    off += nfKeys.length;
     if (nfPagesRaw.some((x) => !x)) throw new Error("Missing NullifierPage account on RPC");
-    const memoPages = allData.slice(off, off + memoKeys.length);
-    off += memoKeys.length;
-    const ctPages = allData.slice(off);
+
+    const outBoundaryHeads = {
+      memo: new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>(),
+      ct: new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>(),
+    };
 
     const state = AudrenLedgerState.fromGmaVerified({
+      programId: pid,
       poolData,
       cfgData,
       ckptData,
@@ -1392,19 +1900,60 @@ export class AudrenLedgerState {
       memoPages,
       ctPages,
       floors: opts?.floors,
+      verifiedBoundaryHeads,
+      outBoundaryHeads,
     });
 
-    if (opts?.verifyTouchedShards !== false && state.spentNullifiers.length > 0) {
+    let shardsOwnerVerified = true;
+    if (verifyShards && state.spentNullifiers.length > 0) {
       const touched = Array.from(new Set(state.spentNullifiers.map((nf) => nf[0])));
-      await state.fetchImtShards(rpc, touched, { programId: pid, commitment });
-      for (const s of touched) {
-        const onchain = state.imtShards.get(s);
+      const shardKeys = touched.map((s) => imtShardPda(pid, epoch, s).address);
+      const shardRead = await readManyVerified(shardKeys);
+      shardsOwnerVerified = shardRead.ownerVerified;
+      for (let i = 0; i < touched.length; i++) {
+        const s = touched[i];
+        const d = shardRead.data[i];
+        if (!d) throw new Error(`ImtShard #${s} missing on RPC`);
+        const parsed = parseImtShard(d);
+        if (parsed.epoch !== epoch || parsed.shard !== s) {
+          throw new Error(`ImtShard #${s} epoch/id mismatch`);
+        }
         const local = state.imt.shards[s];
-        if (!onchain || onchain.nextIdx !== local.nextIdx() || !bytesEqual(onchain.root, local.root())) {
+        if (parsed.nextIdx !== local.nextIdx() || !bytesEqual(parsed.root, local.root())) {
           throw new Error(`ImtShard #${s} on-chain verification mismatch`);
+        }
+        state.imtShards.set(s, parsed);
+      }
+    }
+
+    // Promote strictly verified, owner-authenticated completed pages into the bounded session cache.
+    if (canUseCache && pagesRead.ownerVerified) {
+      for (let i = 0; i + 1 < pool.leafPageCount; i++) {
+        const d = leafPagesRaw[i];
+        if (d) defaultLedgerPageCache.set(cacheScope, pid, epoch, "leaf", i, d);
+      }
+      if (verifyShards && shardsOwnerVerified) {
+        for (let i = 0; i + 1 < pool.nfPageCount; i++) {
+          const d = nfPagesRaw[i];
+          if (d) defaultLedgerPageCache.set(cacheScope, pid, epoch, "nf", i, d);
+        }
+      }
+      if (config.authVersion === POOL_CFG_AUTH_VERSION_V1) {
+        for (let i = 0; i < config.activeMemoPage; i++) {
+          if ((i + 1) * COMPACT_MEMO_CAP > config.authMemoCount) break;
+          const d = memoPages[i];
+          const heads = outBoundaryHeads.memo.get(i);
+          if (d && heads) defaultLedgerPageCache.set(cacheScope, pid, epoch, "memo", i, d, heads);
+        }
+        for (let i = 0; i < config.activeCtPage; i++) {
+          if ((i + 1) * CT_PAGE_CAP > config.authCtCount) break;
+          const d = ctPages[i];
+          const heads = outBoundaryHeads.ct.get(i);
+          if (d && heads) defaultLedgerPageCache.set(cacheScope, pid, epoch, "ct", i, d, heads);
         }
       }
     }
+
     return state;
   }
 

@@ -1,0 +1,18 @@
+# Checked-in written justifications for equivalent, unreachable, or redundant check-disabling
+# verifier mutants reported by `scripts/mutate-verifier.py`.
+# Any surviving mutant NOT listed here fails `scripts/mutate-verifier.py` and `.github/workflows/verifier-assurance.yml`.
+
+# structural-invariant: MAX_SW_COLS=37 + MAX_SW_ELL=8 = 45 <= 64, so `deg_plus_1() > 64` is unreachable after earlier `8221` and `8223` bounds.
+crates/audren-stark-core/src/smallwood.rs disable 8225 #1
+
+# structural-invariant: fixed-layout GKR cursor invariant; `gpos == gkr_cnt && ppos == pow_slice.len()` is guaranteed by deterministic `gkr_kb4_count` / `gkr_pow_bytes`.
+crates/audren-stark-core/src/gkr.rs disable 8399 #1
+
+# transcript-exceptional: `rho_g == 0` in `Kb4` occurs with probability 2^-124 over a live SHA-256 Fiat-Shamir transcript.
+crates/audren-stark-core/src/gkr.rs disable 8313 #1
+
+# redundant: defense-in-depth early fail-fast in `verify_mode3_permission` before computing `domain_ctx`; immediately enforced identically (`Err(8304)`) by `validate_public_inputs` inside `verify_audren_proof`.
+crates/audren-stark-core/src/gkr.rs disable 8304 #2
+
+# redundant: defense-in-depth early fail-fast in `verify_mode3_permission` before computing `domain_ctx`; immediately enforced identically (`Err(8305)`) by `validate_public_inputs` inside `verify_audren_proof`.
+crates/audren-stark-core/src/gkr.rs disable 8305 #3

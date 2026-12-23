@@ -291,6 +291,8 @@ export interface GatewayLedgerPagesRequest {
   fromCtPage?: number;
   /** Optional snapshot pin returned by page 1 (`snapshotNextSeq`); Gateway returns 409 if pool advanced mid-pagination. */
   snapshotNextSeq?: number;
+  /** Optional versioned snapshot pin binding pool, active cursors, and rolling history heads; Gateway returns 409 if shifted. */
+  snapshotId?: string;
   /** Maximum pages returned per kind per request (`1..100`, default `50`). */
   limit?: number;
 }
@@ -301,6 +303,7 @@ export interface GatewayLedgerPagesResponse {
   programId: string;
   cluster: "mainnet-beta" | "devnet" | "localnet";
   snapshotNextSeq: number;
+  snapshotId?: string;
   nextSeq: number;
   nfCount: number;
   leafPageCount: number;
@@ -768,6 +771,7 @@ export class AudrenGatewayClient {
     if (params?.fromMemoPage !== undefined) q.set("fromMemoPage", String(Math.max(0, Math.trunc(params.fromMemoPage))));
     if (params?.fromCtPage !== undefined) q.set("fromCtPage", String(Math.max(0, Math.trunc(params.fromCtPage))));
     if (params?.snapshotNextSeq !== undefined) q.set("snapshotNextSeq", String(Math.max(0, Math.trunc(params.snapshotNextSeq))));
+    if (params?.snapshotId !== undefined && params.snapshotId.length > 0) q.set("snapshotId", params.snapshotId);
     if (params?.limit !== undefined) q.set("limit", String(Math.min(100, Math.max(1, Math.trunc(params.limit)))));
     const qs = q.toString();
     const raw = await this.req("GET", `/v1/ledger/pages${qs ? `?${qs}` : ""}`, undefined, {

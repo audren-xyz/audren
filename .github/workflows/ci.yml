@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 idl/verify-idl.py
-      - run: python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
+      - run: python3 -m py_compile scripts/build-sbf.py scripts/mutate-verifier.py idl/generate-idl.py idl/verify-idl.py
       - run: bash -n scripts/upgrade-program.sh && bash -n scripts/build-mobile-sdks.sh
 
   rust-sbf-ffi-kotlin:

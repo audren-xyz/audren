@@ -98,8 +98,10 @@ export function HowItWorksExperience() {
                   </li>
                   <li>Zero pool ledger growth per tap and ~96% compute headroom left free for direct card swaps.</li>
                   <li>
-                    Lost-phone safe: your recovery seed sweeps unused card funds and excess rent back to your wallet in
-                    one transaction.
+                    Lost-phone safe: each active Card taps exclusively from one device with durable storage and Web
+                    Locks, and your recovery seed sweeps unused funds back to your reclaim destination in one
+                    transaction (minus any Token-2022 transfer fee and 16-byte tombstone rent; excess token account rent
+                    refunds to the reclaim fee payer) so you can open a fresh Card immediately.
                   </li>
                 </ul>
               </article>

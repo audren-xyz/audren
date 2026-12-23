@@ -15,31 +15,35 @@ use audren_client::disclosure::{
 use audren_client::ix::{
     compute_defi_ctx, compute_spend_ctx, compute_ticket_open_ctx, compute_timelock_hash,
     encode_defi_rec_bundle, hash_router_spec, ix_admin_control, ix_card_pay, ix_card_reclaim,
-    ix_card_swap, ix_close_proof_buf, ix_close_proof_state, ix_deposit_masp,
-    ix_exec_via_escrow_masp, ix_finish_resumable_spend, ix_init_ciphertext_page,
-    ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch, ix_init_spending_card,
-    ix_open_defi_escrow, ix_pin_checkpoint, ix_register_asset_vault, ix_register_stealth_dir,
-    ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend, ix_write_proof_chunk,
-    normalize_router_accounts_for_hash, plan_proof_chunks, ExecViaEscrowParams, FinishResumableSpendParams, OpenDefiEscrowParams,
-    SpendMaspParams, StartResumableSpendParams,
+    ix_card_swap, ix_catch_up_ciphertext_page, ix_catch_up_compact_memo_page, ix_close_proof_buf,
+    ix_close_proof_state, ix_deposit_masp, ix_exec_via_escrow_masp, ix_finish_resumable_spend,
+    ix_init_ciphertext_page, ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch,
+    ix_init_spending_card, ix_open_defi_escrow, ix_pin_checkpoint, ix_register_asset_vault,
+    ix_register_stealth_dir, ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend,
+    ix_write_proof_chunk, normalize_router_accounts_for_hash, plan_proof_chunks,
+    try_ix_register_stealth_dir, ExecViaEscrowParams, FinishResumableSpendParams,
+    OpenDefiEscrowParams, SpendMaspParams, StartResumableSpendParams,
 };
 use audren_client::pda;
 use audren_client::trees::{
-    verify_leaf_pages, AudrenLedgerState, LedgerError, ParsedCardState, ParsedCheckpointRing,
-    ParsedImtShard, ParsedMaspPool, ParsedPoolConfig, SnapshotFloors,
+    compute_history_chain_step, verify_leaf_pages, AudrenLedgerState, LedgerError, ParsedCardState,
+    ParsedCheckpointRing, ParsedImtShard, ParsedMaspPool, ParsedPoolConfig,
+    ParsedPoolConfigHistory, SnapshotFloors,
 };
 use audren_client::{scan_incoming_with_ivk, AudrenWallet, NoteRecoverySource};
 use audren_core::{
     ADMIN_ACCEPT_AUTHORITY, ADMIN_CANCEL_TIMELOCK, ADMIN_EXECUTE_TIMELOCK,
     ADMIN_INSTANT_PAUSE_TIGHTEN, ADMIN_SCHEDULE_TIMELOCK, ASSET_NATIVE_SOL, ASSET_SPL_TOKEN,
-    ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, DEFAULT_PROGRAM_ID, IMT_DEPTH, IMT_SHARD_SIZE,
-    INV_REF_LEN, MAGIC_IMT, PAUSE_HARD, PAUSE_LIVE, PAUSE_SOFT, SPEND_FLAG_AUTO_CLOSE_PROOF,
+    ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
+    COMPACT_MEMO_HDR, CT_PAGE_HDR, CT_REC_TOTAL, DEFAULT_PROGRAM_ID, DOM_MAIL_CHAIN,
+    DOM_MEMO_CHAIN, IMT_DEPTH, IMT_SHARD_SIZE, INV_REF_LEN, KB_P, MAGIC_CARD_CLOSED, MAGIC_IMT,
+    PAUSE_HARD, PAUSE_LIVE, PAUSE_SOFT, POOL_CFG_AUTH_VERSION_V1, SPEND_FLAG_AUTO_CLOSE_PROOF,
     SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55,
     SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC,
     SPL_TOKEN_PROGRAM_ID, SUITE_1IN_UNION, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
     TIMELOCK_GRACE_SLOTS, TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_PROOF_IN_ACC,
     TKT_FLAG_REFUND_LEFTOVER, TL_SUB_SET_MIN_CKPT_INTERVAL, TL_SUB_SET_PAUSED,
-    TL_SUB_SET_PENDING_AUTHORITY, TOKEN_2022_PROGRAM_ID,
+    TL_SUB_SET_PENDING_AUTHORITY, TOKEN_2022_PROGRAM_ID, XWING_PK_LEN,
 };
 use audren_prover::{
     derive_asset_id, digest_to_bytes, hash_imt_leaf, hash_imt_node, hash_note_u64, hash_nullifier,
@@ -285,11 +289,119 @@ fn upload_proof_chunks(
     (Some(pda::proof_buf_pda(pid, &payer.pubkey(), nonce).0), tail)
 }
 
+fn hex_encode(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn resolve_verified_audren_elf() -> (PathBuf, usize, String, String, Option<String>) {
+    let root = workspace_root();
+    let explicit_elf = std::env::var("AUDREN_VERIFIABLE_ELF").ok().filter(|s| !s.is_empty());
+    let elf_path = match &explicit_elf {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() { pb } else { root.join(pb) }
+        }
+        None => root.join("target/deploy/audren.so"),
+    };
+    let bytes = std::fs::read(&elf_path).expect("read selected audren.so");
+    let raw_sha = hex_encode(&sha256_slices(&[&bytes]));
+    let mut trim_end = bytes.len();
+    while trim_end > 0 && bytes[trim_end - 1] == 0 {
+        trim_end -= 1;
+    }
+    let exec_hash = hex_encode(&sha256_slices(&[&bytes[..trim_end]]));
+
+    let manifest_env = std::env::var("AUDREN_VERIFIABLE_MANIFEST").ok().filter(|s| !s.is_empty());
+    let manifest_path = match manifest_env {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            Some(if pb.is_absolute() { pb } else { root.join(pb) })
+        }
+        None if explicit_elf.is_some() => Some(root.join("program/target/deploy/audren.verifiable.json")),
+        None => None,
+    };
+    let mut head_commit = None;
+    if let Some(mp) = manifest_path {
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&mp).expect("read verifiable manifest"),
+        )
+        .expect("parse verifiable manifest");
+        assert_eq!(
+            meta["elf_bytes"].as_u64(),
+            Some(bytes.len() as u64),
+            "verifiable ELF byte length mismatch against manifest"
+        );
+        assert_eq!(
+            meta["elf_sha256"].as_str(),
+            Some(raw_sha.as_str()),
+            "verifiable ELF raw SHA-256 mismatch against manifest"
+        );
+        assert_eq!(
+            meta["executable_hash"].as_str(),
+            Some(exec_hash.as_str()),
+            "verifiable ELF executable_hash mismatch against manifest"
+        );
+        assert_eq!(
+            meta["worktree_clean"].as_bool(),
+            Some(true),
+            "verifiable manifest worktree_clean must be true"
+        );
+        head_commit = meta["head_commit"].as_str().map(|s| s.to_string());
+    }
+    (elf_path, bytes.len(), raw_sha, exec_hash, head_commit)
+}
+
+fn record_continuity_receipt(
+    suite: &str,
+    elf_bytes: usize,
+    raw_sha: &str,
+    exec_hash: &str,
+    head_commit: Option<&str>,
+) {
+    if std::env::var("AUDREN_WRITE_CONTINUITY_RECEIPT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let Some(commit) = head_commit else { return; };
+    let root = workspace_root();
+    let receipt_path = std::env::var("AUDREN_CONTINUITY_RECEIPT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() { pb } else { root.join(pb) }
+        })
+        .unwrap_or_else(|| root.join("program/target/deploy/audren.continuity.json"));
+    let mut doc: serde_json::Value = std::fs::read_to_string(&receipt_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|d: &serde_json::Value| {
+            d["head_commit"].as_str() == Some(commit)
+                && d["elf_sha256"].as_str() == Some(raw_sha)
+                && d["executable_hash"].as_str() == Some(exec_hash)
+        })
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "head_commit": commit,
+                "elf_bytes": elf_bytes,
+                "elf_sha256": raw_sha,
+                "executable_hash": exec_hash,
+                "suites": {}
+            })
+        });
+    doc["suites"][suite] = serde_json::Value::String("passed".to_string());
+    if let Some(parent) = receipt_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&receipt_path, format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()))
+        .expect("write continuity receipt");
+}
+
 fn setup_env() -> (LiteSVM, Address, Keypair, Keypair) {
     let mut svm = LiteSVM::new();
     let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
     let deploy = workspace_root().join("target/deploy");
-    svm.add_program_from_file(pid, deploy.join("audren.so"))
+    let (audren_elf, _, _, _, _) = resolve_verified_audren_elf();
+    svm.add_program_from_file(pid, audren_elf)
         .expect("load audren.so");
     svm.add_program_from_file(MOCK_ROUTER_ID, deploy.join("audren_mock_router.so"))
         .expect("load audren_mock_router.so");
@@ -4030,4 +4142,1063 @@ fn litesvm_route_marking_a_reserved_account_writable_settles_only_when_hashed_as
     assert_eq!(env.t22().tracked_tvl, read_token_amount(&env.svm, &env.t22_vault_ata));
 
     println!("[T18] route marking the rent sysvar writable: hashed as listed -> 7125 at 0x0E | hashed as read-only -> settled in {settle_cu} CU");
+}
+
+/// T19: Live-State `v1.0.0 -> v1.1.0` Upgrade Continuity, Item 4 Rolling-History Catch-Up &
+/// Tamper Rejection, Item 5 `0x06 RegisterStealthDir` FIPS 203 Boundaries & CU Budget,
+/// and Item 3 Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL, SPL, T22) + Rollback.
+#[test]
+fn litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim() {
+    let (candidate_elf, elf_bytes, raw_sha, exec_hash, head_commit) = resolve_verified_audren_elf();
+    let baseline_env = std::env::var("AUDREN_BASELINE_V1_0_0_ELF").ok().filter(|s| !s.is_empty());
+    let has_v1_0_0_baseline = baseline_env.is_some();
+    let initial_elf = match &baseline_env {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() { pb } else { workspace_root().join(pb) }
+        }
+        None => candidate_elf.clone(),
+    };
+
+    let mut svm = LiteSVM::new();
+    let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
+    let deploy = workspace_root().join("target/deploy");
+    svm.add_program_from_file(pid, &initial_elf).expect("load initial ELF (v1.0.0 baseline or candidate)");
+    svm.add_program_from_file(MOCK_ROUTER_ID, deploy.join("audren_mock_router.so")).expect("load mock router");
+    svm.add_program_from_file(MOCK_CPI_CALLER_ID, deploy.join("audren_mock_cpi_caller.so")).expect("load mock cpi caller");
+
+    let mut cur_slot = 500u64;
+    svm.warp_to_slot(cur_slot);
+    let authority = Keypair::new();
+    let guardian = Keypair::new();
+    let third_party = Keypair::new();
+    svm.airdrop(&authority.pubkey(), 200_000_000_000).unwrap();
+    svm.airdrop(&guardian.pubkey(), 10_000_000_000).unwrap();
+    svm.airdrop(&third_party.pubkey(), 20_000_000_000).unwrap();
+    setup_program_data(&mut svm, &pid, &authority.pubkey());
+
+    let spl_id = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
+    let t22_id = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
+    let epoch = 0u32;
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Populate LIVE v1.0.0 state across all account types
+    // -------------------------------------------------------------------------
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 20, &guardian.pubkey()),
+            ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
+            ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
+            ix_init_ciphertext_page(&pid, &authority.pubkey(), epoch, 0),
+        ],
+    )
+    .expect("Init epoch + pages on initial ELF");
+
+    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let usdc_mint = Keypair::new().pubkey();
+    let t22_mint = Keypair::new().pubkey();
+    let usdc_asset = derive_asset_id(usdc_mint.as_array());
+    let t22_asset = derive_asset_id(t22_mint.as_array());
+    create_spl_mint(&mut svm, usdc_mint, 6, Some(authority.pubkey()));
+    create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% TransferFee
+
+    let auth_usdc = Keypair::new().pubkey();
+    let auth_t22 = Keypair::new().pubkey();
+    create_token_account(&mut svm, auth_usdc, spl_id, usdc_mint, authority.pubkey(), 500_000_000, false);
+    create_token_account(&mut svm, auth_t22, t22_id, t22_mint, authority.pubkey(), 500_000_000, true);
+
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0, 0, None),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), false, true, 1, 0, 0, 0, 0, None),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None),
+        ],
+    )
+    .expect("Register SOL, SPL USDC, and T22 vaults");
+
+    let alice = AudrenWallet::from_seed([0x41u8; 32]);
+    let bob = AudrenWallet::from_seed([0x42u8; 32]);
+    let alice_pub = alice.public_address();
+    let bob_pub = bob.public_address();
+    let mut forest = RedundantForestClient::new();
+    let mut imt = ImtClient::new();
+
+    // Register StealthDir on v1.0.0
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_register_stealth_dir(&pid, &authority.pubkey(), &alice_pub.owner_pk, &alice_pub.xwing_pk)],
+    )
+    .expect("v1.0.0 RegisterStealthDir");
+
+    // Deposit 3 SOL notes + 2 USDC notes + 1 T22 note with SelfBackups (populates LeafPage & CompactMemoPage)
+    let mut sol_notes = Vec::new();
+    for i in 0..3u8 {
+        let amt = 2_000_000_000u64;
+        let (rho, cm, vt, sb) = alice.seal_self_backup(amt, sol_asset, [10 + i; 12]).unwrap();
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![ix_deposit_masp(
+                &pid,
+                &authority.pubkey(),
+                epoch,
+                ASSET_NATIVE_SOL,
+                None,
+                None,
+                None,
+                amt,
+                &alice.owner_pk(),
+                &rho,
+                forest.state.next_seq >> 8,
+                Some((vt, sb, 0)),
+                None,
+                None,
+            )],
+        )
+        .expect("v1.0.0 SOL deposit");
+        let gp = forest.append(cm);
+        sol_notes.push((rho, amt, gp));
+    }
+    let (u_rho, u_cm, u_vt, u_sb) = alice.seal_self_backup(50_000_000, usdc_asset, [20; 12]).unwrap();
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_deposit_masp(
+            &pid,
+            &authority.pubkey(),
+            epoch,
+            ASSET_SPL_TOKEN,
+            Some(&usdc_mint),
+            Some(&spl_id),
+            Some(&auth_usdc),
+            50_000_000,
+            &alice.owner_pk(),
+            &u_rho,
+            forest.state.next_seq >> 8,
+            Some((u_vt, u_sb, 0)),
+            None,
+            None,
+        )],
+    )
+    .expect("v1.0.0 USDC deposit");
+    let u_gp = forest.append(u_cm);
+
+    let t22_net = 40_000_000u64 - (40_000_000u64 * 250 / 10_000); // 39,000,000 net after 2.5% fee
+    let (t_rho, t_cm, t_vt, t_sb) = alice.seal_self_backup(t22_net, t22_asset, [21; 12]).unwrap();
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_deposit_masp(
+            &pid,
+            &authority.pubkey(),
+            epoch,
+            ASSET_TOKEN_2022,
+            Some(&t22_mint),
+            Some(&t22_id),
+            Some(&auth_t22),
+            40_000_000,
+            &alice.owner_pk(),
+            &t_rho,
+            forest.state.next_seq >> 8,
+            Some((t_vt, t_sb, 0)),
+            None,
+            None,
+        )],
+    )
+    .expect("v1.0.0 T22 deposit");
+    let _t_gp = forest.append(t_cm);
+
+    // Spend sol_notes[0] -> change + Bob X-Wing stealth mail (populates CiphertextPage(0) + NullifierPage(0) + ImtShard)
+    let (chg_rho0, chg_cm0, chg_vt0, chg_sb0) = alice.seal_self_backup(1_500_000_000, sol_asset, [30; 12]).unwrap();
+    let (bob_rho0, bob_cm0, bob_mail0, _ch_ab) = send_stealth_xwing_deterministic(
+        &bob_pub.owner_pk,
+        &bob_pub.xwing_pk,
+        500_000_000,
+        sol_asset,
+        [0x77; INV_REF_LEN],
+        [0x55; 64],
+    )
+    .unwrap();
+    let f_mail = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_HAS_BOB_XWING;
+    let ctx_mail = compute_spend_ctx(
+        &pid,
+        epoch,
+        SUITE_1IN_UNION,
+        f_mail,
+        u32::MAX,
+        0,
+        0,
+        None,
+        None,
+        None,
+        Some((&chg_vt0, &chg_sb0)),
+        None,
+        Some(&bob_mail0),
+        None,
+        None,
+    );
+    let (pf_mail, pub_mail) = prove_audren_proof(
+        HostSha256,
+        &AudrenSpendWitness {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: ctx_mail.to_vec(),
+            forest_roots: forest.forest_roots(),
+            forest_base_pos: forest.forest_base_pos(),
+            in1: forest.witness_for(alice.spend_sk(), alice.nk(), sol_notes[0].0, sol_notes[0].1, sol_asset, sol_notes[0].2),
+            in2: None,
+            chg_owner_pk: alice.owner_pk(),
+            chg_rho: chg_rho0,
+            chg_amount: 1_500_000_000,
+            has_chg: true,
+            bob_owner_pk: bob.owner_pk(),
+            bob_rho: bob_rho0,
+            bob_amount: 500_000_000,
+            has_bob: true,
+            pub_total: 0,
+            pub_asset: [Kb::ZERO; 2],
+            rng_seed: [0x91; 32],
+            target_auth_cap: None,
+        },
+    )
+    .unwrap();
+    let nf_mail = digest_to_bytes(&pub_mail.nf1);
+    let wit_mail = imt.build_witness(&nf_mail).unwrap();
+    let (pbuf_mail, tail_mail) = upload_proof_chunks(&mut svm, &pid, &authority, 9001, &pf_mail, 3_600, 2_800);
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_spend_masp(&SpendMaspParams {
+            pid: &pid,
+            payer: &authority.pubkey(),
+            epoch,
+            suite_id: SUITE_1IN_UNION,
+            target_seq: None,
+            use_checkpoint: false,
+            live_next_seq: forest.state.next_seq,
+            live_nf_count: 0,
+            nf1: nf_mail,
+            imt_wit1: &wit_mail,
+            cm_chg: Some(chg_cm0),
+            cm_bob: Some(bob_cm0),
+            pub_amount: 0,
+            relayer_fee: 0,
+            asset_kind: ASSET_NATIVE_SOL,
+            asset_id: sol_asset,
+            mint: None,
+            token_prog: None,
+            recipient: None,
+            fee_dest: None,
+            sb55: Some((chg_vt0, chg_sb0)),
+            bob_ch55: None,
+            bob_xwing: Some(&bob_mail0),
+            memo_page1: Some(0),
+            memo_page2: None,
+            ct_page: Some(0),
+            proof_buf: Some((pbuf_mail.as_ref().unwrap(), true)),
+            proof_inline: &tail_mail,
+            bound_relayer: None,
+            valid_until_slot: None,
+        })],
+    )
+    .expect("v1.0.0 SpendMasp with SelfBackup + Bob X-Wing mail");
+    let _gp_chg0 = forest.append(chg_cm0);
+    let _gp_bob0 = forest.append(bob_cm0);
+    imt.insert(HostSha256, &nf_mail).unwrap();
+
+    // Open a LIVE v1.0.0 ProofState (`0x13`) over sol_notes[1] + sol_notes[2] to finish AFTER upgrade!
+    let (m_rho, m_cm, m_vt, m_sb) = alice.seal_self_backup(4_000_000_000, sol_asset, [31; 12]).unwrap();
+    let f_2in = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
+    let ctx_2in = compute_spend_ctx(
+        &pid,
+        epoch,
+        SUITE_2IN_UNION,
+        f_2in,
+        u32::MAX,
+        0,
+        0,
+        None,
+        None,
+        None,
+        Some((&m_vt, &m_sb)),
+        None,
+        None,
+        None,
+        None,
+    );
+    let (pf_2in, pub_2in) = prove_audren_proof(
+        HostSha256,
+        &AudrenSpendWitness {
+            suite_id: SUITE_2IN_UNION,
+            domain_ctx: ctx_2in.to_vec(),
+            forest_roots: forest.forest_roots(),
+            forest_base_pos: forest.forest_base_pos(),
+            in1: forest.witness_for(alice.spend_sk(), alice.nk(), sol_notes[1].0, sol_notes[1].1, sol_asset, sol_notes[1].2),
+            in2: Some(forest.witness_for(alice.spend_sk(), alice.nk(), sol_notes[2].0, sol_notes[2].1, sol_asset, sol_notes[2].2)),
+            chg_owner_pk: alice.owner_pk(),
+            chg_rho: m_rho,
+            chg_amount: 4_000_000_000,
+            has_chg: true,
+            bob_owner_pk: [Kb::ZERO; 8],
+            bob_rho: [Kb::ZERO; 8],
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: 0,
+            pub_asset: [Kb::ZERO; 2],
+            rng_seed: [0x92; 32],
+            target_auth_cap: None,
+        },
+    )
+    .unwrap();
+    let nf2a = digest_to_bytes(&pub_2in.nf1);
+    let nf2b = digest_to_bytes(&pub_2in.nf2);
+    let (pbuf_2in_opt, _) = upload_proof_chunks(&mut svm, &pid, &authority, 9002, &pf_2in, 3_600, 0);
+    let pbuf_2in = pbuf_2in_opt.unwrap();
+    let (ix_start_2in, pstate_pda) = ix_start_resumable_spend(&StartResumableSpendParams {
+        pid: &pid,
+        payer: &authority.pubkey(),
+        epoch,
+        suite_id: SUITE_2IN_UNION,
+        pstate_nonce: 9002,
+        ttl_slots: 500,
+        target_seq: None,
+        use_checkpoint: false,
+        nf1: nf2a,
+        nf2: Some(nf2b),
+        cm_chg: Some(m_cm),
+        cm_bob: None,
+        pub_amount: 0,
+        relayer_fee: 0,
+        asset_id: sol_asset,
+        recipient: None,
+        fee_dest: None,
+        sb55: Some((&m_vt, &m_sb)),
+        bob_ch55: None,
+        bob_xwing: None,
+        proof_buf: &pbuf_2in,
+        bound_relayer: None,
+        valid_until_slot: None,
+    });
+    send_ixs(&mut svm, &authority, &[], vec![ix_start_2in]).expect("v1.0.0 StartResumableSpend");
+
+    // Open a LIVE v1.0.0 DefiTicket (`0x0D`) over u_gp (USDC -> T22) to settle AFTER upgrade!
+    let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![Instruction::new_with_bytes(
+            MOCK_ROUTER_ID,
+            &[0u8], // TAG_INIT_DEX
+            vec![
+                AccountMeta::new(authority.pubkey(), true),
+                AccountMeta::new(dex_pool, false),
+                AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+            ],
+        )],
+    )
+    .expect("Init Mock DEX");
+    let dex_usdc_vault = Keypair::new().pubkey();
+    let dex_t22_vault = Keypair::new().pubkey();
+    create_token_account(&mut svm, dex_usdc_vault, spl_id, usdc_mint, dex_pool, 0, false);
+    create_token_account(&mut svm, dex_t22_vault, t22_id, t22_mint, dex_pool, 200_000_000, true);
+    let usdc_vault_pda = pda::asset_vault_pda(&pid, epoch, usdc_asset).0;
+    let t22_vault_pda = pda::asset_vault_pda(&pid, epoch, t22_asset).0;
+    let nf_defi_expected = digest_to_bytes(&hash_nullifier(&alice.nk(), &u_rho, u_gp));
+    let (esc_auth, _) = pda::escrow_auth_pda(&pid, epoch, &nf_defi_expected);
+    let esc_src = Keypair::new().pubkey();
+    let esc_dst = Keypair::new().pubkey();
+    create_token_account(&mut svm, esc_src, spl_id, usdc_mint, esc_auth, 0, false);
+    create_token_account(&mut svm, esc_dst, t22_id, t22_mint, esc_auth, 0, true);
+    let swap_in = 30_000_000u64;
+    let swap_out_gross = 40_000_000u64;
+    let mut router_ix = vec![1u8]; // TAG_SWAP
+    router_ix.extend_from_slice(&swap_in.to_le_bytes());
+    router_ix.extend_from_slice(&swap_out_gross.to_le_bytes());
+    router_ix.push(6);
+    router_ix.push(6);
+    let router_accs = vec![
+        AccountMeta::new_readonly(esc_auth, false),
+        AccountMeta::new(esc_src, false),
+        AccountMeta::new(dex_usdc_vault, false),
+        AccountMeta::new_readonly(dex_pool, false),
+        AccountMeta::new(dex_t22_vault, false),
+        AccountMeta::new(esc_dst, false),
+        AccountMeta::new_readonly(usdc_mint, false),
+        AccountMeta::new(t22_mint, false),
+        AccountMeta::new_readonly(spl_id, false),
+        AccountMeta::new_readonly(t22_id, false),
+    ];
+    let norm_router = normalize_router_accounts_for_hash(&router_accs, &[], Some(&esc_auth));
+    let (rix_hash, raccs_hash) = hash_router_spec(&router_ix, &norm_router);
+    let rec_prep = alice.derive_defi_ephemeral([0x44; 12]).unwrap();
+    let rec_bundle = encode_defi_rec_bundle(&rec_prep);
+    let (dchg_rho, dchg_cm, dchg_vt, dchg_sb) = alice.seal_self_backup(20_000_000, usdc_asset, [32; 12]).unwrap();
+    let tkt_flags = audren_core::TKT_FLAG_HAS_CHG | audren_core::TKT_FLAG_HAS_SB55 | TKT_FLAG_REFUND_LEFTOVER;
+    let tkt_expiry = cur_slot + 300;
+    let ctx_tkt = compute_ticket_open_ctx(
+        &pid,
+        epoch,
+        SUITE_1IN_UNION,
+        tkt_flags,
+        norm_router.len() as u8,
+        u32::MAX,
+        swap_in,
+        0,
+        1_000_000,
+        tkt_expiry,
+        &usdc_vault_pda,
+        &t22_vault_pda,
+        &esc_src,
+        &esc_dst,
+        &rec_bundle,
+        None,
+        &MOCK_ROUTER_ID,
+        &rix_hash,
+        &raccs_hash,
+        Some((&dchg_vt, &dchg_sb)),
+        None,
+    );
+    let (pf_tkt, pub_tkt) = prove_audren_proof(
+        HostSha256,
+        &AudrenSpendWitness {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: ctx_tkt.to_vec(),
+            forest_roots: forest.forest_roots(),
+            forest_base_pos: forest.forest_base_pos(),
+            in1: forest.witness_for(alice.spend_sk(), alice.nk(), u_rho, 50_000_000, usdc_asset, u_gp),
+            in2: None,
+            chg_owner_pk: alice.owner_pk(),
+            chg_rho: dchg_rho,
+            chg_amount: 20_000_000,
+            has_chg: true,
+            bob_owner_pk: [Kb::ZERO; 8],
+            bob_rho: [Kb::ZERO; 8],
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: swap_in,
+            pub_asset: usdc_asset,
+            rng_seed: [0x93; 32],
+            target_auth_cap: None,
+        },
+    )
+    .unwrap();
+    let nf_defi = digest_to_bytes(&pub_tkt.nf1);
+    assert_eq!(nf_defi, nf_defi_expected);
+    let wit_defi = imt.build_witness(&nf_defi).unwrap();
+    let (pbuf_tkt, tail_tkt) = upload_proof_chunks(&mut svm, &pid, &authority, 9003, &pf_tkt, 3_600, 2_800);
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_open_defi_escrow(&OpenDefiEscrowParams {
+            pid: &pid,
+            payer: &authority.pubkey(),
+            epoch,
+            suite_id: SUITE_1IN_UNION,
+            target_seq: u32::MAX,
+            use_checkpoint: false,
+            live_next_seq: forest.state.next_seq,
+            live_nf_count: 1,
+            nf1: nf_defi,
+            imt_wit1: &wit_defi,
+            cm_chg: Some(dchg_cm),
+            sb55: Some((dchg_vt, dchg_sb)),
+            swap_in_amount: swap_in,
+            relayer_fee: 0,
+            min_out: 1_000_000,
+            expiry_slot: tkt_expiry,
+            refund_leftover: true,
+            n_router: norm_router.len() as u8,
+            src_asset_id: usdc_asset,
+            src_mint: &usdc_mint,
+            src_tok_prog: &spl_id,
+            escrow_src_ata: &esc_src,
+            escrow_dst_ata: &esc_dst,
+            dst_asset_id: t22_asset,
+            router_prog: &MOCK_ROUTER_ID,
+            router_ix_hash: rix_hash,
+            router_accs_hash: raccs_hash,
+            rec_bundle,
+            fee_ata: None,
+            memo_page: Some(0),
+            proof_buf: Some((pbuf_tkt.as_ref().unwrap(), true)),
+            proof_inline: &tail_tkt,
+            bound_relayer: None,
+        })],
+    )
+    .expect("v1.0.0 OpenDefiEscrow");
+    let _gp_dchg = forest.append(dchg_cm);
+    imt.insert(HostSha256, &nf_defi).unwrap();
+
+    // Initialize a LIVE v1.0.0 SOL Spending Card to pay & reclaim AFTER upgrade
+    let card_reclaim_sol = Keypair::new().pubkey();
+    let mut v10_card = alice.derive_spending_card(0, ASSET_NATIVE_SOL, &[0u8; 32], card_reclaim_sol.as_array(), 100, 0);
+    let (ix_v10_card, v10_card_pda, _) = ix_init_spending_card(
+        &pid,
+        &authority.pubkey(),
+        ASSET_NATIVE_SOL,
+        true,
+        None,
+        None,
+        &v10_card.card_id,
+        &v10_card.root,
+        &v10_card.recovery_root,
+        &card_reclaim_sol,
+        100,
+    );
+    send_ixs(&mut svm, &authority, &[], vec![ix_v10_card]).expect("v1.0.0 InitSpendingCard");
+    svm.airdrop(&v10_card_pda, 500_000_000).unwrap();
+
+    // Pre-upgrade check: on real v1.0.0 baseline ELF, PoolConfig history fields MUST be zero (`auth_version == 0`)!
+    let pre_cfg = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
+    let (_, pre_hist) = ParsedPoolConfig::parse_with_history(&pre_cfg).expect("parse pre-upgrade PoolConfig");
+    if has_v1_0_0_baseline {
+        assert_eq!(pre_hist.auth_version, 0, "v1.0.0 PoolConfig must have auth_version == 0 before upgrade");
+        assert_eq!(pre_hist.auth_memo_count, 0);
+        assert_eq!(pre_hist.auth_ct_count, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: LIVE IN-PLACE UPGRADE TO CANDIDATE v1.1.0 ELF (no account reset!)
+    // -------------------------------------------------------------------------
+    svm.add_program_from_file(pid, &candidate_elf).expect("in-place upgrade to candidate v1.1.0 ELF");
+    cur_slot = warp_slots(&mut svm, &mut cur_slot, 5);
+
+    // 2a. Pre-upgrade ProofState (`0x13`) settles cleanly via `0x14 FinishResumableSpend` BEFORE catch-up!
+    let wit2a = imt.build_witness(&nf2a).unwrap();
+    let mut imt_tmp = imt.clone();
+    imt_tmp.insert(HostSha256, &nf2a).unwrap();
+    let wit2b = imt_tmp.build_witness(&nf2b).unwrap();
+    let cu_finish_post = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_finish_resumable_spend(&FinishResumableSpendParams {
+            pid: &pid,
+            payer: &authority.pubkey(),
+            epoch,
+            suite_id: SUITE_2IN_UNION,
+            proof_state: &pstate_pda,
+            proof_buf: &pbuf_2in,
+            auto_close_proof: true,
+            live_next_seq: forest.state.next_seq,
+            live_nf_count: 2,
+            nf1: nf2a,
+            imt_wit1: &wit2a,
+            nf2: Some((nf2b, &wit2b)),
+            has_chg: true,
+            has_bob: false,
+            pub_amount: 0,
+            relayer_fee: 0,
+            asset_kind: ASSET_NATIVE_SOL,
+            asset_id: sol_asset,
+            mint: None,
+            token_prog: None,
+            recipient: None,
+            fee_dest: None,
+            sb55: Some((m_vt, m_sb)),
+            bob_ch55: None,
+            bob_xwing: None,
+            memo_page1: Some(0),
+            memo_page2: None,
+            ct_page: None,
+        })],
+    )
+    .expect("Post-upgrade 0x14 FinishResumableSpend of v1.0.0 ProofState");
+    let _gp_m = forest.append(m_cm);
+    imt.insert(HostSha256, &nf2a).unwrap();
+    imt.insert(HostSha256, &nf2b).unwrap();
+
+    // 2b. Pre-upgrade DefiTicket (`0x0D`) settles cleanly via `0x0E SettleDefiEscrow` BEFORE catch-up!
+    let cu_settle_post = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_settle_defi_escrow(
+            &pid,
+            &authority.pubkey(),
+            epoch,
+            &nf_defi,
+            usdc_asset,
+            &usdc_mint,
+            false,
+            &spl_id,
+            &esc_src,
+            &esc_dst,
+            t22_asset,
+            &t22_mint,
+            true,
+            &t22_id,
+            forest.state.next_seq,
+            true,
+            0,
+            None,
+            Some((&MOCK_ROUTER_ID, &norm_router, &router_ix)),
+        )],
+    )
+    .expect("Post-upgrade 0x0E SettleDefiEscrow of v1.0.0 DefiTicket");
+    let out_net_t22 = swap_out_gross - (swap_out_gross * 250 / 10_000);
+    let out_net_vault = out_net_t22 - (out_net_t22 * 250 / 10_000);
+    let dst_cm = hash_note_u64(&rec_prep.ephem_pk, &rec_prep.dst_rho, out_net_vault, t22_asset);
+    let _gp_dst = forest.append(dst_cm);
+
+    // 2c. Pre-upgrade Card pays via `0x0F` cleanly post-upgrade!
+    let merchant = Keypair::new().pubkey();
+    let tap0_proof = v10_card
+        .sign_tap_persisted(
+            HostSha256,
+            v10_card_pda.as_array(),
+            0,
+            merchant.as_array(),
+            &[0u8; 32],
+            100_000_000,
+            0,
+            0,
+            cur_slot + 50,
+            [0x33; 16],
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_card_pay(&pid, &authority.pubkey(), &v10_card_pda, ASSET_NATIVE_SOL, None, None, false, None, &merchant, None, 0, 0, 100_000_000, 0, cur_slot + 50, &tap0_proof)],
+    )
+    .expect("Post-upgrade 0x0F CardPay on v1.0.0 card");
+    assert_eq!(svm.get_account(&merchant).unwrap().lamports, 100_000_000);
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Item 4 Permissionless Rolling-History Catch-Up, Verification & Tamper Proof
+    // -------------------------------------------------------------------------
+    // Gap rejection: uninitialized page 1 fails with 7102 (ERR_BAD_OWNER), and pre-initialized page 1
+    // while active_memo_page/active_ct_page == 0 fails with 7122 (`ERR_BAD_MEMO_PAGE`).
+    assert_custom_err(
+        send_ixs(&mut svm, &third_party, &[], vec![ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 1)]),
+        7102,
+        "Catch-up uninitialized page 1 rejected with 7102",
+    );
+    send_ixs(
+        &mut svm,
+        &third_party,
+        &[],
+        vec![
+            ix_init_compact_memo_page(&pid, &third_party.pubkey(), epoch, 1),
+            ix_init_ciphertext_page(&pid, &third_party.pubkey(), epoch, 1),
+        ],
+    )
+    .expect("Pre-init page 1 (active + 1)");
+    svm.expire_blockhash();
+    assert_custom_err(
+        send_ixs(&mut svm, &third_party, &[], vec![ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 1)]),
+        7142,
+        "Catch-up page_id > active_memo_page rejected with 7142",
+    );
+    assert_custom_err(
+        send_ixs(&mut svm, &third_party, &[], vec![ix_catch_up_ciphertext_page(&pid, &third_party.pubkey(), epoch, 1)]),
+        7142,
+        "Catch-up page_id > active_ct_page rejected with 7142",
+    );
+
+    // Permissionless catch-up from unprivileged `third_party` catches up ALL pre-upgrade + transitional records!
+    let cu_catchup_memo = send_ixs(
+        &mut svm,
+        &third_party,
+        &[],
+        vec![ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 0)],
+    )
+    .expect("Permissionless 0x08 memo catch-up");
+    let cu_catchup_ct = send_ixs(
+        &mut svm,
+        &third_party,
+        &[],
+        vec![ix_catch_up_ciphertext_page(&pid, &third_party.pubkey(), epoch, 0)],
+    )
+    .expect("Permissionless 0x07 ct catch-up");
+
+    // Idempotent replay succeeds with no head mutation
+    let cfg_after_catchup = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
+    svm.expire_blockhash();
+    send_ixs(
+        &mut svm,
+        &third_party,
+        &[],
+        vec![
+            ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 0),
+            ix_catch_up_ciphertext_page(&pid, &third_party.pubkey(), epoch, 0),
+        ],
+    )
+    .expect("Idempotent catch-up replay");
+    assert_eq!(svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data, cfg_after_catchup);
+
+    // Independently recompute rolling SHA-256 heads from raw pages and assert exact match!
+    let mp0 = svm.get_account(&pda::memo_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let cp0 = svm.get_account(&pda::ct_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let (_, hist) = ParsedPoolConfig::parse_with_history(&cfg_after_catchup).expect("parse post-catchup PoolConfig");
+    assert_eq!(hist.auth_version, POOL_CFG_AUTH_VERSION_V1);
+    let memo_count = u16::from_le_bytes(mp0[16..18].try_into().unwrap()) as u32;
+    let ct_count = u16::from_le_bytes(cp0[18..20].try_into().unwrap()) as u32;
+    assert_eq!(hist.auth_memo_count, memo_count);
+    assert_eq!(hist.auth_ct_count, ct_count);
+    let mut exp_memo_head = [0u8; 32];
+    for i in 0..memo_count {
+        let off = COMPACT_MEMO_HDR + (i as usize) * COMPACT_MEMO_ENTRY;
+        exp_memo_head = compute_history_chain_step(DOM_MEMO_CHAIN, pid.as_array(), epoch, i, &exp_memo_head, &mp0[off..off + COMPACT_MEMO_ENTRY]);
+    }
+    assert_eq!(hist.memo_chain_head, exp_memo_head, "on-chain memo_chain_head matches independent SHA-256 chain");
+    let mut exp_ct_head = [0u8; 32];
+    for i in 0..ct_count {
+        let off = CT_PAGE_HDR + (i as usize) * CT_REC_TOTAL;
+        exp_ct_head = compute_history_chain_step(DOM_MAIL_CHAIN, pid.as_array(), epoch, i, &exp_ct_head, &cp0[off..off + CT_REC_TOTAL]);
+    }
+    assert_eq!(hist.ct_chain_head, exp_ct_head, "on-chain ct_chain_head matches independent SHA-256 chain");
+
+    // Verify new post-catchup deposit atomically advances memo_chain_head in-line without needing catch-up!
+    let (post_rho, post_cm, post_vt, post_sb) = alice.seal_self_backup(100_000_000, sol_asset, [33; 12]).unwrap();
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_deposit_masp(
+            &pid,
+            &authority.pubkey(),
+            epoch,
+            ASSET_NATIVE_SOL,
+            None,
+            None,
+            None,
+            100_000_000,
+            &alice.owner_pk(),
+            &post_rho,
+            forest.state.next_seq >> 8,
+            Some((post_vt, post_sb, 0)),
+            None,
+            None,
+        )],
+    )
+    .expect("Post-catchup SOL deposit advances memo_chain_head atomically");
+    let _ = forest.append(post_cm);
+
+    let pool_now = svm.get_account(&pda::masp_pool_pda(&pid, epoch).0).unwrap().data;
+    let cfg_now = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
+    let lp0_now = svm.get_account(&pda::leaf_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let mp0_now = svm.get_account(&pda::memo_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let cp0_now = svm.get_account(&pda::ct_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let hist_now = ParsedPoolConfigHistory::parse(&cfg_now).unwrap();
+    assert_eq!(hist_now.auth_memo_count, memo_count + 1, "post-catchup append atomically advanced auth_memo_count");
+
+    let ledger = AudrenLedgerState::from_gma_verified_for_program(
+        pid.as_array(),
+        epoch,
+        &pool_now,
+        &cfg_now,
+        &[lp0_now.as_slice()],
+        &[Some(mp0_now.as_slice())],
+        &[Some(cp0_now.as_slice())],
+        SnapshotFloors::default(),
+    )
+    .expect("Authenticated rolling-chain gMA sync passes");
+    let (rec_alice, _) = alice.recover_all_from_gma(&ledger, None, 16);
+    let (rec_bob, _) = bob.recover_all_from_gma(&ledger, None, 16);
+    assert!(rec_alice.len() >= 6, "Alice recovered all pre- and post-upgrade notes");
+    assert_eq!(rec_bob.len(), 1, "Bob recovered X-Wing stealth mail across upgrade");
+
+    // 1-bit tamper on memo payload MUST be rejected with InconsistentSnapshot!
+    let mut bad_mp = mp0_now.clone();
+    bad_mp[COMPACT_MEMO_HDR + 12] ^= 0x01;
+    let err_mp = AudrenLedgerState::from_gma_verified_for_program(
+        pid.as_array(),
+        epoch,
+        &pool_now,
+        &cfg_now,
+        &[lp0_now.as_slice()],
+        &[Some(bad_mp.as_slice())],
+        &[Some(cp0_now.as_slice())],
+        SnapshotFloors::default(),
+    )
+    .err()
+    .expect("1-bit memo tamper MUST fail closed");
+    assert!(matches!(err_mp, LedgerError::InconsistentSnapshot(_)));
+
+    // 1-bit tamper on mail payload MUST be rejected with InconsistentSnapshot!
+    let mut bad_cp = cp0_now.clone();
+    bad_cp[CT_PAGE_HDR + 20] ^= 0x01;
+    let err_cp = AudrenLedgerState::from_gma_verified_for_program(
+        pid.as_array(),
+        epoch,
+        &pool_now,
+        &cfg_now,
+        &[lp0_now.as_slice()],
+        &[Some(mp0_now.as_slice())],
+        &[Some(bad_cp.as_slice())],
+        SnapshotFloors::default(),
+    )
+    .err()
+    .expect("1-bit mail tamper MUST fail closed");
+    assert!(matches!(err_cp, LedgerError::InconsistentSnapshot(_)));
+
+    // Measure worst-case full 128-entry CompactMemoPage catch-up CU + multi-page rollover gap rejection!
+    let cu_full_128_catchup = {
+        let mut s2 = LiteSVM::new();
+        s2.add_program_from_file(pid, &candidate_elf).unwrap();
+        let p2 = Keypair::new();
+        s2.airdrop(&p2.pubkey(), 20_000_000_000).unwrap();
+        setup_program_data(&mut s2, &pid, &p2.pubkey());
+        send_ixs(
+            &mut s2,
+            &p2,
+            &[],
+            vec![
+                ix_init_masp_epoch(&pid, &p2.pubkey(), 0, 100, 20, &p2.pubkey()),
+                ix_init_compact_memo_page(&pid, &p2.pubkey(), 0, 0),
+                ix_init_compact_memo_page(&pid, &p2.pubkey(), 0, 1),
+            ],
+        )
+        .unwrap();
+        // Inject 128 valid memo entries on page 0 + 1 entry on page 1 with active_memo_page=1 and auth_version=0
+        let cfg_pda = pda::pool_config_pda(&pid, 0).0;
+        let mp0_pda = pda::memo_page_pda(&pid, 0, 0).0;
+        let mp1_pda = pda::memo_page_pda(&pid, 0, 1).0;
+        let mut cfg_acc = s2.get_account(&cfg_pda).unwrap();
+        cfg_acc.data[160..164].copy_from_slice(&1u32.to_le_bytes()); // active_memo_page = 1
+        cfg_acc.data[176..256].fill(0); // auth_version = 0 (legacy v1.0.0 state)
+        s2.set_account(cfg_pda, cfg_acc).unwrap();
+        let mut mp0_acc = s2.get_account(&mp0_pda).unwrap();
+        mp0_acc.data[16..18].copy_from_slice(&(COMPACT_MEMO_CAP as u16).to_le_bytes());
+        for i in 0..COMPACT_MEMO_CAP {
+            let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+            mp0_acc.data[off] = 0;
+            mp0_acc.data[off + 1..off + 5].copy_from_slice(&(i as u32).to_le_bytes());
+            mp0_acc.data[off + 5] = 0;
+            mp0_acc.data[off + 6..off + 9].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+            mp0_acc.data[off + 9..off + 64].fill((i & 0xFF) as u8);
+        }
+        s2.set_account(mp0_pda, mp0_acc).unwrap();
+        let mut mp1_acc = s2.get_account(&mp1_pda).unwrap();
+        mp1_acc.data[16..18].copy_from_slice(&1u16.to_le_bytes());
+        mp1_acc.data[COMPACT_MEMO_HDR + 1..COMPACT_MEMO_HDR + 5].copy_from_slice(&128u32.to_le_bytes());
+        s2.set_account(mp1_pda, mp1_acc).unwrap();
+
+        // Catching up page 1 BEFORE page 0 MUST fail with 7142 (gap check)!
+        assert_custom_err(
+            send_ixs(&mut s2, &p2, &[], vec![ix_catch_up_compact_memo_page(&pid, &p2.pubkey(), 0, 1)]),
+            7142,
+            "Out-of-order page 1 catch-up before page 0 rejected with 7142",
+        );
+        // Full 128-entry page 0 catch-up MUST succeed well below 60,000 CU!
+        let cu_p0 = send_ixs(&mut s2, &p2, &[], vec![ix_catch_up_compact_memo_page(&pid, &p2.pubkey(), 0, 0)])
+            .expect("Full 128-entry page 0 catch-up");
+        assert!(cu_p0 < 60_000, "Full 128-entry catch-up CU ({cu_p0}) must stay under 60,000 CU");
+        // Now page 1 catch-up succeeds and reaches auth_memo_count == 129!
+        s2.expire_blockhash();
+        send_ixs(&mut s2, &p2, &[], vec![ix_catch_up_compact_memo_page(&pid, &p2.pubkey(), 0, 1)])
+            .expect("Page 1 catch-up after page 0");
+        let cfg_done = s2.get_account(&cfg_pda).unwrap().data;
+        assert_eq!(ParsedPoolConfigHistory::parse(&cfg_done).unwrap().auth_memo_count, 129);
+        cu_p0
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 4: Item 5 `0x06 RegisterStealthDir` FIPS 203 Boundaries & 25k CU Compat
+    // -------------------------------------------------------------------------
+    let reg_user = Keypair::new();
+    svm.airdrop(&reg_user.pubkey(), 5_000_000_000).unwrap();
+    let valid_pk = bob_pub.xwing_pk;
+    assert!(try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &valid_pk).is_ok());
+
+    // Zero X-Wing PK -> 7110 (`ERR_BAD_NOTE`)
+    assert_custom_err(
+        send_ixs(&mut svm, &reg_user, &[], vec![ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &[0u8; XWING_PK_LEN])]),
+        7110,
+        "0x06 all-zero xwing_pk rejected with 7110",
+    );
+    // Coefficient 3329 at even index 0, odd index 1, last index 767, and 4095 -> 7110 (`ERR_BAD_NOTE`)
+    for (label, idx, val) in [
+        ("coeff[0]=3329", 0usize, 3329u16),
+        ("coeff[1]=3329", 1usize, 3329u16),
+        ("coeff[767]=3329", 767usize, 3329u16),
+        ("coeff[384]=4095", 384usize, 4095u16),
+    ] {
+        let mut bad = valid_pk;
+        let pair = idx / 2;
+        let b = pair * 3;
+        if idx % 2 == 0 {
+            bad[b] = (val & 0xFF) as u8;
+            bad[b + 1] = (bad[b + 1] & 0xF0) | ((val >> 8) as u8 & 0x0F);
+        } else {
+            bad[b + 1] = (bad[b + 1] & 0x0F) | (((val & 0x0F) as u8) << 4);
+            bad[b + 2] = (val >> 4) as u8;
+        }
+        assert!(try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &bad).is_err());
+        assert_custom_err(
+            send_ixs(&mut svm, &reg_user, &[], vec![ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &bad)]),
+            7110,
+            label,
+        );
+    }
+    // Non-canonical owner_pk limb >= KB_P -> 8102
+    let mut bad_owner_pk = bob_pub.owner_pk;
+    bad_owner_pk[0] = Kb(KB_P);
+    assert_custom_err(
+        send_ixs(&mut svm, &reg_user, &[], vec![ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bad_owner_pk, &valid_pk)]),
+        8102,
+        "0x06 non-canonical owner_pk rejected with 8102",
+    );
+
+    // Valid 0x06 create MUST fit inside legacy 25,000 CU limit!
+    let ix_reg_valid = try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &valid_pk).unwrap();
+    let tx_25k = Transaction::new(
+        &[&reg_user],
+        Message::new(&[cb_set_cu(25_000), ix_reg_valid], Some(&reg_user.pubkey())),
+        svm.latest_blockhash(),
+    );
+    let cu_06_create = svm.send_transaction(tx_25k).expect("0x06 create fits within 25,000 CU").compute_units_consumed;
+    // Rotate existing StealthDir
+    let cu_06_rotate = send_ixs(
+        &mut svm,
+        &reg_user,
+        &[],
+        vec![try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &alice_pub.owner_pk, &alice_pub.xwing_pk).unwrap()],
+    )
+    .expect("0x06 rotate succeeds");
+    // Prefunded StealthDir PDA (lamports pre-sent before first 0x06)
+    let prefund_user = Keypair::new();
+    svm.airdrop(&prefund_user.pubkey(), 5_000_000_000).unwrap();
+    let (prefund_sdir, _) = pda::stealth_dir_pda(&pid, &prefund_user.pubkey());
+    svm.airdrop(&prefund_sdir, 1_000_000).unwrap();
+    let cu_06_prefund = send_ixs(
+        &mut svm,
+        &prefund_user,
+        &[],
+        vec![try_ix_register_stealth_dir(&pid, &prefund_user.pubkey(), &bob_pub.owner_pk, &valid_pk).unwrap()],
+    )
+    .expect("0x06 prefunded PDA succeeds");
+
+    // -------------------------------------------------------------------------
+    // Phase 5: Item 3 Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL, SPL, T22) + Rollback
+    // -------------------------------------------------------------------------
+    // 5a. SOL atomic reclaim + reinit
+    let sol_c1 = alice.derive_spending_card(1, ASSET_NATIVE_SOL, &[0u8; 32], card_reclaim_sol.as_array(), 100, 0);
+    let reclaim_sig_v10 = v10_card.sign_reclaim(HostSha256, v10_card_pda.as_array(), card_reclaim_sol.as_array());
+    let (ix_sol_c1, sol_c1_pda, _) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_NATIVE_SOL, true, None, None,
+        &sol_c1.card_id, &sol_c1.root, &sol_c1.recovery_root, &card_reclaim_sol, 100,
+    );
+    let cu_atomic_sol = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_card_reclaim(&pid, &authority.pubkey(), &v10_card_pda, ASSET_NATIVE_SOL, None, None, false, None, &card_reclaim_sol, Some(&reclaim_sig_v10)),
+            ix_sol_c1,
+        ],
+    )
+    .expect("Atomic SOL 0x11 + 0x0C succeeds");
+    assert_eq!(&svm.get_account(&v10_card_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
+    assert!(ParsedCardState::parse(&svm.get_account(&sol_c1_pda).unwrap().data).is_ok());
+
+    // 5b. SPL atomic reclaim + reinit
+    let spl_dest = Keypair::new().pubkey();
+    create_token_account(&mut svm, spl_dest, spl_id, usdc_mint, authority.pubkey(), 0, false);
+    let spl_c0 = alice.derive_spending_card(0, ASSET_SPL_TOKEN, usdc_mint.as_array(), spl_dest.as_array(), 100, 0);
+    let spl_c1 = alice.derive_spending_card(1, ASSET_SPL_TOKEN, usdc_mint.as_array(), spl_dest.as_array(), 100, 0);
+    let (ix_spl_c0, spl_c0_pda, spl_c0_ata) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
+        &spl_c0.card_id, &spl_c0.root, &spl_c0.recovery_root, &spl_dest, 100,
+    );
+    send_ixs(&mut svm, &authority, &[], vec![ix_spl_c0]).unwrap();
+    let mut spl_ata_acc = svm.get_account(&spl_c0_ata).unwrap();
+    spl_ata_acc.data[64..72].copy_from_slice(&5_000_000u64.to_le_bytes());
+    svm.set_account(spl_c0_ata, spl_ata_acc).unwrap();
+    let spl_reclaim_sig = spl_c0.sign_reclaim(HostSha256, spl_c0_pda.as_array(), spl_dest.as_array());
+    let (ix_spl_c1, spl_c1_pda, _) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
+        &spl_c1.card_id, &spl_c1.root, &spl_c1.recovery_root, &spl_dest, 100,
+    );
+    let cu_atomic_spl = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_card_reclaim(&pid, &authority.pubkey(), &spl_c0_pda, ASSET_SPL_TOKEN, Some(&spl_c0_ata), Some(&usdc_mint), false, Some(&spl_id), &spl_dest, Some(&spl_reclaim_sig)),
+            ix_spl_c1,
+        ],
+    )
+    .expect("Atomic SPL 0x11 + 0x0C succeeds");
+    assert_eq!(&svm.get_account(&spl_c0_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
+    assert_eq!(read_token_amount(&svm, &spl_dest), 5_000_000);
+    assert!(ParsedCardState::parse(&svm.get_account(&spl_c1_pda).unwrap().data).is_ok());
+
+    // 5c. T22 (TransferFee) atomic reclaim + reinit
+    let t22_dest = Keypair::new().pubkey();
+    create_token_account(&mut svm, t22_dest, t22_id, t22_mint, authority.pubkey(), 0, true);
+    let t22_c0 = alice.derive_spending_card(0, ASSET_TOKEN_2022, t22_mint.as_array(), t22_dest.as_array(), 100, 0);
+    let t22_c1 = alice.derive_spending_card(1, ASSET_TOKEN_2022, t22_mint.as_array(), t22_dest.as_array(), 100, 0);
+    let (ix_t22_c0, t22_c0_pda, t22_c0_ata) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_TOKEN_2022, true, Some(&t22_mint), Some(&t22_id),
+        &t22_c0.card_id, &t22_c0.root, &t22_c0.recovery_root, &t22_dest, 100,
+    );
+    send_ixs(&mut svm, &authority, &[], vec![ix_t22_c0]).unwrap();
+    let mut t22_ata_acc = svm.get_account(&t22_c0_ata).unwrap();
+    t22_ata_acc.data[64..72].copy_from_slice(&4_000_000u64.to_le_bytes());
+    svm.set_account(t22_c0_ata, t22_ata_acc).unwrap();
+    let t22_reclaim_sig = t22_c0.sign_reclaim(HostSha256, t22_c0_pda.as_array(), t22_dest.as_array());
+    let (ix_t22_c1, t22_c1_pda, _) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_TOKEN_2022, true, Some(&t22_mint), Some(&t22_id),
+        &t22_c1.card_id, &t22_c1.root, &t22_c1.recovery_root, &t22_dest, 100,
+    );
+    let cu_atomic_t22 = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_card_reclaim(&pid, &authority.pubkey(), &t22_c0_pda, ASSET_TOKEN_2022, Some(&t22_c0_ata), Some(&t22_mint), true, Some(&t22_id), &t22_dest, Some(&t22_reclaim_sig)),
+            ix_t22_c1,
+        ],
+    )
+    .expect("Atomic T22 0x11 + 0x0C succeeds");
+    assert_eq!(&svm.get_account(&t22_c0_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
+    assert_eq!(read_token_amount(&svm, &t22_dest), 3_900_000); // 4M minus 2.5% transfer fee
+    assert!(ParsedCardState::parse(&svm.get_account(&t22_c1_pda).unwrap().data).is_ok());
+
+    // 5d. Negative rollback check: valid 0x11 + failing 0x0C MUST revert atomically leaving card LIVE!
+    let rollback_sig = sol_c1.sign_reclaim(HostSha256, sol_c1_pda.as_array(), card_reclaim_sol.as_array());
+    let (bad_init, _, _) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_NATIVE_SOL, true, None, None,
+        &[0u8; 32], &sol_c1.root, &sol_c1.recovery_root, &card_reclaim_sol, 100,
+    );
+    assert_custom_err(
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![
+                ix_card_reclaim(&pid, &authority.pubkey(), &sol_c1_pda, ASSET_NATIVE_SOL, None, None, false, None, &card_reclaim_sol, Some(&rollback_sig)),
+                bad_init,
+            ],
+        ),
+        7110,
+        "Failing second ix rolls back 0x11 CardReclaim atomically",
+    );
+    assert!(
+        ParsedCardState::parse(&svm.get_account(&sol_c1_pda).unwrap().data).is_ok(),
+        "Card PDA must remain live and un-tombstoned after atomic rollback"
+    );
+
+    record_continuity_receipt("litesvm_e2e", elf_bytes, &raw_sha, &exec_hash, head_commit.as_deref());
+    println!(
+        "[T19] Upgrade continuity (baseline={has_v1_0_0_baseline}): 0x14={cu_finish_post} CU, 0x0E={cu_settle_post} CU | catch-up: memo={cu_catchup_memo} CU, ct={cu_catchup_ct} CU, full-128={cu_full_128_catchup} CU | 0x06: create={cu_06_create} CU, rotate={cu_06_rotate} CU, prefund={cu_06_prefund} CU | atomic 0x11+0x0C: SOL={cu_atomic_sol} CU, SPL={cu_atomic_spl} CU, T22={cu_atomic_t22} CU PASS!"
+    );
 }

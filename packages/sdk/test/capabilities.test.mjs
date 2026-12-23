@@ -460,7 +460,15 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
     config: { computeUnitLimit: 200_000 },
   });
   assert.ok(txV1.wireBytes.length > 0);
-  assert.equal(ixRegisterStealthDir({ owner: edSigner.publicKey, ownerPk: new Uint32Array(8), xwingPk: new Uint8Array(1216) }).data[0], IX_TAG.RegisterStealthDir);
+  const validStealthWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x5a));
+  assert.equal(
+    ixRegisterStealthDir({
+      owner: edSigner.publicKey,
+      ownerPk: validStealthWallet.ownerPk,
+      xwingPk: validStealthWallet.xwingPk,
+    }).data[0],
+    IX_TAG.RegisterStealthDir,
+  );
   assert.equal(ixDepositMasp({ depositor: edSigner.publicKey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 1000n, ownerPk: new Uint32Array(8), rho: new Uint32Array(8), leafPageId: 0 }).data[0], IX_TAG.DepositMasp);
   assert.equal(ixSpendMasp({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2], proofInline: new Uint8Array(10) }).data[0], IX_TAG.SpendMasp);
   const startRes = ixStartResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n, nf1: new Uint8Array(32), nf2: new Uint8Array(32).fill(2), assetId: [1, 2], proofBuf: edSigner.publicKey });
@@ -1503,7 +1511,7 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   mdv.setUint16(16, memoRows.length, true);
   for (let i = 0; i < memoRows.length; i++) {
     const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-    mp[off] = 1;
+    mp[off] = 0;
     mdv.setUint32(off + 1, memoRows[i].pos, true);
     mp[off + 5] = memoRows[i].flags;
     mp.set(memoRows[i].vt, off + 6);

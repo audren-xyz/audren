@@ -22,26 +22,29 @@
 //! - `LeafPage`s: fully, against the `MaspPool` roots (every non-tail page must be full).
 //! - `NullifierPage`s: fully, against the `ImtShard` root of every shard that holds a nullifier.
 //! - `CompactMemoPage`s / `CiphertextPage`s: structurally (page sequence, fullness of every page
-//!   below the active one and room left in the active one, entry positions inside the `MaspPool`
-//!   snapshot). Their payloads are not
-//!   committed on-chain; a note is only ever credited when its decrypted opening reproduces the
-//!   authenticated leaf commitment at its position.
+//!   below the active one and room left in the active one, strict record headers, entry positions
+//!   inside the `MaspPool` snapshot) AND cryptographically over the covered prefix
+//!   `[0..auth_memo_count)` / `[0..auth_ct_count)` against `PoolConfig.memo_chain_head` /
+//!   `PoolConfig.ct_chain_head` when `auth_version == 1`. Uncovered active records are supplied by
+//!   the RPC; a note is only ever credited when its decrypted opening reproduces the authenticated
+//!   leaf commitment at its position (and on-chain commitments cannot force a sender to encrypt a
+//!   usable memo).
 //! - `MaspPool`, `PoolConfig` and the `ImtShard` accounts themselves are the trust anchors read
-//!   from RPC: an endpoint that forges an anchor consistently with the pages it serves is not
-//!   detected here. [`SnapshotFloors`] lets the caller reject a `MaspPool` / `PoolConfig` older
-//!   than one it has already accepted for the same epoch.
+//!   from RPC: an endpoint that supplies both forged/stale anchors and matching pages is not
+//!   detected here (and providers can refuse service). [`SnapshotFloors`] lets the caller reject a
+//!   `MaspPool` / `PoolConfig` older than one it has already accepted for the same epoch.
 //!
 //! # Reading under concurrent writes
 //!
-//! All accounts of one call must describe the same chain state. A page read later than the
-//! `MaspPool` (a deposit or spend landed in between) fails the call with
-//! [`LedgerError::InconsistentSnapshot`] rather than being partially scanned. This crate performs
-//! no network I/O, so the retry is the caller's: after a failed call, read the `MaspPool` account
-//! again and compare its bytes with the `pool_data` that was passed in.
+//! All accounts of one call must describe the same chain state. A page or maintenance catch-up read
+//! later than `MaspPool` / `PoolConfig` fails the call with [`LedgerError::InconsistentSnapshot`]
+//! rather than being partially scanned. This crate performs no network I/O, so the retry is the
+//! caller's: after a failed call, read BOTH `MaspPool` and `PoolConfig` again and compare their
+//! bytes with the `pool_data` and `cfg_data` that were passed in.
 //!
-//! - The bytes changed: the ledger moved during the read. Fetch every account again and repeat the
-//!   call, at most 4 attempts in total.
-//! - The bytes did not change: the failure is not a race. Do not retry; surface the error.
+//! - Either account's bytes changed: the ledger or `PoolConfig` history state moved during the
+//!   read. Fetch every account again and repeat the call, at most 4 attempts in total.
+//! - Neither account's bytes changed: the failure is not a race. Do not retry; surface the error.
 //!
 //! [`LedgerError`] tells the three causes apart by variant, never by message text.
 
@@ -50,12 +53,15 @@ use std::collections::HashMap;
 use audren_core::{
     ACTIVE_CKPT_SIZE, ACTIVE_SLOTS, ASSET_VAULT_SIZE, CARD_ACCOUNT_SIZE,
     CHECKPOINT_RING_SIZE, CKPT_RING_CAP, CKPT_RING_HDR, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
-    COMPACT_MEMO_HDR, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_HDR, CT_PAGE_SIZE, CT_REC_HDR,
-    DEFI_TICKET_SIZE, FOREST_SUBTREES, IMT_DEPTH, IMT_SHARD_SIZE, KEM_MODE_XWING, LEAF_PAGE_CAP,
-    LEAF_PAGE_HDR, LEAF_PAGE_SIZE, MAGIC_CARD, MAGIC_CARD_CLOSED, MAGIC_CFG, MAGIC_CKPT,
-    MAGIC_CMP, MAGIC_CTP, MAGIC_DIR, MAGIC_IMT, MAGIC_LEAF, MAGIC_NF_PAGE, MAGIC_POOL,
-    MAGIC_PROOF_STATE, MAGIC_TKT, MAGIC_VAULT, MASP_ACT_BP_OFF, MASP_POOL_SIZE, MASP_ROOTS_OFF,
-    MERKLE_DEPTH_4ARY, NF_PAGE_CAP, NF_PAGE_HDR, NF_PAGE_SIZE, POOL_CONFIG_SIZE, PROOF_STATE_SIZE,
+    COMPACT_MEMO_HDR, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_CAP, CT_PAGE_HDR, CT_PAGE_SIZE, CT_REC_HDR,
+    CT_REC_TOTAL, DEFAULT_PROGRAM_ID, DEFI_TICKET_SIZE, DOM_MAIL_CHAIN, DOM_MEMO_CHAIN,
+    FOREST_SUBTREES, IMT_DEPTH, IMT_SHARD_SIZE, KEM_MODE_XWING, LEAF_PAGE_CAP, LEAF_PAGE_HDR,
+    LEAF_PAGE_SIZE, MAGIC_CARD, MAGIC_CARD_CLOSED, MAGIC_CFG, MAGIC_CKPT, MAGIC_CMP, MAGIC_CTP,
+    MAGIC_DIR, MAGIC_IMT, MAGIC_LEAF, MAGIC_NF_PAGE, MAGIC_POOL, MAGIC_PROOF_STATE, MAGIC_TKT,
+    MAGIC_VAULT, MASP_ACT_BP_OFF, MASP_POOL_SIZE, MASP_ROOTS_OFF, MEMO_FLAG_CONTACT_CH,
+    MERKLE_DEPTH_4ARY, NF_PAGE_CAP, NF_PAGE_HDR, NF_PAGE_SIZE, POOL_CFG_AUTH_CT_COUNT_OFF,
+    POOL_CFG_AUTH_MEMO_COUNT_OFF, POOL_CFG_AUTH_VERSION_OFF, POOL_CFG_AUTH_VERSION_V1,
+    POOL_CFG_CT_HEAD_OFF, POOL_CFG_MEMO_HEAD_OFF, POOL_CONFIG_SIZE, PROOF_STATE_SIZE,
     SELF_BACKUP_LEN, STEALTH_DIR_HDR, STEALTH_DIR_SIZE, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
     XWING_PK_LEN,
 };
@@ -106,12 +112,75 @@ pub struct ParsedPoolConfig {
     pub min_ckpt_interval_slots: u64,
 }
 
-impl ParsedPoolConfig {
+/// Rolling SHA-256 history-authentication fields stored in `PoolConfig[176..256]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParsedPoolConfigHistory {
+    pub auth_version: u8,
+    pub auth_memo_count: u32,
+    pub auth_ct_count: u32,
+    pub memo_chain_head: [u8; 32],
+    pub ct_chain_head: [u8; 32],
+}
+
+impl ParsedPoolConfigHistory {
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() != POOL_CONFIG_SIZE || data[0..8] != MAGIC_CFG {
             return Err("invalid PoolConfig");
         }
+        let auth_version = data[POOL_CFG_AUTH_VERSION_OFF];
+        if auth_version == 0 {
+            if data[POOL_CFG_MEMO_HEAD_OFF..POOL_CONFIG_SIZE].iter().any(|&b| b != 0) {
+                return Err("non-zero PoolConfig history reservation under auth_version == 0");
+            }
+            return Ok(Self::default());
+        }
+        if auth_version != POOL_CFG_AUTH_VERSION_V1 {
+            return Err("unsupported PoolConfig auth_version");
+        }
+        if data[POOL_CFG_AUTH_VERSION_OFF + 1..POOL_CONFIG_SIZE].iter().any(|&b| b != 0) {
+            return Err("non-zero PoolConfig reserved tail under auth_version == 1");
+        }
+        let memo_chain_head = a32(data, POOL_CFG_MEMO_HEAD_OFF);
+        let ct_chain_head = a32(data, POOL_CFG_CT_HEAD_OFF);
+        let auth_memo_count = r_u32(data, POOL_CFG_AUTH_MEMO_COUNT_OFF);
+        let auth_ct_count = r_u32(data, POOL_CFG_AUTH_CT_COUNT_OFF);
+        if auth_memo_count == 0 && memo_chain_head != [0u8; 32] {
+            return Err("non-zero memo_chain_head for zero auth_memo_count");
+        }
+        if auth_ct_count == 0 && ct_chain_head != [0u8; 32] {
+            return Err("non-zero ct_chain_head for zero auth_ct_count");
+        }
         Ok(Self {
+            auth_version,
+            auth_memo_count,
+            auth_ct_count,
+            memo_chain_head,
+            ct_chain_head,
+        })
+    }
+}
+
+/// One rolling SHA-256 history step matching the on-chain `PoolConfig` accumulator bit-for-bit:
+/// `SHA256(stream_tag || program_id || (epoch_le32 || ordinal_le32) || prev_head || serialized_record)`.
+#[inline]
+pub fn compute_history_chain_step(
+    stream_tag: &[u8],
+    program_id: &[u8; 32],
+    epoch: u32,
+    ordinal: u32,
+    prev_head: &[u8; 32],
+    serialized_record: &[u8],
+) -> [u8; 32] {
+    let mut ep_ord = [0u8; 8];
+    ep_ord[0..4].copy_from_slice(&epoch.to_le_bytes());
+    ep_ord[4..8].copy_from_slice(&ordinal.to_le_bytes());
+    sha256_slices(&[stream_tag, program_id, &ep_ord, prev_head, serialized_record])
+}
+
+impl ParsedPoolConfig {
+    pub fn parse_with_history(data: &[u8]) -> Result<(Self, ParsedPoolConfigHistory), &'static str> {
+        let history = ParsedPoolConfigHistory::parse(data)?;
+        let cfg = Self {
             epoch: r_u32(data, 8),
             cfg_bump: data[12],
             paused: data[13],
@@ -124,7 +193,12 @@ impl ParsedPoolConfig {
             active_memo_page: r_u32(data, 160),
             active_ct_page: r_u32(data, 164),
             min_ckpt_interval_slots: r_u64(data, 168),
-        })
+        };
+        Ok((cfg, history))
+    }
+
+    pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
+        Self::parse_with_history(data).map(|(cfg, _)| cfg)
     }
 }
 
@@ -609,12 +683,14 @@ pub enum LedgerError {
     /// produces this; reading again returns the same result unless the endpoint changes its answer.
     Malformed(&'static str),
     /// Every account is well formed, but together they do not describe one chain state: pages
-    /// disagree with the `MaspPool` counters or roots, a page below the active one is not full or
-    /// is missing, an entry points past `MaspPool.next_seq`, or a shard that holds nullifiers has
-    /// no matching `ImtShard` account. This is what a write landing between two reads looks like;
-    /// it is also what an endpoint withholding or substituting pages looks like. The two are told
-    /// apart by re-reading the `MaspPool`: changed bytes mean a race (fetch everything again),
-    /// unchanged bytes mean the endpoint is serving an impossible set (stop).
+    /// disagree with the `MaspPool` / `PoolConfig` counters, roots, or rolling history heads, a
+    /// page below the active one is not full or is missing, an entry points past
+    /// `MaspPool.next_seq`, or a shard that holds nullifiers has no matching `ImtShard` account.
+    /// This is what a write or history catch-up landing between two reads looks like; it is also
+    /// what an endpoint withholding or substituting pages looks like. The two are told apart by
+    /// re-reading BOTH `MaspPool` and `PoolConfig`: changed bytes in either account mean a race
+    /// (fetch everything again), unchanged bytes in both mean the endpoint is serving an impossible
+    /// set (stop).
     InconsistentSnapshot(&'static str),
     /// The snapshot is older than one the caller has already accepted for this epoch
     /// ([`SnapshotFloors`]): a rolled-back or lagging endpoint.
@@ -812,8 +888,10 @@ fn expected_page_list_len(active_page: u32) -> Result<usize, LedgerError> {
 }
 
 fn parse_memo_pages(
+    program_id: &[u8; 32],
     pool: &ParsedMaspPool,
     config: &ParsedPoolConfig,
+    history: &ParsedPoolConfigHistory,
     memo_pages: &[Option<&[u8]>],
 ) -> Result<Vec<CompactMemoEntry>, LedgerError> {
     if memo_pages.len() != expected_page_list_len(config.active_memo_page)? {
@@ -821,6 +899,8 @@ fn parse_memo_pages(
     }
     let active = config.active_memo_page as usize;
     let mut memos = Vec::new();
+    let mut chain_head = [0u8; 32];
+    let mut ordinal: u32 = 0;
     for (pid, page) in memo_pages.iter().enumerate() {
         if page_is_absent(*page) {
             if pid == active {
@@ -851,10 +931,26 @@ fn parse_memo_pages(
         }
         for i in 0..count {
             let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+            if d[off] != 0 || d[off + 5] > MEMO_FLAG_CONTACT_CH {
+                return Err(Malformed("invalid CompactMemoPage entry header"));
+            }
             let global_pos = r_u32(d, off + 1);
             if global_pos >= pool.next_seq {
                 return Err(Inconsistent("CompactMemoPage entry at or beyond MaspPool.next_seq"));
             }
+            if history.auth_version == POOL_CFG_AUTH_VERSION_V1 && ordinal < history.auth_memo_count {
+                chain_head = compute_history_chain_step(
+                    DOM_MEMO_CHAIN,
+                    program_id,
+                    pool.epoch,
+                    ordinal,
+                    &chain_head,
+                    &d[off..off + COMPACT_MEMO_ENTRY],
+                );
+            }
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or(Malformed("CompactMemoPage ordinal overflow"))?;
             let mut view_tag = [0u8; VIEW_TAG_LEN];
             view_tag.copy_from_slice(&d[off + 6..off + 9]);
             let mut payload = [0u8; SELF_BACKUP_LEN];
@@ -862,12 +958,23 @@ fn parse_memo_pages(
             memos.push(CompactMemoEntry { global_pos, flags: d[off + 5], view_tag, payload });
         }
     }
+    if history.auth_memo_count > ordinal {
+        return Err(Inconsistent("PoolConfig.auth_memo_count exceeds observed CompactMemoPage entries"));
+    }
+    if history.auth_version == POOL_CFG_AUTH_VERSION_V1
+        && history.auth_memo_count > 0
+        && chain_head != history.memo_chain_head
+    {
+        return Err(Inconsistent("CompactMemoPage rolling SHA-256 chain head mismatch"));
+    }
     Ok(memos)
 }
 
 fn parse_ct_pages(
+    program_id: &[u8; 32],
     pool: &ParsedMaspPool,
     config: &ParsedPoolConfig,
+    history: &ParsedPoolConfigHistory,
     ct_pages: &[Option<&[u8]>],
 ) -> Result<Vec<CiphertextMailEntry>, LedgerError> {
     if ct_pages.len() != expected_page_list_len(config.active_ct_page)? {
@@ -875,6 +982,8 @@ fn parse_ct_pages(
     }
     let active = config.active_ct_page as usize;
     let mut mails = Vec::new();
+    let mut chain_head = [0u8; 32];
+    let mut ordinal: u32 = 0;
     for (pid, page) in ct_pages.iter().enumerate() {
         if page_is_absent(*page) {
             if pid == active {
@@ -892,10 +1001,10 @@ fn parse_ct_pages(
         }
         let write_off = r_u16(d, 16) as usize;
         let count = r_u16(d, 18) as usize;
-        if !(CT_PAGE_HDR..=CT_PAGE_SIZE).contains(&write_off) {
+        if !(CT_PAGE_HDR..=CT_PAGE_SIZE).contains(&write_off) || count > CT_PAGE_CAP {
             return Err(Malformed("invalid CiphertextPage cursor"));
         }
-        let has_room = write_off + CT_REC_HDR + STEALTH_XWING_MAIL_LEN <= CT_PAGE_SIZE;
+        let has_room = write_off + CT_REC_TOTAL <= CT_PAGE_SIZE;
         if pid < active && has_room {
             return Err(Inconsistent("CiphertextPage below active_ct_page still has room"));
         }
@@ -910,17 +1019,35 @@ fn parse_ct_pages(
                 return Err(Malformed("truncated CiphertextPage record header"));
             }
             let rec_len = r_u16(d, off) as usize;
+            let tree_idx = d[off + 2];
             let kem_mode = d[off + 3];
             let global_pos = r_u32(d, off + 4);
-            if kem_mode != KEM_MODE_XWING
+            let pad = d[off + 11];
+            if tree_idx != 0
+                || kem_mode != KEM_MODE_XWING
                 || rec_len != STEALTH_XWING_MAIL_LEN
+                || pad != 0
                 || off + CT_REC_HDR + rec_len > write_off
+                || d[off + 8..off + 11] != d[off + CT_REC_HDR + 1_120..off + CT_REC_HDR + 1_123]
             {
                 return Err(Malformed("invalid CiphertextPage record"));
             }
             if global_pos >= pool.next_seq {
                 return Err(Inconsistent("CiphertextPage record at or beyond MaspPool.next_seq"));
             }
+            if history.auth_version == POOL_CFG_AUTH_VERSION_V1 && ordinal < history.auth_ct_count {
+                chain_head = compute_history_chain_step(
+                    DOM_MAIL_CHAIN,
+                    program_id,
+                    pool.epoch,
+                    ordinal,
+                    &chain_head,
+                    &d[off..off + CT_REC_TOTAL],
+                );
+            }
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or(Malformed("CiphertextPage ordinal overflow"))?;
             let mut view_tag = [0u8; VIEW_TAG_LEN];
             view_tag.copy_from_slice(&d[off + 8..off + 11]);
             let mut mail = [0u8; STEALTH_XWING_MAIL_LEN];
@@ -933,6 +1060,15 @@ fn parse_ct_pages(
         if off != write_off {
             return Err(Malformed("CiphertextPage record count does not match its write cursor"));
         }
+    }
+    if history.auth_ct_count > ordinal {
+        return Err(Inconsistent("PoolConfig.auth_ct_count exceeds observed CiphertextPage entries"));
+    }
+    if history.auth_version == POOL_CFG_AUTH_VERSION_V1
+        && history.auth_ct_count > 0
+        && chain_head != history.ct_chain_head
+    {
+        return Err(Inconsistent("CiphertextPage rolling SHA-256 chain head mismatch"));
     }
     Ok(mails)
 }
@@ -982,8 +1118,33 @@ impl AudrenLedgerState {
         ct_pages: &[Option<&[u8]>],
         floors: SnapshotFloors,
     ) -> Result<Self, LedgerError> {
+        Self::from_gma_verified_for_program(
+            &DEFAULT_PROGRAM_ID,
+            epoch,
+            pool_data,
+            cfg_data,
+            leaf_pages,
+            memo_pages,
+            ct_pages,
+            floors,
+        )
+    }
+
+    /// Program-aware variant of [`Self::from_gma_verified`] for custom deployments whose rolling
+    /// SHA-256 memo/mail history chains are bound to `program_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gma_verified_for_program(
+        program_id: &[u8; 32],
+        epoch: u32,
+        pool_data: &[u8],
+        cfg_data: &[u8],
+        leaf_pages: &[&[u8]],
+        memo_pages: &[Option<&[u8]>],
+        ct_pages: &[Option<&[u8]>],
+        floors: SnapshotFloors,
+    ) -> Result<Self, LedgerError> {
         let pool = ParsedMaspPool::parse(pool_data).map_err(Malformed)?;
-        let config = ParsedPoolConfig::parse(cfg_data).map_err(Malformed)?;
+        let (config, history) = ParsedPoolConfig::parse_with_history(cfg_data).map_err(Malformed)?;
         if pool.epoch != epoch {
             return Err(Malformed(POOL_OF_ANOTHER_EPOCH));
         }
@@ -993,8 +1154,8 @@ impl AudrenLedgerState {
         floors.check_pool(&pool)?;
         floors.check_config(&config)?;
         let (forest, leaves) = authenticate_leaf_pages(&pool, leaf_pages)?;
-        let memos = parse_memo_pages(&pool, &config, memo_pages)?;
-        let mails = parse_ct_pages(&pool, &config, ct_pages)?;
+        let memos = parse_memo_pages(program_id, &pool, &config, &history, memo_pages)?;
+        let mails = parse_ct_pages(program_id, &pool, &config, &history, ct_pages)?;
         Ok(Self {
             epoch: pool.epoch,
             pool,
@@ -1264,6 +1425,7 @@ pub(crate) mod test_support {
 
     /// Honest account set for a pool holding `leaves`, the given memo/mail entries on page 0 and
     /// the given nullifiers.
+    #[derive(Clone)]
     pub struct Chain {
         /// Epoch the reader asks for (the one its addresses were derived from).
         pub epoch: u32,
@@ -1329,11 +1491,13 @@ mod tests {
     }
 
     fn mail(pos: u32) -> CiphertextMailEntry {
+        let mut raw = [9u8; STEALTH_XWING_MAIL_LEN];
+        raw[1_120..1_123].copy_from_slice(&[4, 5, 6]);
         CiphertextMailEntry {
             global_pos: pos,
             kem_mode: KEM_MODE_XWING,
             view_tag: [4, 5, 6],
-            mail: [9u8; STEALTH_XWING_MAIL_LEN],
+            mail: raw,
         }
     }
 
@@ -1793,5 +1957,112 @@ mod tests {
         let empty = Chain::new(&leaves(3), &[], &[], &[]);
         let mut ledger = empty.ledger(SnapshotFloors::default()).unwrap();
         assert!(empty.spent_set(&mut ledger).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rolling_history_authentication_verifies_prefixes_rejects_tamper_and_binds_program_id() {
+        let mut chain = Chain::new(&leaves(4), &[memo(0), memo(1), memo(2)], &[mail(0), mail(1)], &[]);
+        let memo_page0 = chain.memo_pages[0].as_ref().unwrap();
+        let ct_page0 = chain.ct_pages[0].as_ref().unwrap();
+
+        let compute_memo_head = |pid: &[u8; 32], count: u32| -> [u8; 32] {
+            let mut h = [0u8; 32];
+            for ord in 0..count {
+                let off = COMPACT_MEMO_HDR + (ord as usize) * COMPACT_MEMO_ENTRY;
+                h = compute_history_chain_step(DOM_MEMO_CHAIN, pid, 0, ord, &h, &memo_page0[off..off + COMPACT_MEMO_ENTRY]);
+            }
+            h
+        };
+        let compute_ct_head = |pid: &[u8; 32], count: u32| -> [u8; 32] {
+            let mut h = [0u8; 32];
+            for ord in 0..count {
+                let off = CT_PAGE_HDR + (ord as usize) * CT_REC_TOTAL;
+                h = compute_history_chain_step(DOM_MAIL_CHAIN, pid, 0, ord, &h, &ct_page0[off..off + CT_REC_TOTAL]);
+            }
+            h
+        };
+        let apply_history = |cfg: &mut [u8], ver: u8, mc: u32, mh: [u8; 32], cc: u32, ch: [u8; 32]| {
+            cfg[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32].copy_from_slice(&mh);
+            cfg[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32].copy_from_slice(&ch);
+            cfg[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&mc.to_le_bytes());
+            cfg[POOL_CFG_AUTH_CT_COUNT_OFF..POOL_CFG_AUTH_CT_COUNT_OFF + 4].copy_from_slice(&cc.to_le_bytes());
+            cfg[POOL_CFG_AUTH_VERSION_OFF] = ver;
+        };
+
+        // 1. Full authenticated prefix on canonical DEFAULT_PROGRAM_ID passes
+        let mh3 = compute_memo_head(&DEFAULT_PROGRAM_ID, 3);
+        let ch2 = compute_ct_head(&DEFAULT_PROGRAM_ID, 2);
+        apply_history(&mut chain.cfg, POOL_CFG_AUTH_VERSION_V1, 3, mh3, 2, ch2);
+        let (_, hist) = ParsedPoolConfig::parse_with_history(&chain.cfg).unwrap();
+        assert_eq!(hist.auth_version, 1);
+        assert_eq!(hist.auth_memo_count, 3);
+        assert_eq!(hist.auth_ct_count, 2);
+        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
+
+        // 2. Partial authenticated prefix (e.g. mid catch-up or rollback + new append) passes
+        let mh2 = compute_memo_head(&DEFAULT_PROGRAM_ID, 2);
+        let ch1 = compute_ct_head(&DEFAULT_PROGRAM_ID, 1);
+        apply_history(&mut chain.cfg, POOL_CFG_AUTH_VERSION_V1, 2, mh2, 1, ch1);
+        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
+
+        // 3. Tampering a byte inside the authenticated memo prefix is rejected as InconsistentSnapshot
+        let mut bad_memo = chain.clone();
+        bad_memo.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR + 10] ^= 0x01;
+        assert!(matches!(
+            bad_memo.ledger(SnapshotFloors::default()).err(),
+            Some(LedgerError::InconsistentSnapshot("CompactMemoPage rolling SHA-256 chain head mismatch"))
+        ));
+
+        // 4. Tampering a byte inside the authenticated mail prefix is rejected as InconsistentSnapshot
+        let mut bad_ct = chain.clone();
+        bad_ct.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + CT_REC_HDR + 10] ^= 0x01;
+        assert!(matches!(
+            bad_ct.ledger(SnapshotFloors::default()).err(),
+            Some(LedgerError::InconsistentSnapshot("CiphertextPage rolling SHA-256 chain head mismatch"))
+        ));
+
+        // 5. auth_count ahead of observed entries is rejected as InconsistentSnapshot
+        let mut ahead = chain.clone();
+        apply_history(&mut ahead.cfg, POOL_CFG_AUTH_VERSION_V1, 4, mh3, 2, ch2);
+        assert!(matches!(
+            ahead.ledger(SnapshotFloors::default()).err(),
+            Some(LedgerError::InconsistentSnapshot("PoolConfig.auth_memo_count exceeds observed CompactMemoPage entries"))
+        ));
+
+        // 6. auth_version > 1 and non-zero v0 reservation fail closed as Malformed
+        let mut bad_ver = chain.clone();
+        bad_ver.cfg[POOL_CFG_AUTH_VERSION_OFF] = 2;
+        assert!(matches!(bad_ver.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
+        let mut dirty_v0 = chain.clone();
+        dirty_v0.cfg[POOL_CFG_AUTH_VERSION_OFF] = 0;
+        assert!(matches!(dirty_v0.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
+
+        // 7. Strict record header checks: bad tree_idx, bad flags, mismatched mail view_tag, non-zero pad
+        let mut bad_tree = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
+        bad_tree.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR] = 1;
+        assert!(matches!(bad_tree.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
+        let mut bad_flag = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
+        bad_flag.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR + 5] = 5;
+        assert!(matches!(bad_flag.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
+        let mut bad_vt = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
+        bad_vt.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + 8] ^= 0xff;
+        assert!(matches!(bad_vt.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
+        let mut bad_pad = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
+        bad_pad.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + 11] = 1;
+        assert!(matches!(bad_pad.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
+
+        // 8. Program-aware verification binds custom program_id
+        let custom_pid = [0x7Au8; 32];
+        let cmh = compute_memo_head(&custom_pid, 3);
+        let cch = compute_ct_head(&custom_pid, 2);
+        let mut custom_chain = Chain::new(&leaves(4), &[memo(0), memo(1), memo(2)], &[mail(0), mail(1)], &[]);
+        apply_history(&mut custom_chain.cfg, POOL_CFG_AUTH_VERSION_V1, 3, cmh, 2, cch);
+        let lp: Vec<&[u8]> = custom_chain.leaf_pages.iter().map(|v| v.as_slice()).collect();
+        let mp: Vec<Option<&[u8]>> = custom_chain.memo_pages.iter().map(|o| o.as_deref()).collect();
+        let cp: Vec<Option<&[u8]>> = custom_chain.ct_pages.iter().map(|o| o.as_deref()).collect();
+        assert!(AudrenLedgerState::from_gma_verified_for_program(
+            &custom_pid, 0, &custom_chain.pool, &custom_chain.cfg, &lp, &mp, &cp, SnapshotFloors::default()
+        ).is_ok());
+        assert!(custom_chain.ledger(SnapshotFloors::default()).is_err());
     }
 }

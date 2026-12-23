@@ -1,4 +1,11 @@
-import { AudrenLedgerState, StaleLedgerSnapshotError, type GmaRpcAccountReader, type LedgerFloors } from "@audren-xyz/sdk";
+import {
+  AudrenLedgerState,
+  StaleLedgerSnapshotError,
+  clearSenderBearerScanCache,
+  clearVerifiedLedgerPageCache,
+  type GmaRpcAccountReader,
+  type LedgerFloors,
+} from "@audren-xyz/sdk";
 
 /**
  * Highest pool counters this wallet has accepted, per cluster, program and epoch. An RPC endpoint (or a
@@ -86,6 +93,8 @@ export function raiseLedgerFloor(
 export function resetLedgerFloor(storage: FloorStorage | null, cluster: string, programId: string, epoch: number): void {
   const key = floorKey(cluster, programId, epoch);
   sessionFloors.delete(key);
+  clearVerifiedLedgerPageCache();
+  clearSenderBearerScanCache();
   try {
     storage?.removeItem(key);
   } catch {

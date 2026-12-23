@@ -53,8 +53,8 @@ export type ProofSuiteId = (typeof PROOF_SUITE)[keyof typeof PROOF_SUITE];
 export const MAX_ROUTER_ACCOUNTS = 64;
 
 /** Canonical `audren_prover.wasm` integrity pins (`0 B` proving key — zero trusted setup!). */
-export const CANONICAL_WASM_BYTES = 636_513;
-export const CANONICAL_WASM_SHA256 = "149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15";
+export const CANONICAL_WASM_BYTES = 652_586;
+export const CANONICAL_WASM_SHA256 = "52c3a69d6b70a5f5fd3837beaf3744d1024eb7b47759011171e292dde50091c3";
 export const CANONICAL_PROVING_KEY_BYTES = 0;
 
 /** Canonical 19 PDA seeds (`audren_*`, 100% disjoint). */
@@ -101,6 +101,16 @@ export const MAGIC = {
 } as const;
 
 export const POOL_CONFIG_SIZE = 256;
+/** On-chain rolling SHA-256 history authentication fields in `PoolConfig[176..256]`. */
+export const POOL_CFG_MEMO_HEAD_OFF = 176;
+export const POOL_CFG_CT_HEAD_OFF = 208;
+export const POOL_CFG_AUTH_MEMO_COUNT_OFF = 240;
+export const POOL_CFG_AUTH_CT_COUNT_OFF = 244;
+export const POOL_CFG_AUTH_VERSION_OFF = 248;
+export const POOL_CFG_AUTH_VERSION_V1 = 1;
+export const HISTORY_CATCH_UP_MODE = 1;
+export const DOM_MEMO_CHAIN = "AUDREN-MEMO-V1|";
+export const DOM_MAIL_CHAIN = "AUDREN-MAIL-V1|";
 export const IMT_SHARD_SIZE = 1_056;
 export const MASP_POOL_HDR = 64;
 export const MASP_ACT_BP_OFF = 64;
@@ -159,6 +169,8 @@ export const STEALTH_DIR_SIZE = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,296 B
 export const CT_PAGE_HDR = 48;
 export const CT_PAGE_SIZE = 9_600;
 export const CT_REC_HDR = 12;
+export const CT_REC_TOTAL = CT_REC_HDR + STEALTH_XWING_MAIL_LEN; // 1,178 B
+export const CT_PAGE_CAP = 8; // floor((9,600 - 48) / 1,178) = 8
 
 export const ASSET_VAULT_SIZE = 288;
 export const CARD_ACCOUNT_SIZE = 288;
@@ -436,6 +448,7 @@ export const CU_LIMITS = {
   REGISTER_VAULT: 80_000,
   DEPOSIT: 120_000,
   INIT_PAGE: 30_000,
+  HISTORY_CATCH_UP: 60_000,
   UPLOAD_CHUNK: 20_000,
   SPEND_UNION: 1_380_000,
   START_RESUMABLE: 1_300_000,

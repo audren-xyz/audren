@@ -1,0 +1,133 @@
+name: Verifier Assurance (Miri, Mutation, Fuzz, & Continuity)
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  miri-verifier-unsafe:
+    name: Date-Pinned Nightly Miri (Verifier Unsafe Inventory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install date-pinned nightly-2026-04-07 with miri + rust-src
+        run: |
+          rustup toolchain install nightly-2026-04-07 --profile minimal --component miri,rust-src
+          rustc +nightly-2026-04-07 --version
+          cargo +nightly-2026-04-07 miri --version
+      - name: Run Miri over verifier unsafe paths & cleanup helpers (asserting nonzero executed count)
+        run: |
+          set -euo pipefail
+          OUT="$(cargo +nightly-2026-04-07 miri test -p audren-stark-core --features prover,wallet -- \
+            miri_verifier_unsafe_paths_and_cleanups \
+            internal_verifier_helper_error_codes_and_invariants 2>&1 | tee /dev/stderr)"
+          python3 - "$OUT" <<'PY'
+          import re, sys
+          m = re.search(r"test result: ok\. (\d+) passed; 0 failed;", sys.argv[1])
+          if not m or int(m.group(1)) < 2:
+              sys.exit(f"Expected >= 2 executed Miri tests, output was:\n{sys.argv[1][-1000:]}")
+          print(f"Verified {m.group(1)} Miri tests passed with 0 UB.")
+          PY
+
+  verifier-mutation-and-fuzz:
+    name: Verifier Check-Disabling Mutations & Zero-Panic Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Bounded zero-panic fuzz over all verifier entrypoints & program parsers
+        run: |
+          set -euo pipefail
+          AUDREN_FUZZ_ITERS=1024 cargo test -p audren-stark-core --features prover,wallet --release --test fuzz_verifier_zero_panic
+          cargo test --manifest-path program/Cargo.toml
+      - name: Check-disabling mutation testing on audren-stark-core verifier checks
+        run: |
+          set -euo pipefail
+          python3 scripts/mutate-verifier.py --target stark-core --test-filter "verifier_error_code_40_matrix internal_verifier_helper_error_codes_and_invariants" --timeout-sec 90
+
+  verifiable-elf-continuity:
+    name: Verifiable Docker ELF Live-State Continuity Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Build deterministic Docker sBPFv3 ELF + mock test programs & stamp unified manifest
+        run: |
+          set -euo pipefail
+          mkdir -p program/target/deploy target/deploy
+          docker run --rm --entrypoint bash \
+            -v "${{ github.workspace }}:/build" \
+            -w /build \
+            solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
+            -c "set -euo pipefail; \
+              (cd /build/program && cargo-build-sbf --arch v3 --tools-version v1.57 -- --locked) && \
+              cp /build/program/target/deploy/audren.so /build/target/deploy/audren.so && \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-router/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-cpi-caller/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              chmod 644 /build/program/target/deploy/audren.so /build/target/deploy/*.so" \
+            2>&1 | tee /tmp/verifiable-continuity.log
+          if grep -q "Stack offset of" /tmp/verifiable-continuity.log; then
+            echo "::error::sBPFv3 4 KiB stack-frame overflow warning detected"
+            exit 1
+          fi
+          python3 scripts/build-sbf.py --check-elf program/target/deploy/audren.so > /tmp/elf-info.json
+          python3 idl/verify-idl.py --require-elf program/target/deploy/audren.so
+          COMMIT="$(git rev-parse HEAD)"
+          python3 - "$COMMIT" /tmp/elf-info.json <<'PY'
+          import datetime, json, pathlib, re, subprocess, sys
+          commit = sys.argv[1]
+          info = json.loads(pathlib.Path(sys.argv[2]).read_text())
+          version = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pathlib.Path("program/Cargo.toml").read_text()).group(1)
+          git_obj = lambda spec: subprocess.check_output(["git", "rev-parse", spec], text=True).strip()
+          meta = {
+              "schema_version": 2,
+              "version": version,
+              "head_commit": commit,
+              "program_tree": git_obj(f"{commit}:program"),
+              "core_tree": git_obj(f"{commit}:crates/audren-core"),
+              "stark_core_tree": git_obj(f"{commit}:crates/audren-stark-core"),
+              "root_cargo_toml_blob": git_obj(f"{commit}:Cargo.toml"),
+              "elf_sha256": info["elf_sha256"],
+              "executable_hash": info["executable_hash"],
+              "elf_bytes": info["elf_bytes"],
+              "worktree_clean": True,
+              "agave_version": "4.3.0",
+              "tools_version": "v1.57",
+              "sbf_arch": "v3",
+              "base_image": "solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd",
+              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          pathlib.Path("program/target/deploy/audren.verifiable.json").write_text(json.dumps(meta, indent=2) + "\n")
+          PY
+      - name: Fetch immutable v1.0.0 baseline ELF for 16-account live-state upgrade continuity
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/audren-xyz/audren/releases/download/v1.0.0/audren.so" -o /tmp/audren-v1.0.0.so
+          echo "395c541bfcc6556c253b2e90ff8e7535f0597230593d820b617b0e44618b5f99  /tmp/audren-v1.0.0.so" | sha256sum -c -
+      - name: Run manifest-verified LiteSVM live-state continuity & cross-SDK suites
+        env:
+          AUDREN_VERIFIABLE_ELF: program/target/deploy/audren.so
+          AUDREN_VERIFIABLE_MANIFEST: program/target/deploy/audren.verifiable.json
+          AUDREN_BASELINE_V1_0_0_ELF: /tmp/audren-v1.0.0.so
+          AUDREN_WRITE_CONTINUITY_RECEIPT: "1"
+        run: |
+          set -euo pipefail
+          cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
+          cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audren-continuity-receipt-${{ github.sha }}
+          path: |
+            program/target/deploy/audren.verifiable.json
+            program/target/deploy/audren.continuity.json
+          retention-days: 90

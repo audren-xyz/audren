@@ -1226,7 +1226,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code style={{ whiteSpace: "nowrap" }}>GET /v1/ledger/pages</code></td>
-                    <td>Optional public read-only route serving paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots; when an RPC reader is provided, wallets verify leaf and nullifier pages against the on-chain roots that RPC returns. Memo and mail pages are checked for structure and completeness only.</td>
+                    <td>Optional public read-only route serving paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots (with optional <code>snapshotId</code> pinning); when an RPC reader is provided, wallets verify leaf and nullifier pages against on-chain roots and covered memo/mail prefixes against rolling SHA-256 heads in <code>PoolConfig</code>, fetching mutable active pages and any uncovered records directly from their RPC.</td>
                   </tr>
                 </tbody>
               </table>

@@ -60,11 +60,14 @@ import {
   buildCreateAtaIdempotentIx,
   buildSetComputeUnitPriceIx,
   buildSystemTransferIx,
+  bytesEqual,
   bytesToBase64,
   bytesToHex,
   cardAtaPda,
   cardPda,
   checkDefiSettlementTxFit,
+  clearSenderBearerScanCache,
+  clearVerifiedLedgerPageCache,
   compileLegacyMessage,
   compileV1Message,
   computeCardConfigHash,
@@ -98,6 +101,7 @@ import {
   extractBearerLinkFromUrl,
   extractTxViewKeyFromUrl,
   fetchBounded,
+  findNextFreshCardNonce,
   findNextUnusedCardNonce,
   formatTokenAmount,
   generateEd25519Signer,
@@ -144,6 +148,7 @@ import {
   serializeLegacyTransaction,
   serializeV1Transaction,
   shortMintLabel,
+  signCardColdReclaim,
   stealthDirPda,
   vaultAuthPda,
   verifyCardReclaimSig,
@@ -184,10 +189,13 @@ import {
 import {
   CARD_TAP_FLOOR_PREFIX,
   SAVED_BEARER_LINKS_KEY,
+  advanceWalletRestoreGeneration,
   canReuseWithdrawalPreview,
   clusterCardNonceOffset,
   computeDirectSelfPayFundingLamports,
   computeMaxSpendableWithFee,
+  evaluateCardTapEligibility,
+  exportCardTapFloorsStrict,
   feeBasisLabel,
   firstSolPaymentRefusal,
   formatTransferFeeKey,
@@ -197,15 +205,19 @@ import {
   claimLinkIsFunded,
   loadBearerLinks,
   loadPendingDefiTickets,
+  markCardLocalCreated,
   mergeBearerLinkLists,
   mergeRestoredBearerLinksLocked,
   mutateBearerLinksLocked,
   parseStrictWebAmount,
   planScopedBackupContactsRestore,
   readCardTapFloor,
+  readWalletRestoreGeneration,
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
+  restoreCardTapFloorsLocked,
+  selectAtomicOrSplitReclaimPlan,
   newImtShardsOf,
   quotedNotes,
   shownQuote,
@@ -218,6 +230,8 @@ import {
   upsertPendingDefiTicketLocked,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
+  walletRestoreGenLockName,
+  type CardTapEligibility,
   type PendingDefiTicketRecord,
   type ResolvedWithdrawalPlan,
   type SavedBearerLinkRecord,
@@ -269,7 +283,11 @@ import { STALE_LEDGER_EXPLANATION, StaleLedgerError, resetLedgerFloor, syncLedge
 import { MIN_VAULT_PASSPHRASE_LENGTH, VAULT_PASSPHRASE_KDF } from "@/lib/sealed-storage";
 import { walletEntryName, walletScopedStorage, type WalletStorage } from "@/lib/wallet-scope";
 import { isCompletePayment, scheduleFeePreview } from "@/lib/fee-preview";
-import { holdLock, runIfFree } from "@/lib/named-lock";
+import { hasOriginWebLocks, holdLock, runExclusive, runIfFree } from "@/lib/named-lock";
+
+function monotonicNowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
 import { confirmSentTransaction, signatureFromSignedWire, wireUsesBlockhash } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
@@ -528,58 +546,132 @@ function readCardNonceMap(storage: Pick<Storage, "getItem"> | null): Record<stri
   }
 }
 
-function exportAllCardTapFloors(s: Storage | null, nonceMap: Record<string, number>): Record<string, number> {
-  const out: Record<string, number> = {};
-  if (s) {
-    for (let i = 0; i < s.length; i++) {
-      const k = s.key(i);
-      if (k && k.startsWith(CARD_TAP_FLOOR_PREFIX)) {
-        const val = Number(s.getItem(k) ?? "0");
-        if (Number.isInteger(val) && val > 0) out[k.slice(CARD_TAP_FLOOR_PREFIX.length)] = val;
-      }
-    }
-  }
-  for (const [k, v] of Object.entries(nonceMap)) {
-    if (Number.isInteger(v) && v >= 0) out[`__nonce__:${k}`] = v;
-  }
-  return out;
+interface DerivedCardMeta {
+  cardId: Uint8Array;
+  wotsRoot: Uint8Array;
+  recoveryRoot: Uint8Array;
+  configHash: Uint8Array;
+  cPda: string;
+  cAta: string;
+  deriveMs: number;
 }
 
-function restoreAllCardTapFloors(
-  s: Storage | null,
-  raw: Record<string, number> | undefined,
-): {
-  nonces: Record<string, number>;
-  attemptedFloors: number;
-  failedFloors: number;
-} {
-  const nonces: Record<string, number> = {};
-  let attemptedFloors = 0;
-  let failedFloors = 0;
-  if (!raw || typeof raw !== "object") {
-    return { nonces, attemptedFloors, failedFloors };
+let sharedCardTreeWorker: Worker | null = null;
+let cardTreeReqId = 1;
+const cardTreePending = new Map<
+  number,
+  { resolve: (v: DerivedCardMeta) => void; reject: (e: Error) => void }
+>();
+
+function deriveCardMetaOffThread(params: {
+  masterSeed32: Uint8Array;
+  effectiveCardNonce: number;
+  assetKind: number;
+  mintKey: Uint8Array;
+  reclaimDest: string;
+  inactivitySlots: bigint;
+  programId: string;
+}): Promise<DerivedCardMeta> {
+  const runSync = (): DerivedCardMeta => {
+    const t0 = performance.now();
+    const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(params.masterSeed32, params.effectiveCardNonce);
+    const cardId = deriveCardId({
+      cardSeed,
+      recoverySeed,
+      nonce32,
+      assetKind: params.assetKind,
+      mintKey: params.mintKey,
+      reclaimDest: params.reclaimDest,
+      inactivitySlots: params.inactivitySlots,
+    });
+    const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
+    const configHash = computeCardConfigHash({
+      assetKind: params.assetKind,
+      mintKey: params.mintKey,
+      wotsRoot: signer.root,
+      recoveryRoot: signer.recoveryRoot,
+      reclaimDest: params.reclaimDest,
+      inactivitySlots: params.inactivitySlots,
+    });
+    const cPda = cardPda(params.programId, cardId, configHash).address;
+    const cAta = cardAtaPda(params.programId, cPda).address;
+    cardSeed.fill(0);
+    recoverySeed.fill(0);
+    return {
+      cardId,
+      wotsRoot: signer.root.slice(),
+      recoveryRoot: signer.recoveryRoot.slice(),
+      configHash,
+      cPda,
+      cAta,
+      deriveMs: performance.now() - t0,
+    };
+  };
+
+  if (typeof window === "undefined" || typeof Worker === "undefined") {
+    return Promise.resolve(runSync());
   }
-  for (const [k, v] of Object.entries(raw)) {
-    if (!Number.isInteger(v) || v < 0) continue;
-    if (k.startsWith("__nonce__:")) {
-      nonces[k.slice("__nonce__:".length)] = v;
-    } else {
-      attemptedFloors += 1;
-      if (!s) {
-        failedFloors += 1;
-        continue;
-      }
-      const prev = readCardTapFloor(s, k);
-      if (v <= prev) continue;
-      try {
-        s.setItem(`${CARD_TAP_FLOOR_PREFIX}${k}`, String(v));
-        if (readCardTapFloor(s, k) < v) failedFloors += 1;
-      } catch {
-        failedFloors += 1;
-      }
+  try {
+    if (!sharedCardTreeWorker) {
+      const w = new Worker(new URL("./demo/card-tree.worker.ts", import.meta.url), { type: "module" });
+      w.onmessage = (ev: MessageEvent) => {
+        const msg = ev.data;
+        if (!msg || typeof msg.id !== "number") return;
+        const slot = cardTreePending.get(msg.id);
+        if (!slot) return;
+        cardTreePending.delete(msg.id);
+        if (msg.ok) {
+          slot.resolve({
+            cardId: new Uint8Array(msg.cardId),
+            wotsRoot: new Uint8Array(msg.wotsRoot),
+            recoveryRoot: new Uint8Array(msg.recoveryRoot),
+            configHash: new Uint8Array(msg.configHash),
+            cPda: String(msg.cPda),
+            cAta: String(msg.cAta),
+            deriveMs: Number(msg.deriveMs ?? 0),
+          });
+        } else {
+          slot.reject(new Error(msg.error ?? "Card tree worker failed"));
+        }
+      };
+      w.onerror = () => {
+        if (sharedCardTreeWorker === w) sharedCardTreeWorker = null;
+        try { w.terminate(); } catch { /* ignore */ }
+        for (const [id, slot] of Array.from(cardTreePending.entries())) {
+          cardTreePending.delete(id);
+          slot.reject(new Error("Card tree worker failed"));
+        }
+      };
+      sharedCardTreeWorker = w;
     }
+    const id = cardTreeReqId++;
+    const seedCopy = new Uint8Array(params.masterSeed32);
+    const mintCopy = new Uint8Array(params.mintKey);
+    return new Promise<DerivedCardMeta>((resolve, reject) => {
+      cardTreePending.set(id, { resolve, reject });
+      try {
+        sharedCardTreeWorker!.postMessage(
+          {
+            id,
+            masterSeed32: seedCopy,
+            effectiveCardNonce: params.effectiveCardNonce,
+            assetKind: params.assetKind,
+            mintKey: mintCopy,
+            reclaimDest: params.reclaimDest,
+            inactivitySlots: params.inactivitySlots.toString(),
+            programId: params.programId,
+          },
+          [seedCopy.buffer, mintCopy.buffer],
+        );
+      } catch {
+        cardTreePending.delete(id);
+        if (seedCopy.byteLength > 0) seedCopy.fill(0);
+        resolve(runSync());
+      }
+    }).catch(() => runSync());
+  } catch {
+    return Promise.resolve(runSync());
   }
-  return { nonces, attemptedFloors, failedFloors };
 }
 
 function summarizeBearerLinkAmount(
@@ -756,6 +848,9 @@ export function DemoExperience() {
     setPendingBurner(null);
     setPendingDefiTickets([]);
     setStealthDirStatus("none");
+    verifiedCardMetaRef.current.clear();
+    clearVerifiedLedgerPageCache();
+    clearSenderBearerScanCache();
     setCardLiveInfo(null);
     setDiscoveredActiveCards([]);
     setSelectedDiscoveredCard(null);
@@ -931,7 +1026,9 @@ export function DemoExperience() {
     exists: boolean;
     balance: bigint;
     nextTap: number;
+    tapEligibility: CardTapEligibility;
   } | null>(null);
+  const verifiedCardMetaRef = useRef<Map<string, DerivedCardMeta>>(new Map());
   const [discoveredActiveCards, setDiscoveredActiveCards] = useState<DiscoveredSpendingCard[]>([]);
   const [selectedDiscoveredCard, setSelectedDiscoveredCard] = useState<DiscoveredSpendingCard | null>(null);
   const [cardDiscoveryWarnings, setCardDiscoveryWarnings] = useState<string[]>([]);
@@ -1919,25 +2016,26 @@ export function DemoExperience() {
     const effectiveCardNonce = matchedSelected
       ? matchedSelected.effectiveCardNonce
       : cardNonce + clusterCardNonceOffset(reqCluster);
-    const card = wallet.deriveSpendingCard({
-      cardNonce: effectiveCardNonce,
-      assetKind,
-      mintKey,
-      reclaimDest,
-      inactivitySlots,
-    });
-    const cfgHash = computeCardConfigHash({
-      assetKind,
-      mintKey,
-      wotsRoot: card.root,
-      recoveryRoot: card.recoveryRoot,
-      reclaimDest,
-      inactivitySlots,
-    });
-    const cPda = cardPda(AUDREN.programId, card.cardId, cfgHash).address;
-    const cAta = cardAtaPda(AUDREN.programId, cPda).address;
 
     try {
+      const metaKey = `${walletId}|${reqCluster}|${effectiveCardNonce}|${assetKind}|${bytesToHex(mintKey)}|${reclaimDest}|${inactivitySlots.toString()}`;
+      let meta = verifiedCardMetaRef.current.get(metaKey);
+      if (!meta) {
+        meta = await deriveCardMetaOffThread({
+          masterSeed32: wallet.masterSeed,
+          effectiveCardNonce,
+          assetKind,
+          mintKey,
+          reclaimDest,
+          inactivitySlots,
+          programId: AUDREN.programId,
+        });
+        if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
+        verifiedCardMetaRef.current.set(metaKey, meta);
+      }
+      const cPda = meta.cPda;
+      const cAta = meta.cAta;
+
       // A Card's balance and tap counter can only be read at the Card's own address; these reads show the RPC
       // provider which Card this session is looking at. They run only on the Card tab.
       const [cInfo, balInfo, cardRent] = await Promise.all([
@@ -1953,16 +2051,28 @@ export function DemoExperience() {
           const parsed = parseCardState(cInfo.data);
           if (parsed.tombstone) {
             status = "closed";
-          } else {
+          } else if (
+            bytesEqual(parsed.cardId, meta.cardId) &&
+            bytesEqual(parsed.wotsRoot, meta.wotsRoot) &&
+            bytesEqual(parsed.recoveryRoot, meta.recoveryRoot) &&
+            bytesEqual(parsed.configHash, meta.configHash)
+          ) {
             status = "active";
             chainTap = parsed.nextTap;
+          } else {
+            status = "uninitialized";
           }
         } catch {
           status = "uninitialized";
         }
       }
       const exists = status === "active";
-      const nextTap = Math.max(chainTap, readCardTapFloor(walletStore(), cPda));
+      const tapEligibility = evaluateCardTapEligibility({
+        storage: walletStore(),
+        cardAddress: cPda,
+        chainNextTap: chainTap,
+      });
+      const nextTap = tapEligibility.safeNextTap;
       let balance = 0n;
       if (isSol && typeof balInfo === "bigint") {
         balance = exists && balInfo > cardRent ? balInfo - cardRent : 0n;
@@ -1971,16 +2081,16 @@ export function DemoExperience() {
       }
 
       setCardLookupError(null);
-      setCardLiveInfo({ address: cPda, reclaimDest, status, exists, balance, nextTap });
+      setCardLiveInfo({ address: cPda, reclaimDest, status, exists, balance, nextTap, tapEligibility });
       setDiscoveredActiveCards((prev) =>
         prev.flatMap((c) =>
-          c.address !== cPda ? [c] : exists ? [{ ...c, balance, nextTap, remainingTaps: Math.max(0, CARD_MAX_TAPS - nextTap) }] : [],
+          c.address !== cPda ? [c] : exists ? [{ ...c, balance, nextTap, remainingTaps: tapEligibility.remainingTaps }] : [],
         ),
       );
 
-      // On fresh devices where Card #0 is permanently closed (AUDRCDCL tombstone), automatically advance to the next usable slot!
+      // On fresh devices where Card #0 is permanently closed (AUDRCDCL tombstone), automatically advance to the next fresh slot!
       if (status === "closed" && !hasExplicitCardNonce) {
-        void findNextUnusedCardNonce(wallet.masterSeed, rpc, {
+        void findNextFreshCardNonce(wallet.masterSeed, rpc, {
           assetKind,
           mintKey,
           reclaimDest,
@@ -1988,7 +2098,6 @@ export function DemoExperience() {
           cluster: reqCluster,
           programId: AUDREN.programId,
           startDisplayNonce: cardNonce + 1,
-          maxScan: 8,
         })
           .then((nextSlot) => {
             if (seq === cardRefreshSeqRef.current && activeClusterRef.current === reqCluster) {
@@ -2010,7 +2119,7 @@ export function DemoExperience() {
       setCardLiveInfo(null);
       setCardLookupError(explainOperationError(e));
     }
-  }, [wallet, activeCardAsset, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, walletStore]);
+  }, [wallet, walletId, activeCardAsset, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, walletStore]);
 
   useEffect(() => {
     if (mode !== "wallet" || walletTab !== "card") return;
@@ -3821,7 +3930,7 @@ export function DemoExperience() {
           contacts: [],
           pendingOps: [],
           history: [],
-          cardNextTap: exportAllCardTapFloors(storage, cardNonceMap),
+          cardNextTap: exportCardTapFloorsStrict(storage, cardNonceMap),
           permissionsState: {
             contactsByCluster,
             bearerLinks: mergeBearerLinkLists(loadBearerLinks(storage), savedBearerLinks),
@@ -3864,13 +3973,35 @@ export function DemoExperience() {
       const payload = await decryptVaultBackup(JSON.parse(txt), pwd);
       const parsed = parseSeedHex(payload.seedHex);
       const cleanHex = bytesToHex(parsed);
-      const vaultStorage = await storageForRestoredSeed();
-      const persistedSeed = await storeSeedInVault(cleanHex);
-      if (persistedSeed) loadedSeedRef.current = cleanHex;
       const sameSeed = cleanHex.toLowerCase() === seedHex.toLowerCase();
       // The backup's records are stored under the wallet the backup's seed derives, never under the one it replaces.
       const restoredWalletId = bytesToHex(digestToBytes(AudrenWallet.fromSeed(parsed).ownerPk));
-      const storage = vaultStorage ? walletScopedStorage(vaultStorage, restoredWalletId) : null;
+      const warnings: string[] = [];
+
+      // Acquire wallet-level restore-generation lock OUTERMOST (before vault lock and per-card locks)
+      // so raw-seed/backup restoration never deadlocks against `storeSeedInVault` or `guardedVaultWrite`.
+      const { persistedSeed, storage, cardRestore } = await runExclusive(
+        walletRestoreGenLockName(restoredWalletId),
+        async () => {
+          const vaultStorage = await storageForRestoredSeed();
+          const scoped = vaultStorage ? walletScopedStorage(vaultStorage, restoredWalletId) : null;
+          // Advance & read back wallet-local restore generation BEFORE activating the restored seed so all
+          // prior local Spending Card provenance (including cards omitted from older backups) is invalidated.
+          const genAdvance = advanceWalletRestoreGeneration(scoped);
+          if (!genAdvance.ok) {
+            warnings.push(
+              "could not persist local Spending Card restore generation — existing Cards stay reclaim-only until reclaimed and replaced",
+            );
+          }
+          const persisted = await storeSeedInVault(cleanHex);
+          if (persisted) loadedSeedRef.current = cleanHex;
+          const restoredCards = await restoreCardTapFloorsLocked(scoped, payload.cardNextTap, (cPda, fn) =>
+            guardedVaultWrite(`audren-card-tap:${cPda}`, fn),
+          );
+          return { persistedSeed: persisted, storage: scoped, cardRestore: restoredCards };
+        },
+      );
+
       // With no vault the records only reach memory. For another wallet the load effect is told to keep them;
       // for the wallet already active it does not run, and nothing must outlive the next network switch.
       if (!storage && !sameSeed) memoryRestoreRef.current = restoredWalletId;
@@ -3880,7 +4011,6 @@ export function DemoExperience() {
       setSeedPersisted(persistedSeed);
       setSeedBackupAck(true);
 
-      const warnings: string[] = [];
       const restoredItems: string[] = [persistedSeed ? "seed" : "seed (in-memory only)"];
       if (!persistedSeed) {
         warnings.push("browser storage blocked saving the seed (active for this tab only)");
@@ -3915,13 +4045,12 @@ export function DemoExperience() {
         warnings.push("browser storage blocked saving restored contacts");
       }
 
-      const cardRestore = restoreAllCardTapFloors(storage, payload.cardNextTap);
       if (cardRestore.failedFloors > 0) {
         warnings.push(
-          `browser storage blocked saving ${cardRestore.failedFloors} of ${cardRestore.attemptedFloors} Spending Card tap floor(s) — refresh Card state on-chain before tapping`,
+          `browser storage blocked saving ${cardRestore.failedFloors} of ${cardRestore.attemptedFloors} Spending Card counter(s) — restored Cards are reclaim-only; reclaim funds and open a fresh Card`,
         );
       } else if (cardRestore.attemptedFloors > 0) {
-        restoredItems.push("Card tap floors");
+        restoredItems.push("Card counters (reclaim-only until replaced)");
       }
       if (Object.keys(cardRestore.nonces).length > 0) {
         const mergedNonces = { ...(sameSeed ? cardNonceMap : readCardNonceMap(storage)), ...cardRestore.nonces };
@@ -5052,7 +5181,7 @@ export function DemoExperience() {
   // TAB 3: LIVE ON-CHAIN 1,024-TAP WOTS+ SPENDING CARD (0x0C / 0x0F / 0x11)
   // =========================================================================
 
-  function getActiveCardContext() {
+  async function resolveActiveCardContext() {
     if (!wallet || !activeCardAsset || !connectedPubkey) throw new Error("Connect wallet first.");
     const isSol = Boolean(activeCardAsset.isNativeSol);
     const assetKind = isSol
@@ -5075,35 +5204,55 @@ export function DemoExperience() {
     const effectiveCardNonce = matchedSelected
       ? matchedSelected.effectiveCardNonce
       : cardNonce + clusterCardNonceOffset(cluster);
-    // First derive cardId & PDA so we can read the persisted monotonic tap floor (prevents WOTS+ reuse on retry!)
-    const probeCard = wallet.deriveSpendingCard({
-      cardNonce: effectiveCardNonce,
+    const metaKey = `${walletId}|${cluster}|${effectiveCardNonce}|${assetKind}|${bytesToHex(mintKey)}|${reclaimDest}|${inactivitySlots.toString()}`;
+    const cachedMeta = verifiedCardMetaRef.current.get(metaKey);
+    const meta =
+      cachedMeta ??
+      (await deriveCardMetaOffThread({
+        masterSeed32: wallet.masterSeed,
+        effectiveCardNonce,
+        assetKind,
+        mintKey,
+        reclaimDest,
+        inactivitySlots,
+        programId: AUDREN.programId,
+      }));
+    if (!cachedMeta) verifiedCardMetaRef.current.set(metaKey, meta);
+    return {
+      isSol,
       assetKind,
       mintKey,
+      defaultReclaimDest,
       reclaimDest,
       inactivitySlots,
-    });
-    const cfgHash = computeCardConfigHash({
-      assetKind,
-      mintKey,
-      wotsRoot: probeCard.root,
-      recoveryRoot: probeCard.recoveryRoot,
-      reclaimDest,
-      inactivitySlots,
-    });
-    const cPda = cardPda(AUDREN.programId, probeCard.cardId, cfgHash).address;
-    const cAta = cardAtaPda(AUDREN.programId, cPda).address;
-    const persistedFloor = readCardTapFloor(walletStore(), cPda);
-    const safeNextTap = Math.max(cardLiveInfo?.address === cPda ? cardLiveInfo.nextTap : 0, persistedFloor);
-    const card = wallet.deriveSpendingCard({
-      cardNonce: effectiveCardNonce,
-      assetKind,
-      mintKey,
-      reclaimDest,
-      inactivitySlots,
-      persistedNextTap: safeNextTap,
-    });
-    return { isSol, assetKind, reclaimDest, inactivitySlots, effectiveCardNonce, card, cPda, cAta };
+      effectiveCardNonce,
+      matchedSelected,
+      ownershipVerifyMs: cachedMeta ? 0 : meta.deriveMs,
+      cardId: meta.cardId,
+      wotsRoot: meta.wotsRoot,
+      recoveryRoot: meta.recoveryRoot,
+      configHash: meta.configHash,
+      cPda: meta.cPda,
+      cAta: meta.cAta,
+    };
+  }
+
+  async function persistNewLocalCardProvenance(newCardPda: string): Promise<{ ok: boolean; webLocks: boolean }> {
+    const webLocks = hasOriginWebLocks();
+    if (!walletId) return { ok: false, webLocks };
+    try {
+      return await runExclusive(walletRestoreGenLockName(walletId), () =>
+        guardedVaultWrite(`audren-card-tap:${newCardPda}`, () => {
+          const storage = walletStore();
+          const genRead = readWalletRestoreGeneration(storage);
+          if (genRead.status === "unreadable") return { ok: false, webLocks };
+          const res = markCardLocalCreated(storage, newCardPda, genRead.generation);
+          return { ok: res.ok, webLocks };
+        }),
+      );
+    } catch {
+      return { ok: false, webLocks };
+    }
   }
 
   async function handleInitSpendingCard() {
@@ -5116,7 +5265,7 @@ export function DemoExperience() {
     setOpError(null);
     setOpSuccess(null);
     try {
-      const ctx = getActiveCardContext();
+      const ctx = await resolveActiveCardContext();
       const ixs: SolanaInstruction[] = [];
       if (!ctx.isSol) {
         ixs.push(
@@ -5135,18 +5284,22 @@ export function DemoExperience() {
         allowFreezable: true,
         mint: ctx.isSol ? undefined : activeCardAsset.mint,
         tokenProg: ctx.isSol ? undefined : activeCardAsset.tokenProgram,
-        cardId: ctx.card.cardId,
-        wotsRoot: ctx.card.root,
-        recoveryRoot: ctx.card.recoveryRoot,
+        cardId: ctx.cardId,
+        wotsRoot: ctx.wotsRoot,
+        recoveryRoot: ctx.recoveryRoot,
         reclaimDest: ctx.reclaimDest,
         inactivitySlots: ctx.inactivitySlots,
       });
       ixs.push(instruction);
       const sig = await signAndSendWithExtension(ixs);
+      const prov = await persistNewLocalCardProvenance(ctx.cPda);
       setOpSuccess({
         title: `Spending Card #${cardNonce} created (${tokenLabel(activeCardAsset)})`,
         signatures: [sig],
-        detail: `Up to 1,024 taps ready · Card address ${shortMintLabel(ctx.cPda)}.`,
+        detail:
+          prov.ok && prov.webLocks
+            ? `Up to 1,024 taps ready · Card address ${shortMintLabel(ctx.cPda)}.`
+            : `Card created at ${shortMintLabel(ctx.cPda)} (reclaim-only in this browser because durable storage or Web Locks are unavailable).`,
       });
       await refreshCardInfo();
     } catch (e) {
@@ -5164,7 +5317,7 @@ export function DemoExperience() {
     setFeeBlock(null);
     try {
       assertSubmissionRouteReady();
-      const ctx = getActiveCardContext();
+      const ctx = await resolveActiveCardContext();
       // Fund only the Card on display, and only while Solana still shows it as an active 288 B CardAccount: SOL sent
       // to the 16 B tombstone of a closed Card is locked for good.
       if (!cardLiveInfo || cardLiveInfo.address !== ctx.cPda || cardLiveInfo.status !== "active") {
@@ -5179,6 +5332,14 @@ export function DemoExperience() {
       if (liveParsedCard.tombstone) {
         await refreshCardInfo();
         throw new Error("This Spending Card was permanently closed on-chain — switch to a fresh Card number before loading funds.");
+      }
+      if (
+        !bytesEqual(liveParsedCard.cardId, ctx.cardId) ||
+        !bytesEqual(liveParsedCard.wotsRoot, ctx.wotsRoot) ||
+        !bytesEqual(liveParsedCard.recoveryRoot, ctx.recoveryRoot) ||
+        !bytesEqual(liveParsedCard.configHash, ctx.configHash)
+      ) {
+        throw new Error("On-chain Spending Card signing key does not match this wallet — refused to fund.");
       }
       const amt = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
       if (amt <= 0n) throw new Error("Enter an amount greater than 0.");
@@ -5483,7 +5644,7 @@ export function DemoExperience() {
     setFeeBlock(null);
     try {
       assertSubmissionRouteReady();
-      const ctx = getActiveCardContext();
+      const ctx = await resolveActiveCardContext();
       if (!cardLiveInfo || cardLiveInfo.address !== ctx.cPda || cardLiveInfo.status !== "active") {
         throw new Error("This Spending Card is not active on-chain. Create or select an active Card first.");
       }
@@ -5495,7 +5656,8 @@ export function DemoExperience() {
         ? recipOwner
         : associatedTokenAddress(recipOwner, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
 
-      // Refresh live on-chain CardAccount + balance + recipient state right before signing so cross-device taps NEVER reuse a WOTS+ leaf!
+      // Refresh live on-chain CardAccount + balance + recipient state and enforce exclusive local provenance
+      // BEFORE funding any temporary direct-self-pay signer or signing a one-time WOTS+ leaf!
       const [liveCardAcc, liveBalInfo, liveCardRent, liveRecipInfo, emptyWalletMinimum] = await Promise.all([
         rpc.getAccountInfo(ctx.cPda, "confirmed"),
         ctx.isSol ? rpc.getBalance(ctx.cPda, "confirmed") : rpc.getAccountInfo(ctx.cAta, "confirmed"),
@@ -5511,6 +5673,26 @@ export function DemoExperience() {
       if (liveParsed.tombstone) {
         await refreshCardInfo();
         throw new Error("Spending Card was permanently closed on-chain.");
+      }
+      if (
+        !bytesEqual(liveParsed.cardId, ctx.cardId) ||
+        !bytesEqual(liveParsed.wotsRoot, ctx.wotsRoot) ||
+        !bytesEqual(liveParsed.recoveryRoot, ctx.recoveryRoot) ||
+        !bytesEqual(liveParsed.configHash, ctx.configHash)
+      ) {
+        throw new Error("On-chain Spending Card signing key does not match this wallet — refused to sign.");
+      }
+      const preflightEligibility = evaluateCardTapEligibility({
+        storage: walletStore(),
+        cardAddress: ctx.cPda,
+        chainNextTap: liveParsed.nextTap,
+      });
+      if (!preflightEligibility.exclusive) {
+        await refreshCardInfo();
+        throw new Error(
+          preflightEligibility.reason ??
+            "This Card is reclaim-only in this browser. Reclaim remaining funds and open a fresh Card.",
+        );
       }
       let liveCardBalance = 0n;
       if (ctx.isSol && typeof liveBalInfo === "bigint") {
@@ -5574,18 +5756,29 @@ export function DemoExperience() {
         );
       }
 
-      // Helper that atomically serializes WOTS+ leaf reservation + signing under Web Locks (prevents cross-tab same-leaf reuse!)
+      // Atomically serialize WOTS+ provenance validation, leaf reservation, and signing under
+      // wallet-level restore-generation lock (outermost) -> vault + per-card Web Lock (inner).
       const signTapLocked = async (signParams: { relayer: string; fee: bigint; flags: number; expirySlot: bigint }) => {
         const runSign = async () => {
-          const safeTap = Math.max(liveParsed.nextTap, readCardTapFloor(walletStore(), ctx.cPda));
-          if (safeTap >= 1024) {
-            throw new Error("All 1,024 one-time taps on this Card have been used. Close it and create a fresh Card.");
+          const lockedEligibility = evaluateCardTapEligibility({
+            storage: walletStore(),
+            cardAddress: ctx.cPda,
+            chainNextTap: liveParsed.nextTap,
+          });
+          if (!lockedEligibility.exclusive) {
+            throw new Error(
+              lockedEligibility.reason ??
+                "This Card is reclaim-only in this browser. Reclaim remaining funds and open a fresh Card.",
+            );
           }
-          const mintKey = ctx.isSol ? new Uint8Array(32) : pubkeyBytes(activeCardAsset.mint);
+          const safeTap = lockedEligibility.safeNextTap;
+          if (safeTap >= 1024) {
+            throw new Error("All 1,024 one-time taps on this Card have been used. Reclaim remaining funds and open a fresh Card.");
+          }
           const freshCard = wallet.deriveSpendingCard({
             cardNonce: ctx.effectiveCardNonce,
             assetKind: ctx.assetKind,
-            mintKey,
+            mintKey: ctx.mintKey,
             reclaimDest: ctx.reclaimDest,
             inactivitySlots: ctx.inactivitySlots,
             persistedNextTap: safeTap,
@@ -5601,7 +5794,9 @@ export function DemoExperience() {
             persistNextTap: (nextTap) => reserveCardTapFloor(walletStore(), ctx.cPda, nextTap),
           });
         };
-        return guardedVaultWrite(`audren-card-tap:${ctx.cPda}`, runSign);
+        return runExclusive(walletRestoreGenLockName(walletId), () =>
+          guardedVaultWrite(`audren-card-tap:${ctx.cPda}`, runSign),
+        );
       };
 
       // The tap's expiry is set from a slot read right before signing (see `VALIDITY_SLOTS`).
@@ -5777,18 +5972,78 @@ export function DemoExperience() {
     }
   }
 
-  async function handleCardReclaim() {
-    if (!connectedPubkey || !activeCardAsset) return;
-    setOpBusy("Closing Spending Card and reclaiming funds…");
+  async function handleCardReclaim(opts?: { replaceWithFreshCard?: boolean }) {
+    if (!connectedPubkey || !activeCardAsset || !wallet) return;
+    const replaceWithFresh = Boolean(opts?.replaceWithFreshCard);
+    setOpBusy(
+      replaceWithFresh
+        ? "Reclaiming Card & preparing fresh replacement Card…"
+        : "Closing Spending Card and reclaiming funds…",
+    );
     setOpError(null);
     setOpSuccess(null);
     try {
-      const ctx = getActiveCardContext();
-      if (!cardLiveInfo || cardLiveInfo.address !== ctx.cPda || cardLiveInfo.status !== "active") {
+      const ctx = await resolveActiveCardContext();
+      // Refresh live 288-byte on-chain CardAccount and verify full wallet-derived ownership binding
+      // (including wotsRoot, even when discovery returns only one visible account!).
+      const liveCardAcc = await rpc.getAccountInfo(ctx.cPda, "confirmed");
+      if (!liveCardAcc || liveCardAcc.owner !== AUDREN.programId || liveCardAcc.data.length !== 288) {
+        await refreshCardInfo();
         throw new Error("Spending Card is not active on-chain. Refresh status first.");
       }
-      const coldSig = ctx.card.signReclaim(ctx.cPda, ctx.reclaimDest);
-      const ix = ixCardReclaim({
+      const liveParsed = parseCardState(liveCardAcc.data);
+      if (liveParsed.tombstone) {
+        await refreshCardInfo();
+        throw new Error("Spending Card was already permanently closed on-chain.");
+      }
+      if (
+        !bytesEqual(liveParsed.cardId, ctx.cardId) ||
+        !bytesEqual(liveParsed.wotsRoot, ctx.wotsRoot) ||
+        !bytesEqual(liveParsed.recoveryRoot, ctx.recoveryRoot) ||
+        !bytesEqual(liveParsed.configHash, ctx.configHash) ||
+        liveParsed.assetKind !== ctx.assetKind ||
+        liveParsed.reclaimDest !== ctx.reclaimDest ||
+        (!ctx.isSol && liveParsed.cardAtaKey !== ctx.cAta)
+      ) {
+        throw new Error("On-chain Spending Card account failed wallet ownership binding check (possible look-alike card).");
+      }
+
+      // Direct stateless cold-seed signing (~0.16 ms, zero 1,024-leaf WOTS+ tree derivation!).
+      const signT0 = monotonicNowMs();
+      let coldSig: Uint8Array;
+      if (ctx.matchedSelected && ctx.matchedSelected.address === ctx.cPda) {
+        coldSig = ctx.matchedSelected.signColdReclaim();
+      } else {
+        const { recoverySeed } = deriveCardSeedsFromMaster(wallet.masterSeed, ctx.effectiveCardNonce);
+        try {
+          coldSig = signCardColdReclaim(recoverySeed, ctx.cardId, ctx.cPda, ctx.reclaimDest);
+        } finally {
+          recoverySeed.fill(0);
+        }
+      }
+      const directSignMs = monotonicNowMs() - signT0;
+
+      const reclaimIxs: SolanaInstruction[] = [];
+      if (!ctx.isSol) {
+        const destInfo = await rpc.getAccountInfo(ctx.reclaimDest, "confirmed");
+        if (!destInfo) {
+          if (ctx.reclaimDest === ctx.defaultReclaimDest) {
+            reclaimIxs.push(
+              buildCreateAtaIdempotentIx({
+                payer: connectedPubkey,
+                owner: connectedPubkey,
+                mint: activeCardAsset.mint,
+                tokenProgramId: activeCardAsset.tokenProgram,
+              }).instruction,
+            );
+          } else {
+            throw new Error(
+              `Custom reclaim destination token account ${shortMintLabel(ctx.reclaimDest)} does not exist on-chain yet. Initialize it before reclaiming.`,
+            );
+          }
+        }
+      }
+      const reclaimIx = ixCardReclaim({
         programId: AUDREN.programId,
         payer: connectedPubkey,
         cardPda: ctx.cPda,
@@ -5799,12 +6054,115 @@ export function DemoExperience() {
         reclaimDest: ctx.reclaimDest,
         coldSig,
       });
-      const sig = await signAndSendWithExtension([ix]);
-      setCardNonceForActive(cardNonce + 1);
+      reclaimIxs.push(reclaimIx);
+
+      const rentSummary = ctx.isSol
+        ? `Remaining SOL and excess PDA rent swept to ${shortMintLabel(ctx.reclaimDest)} (minimum 16-byte tombstone rent retained).`
+        : `Remaining token proceeds swept to ${shortMintLabel(ctx.reclaimDest)} (minus any Token-2022 transfer fee); excess ATA and Card PDA rent refunded to your connected fee payer (minimum 16-byte tombstone rent retained).`;
+      const timingNote =
+        ctx.ownershipVerifyMs > 0
+          ? `Direct cold-reclaim sign: ${directSignMs.toFixed(2)} ms (uncached ownership check: ${ctx.ownershipVerifyMs.toFixed(0)} ms).`
+          : `Direct cold-reclaim sign: ${directSignMs.toFixed(2)} ms.`;
+
+      if (replaceWithFresh) {
+        const freshSlot = await findNextFreshCardNonce(wallet.masterSeed, rpc, {
+          assetKind: ctx.assetKind,
+          mintKey: ctx.mintKey,
+          reclaimDest: ctx.defaultReclaimDest,
+          inactivitySlots: 432_000n,
+          cluster,
+          programId: AUDREN.programId,
+          startDisplayNonce: (cardNonce + 1) % CARD_NUMBERS,
+        });
+        const newMeta = await deriveCardMetaOffThread({
+          masterSeed32: wallet.masterSeed,
+          effectiveCardNonce: freshSlot.effectiveCardNonce,
+          assetKind: ctx.assetKind,
+          mintKey: ctx.mintKey,
+          reclaimDest: ctx.defaultReclaimDest,
+          inactivitySlots: 432_000n,
+          programId: AUDREN.programId,
+        });
+        const replaceIxs: SolanaInstruction[] = [];
+        if (!ctx.isSol && ctx.reclaimDest !== ctx.defaultReclaimDest) {
+          replaceIxs.push(
+            buildCreateAtaIdempotentIx({
+              payer: connectedPubkey,
+              owner: connectedPubkey,
+              mint: activeCardAsset.mint,
+              tokenProgramId: activeCardAsset.tokenProgram,
+            }).instruction,
+          );
+        }
+        const { instruction: initNewIx } = ixInitSpendingCard({
+          programId: AUDREN.programId,
+          payer: connectedPubkey,
+          assetKind: ctx.assetKind,
+          allowFreezable: true,
+          mint: ctx.isSol ? undefined : activeCardAsset.mint,
+          tokenProg: ctx.isSol ? undefined : activeCardAsset.tokenProgram,
+          cardId: newMeta.cardId,
+          wotsRoot: newMeta.wotsRoot,
+          recoveryRoot: newMeta.recoveryRoot,
+          reclaimDest: ctx.defaultReclaimDest,
+          inactivitySlots: 432_000n,
+        });
+        replaceIxs.push(initNewIx);
+
+        const bh = (await rpc.getLatestBlockhash("confirmed")).blockhash;
+        const txPlan = selectAtomicOrSplitReclaimPlan({
+          feePayer: connectedPubkey,
+          recentBlockhash: bh,
+          reclaimIxs,
+          replaceIxs,
+        });
+
+        let sigs: string[];
+        if (txPlan.mode === "atomic") {
+          const sig = await signAndSendWithExtension([...reclaimIxs, ...replaceIxs]);
+          sigs = [sig];
+        } else {
+          const sig1 = await signAndSendWithExtension(reclaimIxs);
+          const sig2 = await signAndSendWithExtension(replaceIxs);
+          sigs = [sig1, sig2];
+        }
+        const prov = await persistNewLocalCardProvenance(newMeta.cPda);
+        setSelectedDiscoveredCard(null);
+        setCardNonceForActive(freshSlot.displayCardNonce);
+        setConfirmCloseCard(false);
+        setOpSuccess({
+          title:
+            txPlan.mode === "atomic"
+              ? `Card #${cardNonce} reclaimed & Card #${freshSlot.displayCardNonce} opened in 1 TX`
+              : `Card #${cardNonce} reclaimed & Card #${freshSlot.displayCardNonce} opened (2 TXs)`,
+          signatures: sigs,
+          detail: `${rentSummary} ${prov.ok && prov.webLocks ? `Fresh Card #${freshSlot.displayCardNonce} ready for 1,024 taps.` : `Fresh Card #${freshSlot.displayCardNonce} created (reclaim-only without durable storage + Web Locks).`} ${timingNote}`,
+        });
+        await Promise.all([syncAll(), refreshCardInfo()]);
+        return;
+      }
+
+      const sig = await signAndSendWithExtension(reclaimIxs);
+      setConfirmCloseCard(false);
+      try {
+        const nextFresh = await findNextFreshCardNonce(wallet.masterSeed, rpc, {
+          assetKind: ctx.assetKind,
+          mintKey: ctx.mintKey,
+          reclaimDest: ctx.defaultReclaimDest,
+          inactivitySlots: 432_000n,
+          cluster,
+          programId: AUDREN.programId,
+          startDisplayNonce: (cardNonce + 1) % CARD_NUMBERS,
+        });
+        setSelectedDiscoveredCard(null);
+        setCardNonceForActive(nextFresh.displayCardNonce);
+      } catch {
+        // All 256 slots may be occupied; keep current selection so user sees closed status cleanly.
+      }
       setOpSuccess({
         title: "Spending Card closed & funds reclaimed",
         signatures: [sig],
-        detail: `Remaining balance and excess rent returned to ${shortMintLabel(ctx.reclaimDest)} (minimum 16-byte tombstone rent retained on-chain to prevent replay).`,
+        detail: `${rentSummary} ${timingNote}`,
       });
       await Promise.all([syncAll(), refreshCardInfo()]);
     } catch (e) {
@@ -8250,11 +8608,23 @@ export function DemoExperience() {
                                   return;
                                 }
                                 try {
-                                  const clean = bytesToHex(parseSeedHex(importSeedInput));
-                                  await storageForRestoredSeed();
-                                  const persisted = await storeSeedInVault(clean);
-                                  if (persisted) loadedSeedRef.current = clean;
+                                  const parsedSeed = parseSeedHex(importSeedInput);
+                                  const clean = bytesToHex(parsedSeed);
+                                  const restoredWalletId = bytesToHex(digestToBytes(AudrenWallet.fromSeed(parsedSeed).ownerPk));
                                   const sameSeed = clean.toLowerCase() === seedHex.toLowerCase();
+                                  const persisted = await runExclusive(
+                                    walletRestoreGenLockName(restoredWalletId),
+                                    async () => {
+                                      const vaultStorage = await storageForRestoredSeed();
+                                      const scoped = vaultStorage ? walletScopedStorage(vaultStorage, restoredWalletId) : null;
+                                      // Advance restore generation BEFORE activating the restored seed so prior local
+                                      // Spending Card provenance for this wallet is invalidated atomically.
+                                      advanceWalletRestoreGeneration(scoped);
+                                      const stored = await storeSeedInVault(clean);
+                                      if (stored) loadedSeedRef.current = clean;
+                                      return stored;
+                                    },
+                                  );
                                   resetWalletScopedState();
                                   setSeedHex(clean);
                                   if (sameSeed) setSeedRestoreNonce((n) => n + 1);
@@ -8262,7 +8632,12 @@ export function DemoExperience() {
                                   setSeedBackupAck(true);
                                   setImportSeedInput("");
                                   setConfirmOverwriteSeed(null);
-                                  setOpSuccess({ title: "Recovery seed restored", signatures: [], detail: "Syncing shielded notes from Solana…" });
+                                  setOpSuccess({
+                                    title: "Recovery seed restored",
+                                    signatures: [],
+                                    detail:
+                                      "Syncing shielded notes from Solana… Any active Spending Cards restored from seed are reclaim-only so one-time signatures are never reused.",
+                                  });
                                 } catch (e) {
                                   setOpError(explainOperationError(e));
                                 }
@@ -9207,7 +9582,11 @@ export function DemoExperience() {
                                 <span>
                                   {formatCompactBalance(c.balance, dec, 6)} {sym}
                                 </span>
-                                <span style={{ opacity: 0.78 }}>({c.remainingTaps} taps)</span>
+                                <span style={{ opacity: 0.78 }}>
+                                  {evaluateCardTapEligibility({ storage: walletStore(), cardAddress: c.address, chainNextTap: c.nextTap }).exclusive
+                                    ? `(${c.remainingTaps} taps)`
+                                    : "(Reclaim-only)"}
+                                </span>
                               </button>
                             );
                           })}
@@ -9310,7 +9689,9 @@ export function DemoExperience() {
                           : !cardLiveInfo && connectedPubkey
                             ? "Checking Card status…"
                             : cardLiveInfo?.status === "active"
-                              ? `Active · ${formatCompactBalance(cardLiveInfo.balance, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} · ${1024 - cardLiveInfo.nextTap} / 1,024 taps left`
+                              ? cardLiveInfo.tapEligibility.exclusive
+                                ? `Active · ${formatCompactBalance(cardLiveInfo.balance, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} · ${cardLiveInfo.tapEligibility.remainingTaps} / 1,024 taps left`
+                                : `Active · ${formatCompactBalance(cardLiveInfo.balance, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} · Reclaim-only`
                               : cardLiveInfo?.status === "closed"
                                 ? "Closed (permanently retired)"
                                 : "Not created yet"}
@@ -9371,20 +9752,46 @@ export function DemoExperience() {
                       <div style={{ padding: "12px 14px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 13, display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                         <span>
                           <strong>Card #{cardNonce} was permanently closed</strong> (a 16-byte tombstone prevents replay).{" "}
-                          {cardNonce < CARD_NUMBERS - 1
-                            ? `Switch to Card #${cardNonce + 1} to create a new card.`
-                            : `It was the last of ${CARD_NUMBERS} cards for ${tokenLabel(activeCardAsset)}.`}
+                          Search the full 0–{CARD_NUMBERS - 1} range for the next fresh Card slot for {tokenLabel(activeCardAsset)}.
                         </span>
-                        {cardNonce < CARD_NUMBERS - 1 && (
-                          <button
-                            type="button"
-                            className="btn-primary"
-                            style={{ padding: "8px 14px", fontSize: 13 }}
-                            onClick={() => setCardNonceForActive(cardNonce + 1)}
-                          >
-                            Switch to Card #{cardNonce + 1}
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ padding: "8px 14px", fontSize: 13 }}
+                          disabled={Boolean(opBusy) || !wallet || !connectedPubkey}
+                          onClick={() => {
+                            if (!wallet || !connectedPubkey) return;
+                            const isSol = Boolean(activeCardAsset.isNativeSol);
+                            const assetKind = isSol
+                              ? ASSET_KIND.NATIVE_SOL
+                              : activeCardAsset.isToken2022
+                                ? ASSET_KIND.TOKEN_2022
+                                : ASSET_KIND.SPL_TOKEN;
+                            const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(activeCardAsset.mint);
+                            const reclaimDest = isSol
+                              ? connectedPubkey
+                              : associatedTokenAddress(connectedPubkey, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
+                            setOpBusy("Searching for next fresh Card slot…");
+                            setOpError(null);
+                            void findNextFreshCardNonce(wallet.masterSeed, rpc, {
+                              assetKind,
+                              mintKey,
+                              reclaimDest,
+                              inactivitySlots: 432_000n,
+                              cluster,
+                              programId: AUDREN.programId,
+                              startDisplayNonce: (cardNonce + 1) % CARD_NUMBERS,
+                            })
+                              .then((next) => {
+                                setSelectedDiscoveredCard(null);
+                                setCardNonceForActive(next.displayCardNonce);
+                              })
+                              .catch((err) => setOpError(explainOperationError(err)))
+                              .finally(() => setOpBusy(null));
+                          }}
+                        >
+                          Find fresh Card slot
+                        </button>
                       </div>
                     ) : !cardLiveInfo?.exists ? (
                       <div>
@@ -9504,17 +9911,22 @@ export function DemoExperience() {
                             type="button"
                             className="btn-primary"
                             disabled={
-                              Boolean(opBusy) || !cardPayAmount.trim() || !cardPayRecipient.trim() || cardLiveInfo.balance <= 0n || vaultStorageStatus !== "ready"
+                              Boolean(opBusy) ||
+                              !cardPayAmount.trim() ||
+                              !cardPayRecipient.trim() ||
+                              cardLiveInfo.balance <= 0n ||
+                              vaultStorageStatus !== "ready" ||
+                              !cardLiveInfo.tapEligibility.exclusive
                             }
                             onClick={handleCardPay1Tx}
                             style={{ padding: "9px 14px", fontSize: 13 }}
                           >
                             Pay from Card
                           </button>
-                          {vaultStorageStatus !== "ready" && vaultStorageStatus !== "opening" && (
+                          {!cardLiveInfo.tapEligibility.exclusive && vaultStorageStatus !== "opening" && (
                             <span role="note" style={{ fontSize: 11.5, color: "#9a5b0c" }}>
-                              Paying from a Card needs protected browser storage for its one-time signature counter, and this browser has none
-                              available. Use another browser, or restore your seed where storage works.
+                              {cardLiveInfo.tapEligibility.reason ??
+                                "Reclaim this Card and open a fresh one in a browser with durable storage and Web Locks."}
                             </span>
                           )}
                           <ThirdPartyGatewayMarker host={thirdPartyGatewayHost} />
@@ -9525,30 +9937,57 @@ export function DemoExperience() {
                     {cardLiveInfo?.exists && !cardLookupError && (
                       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
                         {!confirmCloseCard ? (
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            style={{ fontSize: 12.5, padding: "8px 13px" }}
-                            disabled={Boolean(opBusy) || !connectedPubkey}
-                            onClick={() => setConfirmCloseCard(true)}
-                          >
-                            Close Card &amp; reclaim funds
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ fontSize: 12.5, padding: "8px 13px" }}
+                              disabled={Boolean(opBusy) || !connectedPubkey}
+                              onClick={() => setConfirmCloseCard(true)}
+                            >
+                              Close Card &amp; reclaim funds
+                            </button>
+                            {!cardLiveInfo.tapEligibility.exclusive && vaultStorageStatus === "ready" && hasOriginWebLocks() && (
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                style={{ fontSize: 12.5, padding: "8px 13px" }}
+                                disabled={Boolean(opBusy) || !connectedPubkey}
+                                onClick={() => void handleCardReclaim({ replaceWithFreshCard: true })}
+                              >
+                                Reclaim &amp; open fresh Card
+                              </button>
+                            )}
+                          </>
                         ) : (
                           <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                             <span>
-                              Permanently close Card #{cardNonce} and sweep remaining funds + excess rent to{" "}
+                              Permanently close Card #{cardNonce} and sweep remaining funds to{" "}
                               <CopyableId
                                 value={cardLiveInfo.reclaimDest}
                                 display={shortMintLabel(cardLiveInfo.reclaimDest)}
                                 href={solscanAccountUrl(cardLiveInfo.reclaimDest, cluster) ?? undefined}
                                 copyLabel="Copy reclaim destination address"
-                              />
-                              ?
+                              />{" "}
+                              ({activeCardAsset.isNativeSol
+                                ? "excess PDA rent returns there too"
+                                : "minus any Token-2022 transfer fee; excess ATA & PDA rent refund to your connected fee payer"}
+                              , retaining 16 B tombstone rent)?
                             </span>
                             <button type="button" className="btn-primary" style={{ fontSize: 12, padding: "6px 11px" }} disabled={Boolean(opBusy)} onClick={() => void handleCardReclaim()}>
                               Confirm close
                             </button>
+                            {vaultStorageStatus === "ready" && hasOriginWebLocks() && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ fontSize: 12, padding: "6px 11px" }}
+                                disabled={Boolean(opBusy)}
+                                onClick={() => void handleCardReclaim({ replaceWithFreshCard: true })}
+                              >
+                                Reclaim &amp; open fresh
+                              </button>
+                            )}
                             <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => setConfirmCloseCard(false)}>
                               Cancel
                             </button>

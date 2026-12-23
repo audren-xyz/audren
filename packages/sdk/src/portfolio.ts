@@ -88,6 +88,7 @@ import { getWellKnownTokens } from "./tokens.js";
 import {
   AudrenLedgerState,
   AudrenWallet,
+  computeLedgerSnapshotId,
   parseAssetVault,
   parseCardState,
   parseDefiTicket,
@@ -230,18 +231,22 @@ export function summarizeUnspentBalances(
  *   `CompactMemoPage`/`CiphertextPage` counts against `PoolConfig` via `AudrenLedgerState.fromGmaVerified(...)`.
  * - **When `opts.rpc` is supplied (REQUIRED for trustless consensus verification):**
  *   1. Cross-checks live `MaspPool` (exact `nextSeq`, `nfCount`, `sealedCount`, `digits`, `activeBasePos`,
- *      and every forest root) AND live `PoolConfig` (`activeMemoPage`, `activeCtPage`) directly against Solana RPC
+ *      and every forest root) AND live `PoolConfig` (`activeMemoPage`, `activeCtPage`, and rolling SHA-256
+ *      `memoChainHead` / `ctChainHead` / authenticated counts) directly against Solana RPC
  *      — failing closed if the Gateway is stale, ahead, or equivocating!
  *   2. Re-fetches the mutable active `CompactMemoPage` & `CiphertextPage` directly from `opts.rpc` so a
  *      Gateway can never withhold recent memos or X-Wing mails!
  *   3. Verifies every touched `ImtShard` root directly against `opts.rpc` (unless `verifyTouchedShards === false`).
  *   4. Reads the `CheckpointRing` from `opts.rpc`, so spend anchors never come from Gateway-supplied bytes.
- * - Without `opts.rpc`, the result is only self-consistent with the Gateway's own `MaspPool` (unverified against Solana consensus).
+ * - Without `opts.rpc`, the result is only self-consistent with the Gateway's own `MaspPool` and `PoolConfig`
+ *   (unverified against Solana consensus).
  * - The program and epoch are ALWAYS the caller's (`opts.programId ?? DEFAULT_PROGRAM_ID`, `opts.epoch ?? 0`); a
  *   Gateway that names any other program or epoch is rejected, so it can never steer verification to a pool of its own.
- * - Historical `CompactMemoPage`/`CiphertextPage` CONTENTS carry no on-chain commitment: page counts and fullness are
- *   checked, but a Gateway (or RPC) can still alter bytes inside a full page. Sync directly from an RPC you trust when
- *   missing an incoming payment matters, and pass the `floors` of your last verified sync so a stale snapshot is refused.
+ * - Independently sourced `PoolConfig` chain heads authenticate the exact covered historical `CompactMemoPage` and
+ *   `CiphertextPage` prefixes; mutable active pages and any uncovered records are fetched from the trusted RPC.
+ *   A dishonest RPC supplying both anchors and pages can still present a stale or forked view, providers can refuse
+ *   service, and commitments cannot force a sender to encrypt a usable memo. Always pass the `floors` of your last
+ *   verified sync so a stale snapshot is refused.
  */
 export async function syncLedgerFromGateway(
   gatewayClient: Pick<AudrenGatewayClient, "ledgerPages">,
@@ -264,6 +269,7 @@ export async function syncLedgerFromGateway(
   let fromMemoPage = 0;
   let fromCtPage = 0;
   let pinnedSnapshotNextSeq: number | undefined;
+  let pinnedSnapshotId: string | undefined;
 
   let poolData: Uint8Array | null = null;
   let cfgData: Uint8Array | null = null;
@@ -280,32 +286,86 @@ export async function syncLedgerFromGateway(
   const memoMap = new Map<number, Uint8Array | null>();
   const ctMap = new Map<number, Uint8Array | null>();
 
+  const resetPagination = () => {
+    fromLeafPage = 0;
+    fromNfPage = 0;
+    fromMemoPage = 0;
+    fromCtPage = 0;
+    pinnedSnapshotNextSeq = undefined;
+    pinnedSnapshotId = undefined;
+    poolData = null;
+    cfgData = null;
+    ckptData = null;
+    expectedLeafCount = 0;
+    expectedNfCount = 0;
+    expectedMemoCount = 0;
+    expectedCtCount = 0;
+    leafMap.clear();
+    nfMap.clear();
+    memoMap.clear();
+    ctMap.clear();
+  };
+
+  let completedPagination = false;
+  let lastSnapshotShiftError: Error | null = null;
   for (let reqNum = 0; reqNum < maxReqs; reqNum++) {
-    const resp = await gatewayClient.ledgerPages({
-      fromLeafPage,
-      fromNfPage,
-      fromMemoPage,
-      fromCtPage,
-      ...(pinnedSnapshotNextSeq !== undefined ? { snapshotNextSeq: pinnedSnapshotNextSeq } : {}),
-      limit,
-    });
+    let resp: Awaited<ReturnType<Pick<AudrenGatewayClient, "ledgerPages">["ledgerPages"]>>;
+    try {
+      resp = await gatewayClient.ledgerPages({
+        fromLeafPage,
+        fromNfPage,
+        fromMemoPage,
+        fromCtPage,
+        ...(pinnedSnapshotNextSeq !== undefined ? { snapshotNextSeq: pinnedSnapshotNextSeq } : {}),
+        ...(pinnedSnapshotId !== undefined ? { snapshotId: pinnedSnapshotId } : {}),
+        limit,
+      });
+    } catch (err) {
+      const status = typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : 0;
+      const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
+      const isShift = status === 409 && (code === "SNAPSHOT_CHANGED" || code === "" || /snapshot/i.test(String(err)));
+      if (isShift && pinnedSnapshotId !== undefined && reqNum + 1 < maxReqs) {
+        lastSnapshotShiftError = err instanceof Error ? err : new Error(String(err));
+        resetPagination();
+        continue;
+      }
+      throw err;
+    }
     if (resp.programId !== expectedProgramId) {
       throw new Error(`Gateway serves a different program than ${expectedProgramId}`);
     }
     if (resp.epoch !== expectedEpoch) {
       throw new Error(`Gateway epoch mismatch: expected epoch ${expectedEpoch}`);
     }
+
+    const respPoolData = base64ToBytes(resp.poolBase64, MASP_POOL_SIZE);
+    const respCfgData = base64ToBytes(resp.configBase64, POOL_CONFIG_SIZE);
+    const respPool = parseMaspPool(respPoolData);
+    const respCfg = parsePoolConfig(respCfgData);
+    const derivedSnapId = computeLedgerSnapshotId(expectedProgramId, respPool, respCfg);
+    if (resp.snapshotId !== undefined && resp.snapshotId !== derivedSnapId) {
+      throw new Error(`Gateway snapshotId mismatch: header reported ${resp.snapshotId}, decoded accounts hash to ${derivedSnapId}`);
+    }
     const respSnapSeq = resp.snapshotNextSeq ?? resp.nextSeq;
-    if (pinnedSnapshotNextSeq === undefined) {
-      pinnedSnapshotNextSeq = respSnapSeq;
-    } else if (respSnapSeq !== pinnedSnapshotNextSeq) {
+    if (respSnapSeq !== respPool.nextSeq) {
       throw new Error(
-        `Gateway snapshot shifted mid-pagination (expected snapshotNextSeq=${pinnedSnapshotNextSeq}, got ${respSnapSeq})`,
+        `Gateway snapshot shifted or inconsistent: snapshotNextSeq=${respSnapSeq} does not match decoded MaspPool.nextSeq=${respPool.nextSeq}`,
       );
     }
+    if (pinnedSnapshotId === undefined) {
+      pinnedSnapshotNextSeq = respSnapSeq;
+      pinnedSnapshotId = derivedSnapId;
+    } else if (respSnapSeq !== pinnedSnapshotNextSeq || derivedSnapId !== pinnedSnapshotId) {
+      lastSnapshotShiftError = new Error(
+        `Gateway snapshot shifted mid-pagination (expected snapshotNextSeq=${pinnedSnapshotNextSeq}, snapshotId=${pinnedSnapshotId}; got ${respSnapSeq}, ${derivedSnapId})`,
+      );
+      if (reqNum + 1 >= maxReqs) throw lastSnapshotShiftError;
+      resetPagination();
+      continue;
+    }
 
-    poolData = base64ToBytes(resp.poolBase64, MASP_POOL_SIZE);
-    cfgData = base64ToBytes(resp.configBase64, POOL_CONFIG_SIZE);
+    poolData = respPoolData;
+    cfgData = respCfgData;
     ckptData = resp.checkpointRingBase64 ? base64ToBytes(resp.checkpointRingBase64, CHECKPOINT_RING_SIZE) : null;
     expectedLeafCount = resp.leafPageCount;
     expectedNfCount = resp.nfPageCount;
@@ -319,7 +379,10 @@ export async function syncLedgerFromGateway(
     }
     for (const p of resp.ctPages) ctMap.set(p.pageId, p.dataBase64 ? base64ToBytes(p.dataBase64, CT_PAGE_SIZE) : null);
 
-    if (!resp.hasMore) break;
+    if (!resp.hasMore) {
+      completedPagination = true;
+      break;
+    }
     const advanced =
       resp.nextCursor.fromLeafPage > fromLeafPage ||
       resp.nextCursor.fromNfPage > fromNfPage ||
@@ -330,6 +393,10 @@ export async function syncLedgerFromGateway(
     fromNfPage = resp.nextCursor.fromNfPage;
     fromMemoPage = resp.nextCursor.fromMemoPage;
     fromCtPage = resp.nextCursor.fromCtPage;
+  }
+
+  if (!completedPagination) {
+    throw lastSnapshotShiftError ?? new Error(`Gateway ledgerPages exceeded maxRequests=${maxReqs} without completing snapshot`);
   }
 
   if (!poolData || !cfgData) {
@@ -444,6 +511,7 @@ export async function syncLedgerFromGateway(
   }
 
   const ledger = AudrenLedgerState.fromGmaVerified({
+    programId: expectedProgramId,
     poolData,
     cfgData,
     ckptData,
@@ -625,6 +693,8 @@ export async function discoverSpendingCards(
     ownerPubkey?: string;
     assets?: readonly PortfolioKnownAsset[];
     inactivitySlotsCandidates?: readonly bigint[];
+    /** Optional explicit custom `reclaimDest` candidates searched in `mode: "gma"` alongside the default owner / owner-ATA destination. */
+    reclaimDestCandidates?: readonly string[];
     gmaGapLimit?: number;
   },
 ): Promise<CardDiscoveryResult> {
@@ -874,10 +944,14 @@ export async function discoverSpendingCards(
         ? ASSET_KIND.TOKEN_2022
         : ASSET_KIND.SPL_TOKEN;
     const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(asset.mint);
-    const reclaimDest = isSol
+    const defaultReclaimDest = isSol
       ? opts.ownerPubkey
       : associatedTokenAddress(opts.ownerPubkey, asset.mint, tokProg).address;
+    const destCandidates = opts.reclaimDestCandidates && opts.reclaimDestCandidates.length > 0
+      ? Array.from(new Set([defaultReclaimDest, ...opts.reclaimDestCandidates]))
+      : [defaultReclaimDest];
 
+    for (const reclaimDest of destCandidates) {
     for (const nonceOffset of offsets) {
       for (const inactivitySlots of slotsList) {
         let gap = 0;
@@ -991,6 +1065,7 @@ export async function discoverSpendingCards(
         }
       }
     }
+    }
   }
 
   if (stoppedEarly) {
@@ -1094,6 +1169,163 @@ export async function findNextUnusedCardNonce(
     };
   }
   throw new Error(`All scanned card nonces (${start}..${start + maxScan - 1}) are closed tombstones`);
+}
+
+/**
+ * Exhaustive fresh-card nonce finder over the complete display-nonce range `0..255` (wrapping once
+ * from `startDisplayNonce % 256` and stopping after at most 256 distinct candidates).
+ *
+ * Unlike `findNextUnusedCardNonce` (which preserves resumption semantics by returning `"active"` cards),
+ * `findNextFreshCardNonce` skips BOTH active cards and permanently closed tombstones, returning strictly
+ * an uninitialized PDA ready for `0x0C InitSpendingCard`. RPC lookup failures propagate immediately and
+ * are never confused with an uninitialized PDA.
+ */
+export async function findNextFreshCardNonce(
+  masterSeed32: Uint8Array,
+  rpc: PortfolioRpcReader,
+  params: {
+    assetKind: number;
+    mintKey: string | Uint8Array;
+    reclaimDest: string;
+    inactivitySlots: bigint;
+    cluster?: AudrenClusterId;
+    programId?: string;
+    commitment?: "processed" | "confirmed" | "finalized";
+    startDisplayNonce?: number;
+    nonceOffset?: number;
+  },
+): Promise<{
+  displayCardNonce: number;
+  effectiveCardNonce: number;
+  status: "uninitialized";
+  address: string;
+  ataAddress: string;
+  activeNonces: number[];
+  closedNonces: number[];
+}> {
+  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
+  const programId = params.programId ?? DEFAULT_PROGRAM_ID;
+  const cluster = params.cluster ?? "mainnet-beta";
+  const commitment = params.commitment ?? "confirmed";
+  const offset = params.nonceOffset ?? clusterCardNonceOffset(cluster);
+  const rawStart = Math.trunc(params.startDisplayNonce ?? 0);
+  const start = ((rawStart % CARD_NUMBERS) + CARD_NUMBERS) % CARD_NUMBERS;
+  const mintBytes = params.assetKind === ASSET_KIND.NATIVE_SOL ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
+  const activeNonces: number[] = [];
+  const closedNonces: number[] = [];
+
+  for (let step = 0; step < CARD_NUMBERS; step++) {
+    const displayCardNonce = (start + step) % CARD_NUMBERS;
+    const effectiveCardNonce = offset + displayCardNonce;
+    const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
+    const cardId = deriveCardId({
+      cardSeed,
+      recoverySeed,
+      nonce32,
+      assetKind: params.assetKind,
+      mintKey: mintBytes,
+      reclaimDest: params.reclaimDest,
+      inactivitySlots: params.inactivitySlots,
+    });
+    const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
+    const cfgHash = computeCardConfigHash({
+      assetKind: params.assetKind,
+      mintKey: mintBytes,
+      wotsRoot: signer.root,
+      recoveryRoot: signer.recoveryRoot,
+      reclaimDest: params.reclaimDest,
+      inactivitySlots: params.inactivitySlots,
+    });
+    const address = cardPda(programId, cardId, cfgHash).address;
+    const ataAddress = params.assetKind === ASSET_KIND.NATIVE_SOL ? address : cardAtaPda(programId, address).address;
+    const acc = await rpc.getAccountInfo(address, commitment);
+    if (!acc || acc.owner !== programId) {
+      return {
+        displayCardNonce,
+        effectiveCardNonce,
+        status: "uninitialized",
+        address,
+        ataAddress,
+        activeNonces,
+        closedNonces,
+      };
+    }
+    const state = parseCardState(acc.data);
+    if (state.tombstone) {
+      closedNonces.push(displayCardNonce);
+    } else {
+      activeNonces.push(displayCardNonce);
+    }
+  }
+  throw new Error(
+    `All ${CARD_NUMBERS} card nonces (0..${CARD_NUMBERS - 1}) are occupied (${activeNonces.length} active, ${closedNonces.length} closed)`,
+  );
+}
+
+/**
+ * Exhaustive paginated wrapper around opt-in `discoverSpendingCards(..., { mode: "gma" })`.
+ * Loops up to 16 windows of 16 nonces (covering `startNonce .. startNonce + maxNonce - 1`, default `0..255`)
+ * using actual `searchedDisplayNonces.count` with gap termination disabled and a zero-progress guard.
+ * Note: `mode: "gma"` reveals derived card PDAs to the RPC; prefer default `mode: "gpa"` unless `gPA` is unavailable.
+ */
+export async function discoverSpendingCardsGmaAll(
+  masterSeed32: Uint8Array,
+  rpc: PortfolioRpcReader,
+  opts: {
+    programId?: string;
+    cluster?: AudrenClusterId;
+    commitment?: "processed" | "confirmed" | "finalized";
+    ownerPubkey: string;
+    assets: readonly PortfolioKnownAsset[];
+    nonceOffsets?: readonly number[];
+    inactivitySlotsCandidates?: readonly bigint[];
+    reclaimDestCandidates?: readonly string[];
+    startNonce?: number;
+    maxNonce?: number;
+  },
+): Promise<CardDiscoveryResult> {
+  const start = Math.max(0, Math.trunc(opts.startNonce ?? 0));
+  const totalRequested = Math.min(Math.max(1, Math.trunc(opts.maxNonce ?? CARD_NUMBERS)), CARD_NUMBERS);
+  const activeByAddr = new Map<string, DiscoveredSpendingCard>();
+  const closedByAddr = new Map<string, ClosedSpendingCardRef>();
+  const warnings: string[] = [];
+  let cursor = start;
+  let totalSearched = 0;
+
+  for (let window = 0; window < 16 && totalSearched < totalRequested; window++) {
+    const remaining = totalRequested - totalSearched;
+    const res = await discoverSpendingCards(masterSeed32, rpc, {
+      ...opts,
+      mode: "gma",
+      startNonce: cursor,
+      maxNonce: Math.min(16, remaining),
+      gmaGapLimit: undefined,
+    });
+    for (const w of res.warnings) if (!warnings.includes(w)) warnings.push(w);
+    for (const c of res.active) activeByAddr.set(c.address, c);
+    for (const c of res.closed) closedByAddr.set(c.address, c);
+    const step = res.searchedDisplayNonces.count;
+    if (step <= 0) {
+      warnings.push(`gMA pagination stopped early at nonce ${cursor} due to zero progress`);
+      break;
+    }
+    cursor += step;
+    totalSearched += step;
+  }
+
+  return {
+    active: Array.from(activeByAddr.values()).sort((a, b) =>
+      a.isNativeSol !== b.isNativeSol
+        ? a.isNativeSol
+          ? -1
+          : 1
+        : a.mint.localeCompare(b.mint) || a.displayCardNonce - b.displayCardNonce,
+    ),
+    closed: Array.from(closedByAddr.values()),
+    method: totalSearched > 0 ? "gma" : "skipped",
+    searchedDisplayNonces: { start, count: totalSearched },
+    warnings,
+  };
 }
 
 // =============================================================================

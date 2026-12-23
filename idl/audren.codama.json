@@ -6,7 +6,7 @@
     "kind": "programNode",
     "name": "audren",
     "publicKey": "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "origin": "audren-core",
     "docs": [
       "Audren \u2014 Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
@@ -18,7 +18,7 @@
         "name": "poolConfig",
         "size": 256,
         "docs": [
-          "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."
+          "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248])."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -2202,7 +2202,7 @@
         "kind": "instructionNode",
         "name": "registerStealthDir",
         "docs": [
-          "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses."
+          "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 \u00a77.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession)."
         ],
         "accounts": [
           {
@@ -2316,7 +2316,7 @@
         "kind": "instructionNode",
         "name": "initCiphertextPage",
         "docs": [
-          "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,166 B Hybrid X-Wing first-contact stealth mails (incl. 88-bit encrypted inv_ref)."
+          "Dual-mode instruction on `CiphertextPage` (`9,600 B`, 8 x 1,178 B Hybrid X-Wing first-contact mail records). Legacy 10 B init form (`[0x07, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), ctPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_ct_page + 2`. Versioned 11 B maintenance form (`[0x07, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), ctPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `ct_chain_head` / `auth_ct_count` over `ctPage`."
         ],
         "accounts": [
           {
@@ -2414,7 +2414,7 @@
         "kind": "instructionNode",
         "name": "initCompactMemoPage",
         "docs": [
-          "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 x 55 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags + 88-bit inv_ref)."
+          "Dual-mode instruction on `CompactMemoPage` (`8,256 B`, 128 x 64 B SelfBackup / ContactChannel / DeFi memo records). Legacy 10 B init form (`[0x08, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), memoPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_memo_page + 2`. Versioned 11 B maintenance form (`[0x08, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), memoPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `memo_chain_head` / `auth_memo_count` over `memoPage`."
         ],
         "accounts": [
           {
@@ -2767,7 +2767,7 @@
         "kind": "instructionNode",
         "name": "initSpendingCard",
         "docs": [
-          "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key and atomic canonical `cardAta` PDA creation."
+          "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key. Tapping requires exclusive single-device durable tap state + origin-wide lock (use independent cards per device). Account order \u2014 SOL: `[payer(SW), card(W), system(R)]`; SPL/Token-2022: `[payer(SW), card(W), system(R), mint(R), token_prog(R), card_ata(W), reclaim_dest(R)]`."
         ],
         "accounts": [
           {
@@ -3689,7 +3689,7 @@
         "kind": "instructionNode",
         "name": "cardReclaim",
         "docs": [
-          "Lost-phone Spending Card recovery sweeping 100% strictly to immutable `card.reclaim_dest` and writing permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ reclaim; mode=1 permissionless inactivity timeout reclaim."
+          "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim. For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees while excess ATA and Card PDA rent above 16 B tombstone rent refund to reclaim payer `accounts[0]`. Account order \u2014 SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`."
         ],
         "accounts": [
           {

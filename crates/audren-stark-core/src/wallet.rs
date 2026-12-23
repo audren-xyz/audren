@@ -1095,6 +1095,12 @@ pub mod pq_wallet {
     pub const FVK_BYTES_LEN: usize = 192; // owner_pk(32) || nk(32) || self_backup_key(32) || kem768_seed(64) || x25519_sk(32)
     pub const IVK_BYTES_LEN: usize = 128; // owner_pk(32) || kem768_seed(64) || x25519_sk(32)
 
+    /// Uniform fixed-work 3-byte equality helper for public 24-bit view tags.
+    #[inline]
+    pub fn ct_eq_3(a: &[u8; 3], b: &[u8; 3]) -> bool {
+        ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])) == 0
+    }
+
     #[inline(never)]
     pub fn zeroize_bytes(buf: &mut [u8]) {
         for b in buf.iter_mut() {
@@ -1254,7 +1260,7 @@ pub mod pq_wallet {
             let ct_xwing: &[u8; XWING_CT_LEN] = mail[0..XWING_CT_LEN].try_into().ok()?;
             let wire_vt: &[u8; VIEW_TAG_LEN] = mail[XWING_CT_LEN..XWING_CT_LEN + VIEW_TAG_LEN].try_into().ok()?;
             let (rho, aead_key, nonce, exp_vt) = derive_xwing_note_keys(&ss_xwing, &self.xwing_pk, ct_xwing);
-            if wire_vt != &exp_vt {
+            if !ct_eq_3(wire_vt, &exp_vt) {
                 return None;
             }
 
@@ -1426,7 +1432,7 @@ pub mod pq_wallet {
             let hk = Hkdf::<Sha256>::new(Some(nonce), &*self.self_backup_key);
             let mut okm = Zeroizing::new([0u8; 67]);
             hk.expand(b"AUDREN-SELF|", &mut *okm).ok()?;
-            if view_tag != &[okm[64], okm[65], okm[66]] {
+            if !ct_eq_3(view_tag, &[okm[64], okm[65], okm[66]]) {
                 return None;
             }
             let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
@@ -1486,7 +1492,7 @@ pub mod pq_wallet {
             } else {
                 (vt_dst, mask_dst, dst_rho)
             };
-            if view_tag != &exp_vt {
+            if !ct_eq_3(view_tag, &exp_vt) {
                 return None;
             }
             let mut pt = Zeroizing::new([0u8; 16]);
@@ -1778,7 +1784,7 @@ pub mod pq_wallet {
             expected_cm: Option<&Digest>,
         ) -> Option<DecryptedNote> {
             let nonce: &[u8; 12] = memo[0..12].try_into().ok()?;
-            if &self.view_tag_for(dir, nonce) != view_tag {
+            if !ct_eq_3(&self.view_tag_for(dir, nonce), view_tag) {
                 return None;
             }
             let h = HostSha256;
@@ -2075,7 +2081,7 @@ pub mod pq_wallet {
         } else {
             (b.view_tag_dst, b.mask_dst, b.dst_rho)
         };
-        if view_tag != &exp_vt {
+        if !ct_eq_3(view_tag, &exp_vt) {
             return None;
         }
         let mut pt = Zeroizing::new([0u8; 16]);
@@ -2536,6 +2542,103 @@ pub mod card_pq {
         }
     }
 
+    /// Domain separator for the deterministic `rand16` of a `0x0F CardPay` tap signature.
+    #[cfg(feature = "prover")]
+    pub const DOM_CARD_TAP_RAND16: &[u8] = b"AUDR-TAP-R16||";
+    /// Domain separator for the deterministic `rand16` of a `0x12 CardSwap` signature.
+    #[cfg(feature = "prover")]
+    pub const DOM_CARD_SWAP_RAND16: &[u8] = b"AUDR-SWP-R16||";
+
+    #[cfg(feature = "prover")]
+    #[inline(never)]
+    fn volatile_wipe(buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0); }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Deterministic `rand16` for a `0x0F CardPay` tap: the first 16 bytes of
+    /// `SHA256("AUDR-TAP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
+    /// recipient || relayer || amount_le || fee_le || flags)`.
+    #[cfg(feature = "prover")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_card_tap_rand16<H: Sha256Backend>(
+        h: H,
+        card_seed: &[u8; 32],
+        card_id: &[u8; 32],
+        card_pda: &[u8; 32],
+        leaf_idx: u16,
+        expiry_slot: u64,
+        recipient: &[u8; 32],
+        relayer: &[u8; 32],
+        amount: u64,
+        fee: u64,
+        flags: u8,
+    ) -> [u8; 16] {
+        let mut d = h.hash_slices(&[
+            DOM_CARD_TAP_RAND16,
+            card_seed,
+            card_id,
+            card_pda,
+            &leaf_idx.to_le_bytes(),
+            &expiry_slot.to_le_bytes(),
+            recipient,
+            relayer,
+            &amount.to_le_bytes(),
+            &fee.to_le_bytes(),
+            &[flags],
+        ]);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d[..16]);
+        volatile_wipe(&mut d);
+        out
+    }
+
+    /// Deterministic `rand16` for a `0x12 CardSwap`: the first 16 bytes of
+    /// `SHA256("AUDR-SWP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
+    /// dst_ata || router_prog || bound_payer || max_in_le || min_out_le || flags || router_ix_hash ||
+    /// router_accs_hash)`.
+    #[cfg(feature = "prover")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_card_swap_rand16<H: Sha256Backend>(
+        h: H,
+        card_seed: &[u8; 32],
+        card_id: &[u8; 32],
+        card_pda: &[u8; 32],
+        leaf_idx: u16,
+        expiry_slot: u64,
+        dst_ata: &[u8; 32],
+        router_prog: &[u8; 32],
+        bound_payer: &[u8; 32],
+        max_in: u64,
+        min_out: u64,
+        flags: u8,
+        router_ix_hash: &[u8; 32],
+        router_accs_hash: &[u8; 32],
+    ) -> [u8; 16] {
+        let mut d = h.hash_slices(&[
+            DOM_CARD_SWAP_RAND16,
+            card_seed,
+            card_id,
+            card_pda,
+            &leaf_idx.to_le_bytes(),
+            &expiry_slot.to_le_bytes(),
+            dst_ata,
+            router_prog,
+            bound_payer,
+            &max_in.to_le_bytes(),
+            &min_out.to_le_bytes(),
+            &[flags],
+            router_ix_hash,
+            router_accs_hash,
+        ]);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d[..16]);
+        volatile_wipe(&mut d);
+        out
+    }
+
     #[cfg(feature = "prover")]
     impl PqSpendingCard {
         fn chain_secret<H: Sha256Backend>(h: H, seed: &[u8; 32], card_id: &[u8; 32], leaf_idx: u16, chain: u8) -> [u8; 16] {
@@ -2545,14 +2648,11 @@ pub mod card_pq {
             buf[42..74].copy_from_slice(card_id);
             buf[74..76].copy_from_slice(&leaf_idx.to_le_bytes());
             buf[76] = chain;
-            let d = h.hash_one(&buf);
-            // Volatile-wipe temporary seed buffer on stack!
-            for b in buf.iter_mut() {
-                unsafe { core::ptr::write_volatile(b, 0); }
-            }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let mut d = h.hash_one(&buf);
+            volatile_wipe(&mut buf);
             let mut out = [0u8; 16];
             out.copy_from_slice(&d[..16]);
+            volatile_wipe(&mut d);
             out
         }
 
@@ -2581,9 +2681,12 @@ pub mod card_pq {
                 for ch in 0..WOTS_CHAINS {
                     let mut cur = Self::chain_secret(h, &card_seed, &card_id, leaf as u16, ch as u8);
                     for s in 0..15u8 {
-                        cur = wots_step(h, &card_id, leaf as u16, ch as u8, s, &cur);
+                        let next = wots_step(h, &card_id, leaf as u16, ch as u8, s, &cur);
+                        volatile_wipe(&mut cur);
+                        cur = next;
                     }
                     pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+                    volatile_wipe(&mut cur);
                 }
                 tree[n + leaf] = hash_wots_pk(h, &card_id, leaf as u16, &pk_flat);
             }
@@ -2601,9 +2704,12 @@ pub mod card_pq {
             for ch in 0..WOTS_CHAINS {
                 let mut cur = Self::chain_secret(h, &recovery_seed, &card_id, REC_LEAF_DOMAIN, ch as u8);
                 for s in 0..15u8 {
-                    cur = wots_step(h, &card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+                    let next = wots_step(h, &card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+                    volatile_wipe(&mut cur);
+                    cur = next;
                 }
                 pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+                volatile_wipe(&mut cur);
             }
             let recovery_root = hash_wots_pk(h, &card_id, REC_LEAF_DOMAIN, &pk_flat);
 
@@ -2705,6 +2811,101 @@ pub mod card_pq {
                 router_accs_hash,
             );
             Ok(self.compute_proof_for_digits(h, leaf_idx, rand16, &digits))
+        }
+
+        /// Production persist-before-release tap signer with deterministic `rand16` derived via [`derive_card_tap_rand16`].
+        #[allow(clippy::too_many_arguments)]
+        pub fn sign_tap_persisted_deterministic<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            persist_next_tap: F,
+        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+            let rand16 = derive_card_tap_rand16(
+                h,
+                &self.card_seed,
+                &self.card_id,
+                card_pda,
+                leaf_idx,
+                expiry_slot,
+                recipient,
+                relayer,
+                amount,
+                fee,
+                flags,
+            );
+            self.sign_tap_persisted(
+                h,
+                card_pda,
+                leaf_idx,
+                recipient,
+                relayer,
+                amount,
+                fee,
+                flags,
+                expiry_slot,
+                rand16,
+                persist_next_tap,
+            )
+        }
+
+        /// Production persist-before-release `0x12 CardSwap` signer with deterministic `rand16` derived via [`derive_card_swap_rand16`].
+        #[allow(clippy::too_many_arguments)]
+        pub fn sign_swap_persisted_deterministic<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            dst_ata: &[u8; 32],
+            router_prog: &[u8; 32],
+            bound_payer: &[u8; 32],
+            max_in: u64,
+            min_out: u64,
+            flags: u8,
+            expiry_slot: u64,
+            router_ix_hash: &[u8; 32],
+            router_accs_hash: &[u8; 32],
+            persist_next_tap: F,
+        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+            let rand16 = derive_card_swap_rand16(
+                h,
+                &self.card_seed,
+                &self.card_id,
+                card_pda,
+                leaf_idx,
+                expiry_slot,
+                dst_ata,
+                router_prog,
+                bound_payer,
+                max_in,
+                min_out,
+                flags,
+                router_ix_hash,
+                router_accs_hash,
+            );
+            self.sign_swap_persisted(
+                h,
+                card_pda,
+                leaf_idx,
+                dst_ata,
+                router_prog,
+                bound_payer,
+                max_in,
+                min_out,
+                flags,
+                expiry_slot,
+                router_ix_hash,
+                router_accs_hash,
+                rand16,
+                persist_next_tap,
+            )
         }
 
         /// Unpersisted test/simulation helper — NEVER use in production wallets without persisting `next_tap()` BEFORE broadcasting!
@@ -2821,10 +3022,13 @@ pub mod card_pq {
             for ch in 0..WOTS_CHAINS {
                 let mut cur = Self::chain_secret(h, &self.card_seed, &self.card_id, leaf_idx, ch as u8);
                 for s in 0..digits[ch] {
-                    cur = wots_step(h, &self.card_id, leaf_idx, ch as u8, s, &cur);
+                    let next = wots_step(h, &self.card_id, leaf_idx, ch as u8, s, &cur);
+                    volatile_wipe(&mut cur);
+                    cur = next;
                 }
                 let off = 16 + ch * WOTS_N;
                 proof[off..off + WOTS_N].copy_from_slice(&cur);
+                volatile_wipe(&mut cur);
             }
             let mut idx = (CARD_MAX_TAPS as usize) + (leaf_idx as usize);
             let path_off = 16 + WOTS_SIG_LEN;
@@ -2845,7 +3049,7 @@ pub mod card_pq {
             card_pda: &[u8; 32],
             reclaim_dest: &[u8; 32],
         ) -> [u8; CARD_RECLAIM_SIG_LEN] {
-            let r_hash = h.hash_slices(&[
+            let mut r_hash = h.hash_slices(&[
                 b"AUDR-REC-R16||",
                 &self.recovery_seed,
                 &self.card_id,
@@ -2854,16 +3058,20 @@ pub mod card_pq {
             ]);
             let mut rand16 = [0u8; 16];
             rand16.copy_from_slice(&r_hash[..16]);
+            volatile_wipe(&mut r_hash);
             let digits = wots_reclaim_digits(h, card_pda, &rand16, reclaim_dest);
             let mut sig = [0u8; CARD_RECLAIM_SIG_LEN];
             sig[0..16].copy_from_slice(&rand16);
             for ch in 0..WOTS_CHAINS {
                 let mut cur = Self::chain_secret(h, &self.recovery_seed, &self.card_id, REC_LEAF_DOMAIN, ch as u8);
                 for s in 0..digits[ch] {
-                    cur = wots_step(h, &self.card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+                    let next = wots_step(h, &self.card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+                    volatile_wipe(&mut cur);
+                    cur = next;
                 }
                 let off = 16 + ch * WOTS_N;
                 sig[off..off + WOTS_N].copy_from_slice(&cur);
+                volatile_wipe(&mut cur);
             }
             sig
         }

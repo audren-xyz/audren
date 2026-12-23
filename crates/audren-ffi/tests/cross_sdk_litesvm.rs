@@ -6,9 +6,9 @@
 use std::path::PathBuf;
 
 use audren_client::ix::{
-    ix_card_pay, ix_card_reclaim, ix_deposit_masp, ix_init_compact_memo_page, ix_init_leaf_page,
-    ix_init_masp_epoch, ix_init_spending_card, ix_register_asset_vault, ix_spend_masp,
-    ix_write_proof_chunk, plan_proof_chunks, SpendMaspParams,
+    ix_card_pay, ix_card_reclaim, ix_catch_up_compact_memo_page, ix_deposit_masp,
+    ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch, ix_init_spending_card,
+    ix_register_asset_vault, ix_spend_masp, ix_write_proof_chunk, plan_proof_chunks, SpendMaspParams,
 };
 use audren_client::pda;
 use audren_core::{
@@ -17,7 +17,7 @@ use audren_core::{
     SPEND_FLAG_PROOF_IN_ACC, SUITE_1IN_UNION,
 };
 use audren_ffi::*;
-use audren_prover::{digest_from_bytes, digest_to_bytes, hash_nullifier, ImtClient};
+use audren_prover::{digest_from_bytes, digest_to_bytes, hash_nullifier, sha256_slices, ImtClient};
 use litesvm::LiteSVM;
 use solana_account::Account;
 use solana_address::Address;
@@ -46,18 +46,108 @@ fn send_ixs(svm: &mut LiteSVM, payer: &Keypair, ixs: Vec<Instruction>) -> u64 {
     svm.send_transaction(tx).expect("tx succeeded").compute_units_consumed
 }
 
+fn hex_encode(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn resolve_verified_elf() -> (PathBuf, usize, String, String, Option<String>) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let explicit_elf = std::env::var("AUDREN_VERIFIABLE_ELF").ok().filter(|s| !s.is_empty());
+    let elf_path = match &explicit_elf {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() { pb } else { root.join(pb) }
+        }
+        None => root.join("target/deploy/audren.so"),
+    };
+    let bytes = std::fs::read(&elf_path).expect("read selected audren.so");
+    let raw_sha = hex_encode(&sha256_slices(&[&bytes]));
+    let mut trim_end = bytes.len();
+    while trim_end > 0 && bytes[trim_end - 1] == 0 {
+        trim_end -= 1;
+    }
+    let exec_hash = hex_encode(&sha256_slices(&[&bytes[..trim_end]]));
+
+    let manifest_env = std::env::var("AUDREN_VERIFIABLE_MANIFEST").ok().filter(|s| !s.is_empty());
+    let manifest_path = match manifest_env {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            Some(if pb.is_absolute() { pb } else { root.join(pb) })
+        }
+        None if explicit_elf.is_some() => Some(root.join("program/target/deploy/audren.verifiable.json")),
+        None => None,
+    };
+    let mut head_commit = None;
+    if let Some(mp) = manifest_path {
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mp).expect("read verifiable manifest")).expect("parse manifest");
+        assert_eq!(meta["elf_bytes"].as_u64(), Some(bytes.len() as u64), "verifiable ELF byte length mismatch");
+        assert_eq!(meta["elf_sha256"].as_str(), Some(raw_sha.as_str()), "verifiable ELF raw SHA-256 mismatch");
+        assert_eq!(meta["executable_hash"].as_str(), Some(exec_hash.as_str()), "verifiable ELF executable_hash mismatch");
+        assert_eq!(meta["worktree_clean"].as_bool(), Some(true), "verifiable manifest worktree_clean must be true");
+        head_commit = meta["head_commit"].as_str().map(|s| s.to_string());
+    }
+    println!(
+        "[cross_sdk_litesvm] Verified ELF {}: {} B, raw_sha256={}..., exec_hash={}...",
+        elf_path.display(),
+        bytes.len(),
+        &raw_sha[..16],
+        &exec_hash[..16]
+    );
+    (elf_path, bytes.len(), raw_sha, exec_hash, head_commit)
+}
+
+fn record_continuity_receipt(suite: &str, elf_bytes: usize, raw_sha: &str, exec_hash: &str, head_commit: Option<&str>) {
+    if std::env::var("AUDREN_WRITE_CONTINUITY_RECEIPT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let Some(commit) = head_commit else { return; };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    let receipt_path = std::env::var("AUDREN_CONTINUITY_RECEIPT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() { pb } else { root.join(pb) }
+        })
+        .unwrap_or_else(|| root.join("program/target/deploy/audren.continuity.json"));
+    let mut doc: serde_json::Value = std::fs::read_to_string(&receipt_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|d: &serde_json::Value| {
+            d["head_commit"].as_str() == Some(commit)
+                && d["elf_sha256"].as_str() == Some(raw_sha)
+                && d["executable_hash"].as_str() == Some(exec_hash)
+        })
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "head_commit": commit,
+                "elf_bytes": elf_bytes,
+                "elf_sha256": raw_sha,
+                "executable_hash": exec_hash,
+                "suites": {}
+            })
+        });
+    doc["suites"][suite] = serde_json::Value::String("passed".to_string());
+    if let Some(parent) = receipt_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&receipt_path, format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()))
+        .expect("write continuity receipt");
+}
+
 #[test]
 fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let mut svm = LiteSVM::new();
     svm.warp_to_slot(100);
     let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
     let pid_str = pid.to_string();
-    let elf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("target/deploy/audren.so");
+    let (elf, elf_bytes, raw_sha, exec_hash, head_commit) = resolve_verified_elf();
     svm.add_program_from_file(pid, elf).expect("load audren.so");
 
     let auth = Keypair::new();
@@ -764,7 +854,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     assert_eq!(svm.get_account(&merchant).unwrap().lamports, 100_000_000);
 
     let rec_sig: [u8; CARD_RECLAIM_SIG_LEN] = audren_card_sign_reclaim(
-        pid_str, alice_seed, 0, ASSET_NATIVE_SOL, vec![0u8; 32], reclaim_dest.to_string(), 200,
+        pid_str, alice_seed.clone(), 0, ASSET_NATIVE_SOL, vec![0u8; 32], reclaim_dest.to_string(), 200,
     )
     .unwrap()
     .try_into()
@@ -775,5 +865,39 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     );
     let rec_bal = svm.get_account(&reclaim_dest).unwrap().lamports;
     assert!(rec_bal > 400_000_000, "reclaim_dest receives 0.4 SOL + reclaimed excess CardAccount rent, got {rec_bal}");
-    println!("[cross_sdk_litesvm] FFI -> sBPFv3 settled live! Spend={spend_cu} CU | CardPay={tap_cu} CU | ColdReclaim={rec_cu} CU");
+    // 5. Verify idempotent 0x08 catch-up & FFI rolling-history authentication (`audren_gma_recover_wallet_for_program`)
+    let catchup_cu = send_ixs(&mut svm, &auth, vec![ix_catch_up_compact_memo_page(&pid, &auth.pubkey(), 0, 0)]);
+    let pool_after_cu = svm.get_account(&pda::masp_pool_pda(&pid, 0).0).unwrap().data;
+    let cfg_after_cu = svm.get_account(&pda::pool_config_pda(&pid, 0).0).unwrap().data;
+    assert_eq!(cfg_after_cu[248], 1, "PoolConfig auth_version must be 1");
+    let leaf0 = svm.get_account(&pda::leaf_page_pda(&pid, 0, 0).0).unwrap().data;
+    let memo0 = svm.get_account(&pda::memo_page_pda(&pid, 0, 0).0).unwrap().data;
+    let nf0 = svm.get_account(&pda::nf_page_pda(&pid, 0, 0).0).unwrap().data;
+    let imt_sh = svm.get_account(&pda::imt_shard_pda(&pid, 0, spend_shard).0).unwrap().data;
+    let ledger_ffi = FfiLedgerAccounts {
+        epoch: 0,
+        pool_data: pool_after_cu,
+        cfg_data: cfg_after_cu.clone(),
+        leaf_pages: vec![leaf0],
+        memo_pages: vec![Some(memo0.clone())],
+        ct_pages: vec![None],
+        nf_pages: vec![nf0],
+        imt_shards: vec![FfiImtShardAccount { shard: spend_shard, data: imt_sh }],
+        floors: None,
+    };
+    let rec_default = audren_gma_recover_wallet(alice_seed.clone(), ledger_ffi.clone(), 4).expect("FFI recover default pid");
+    let rec_explicit = audren_gma_recover_wallet_for_program(alice_seed, pid.to_string(), ledger_ffi.clone(), 4)
+        .expect("FFI recover explicit pid");
+    assert_eq!(rec_default.unspent_notes.len(), rec_explicit.unspent_notes.len());
+    assert!(!rec_default.unspent_notes.is_empty());
+    // Tampering a memo byte inside the authenticated prefix MUST fail FFI rolling-chain verification!
+    let mut bad_ledger = ledger_ffi;
+    bad_ledger.memo_pages[0].as_mut().unwrap()[64 + 10] ^= 0x01;
+    assert!(
+        audren_gma_recover_wallet_for_program(vec![0x42u8; 32], pid.to_string(), bad_ledger, 4).is_err(),
+        "FFI MUST reject tampered CompactMemoPage against PoolConfig rolling SHA-256 head"
+    );
+
+    record_continuity_receipt("cross_sdk_litesvm", elf_bytes, &raw_sha, &exec_hash, head_commit.as_deref());
+    println!("[cross_sdk_litesvm] FFI -> sBPFv3 settled live! Spend={spend_cu} CU | CardPay={tap_cu} CU | ColdReclaim={rec_cu} CU | CatchUp={catchup_cu} CU");
 }

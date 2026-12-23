@@ -15,11 +15,15 @@ interface ScopeBase {
   removeItem(key: string): void;
   /** Present on the sealed vault storage: the backing-store key of an entry. */
   storedKeyFor?(name: string): string;
+  /** Present on sealed vault storage: true when ciphertext exists on disk even if unreadable. */
+  hasEntry?(name: string): boolean;
 }
 
 export interface WalletStorage extends Storage {
   /** Backing-store key of this wallet's entry `name`, for matching cross-tab `storage` events. */
   storedKeyFor(name: string): string;
+  /** True when a backing-store entry exists for this wallet's `name` (distinguishes absent vs unreadable). */
+  hasEntry(name: string): boolean;
 }
 
 const WALLET_SCOPE_PREFIX = "audren_wallet:";
@@ -55,6 +59,7 @@ export function walletScopedStorage(base: ScopeBase, walletId: string): WalletSt
       for (const name of names()) base.removeItem(prefix + name);
     },
     storedKeyFor: (name: string): string => (base.storedKeyFor ? base.storedKeyFor(prefix + name) : prefix + name),
+    hasEntry: (name: string): boolean => (base.hasEntry ? base.hasEntry(prefix + name) : base.getItem(prefix + name) !== null),
   };
   return api as WalletStorage;
 }

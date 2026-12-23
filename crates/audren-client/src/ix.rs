@@ -2,19 +2,20 @@
 //! and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
 
 use audren_core::{
-    ASSET_NATIVE_SOL, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, DEFI_REC_LEN, DEP_FLAG_HAS_SB55,
-    DEP_FLAG_HAS_XWING, EXEC_EXT_HAS_VALID_UNTIL, EXEC_EXT_USE_CHECKPOINT,
+    is_valid_mlkem768_pk, ASSET_NATIVE_SOL, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, DEFI_REC_LEN,
+    DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, EXEC_EXT_HAS_VALID_UNTIL, EXEC_EXT_USE_CHECKPOINT,
     EXEC_FLAG_AUTO_CLOSE_PROOF, EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG, EXEC_FLAG_HAS_SB55,
     EXEC_FLAG_MEMO_PAGE2, EXEC_FLAG_PRIVATE_OUT, EXEC_FLAG_PROOF_IN_ACC,
     EXEC_FLAG_REFUND_LEFTOVER, FINISH_FLAG_AUTO_CLOSE_PROOF, FINISH_FLAG_HAS_MEMO_PAGE2,
-    KEM_MODE_XWING, SELF_BACKUP_LEN, SPEND_EXT_HAS_MEMO_PAGE2, SPEND_EXT_HAS_PUB_AMOUNT,
-    SPEND_EXT_HAS_RELAYER_FEE, SPEND_EXT_HAS_TARGET_SEQ, SPEND_EXT_HAS_VALID_UNTIL,
-    SPEND_EXT_USE_CHECKPOINT, SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_BOUND_RELAYER,
-    SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55, SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG,
-    SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC, STEALTH_XWING_MAIL_LEN, SUITE_2IN_UNION,
-    SYSTEM_PROGRAM_ID, TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG,
-    TKT_FLAG_HAS_SB55, TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT,
-    VIEW_TAG_LEN, XWING_PK_LEN,
+    HISTORY_CATCH_UP_MODE, KB_P, KEM_MODE_XWING, MLKEM768_EK_LEN, SELF_BACKUP_LEN,
+    SPEND_EXT_HAS_MEMO_PAGE2, SPEND_EXT_HAS_PUB_AMOUNT, SPEND_EXT_HAS_RELAYER_FEE,
+    SPEND_EXT_HAS_TARGET_SEQ, SPEND_EXT_HAS_VALID_UNTIL, SPEND_EXT_USE_CHECKPOINT,
+    SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB,
+    SPEND_FLAG_HAS_BOB_CH55, SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55,
+    SPEND_FLAG_PROOF_IN_ACC, STEALTH_XWING_MAIL_LEN, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
+    TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG, TKT_FLAG_HAS_SB55,
+    TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT, VIEW_TAG_LEN,
+    XWING_PK_LEN,
 };
 use audren_prover::{
     digest_to_bytes, sha256_slices, Digest, EphemeralDefiBundle, Kb,
@@ -917,6 +918,30 @@ pub fn ix_register_stealth_dir(
     )
 }
 
+/// Checked `0x06 RegisterStealthDir` (`1,251 B`) enforcing canonical nonzero `owner_pk`,
+/// whole-`1,216 B` nonzero `xwing_pk`, and FIPS 203 §7.2 `EncapsulationKeyCheck` before submitting.
+/// Recommended transaction compute budget: `audren_core::CU_LIMIT_REGISTER_STEALTH_DIR` (`40_000 CU`).
+pub fn try_ix_register_stealth_dir(
+    pid: &Address,
+    owner: &Address,
+    owner_pk: &Digest,
+    xwing_pk: &[u8; XWING_PK_LEN],
+) -> Result<Instruction, &'static str> {
+    if owner_pk.iter().all(|x| x.0 == 0) {
+        return Err("owner_pk must be non-zero");
+    }
+    if owner_pk.iter().any(|x| x.0 >= KB_P) {
+        return Err("non-canonical owner_pk digest limb");
+    }
+    if xwing_pk.iter().all(|&b| b == 0) {
+        return Err("xwing_pk must be non-zero");
+    }
+    if !is_valid_mlkem768_pk(&xwing_pk[..MLKEM768_EK_LEN]) {
+        return Err("invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 coefficient >= 3329)");
+    }
+    Ok(ix_register_stealth_dir(pid, owner, owner_pk, xwing_pk))
+}
+
 /// `0x07 InitCiphertextPage` (`10 B`, idempotent)
 pub fn ix_init_ciphertext_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
     let (cfg, _) = pda::pool_config_pda(pid, epoch);
@@ -938,6 +963,29 @@ pub fn ix_init_ciphertext_page(pid: &Address, payer: &Address, epoch: u32, page_
     )
 }
 
+/// `0x07` maintenance catch-up (`11 B`, permissionless, idempotent): advances `PoolConfig`
+/// rolling SHA-256 `ct_chain_head` over `CiphertextPage(epoch, page_id)`.
+/// Recommended compute budget: `audren_core::CU_LIMIT_HISTORY_CATCH_UP` (`60_000 CU`).
+pub fn ix_catch_up_ciphertext_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (page, bump) = pda::ct_page_pda(pid, epoch, page_id);
+    let mut data = [0u8; 11];
+    data[0] = 0x07;
+    data[1..5].copy_from_slice(&epoch.to_le_bytes());
+    data[5..9].copy_from_slice(&page_id.to_le_bytes());
+    data[9] = bump;
+    data[10] = HISTORY_CATCH_UP_MODE;
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new_readonly(page, false),
+        ],
+    )
+}
+
 /// `0x08 InitCompactMemoPage` (`10 B`, idempotent)
 pub fn ix_init_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
     let (cfg, _) = pda::pool_config_pda(pid, epoch);
@@ -955,6 +1003,29 @@ pub fn ix_init_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, pag
             AccountMeta::new_readonly(cfg, false),
             AccountMeta::new(page, false),
             AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
+}
+
+/// `0x08` maintenance catch-up (`11 B`, permissionless, idempotent): advances `PoolConfig`
+/// rolling SHA-256 `memo_chain_head` over `CompactMemoPage(epoch, page_id)`.
+/// Recommended compute budget: `audren_core::CU_LIMIT_HISTORY_CATCH_UP` (`60_000 CU`).
+pub fn ix_catch_up_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (page, bump) = pda::memo_page_pda(pid, epoch, page_id);
+    let mut data = [0u8; 11];
+    data[0] = 0x08;
+    data[1..5].copy_from_slice(&epoch.to_le_bytes());
+    data[5..9].copy_from_slice(&page_id.to_le_bytes());
+    data[9] = bump;
+    data[10] = HISTORY_CATCH_UP_MODE;
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new_readonly(page, false),
         ],
     )
 }

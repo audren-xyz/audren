@@ -11,7 +11,7 @@ Audren is an open-source, neutral protocol for **private payments on Solana**, o
 
 ## 2. Zero-Setup, Zero-Conjecture SmallWood+GKR Spend Proofs (`0 B` Proving Key)
 
-Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curves**, **zero proximity-gap conjecture (`eta = 26` in `KoalaBear^4`, `136.99b` decoding bound, `128.30b` opening bound, `~126b` full proof union bound across all stages)**, **zero trusted setup**, and **`0 B` proving key**:
+Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curves**, **zero proximity-gap conjecture (`eta = 26` base-field `KoalaBear` DECS repetitions paired with `KoalaBear^4` GKR/LVCS challenges: every GKR/LVCS batching event is `>= 128.09 b` classical ROM using the stated `INIT` degree-32 ceiling; DECS decoding is `133.60 b` and opening is `127.47 b` via the `r = 0, s = 26, A = 48` repetition-and-counting bound vs. `123.52 b` / `128.30 b` under plain Eq. 14 substitution plus 19-bit opening PoW, giving a combined classical per-attempt union bound of `125.99 b` 1-in / `126.07 b` 2-in)**, **zero trusted setup**, and **`0 B` proving key**:
 
 | Suite | ID | Proof Size | Worst-Case Depth-30 IMT CU | Today (`4 kB`) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | If `12 kB` (Ed25519 / `ML-DSA-44`) |
 |---|---:|---:|---:|---|---|---|
@@ -31,7 +31,7 @@ Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curve
 
 ## 4. Everyday Spending Cards, Private DeFi CPI & Proof Permissions
 
-- **1,024-Tap Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`):** Hash-based WOTS+ Merkle tree (`45k–57k CU`, `1,173 B` SOL / `1,272 B` SPL & T22 v1, settling in a single Solana transaction today and under `ML-DSA-44`, `0.157 ms` WASM), supporting Native SOL directly on `CardAccount` plus SPL & Token-2022 via canonical `card_ata` PDA. Reclaim anytime via stateless `576 B` deterministic cold-seed proof (`0x11 mode=0`) or inactivity timeout (`mode=1`), shrinking the PDA permanently to a `16 B` `AUDRCDCL` tombstone.
+- **1,024-Tap Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`):** Hash-based WOTS+ Merkle tree (`45k–57k CU`, `1,161 B` base legacy / `1,173 B` v1+CU SOL tap, `1,272 B` token v1 tap with CU limit / `1,280 B` with priority fee, settling in a single Solana transaction today and under `ML-DSA-44`, `0.157 ms` WASM), supporting Native SOL directly on `CardAccount` plus SPL & Token-2022 via canonical `card_ata` PDA. On-chain `next_tap` prevents replay of consumed indices, while tapping requires exclusive single-device durable storage and origin-wide Web Locks (use independent cards per device; restored or multi-device cards are reclaim-only). Reclaim anytime via instant deterministic stateless `576 B` cold-seed signature inside a `578 B` `0x11 mode=0` ix (payer-agnostic signature; proceeds always route strictly to immutable `reclaim_dest`, minus applicable Token-2022 transfer fees; for SPL/Token-2022 excess ATA and Card PDA rent above the permanent `16 B` `AUDRCDCL` tombstone rent refund to reclaim payer `accounts[0]`) or inactivity timeout (`mode=1`), with optional single-transaction atomic `[0x11 CardReclaim(mode=0), 0x0C InitSpendingCard(fresh_nonce)]` replacement.
 - **Composable Zero-Dust Private DeFi CPI (`0x05` & `0x0D`/`0x0E`):** Ephemeral per-swap `audren_esca` PDA + mandatory `146 B` `DefiRecBundle` cold recovery + `funded_delta` dust immunity + full router firewall. `0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow` gives any compatible external Solana program, DEX, aggregator, or vault (up to `64` router accounts — demonstrated live with Jupiter swaps) **`~1.3M CU` free** on TX 2 with permissionless timeout refund (`0x0E mode=1`) returning unspent escrow balance privately into the Vault.
 - **Portable Claim Links, Selective Disclosure & Proof Permissions:** Bearer Claim Links (`audb1…`), Scoped Single-TX View Keys (`audtx1…`), Multi-TX Audit Bundles (`audren-disclosure-bundle/v1`), Mode 1 receipts, 3-tier viewing keys (Cold `spend_sk`, Watch-only `audfvk1…`, Merchant `audivk1…`), Mode 3 unspent threshold proofs, and 10-mode Proof Permissions (`audren-permission/v2`) — `0` Solana transactions for off-chain disclosures.
 
@@ -44,9 +44,9 @@ Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curve
 | `0x03` | `DepositMasp` | `O(1)` shielded deposit (SOL / SPL / Token-2022) |
 | `0x04` | `SpendMasp` | Single-stage `SUITE_1IN_UNION` private transfer, partial public payout, or whole-note exit |
 | `0x05` | `ExecViaEscrowMasp` | 1-step atomic private DeFi CPI through ephemeral escrow |
-| `0x06` | `RegisterStealthDir` | Publish on-chain `X-Wing` (`1,216 B`) public key directory entry |
-| `0x07` | `InitCiphertextPage` | Open sequential `CiphertextPage` |
-| `0x08` | `InitCompactMemoPage` | Open sequential `CompactMemoPage` |
+| `0x06` | `RegisterStealthDir` | Publish on-chain `X-Wing` (`1,216 B`) public key directory entry (authoritatively enforcing FIPS 203 §7.2 `EncapsulationKeyCheck`) |
+| `0x07` | `InitCiphertextPage` | Open sequential `CiphertextPage` (`10 B`, 4 accounts) or advance rolling SHA-256 `ct_chain_head` (`11 B` `mode=1`, 3 accounts) |
+| `0x08` | `InitCompactMemoPage` | Open sequential `CompactMemoPage` (`10 B`, 4 accounts) or advance rolling SHA-256 `memo_chain_head` (`11 B` `mode=1`, 3 accounts) |
 | `0x09` | `WriteProofChunk` | Stream proof bytes into ephemeral per-proof `ProofBuf` PDA |
 | `0x0A` | `CloseProofBuf` | Reclaim rent from an abandoned `ProofBuf` PDA |
 | `0x0B` | `InitLeafPage` | Open sequential `LeafPage` |

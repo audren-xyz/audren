@@ -133,7 +133,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "RegisterStealthDir": {
-        "docs": "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses.",
+        "docs": "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 §7.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession).",
         "accounts": [("owner", True, True), ("stealthDir", False, True), ("systemProgram", False, False)],
         "args": [
             ("kemMode", "u8"), ("bump", "u8"),
@@ -141,7 +141,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "InitCiphertextPage": {
-        "docs": "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,166 B Hybrid X-Wing first-contact stealth mails (incl. 88-bit encrypted inv_ref).",
+        "docs": "Dual-mode instruction on `CiphertextPage` (`9,600 B`, 8 x 1,178 B Hybrid X-Wing first-contact mail records). Legacy 10 B init form (`[0x07, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), ctPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_ct_page + 2`. Versioned 11 B maintenance form (`[0x07, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), ctPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `ct_chain_head` / `auth_ct_count` over `ctPage`.",
         "accounts": [
             ("payer", True, True), ("poolConfig", False, False),
             ("ctPage", False, True), ("systemProgram", False, False),
@@ -149,7 +149,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
     "InitCompactMemoPage": {
-        "docs": "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 x 55 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags + 88-bit inv_ref).",
+        "docs": "Dual-mode instruction on `CompactMemoPage` (`8,256 B`, 128 x 64 B SelfBackup / ContactChannel / DeFi memo records). Legacy 10 B init form (`[0x08, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), memoPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_memo_page + 2`. Versioned 11 B maintenance form (`[0x08, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), memoPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `memo_chain_head` / `auth_memo_count` over `memoPage`.",
         "accounts": [
             ("payer", True, True), ("poolConfig", False, False),
             ("memoPage", False, True), ("systemProgram", False, False),
@@ -172,7 +172,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
     "InitSpendingCard": {
-        "docs": "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key and atomic canonical `cardAta` PDA creation.",
+        "docs": "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key. Tapping requires exclusive single-device durable tap state + origin-wide lock (use independent cards per device). Account order — SOL: `[payer(SW), card(W), system(R)]`; SPL/Token-2022: `[payer(SW), card(W), system(R), mint(R), token_prog(R), card_ata(W), reclaim_dest(R)]`.",
         "accounts": [("payer", True, True), ("cardPda", False, True), ("systemProgram", False, False)],
         "args": [
             ("assetKind", "u8"), ("cardBump", "u8"), ("allowFreezable", "u8"), ("cardAtaBump", "u8"),
@@ -226,7 +226,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("action", "u8"), ("epoch", "u32"), ("payload", "bytes")],
     },
     "CardReclaim": {
-        "docs": "Lost-phone Spending Card recovery sweeping 100% strictly to immutable `card.reclaim_dest` and writing permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ reclaim; mode=1 permissionless inactivity timeout reclaim.",
+        "docs": "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim. For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees while excess ATA and Card PDA rent above 16 B tombstone rent refund to reclaim payer `accounts[0]`. Account order — SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`.",
         "accounts": [("payer", True, True), ("cardPda", False, True), ("destOrCardAta", False, True)],
         "args": [("mode", "u8"), ("optionalColdSig576", "bytes")],
     },
@@ -285,7 +285,7 @@ IX_SPECS: dict[str, dict] = {
 
 def account_specs(consts):
     return [
-        ("PoolConfig", "MAGIC_CFG", consts["POOL_CONFIG_SIZE"], "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."),
+        ("PoolConfig", "MAGIC_CFG", consts["POOL_CONFIG_SIZE"], "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248])."),
         ("ImtShard", "MAGIC_IMT", consts["IMT_SHARD_SIZE"], "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."),
         ("MaspPool", "MAGIC_POOL", consts["MASP_POOL_SIZE"], "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
         ("RootHistory", "MAGIC_HIST", consts["ROOT_HIST_SIZE"], "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
@@ -354,7 +354,7 @@ def build_anchor(canonical_pid: str, ixs, errs, magics, consts) -> dict:
         "address": canonical_pid,
         "metadata": {
             "name": "audren",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "spec": "0.1.0",
             "description": "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders.",
         },
@@ -397,7 +397,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, consts) -> dict:
             "kind": "programNode",
             "name": "audren",
             "publicKey": canonical_pid,
-            "version": "1.0.0",
+            "version": "1.1.0",
             "origin": "audren-core",
             "docs": [
                 "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana.",

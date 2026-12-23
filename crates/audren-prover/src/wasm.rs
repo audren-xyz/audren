@@ -38,6 +38,29 @@ static mut WITNESS_BUF: [u8; MAX_WITNESS_LEN] = [0u8; MAX_WITNESS_LEN];
 static mut PROOF_BUF: [u8; MAX_PROOF_LEN] = [0u8; MAX_PROOF_LEN];
 static mut PUB_OUT_BUF: [u8; MAX_PUB_OUT_LEN] = [0u8; MAX_PUB_OUT_LEN];
 
+/// RAII guard installed before the first length check in raw WASM proving entrypoints.
+/// Zeroizes `WITNESS_BUF` and `SEED_BUF` on every normal return (invalid length, zero seed,
+/// parse error, proving failure, proof overflow, or success) while preserving `PROOF_BUF` and
+/// `PUB_OUT_BUF` until the caller copies them out.
+struct WasmInputWipeGuard;
+
+impl Drop for WasmInputWipeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            zeroize_bytes(&mut *core::ptr::addr_of_mut!(WITNESS_BUF));
+            zeroize_bytes(&mut *core::ptr::addr_of_mut!(SEED_BUF));
+        }
+    }
+}
+
+struct ZeroizeSeed([u8; 32]);
+
+impl Drop for ZeroizeSeed {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn seed_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(SEED_BUF) as *mut u8
@@ -176,83 +199,89 @@ fn read_input_witness(b: &[u8], off: &mut usize) -> Option<AudrenInputWitness> {
 /// into `PUB_OUT_BUF[0..128]`. Returns `proof_len` (`> 0`) on success, or `0` on failure.
 #[no_mangle]
 pub extern "C" fn prove_spend_wasm(suite_id: u32, witness_len: u32) -> u32 {
+    let _wipe = WasmInputWipeGuard;
     let wlen = witness_len as usize;
     if wlen == 0 || wlen > MAX_WITNESS_LEN {
         return 0;
     }
-    let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..wlen] };
-    let mut off = 0usize;
-    let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else {
-        return 0;
-    };
-    let Some(ctx_len) = read_u16_le(buf, &mut off) else {
-        return 0;
-    };
-    let ctx_len = ctx_len as usize;
-    if off + ctx_len > wlen {
+    let rng_seed = ZeroizeSeed(unsafe { *core::ptr::addr_of!(SEED_BUF) });
+    if rng_seed.0 == [0u8; 32] {
         return 0;
     }
-    let domain_ctx = buf[off..off + ctx_len].to_vec();
-    off += ctx_len;
-
-    let Some(in1) = read_input_witness(buf, &mut off) else {
-        return 0;
-    };
-    if off >= wlen {
-        return 0;
-    }
-    let has_in2 = buf[off] != 0;
-    off += 1;
-    let in2 = if has_in2 {
-        let Some(w2) = read_input_witness(buf, &mut off) else {
+    let wit = {
+        let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..wlen] };
+        let mut off = 0usize;
+        let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else {
             return 0;
         };
-        Some(w2)
-    } else {
-        None
-    };
+        let Some(ctx_len) = read_u16_le(buf, &mut off) else {
+            return 0;
+        };
+        let ctx_len = ctx_len as usize;
+        if off + ctx_len > wlen {
+            return 0;
+        }
+        let domain_ctx = buf[off..off + ctx_len].to_vec();
+        off += ctx_len;
 
-    let Some(chg_owner_pk) = read_digest(buf, &mut off) else { return 0; };
-    let Some(chg_rho) = read_digest(buf, &mut off) else { return 0; };
-    let Some(chg_amount) = read_u64_le(buf, &mut off) else { return 0; };
-    if off >= wlen { return 0; }
-    let has_chg = buf[off] != 0;
-    off += 1;
+        let Some(in1) = read_input_witness(buf, &mut off) else {
+            return 0;
+        };
+        if off >= wlen {
+            return 0;
+        }
+        let has_in2 = buf[off] != 0;
+        off += 1;
+        let in2 = if has_in2 {
+            let Some(w2) = read_input_witness(buf, &mut off) else {
+                return 0;
+            };
+            Some(w2)
+        } else {
+            None
+        };
 
-    let Some(bob_owner_pk) = read_digest(buf, &mut off) else { return 0; };
-    let Some(bob_rho) = read_digest(buf, &mut off) else { return 0; };
-    let Some(bob_amount) = read_u64_le(buf, &mut off) else { return 0; };
-    if off >= wlen { return 0; }
-    let has_bob = buf[off] != 0;
-    off += 1;
+        let Some(chg_owner_pk) = read_digest(buf, &mut off) else { return 0; };
+        let Some(chg_rho) = read_digest(buf, &mut off) else { return 0; };
+        let Some(chg_amount) = read_u64_le(buf, &mut off) else { return 0; };
+        if off >= wlen { return 0; }
+        let has_chg = buf[off] != 0;
+        off += 1;
 
-    let Some(pub_total) = read_u64_le(buf, &mut off) else { return 0; };
-    let Some(pub_asset) = read_asset(buf, &mut off) else { return 0; };
-    let Some(cap_u16) = read_u16_le(buf, &mut off) else { return 0; };
-    if off != wlen {
-        return 0;
-    }
+        let Some(bob_owner_pk) = read_digest(buf, &mut off) else { return 0; };
+        let Some(bob_rho) = read_digest(buf, &mut off) else { return 0; };
+        let Some(bob_amount) = read_u64_le(buf, &mut off) else { return 0; };
+        if off >= wlen { return 0; }
+        let has_bob = buf[off] != 0;
+        off += 1;
 
-    let rng_seed = unsafe { *core::ptr::addr_of!(SEED_BUF) };
-    let wit = AudrenSpendWitness {
-        suite_id: suite_id as u8,
-        domain_ctx,
-        forest_roots,
-        forest_base_pos,
-        in1,
-        in2,
-        chg_owner_pk,
-        chg_rho,
-        chg_amount,
-        has_chg,
-        bob_owner_pk,
-        bob_rho,
-        bob_amount,
-        has_bob,
-        pub_total,
-        pub_asset,
-        rng_seed,
-        target_auth_cap: if cap_u16 > 0 { Some(cap_u16 as usize) } else { None },
+        let Some(pub_total) = read_u64_le(buf, &mut off) else { return 0; };
+        let Some(pub_asset) = read_asset(buf, &mut off) else { return 0; };
+        let Some(cap_u16) = read_u16_le(buf, &mut off) else { return 0; };
+        if off != wlen {
+            return 0;
+        }
+
+        AudrenSpendWitness {
+            suite_id: suite_id as u8,
+            domain_ctx,
+            forest_roots,
+            forest_base_pos,
+            in1,
+            in2,
+            chg_owner_pk,
+            chg_rho,
+            chg_amount,
+            has_chg,
+            bob_owner_pk,
+            bob_rho,
+            bob_amount,
+            has_bob,
+            pub_total,
+            pub_asset,
+            rng_seed: rng_seed.0,
+            target_auth_cap: if cap_u16 > 0 { Some(cap_u16 as usize) } else { None },
+        }
     };
     let Ok((proof, pub_c)) = prove_audren_proof(HostSha256, &wit) else {
         return 0;
@@ -268,8 +297,6 @@ pub extern "C" fn prove_spend_wasm(suite_id: u32, witness_len: u32) -> u32 {
         pub_dst[32..64].copy_from_slice(&digest_to_bytes(&pub_c.nf2));
         pub_dst[64..96].copy_from_slice(&digest_to_bytes(&pub_c.cm_chg));
         pub_dst[96..128].copy_from_slice(&digest_to_bytes(&pub_c.cm_bob));
-        zeroize_bytes(&mut *core::ptr::addr_of_mut!(WITNESS_BUF));
-        zeroize_bytes(&mut *core::ptr::addr_of_mut!(SEED_BUF));
     }
     proof.len() as u32
 }
@@ -344,35 +371,66 @@ pub extern "C" fn verify_spend_wasm(suite_id: u32, pub_len: u32, proof_len: u32)
 /// Writes proof to `PROOF_BUF[0..proof_len]` and `nf1(32) || nf2(32) || rem_cm(32)` (`96 B`) to `PUB_OUT_BUF[0..96]`.
 #[no_mangle]
 pub extern "C" fn prove_mode3_wasm(suite_id: u32, req_len: u32) -> u32 {
+    let _wipe = WasmInputWipeGuard;
     let rlen = req_len as usize;
     if rlen == 0 || rlen > MAX_WITNESS_LEN {
         return 0;
     }
-    let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..rlen] };
-    let mut off = 0usize;
-    let Some(program_id) = read_bytes32(buf, &mut off) else { return 0; };
-    let Some(epoch) = read_u32_le(buf, &mut off) else { return 0; };
-    let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else { return 0; };
-    let Some(in1) = read_input_witness(buf, &mut off) else { return 0; };
-    if off >= rlen { return 0; }
-    let has_in2 = buf[off] != 0;
-    off += 1;
-    let in2 = if has_in2 {
-        let Some(w2) = read_input_witness(buf, &mut off) else { return 0; };
-        Some(w2)
-    } else {
-        None
-    };
-    let Some(min_threshold) = read_u64_le(buf, &mut off) else { return 0; };
-    let Some(expires_at_slot) = read_u64_le(buf, &mut off) else { return 0; };
-    let Some(verifier_id) = read_bytes32(buf, &mut off) else { return 0; };
-    let Some(scope_id) = read_u32_le(buf, &mut off) else { return 0; };
-    let Some(verifier_challenge) = read_bytes32(buf, &mut off) else { return 0; };
-    if off != rlen {
+    let rng_seed = ZeroizeSeed(unsafe { *core::ptr::addr_of!(SEED_BUF) });
+    if rng_seed.0 == [0u8; 32] {
         return 0;
     }
+    let (
+        program_id,
+        epoch,
+        forest_roots,
+        forest_base_pos,
+        in1,
+        in2,
+        min_threshold,
+        expires_at_slot,
+        verifier_id,
+        scope_id,
+        verifier_challenge,
+    ) = {
+        let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..rlen] };
+        let mut off = 0usize;
+        let Some(program_id) = read_bytes32(buf, &mut off) else { return 0; };
+        let Some(epoch) = read_u32_le(buf, &mut off) else { return 0; };
+        let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else { return 0; };
+        let Some(in1) = read_input_witness(buf, &mut off) else { return 0; };
+        if off >= rlen { return 0; }
+        let has_in2 = buf[off] != 0;
+        off += 1;
+        let in2 = if has_in2 {
+            let Some(w2) = read_input_witness(buf, &mut off) else { return 0; };
+            Some(w2)
+        } else {
+            None
+        };
+        let Some(min_threshold) = read_u64_le(buf, &mut off) else { return 0; };
+        let Some(expires_at_slot) = read_u64_le(buf, &mut off) else { return 0; };
+        let Some(verifier_id) = read_bytes32(buf, &mut off) else { return 0; };
+        let Some(scope_id) = read_u32_le(buf, &mut off) else { return 0; };
+        let Some(verifier_challenge) = read_bytes32(buf, &mut off) else { return 0; };
+        if off != rlen {
+            return 0;
+        }
+        (
+            program_id,
+            epoch,
+            forest_roots,
+            forest_base_pos,
+            in1,
+            in2,
+            min_threshold,
+            expires_at_slot,
+            verifier_id,
+            scope_id,
+            verifier_challenge,
+        )
+    };
 
-    let rng_seed = unsafe { *core::ptr::addr_of!(SEED_BUF) };
     let Ok((proof, nf1, nf2, rem_cm)) = prove_mode3_permission(
         HostSha256,
         suite_id as u8,
@@ -387,7 +445,7 @@ pub extern "C" fn prove_mode3_wasm(suite_id: u32, req_len: u32) -> u32 {
         &verifier_id,
         scope_id,
         &verifier_challenge,
-        rng_seed,
+        rng_seed.0,
     ) else {
         return 0;
     };
@@ -401,8 +459,6 @@ pub extern "C" fn prove_mode3_wasm(suite_id: u32, req_len: u32) -> u32 {
         pub_dst[0..32].copy_from_slice(&digest_to_bytes(&nf1));
         pub_dst[32..64].copy_from_slice(&digest_to_bytes(&nf2));
         pub_dst[64..96].copy_from_slice(&digest_to_bytes(&rem_cm));
-        zeroize_bytes(&mut *core::ptr::addr_of_mut!(WITNESS_BUF));
-        zeroize_bytes(&mut *core::ptr::addr_of_mut!(SEED_BUF));
     }
     proof.len() as u32
 }

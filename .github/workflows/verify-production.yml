@@ -38,8 +38,8 @@ jobs:
           curl -fsSL https://gateway.audren.xyz/v1/health | grep -q '"ready":true'
           curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ok":true'
           curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ready":true'
-          npx --yes @audren-xyz/gateway-conformance@1.5.1 --require-ready https://gateway.audren.xyz
-          npx --yes @audren-xyz/gateway-conformance@1.5.1 --require-ready https://devnet-gateway.audren.xyz
+          npx --yes @audren-xyz/gateway-conformance@1.6.0 --require-ready https://gateway.audren.xyz
+          npx --yes @audren-xyz/gateway-conformance@1.6.0 --require-ready https://devnet-gateway.audren.xyz
       - name: Verify live OtterSec Verified Build (verify.osec.io) parity
         run: |
           set -euo pipefail

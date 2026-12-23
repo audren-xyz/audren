@@ -1,13 +1,13 @@
 //! **Audren Post-Quantum Shielded Protocol** — 100% Mathematical Perfect Zero-Knowledge
 //! + Verbatim Plonky3 `Poseidon2-t32` (`R_P = 31`, two-round separated SHA-256 tweaks) + `O(1)` `<= 1`-Hash Redundant 4-ary `16×16` Forest
 //! + **Split Viewing/Nullifier Key (`nk`) vs Cold Spend Key (`spend_sk`)** (`pk = H_PK(spend_sk, nk)`, `nf = H_NF(nk, rho, pos)`, 0 extra hashes!)
-//! + Full 64-bit `u64` Amounts (`0 ..= u64::MAX`) + Per-Leaf 256-bit `leaf_rand` + Per-Stage `>= 128.10b` Classical ROM (`~126b` full union bound)!
+//! + Full 64-bit `u64` Amounts (`0 ..= u64::MAX`) + Per-Leaf 256-bit `leaf_rand` + Every GKR/LVCS batching event `>= 128.09b` Classical ROM (`125.99b` 1-in / `126.07b` 2-in combined classical per-attempt union bound)!
 //!
 //! 5-Stage Even/Odd Batched GKR + Adjoint-Bridge Collapsed-Partial + Redundant-Forest + NonLin + LinFold
 //! over verbatim official Plonky3 `Poseidon2-KoalaBear-t32` (`R_F = 8, R_P = 31`, `4`-ary Depth-11 +
 //! `212` sealed subtrees + `44` active redundant peaks = **`889,192,448` Notes per Epoch**, Unbounded Multi-Epoch!).
 //!
-//! ## Supported Suites (100% ZERO Proximity-Gap Conjecture — `eta = 26`, `sec_dec = 136.99b`, `sec_open = 128.30b`)
+//! ## Supported Suites (100% ZERO Proximity-Gap Conjecture — `eta = 26`, `sec_dec = 133.60b`, `sec_open = 127.47b` under `r = 0, s = 26, A = 48` bound; `125.99b` / `126.07b` combined classical per-attempt union bound)
 //! - `SUITE_1IN_UNION` (`id = 1`, 1-in/2-out, single-TX verify `<= 1.4M CU`): `106` data rows × `37` cols, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`.
 //! - `SUITE_2IN_UNION` (`id = 3`, 2-in/2-out direct payment, merge & Mode 3 sum permission, 2-stage resumable verify via `ProofState` PDA): `193` data rows × `37` cols, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`.
 
@@ -35,18 +35,21 @@ pub const FOREST_DIM: usize = 16;
 pub const SUITE_1IN_UNION: u8 = 1;
 pub const SUITE_2IN_UNION: u8 = 3;
 
-/// Per-round / per-stage lightweight PoW bits ensuring EVERY interactive & batching event is `>= 128.10 bits` classical ROM
-/// (`~126 bits` full union bound summed across all events in a proof)!
-pub const W_POW_INIT: u8 = 10; // deg <= 32 -> 118.95 + 10 = 128.95b
+const _: () = assert!(MAX_NOTE_AMOUNT == u64::MAX);
+
+/// Per-round / per-stage lightweight PoW bits ensuring every GKR/LVCS batching event is `>= 128.09 bits` classical ROM
+/// (using the stated `INIT` degree-32 ceiling; combined classical per-attempt union bound with `r = 0, s = 26, A = 48` DECS
+/// [`133.60b` decoding, `127.47b` opening] is `125.99b` 1-in / `126.07b` 2-in)!
+pub const W_POW_INIT: u8 = 10; // stated deg <= 32 -> 118.95 + 10 = 128.95b
 pub const W_POW_AE: u8 = 8;    // SAE|->RJA| and SBE|->RJB|: 122.95 + 8 = 130.95b
-pub const W_POW_Z: u8 = 10;    // ZP|->RZ|/ZCH| NonLin zero-check batching (deg <= 28): 119.14 + 10 = 129.14b
+pub const W_POW_Z: u8 = 10;    // ZP|->RZ|/ZCH| NonLin zero-check batching (deg = 18 / 28): 129.78b (1-in) / 129.15b (2-in)
 #[inline(always)]
 pub const fn w_pow_sc(n_halves: usize) -> u8 {
-    if n_halves == 1 { 11 } else { 12 } // full sumcheck union bound: 128.10b (1-in) / 128.95b (2-in)!
+    if n_halves == 1 { 11 } else { 12 } // combined sumcheck rounds (deg_sum = 116 / 132): 128.10b (1-in) / 128.91b (2-in)
 }
 #[inline(always)]
 pub const fn w_pow_lin(n_halves: usize) -> u8 {
-    if n_halves == 1 { 13 } else { 14 } // LinFold batching + RHOG|: 128.82b (1-in) / 128.93b (2-in)!
+    if n_halves == 1 { 13 } else { 14 } // LinFold batching (152 / 322 constraints -> max exp 151 / 321) + RHOG|: 129.71b (1-in) / 129.62b (2-in)
 }
 
 /// Exact committed witness-matrix cell `(blk_id, col)` storing Merkle level-10 digest `D10[half][0..8]`.
@@ -298,10 +301,6 @@ fn is_zero_digest(d: &Digest) -> bool {
 pub fn validate_public_inputs(pub_in: &AudrenPublicInputs<'_>) -> Result<(SwParams, usize), u32> {
     let (sw_p, n_halves) = suite_params(pub_in.suite_id)?;
     sw_p.validate()?;
-    #[allow(clippy::absurd_extreme_comparisons)]
-    if pub_in.pub_total > MAX_NOTE_AMOUNT {
-        return Err(8301);
-    }
     if pub_in.pub_total == 0 {
         if pub_in.pub_asset[0].0 != 0 || pub_in.pub_asset[1].0 != 0 {
             return Err(8302);
@@ -1767,6 +1766,78 @@ fn emit_all_linear_constraints<S: LinearSink>(li: &LinearInputs<'_>, sink: &mut 
     rhs
 }
 
+/// Portable canonical little-endian serialization for GKR forest snapshot hashing.
+/// Exposed for cross-platform equivalence tests and used directly on big-endian hosts.
+#[cfg(any(test, not(target_endian = "little")))]
+pub fn hash_gkr_forest_snapshot_portable<H: Sha256Backend>(
+    h: H,
+    forest_roots: &[Digest; FOREST_SUBTREES],
+    forest_base_pos: &[u32; FOREST_SUBTREES],
+) -> [u8; 32] {
+    #[cfg(feature = "std")]
+    {
+        let mut buf = std::vec::Vec::with_capacity(4 + FOREST_SUBTREES * 36);
+        buf.extend_from_slice(b"FR8|");
+        for r in forest_roots {
+            buf.extend_from_slice(&digest_to_bytes(r));
+        }
+        for &bp in forest_base_pos {
+            buf.extend_from_slice(&bp.to_le_bytes());
+        }
+        h.hash_one(&buf)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut buf = [0u8; 4 + FOREST_SUBTREES * 36];
+        buf[0..4].copy_from_slice(b"FR8|");
+        let mut off = 4usize;
+        for r in forest_roots {
+            buf[off..off + 32].copy_from_slice(&digest_to_bytes(r));
+            off += 32;
+        }
+        for &bp in forest_base_pos {
+            buf[off..off + 4].copy_from_slice(&bp.to_le_bytes());
+            off += 4;
+        }
+        h.hash_one(&buf)
+    }
+}
+
+/// Canonical GKR forest snapshot digest: `SHA256("FR8|" || all_roots_LE || all_base_positions_LE)`.
+/// Preserves the zero-copy little-endian fast path (zero 9 KiB sBPF stack allocation) while producing
+/// the exact same single SHA-256 hash on big-endian hosts. Distinct from the SDK/disclosure
+/// `AUDR-FOREST-SNAP|` domain.
+#[inline]
+pub fn hash_gkr_forest_snapshot<H: Sha256Backend>(
+    h: H,
+    forest_roots: &[Digest; FOREST_SUBTREES],
+    forest_base_pos: &[u32; FOREST_SUBTREES],
+) -> [u8; 32] {
+    #[cfg(target_endian = "little")]
+    {
+        const _: () = assert!(core::mem::size_of::<[Digest; FOREST_SUBTREES]>() == FOREST_SUBTREES * 32);
+        const _: () = assert!(core::mem::align_of::<Digest>() == 4);
+        const _: () = assert!(core::mem::size_of::<[u32; FOREST_SUBTREES]>() == FOREST_SUBTREES * 4);
+        let raw_r = unsafe {
+            core::slice::from_raw_parts(
+                forest_roots.as_ptr() as *const u8,
+                FOREST_SUBTREES * 32,
+            )
+        };
+        let raw_bp = unsafe {
+            core::slice::from_raw_parts(
+                forest_base_pos.as_ptr() as *const u8,
+                FOREST_SUBTREES * 4,
+            )
+        };
+        h.hash_slices(&[b"FR8|", raw_r, raw_bp])
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        hash_gkr_forest_snapshot_portable(h, forest_roots, forest_base_pos)
+    }
+}
+
 /// Bind all public inputs into transcript `tr`.
 #[inline]
 fn absorb_public_inputs<H: Sha256Backend>(h: H, pub_in: &AudrenPublicInputs<'_>, tr: &mut FsTranscript<H>) {
@@ -1778,37 +1849,7 @@ fn absorb_public_inputs<H: Sha256Backend>(h: H, pub_in: &AudrenPublicInputs<'_>,
     hdr[11..15].copy_from_slice(&pub_in.pub_asset[0].0.to_le_bytes());
     hdr[15..19].copy_from_slice(&pub_in.pub_asset[1].0.to_le_bytes());
 
-    let f_hash = {
-        #[cfg(target_endian = "little")]
-        {
-            const _: () = assert!(core::mem::size_of::<[Digest; FOREST_SUBTREES]>() == FOREST_SUBTREES * 32);
-            const _: () = assert!(core::mem::align_of::<Digest>() == 4);
-            const _: () = assert!(core::mem::size_of::<[u32; FOREST_SUBTREES]>() == FOREST_SUBTREES * 4);
-            let raw_r = unsafe {
-                core::slice::from_raw_parts(
-                    pub_in.forest_roots.as_ptr() as *const u8,
-                    FOREST_SUBTREES * 32,
-                )
-            };
-            let raw_bp = unsafe {
-                core::slice::from_raw_parts(
-                    pub_in.forest_base_pos.as_ptr() as *const u8,
-                    FOREST_SUBTREES * 4,
-                )
-            };
-            h.hash_slices(&[b"FR8|", raw_r, raw_bp])
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let mut acc = [0u8; 32];
-            for t in 0..FOREST_SUBTREES {
-                let b = digest_to_bytes(&pub_in.forest_roots[t]);
-                let bp = pub_in.forest_base_pos[t].to_le_bytes();
-                acc = h.hash_slices(&[b"FR8|", &acc, &b, &bp]);
-            }
-            acc
-        }
-    };
+    let f_hash = hash_gkr_forest_snapshot(h, pub_in.forest_roots, pub_in.forest_base_pos);
     let nf1_b = digest_to_bytes(&pub_in.nf1);
     let nf2_b = digest_to_bytes(&pub_in.nf2);
     let chg_b = digest_to_bytes(&pub_in.cm_chg);
@@ -2905,7 +2946,80 @@ pub mod prover {
     use crate::smallwood::DEFAULT_MAX_GRIND_ITERS;
     use std::vec;
     use std::vec::Vec;
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, Zeroizing};
+
+    const ERR_POW_U16_EXHAUSTED: &str = "per-round u16 PoW nonce exhausted (re-roll rng_seed)";
+    const MAX_PROVER_POW_ATTEMPTS: u32 = 4;
+
+    /// Drop-safe zeroizing byte buffer for private witness serialization during prover hedging.
+    pub(super) struct ZeroizeBytesVec(pub(super) Vec<u8>);
+
+    impl Drop for ZeroizeBytesVec {
+        fn drop(&mut self) {
+            self.0.as_mut_slice().zeroize();
+        }
+    }
+
+    /// Prover-only zeroizing transcript for canonical hedged prover randomness.
+    /// Avoids `FsTranscript`'s unzeroized `[0u8; 256]` stack staging buffer and wipes state on drop.
+    struct HedgeTranscript<H: Sha256Backend> {
+        h: H,
+        state: Zeroizing<[u8; 32]>,
+    }
+
+    impl<H: Sha256Backend> HedgeTranscript<H> {
+        #[inline]
+        fn new(h: H, domain: &[u8]) -> Self {
+            Self { h, state: Zeroizing::new(h.hash_one(domain)) }
+        }
+
+        #[inline]
+        fn absorb_slices(&mut self, tag: &[u8], slices: &[&[u8]]) {
+            assert!(slices.len() <= 8, "HedgeTranscript::absorb_slices supports at most 8 slices");
+            let mut buf: [&[u8]; 10] = [&[]; 10];
+            buf[0] = &*self.state;
+            buf[1] = tag;
+            for (i, s) in slices.iter().enumerate() {
+                buf[2 + i] = s;
+            }
+            let next = Zeroizing::new(self.h.hash_slices(&buf[..2 + slices.len()]));
+            *self.state = *next;
+        }
+
+        #[inline]
+        fn finalize(self) -> Zeroizing<[u8; 32]> {
+            self.state
+        }
+    }
+
+    /// Fixed-width projection of the witness fields bound into the Mode-3 hedge (`121 B` per input):
+    /// `spend_sk(32) || nk(32) || rho(32) || amount_le8(8) || asset_id_le8(8) || slot(1) || base_pos_le4(4) || local_path_le4(4)`.
+    pub(super) fn encode_mode3_input_projection(
+        in1: &AudrenInputWitness,
+        in2: Option<&AudrenInputWitness>,
+    ) -> ZeroizeBytesVec {
+        let cap = if in2.is_some() { 242 } else { 121 };
+        let mut out = ZeroizeBytesVec(Vec::with_capacity(cap));
+        let mut push_one = |inp: &AudrenInputWitness| {
+            let sk = Zeroizing::new(digest_to_bytes(&inp.spend_sk));
+            let nk = Zeroizing::new(digest_to_bytes(&inp.nk));
+            let rho = Zeroizing::new(digest_to_bytes(&inp.rho));
+            out.0.extend_from_slice(&*sk);
+            out.0.extend_from_slice(&*nk);
+            out.0.extend_from_slice(&*rho);
+            out.0.extend_from_slice(&inp.amount.to_le_bytes());
+            out.0.extend_from_slice(&inp.asset_id[0].0.to_le_bytes());
+            out.0.extend_from_slice(&inp.asset_id[1].0.to_le_bytes());
+            out.0.push(inp.slot);
+            out.0.extend_from_slice(&inp.base_pos.to_le_bytes());
+            out.0.extend_from_slice(&inp.local_path.to_le_bytes());
+        };
+        push_one(in1);
+        if let Some(second) = in2 {
+            push_one(second);
+        }
+        out
+    }
 
     /// One private input note + its variable-height (`0..=11`) 4-ary Merkle path inside the `O(1)` Redundant Forest.
     /// Splits cold `spend_sk` from watch-only viewing/nullifier key `nk`! No `Debug`/`Clone`; secrets zeroized on drop.
@@ -3515,7 +3629,7 @@ pub mod prover {
         wit: &AudrenSpendWitness,
         max_grind_iters: u32,
     ) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
-        prove_audren_proof_internal(h, wit, max_grind_iters, None)
+        prove_audren_proof_internal(h, wit, max_grind_iters, None, 0)
     }
 
     /// Test-only full-transcript adaptive adversary for mutation-tested negative verification!
@@ -3525,7 +3639,18 @@ pub mod prover {
         wit: &AudrenSpendWitness,
         mode: LinFoldForgeMode,
     ) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
-        prove_audren_proof_internal(h, wit, DEFAULT_MAX_GRIND_ITERS, Some(mode))
+        prove_audren_proof_internal(h, wit, DEFAULT_MAX_GRIND_ITERS, Some(mode), 0)
+    }
+
+    /// Test-only helper that simulates per-round `u16` PoW exhaustion on attempts `< fail_u16_below`.
+    #[cfg(test)]
+    pub(crate) fn prove_audren_proof_with_forced_u16_exhaustion<H: Sha256Backend>(
+        h: H,
+        wit: &AudrenSpendWitness,
+        max_grind_iters: u32,
+        fail_u16_below: u32,
+    ) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
+        prove_audren_proof_internal(h, wit, max_grind_iters, None, fail_u16_below)
     }
 
     #[cfg(not(test))]
@@ -3538,10 +3663,11 @@ pub mod prover {
         wit: &AudrenSpendWitness,
         max_grind_iters: u32,
         forge: LinFoldForgeOpt,
+        fail_u16_below: u32,
     ) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
         let (sw_p, n_halves) = suite_params(wit.suite_id).map_err(|_| "unknown suite_id")?;
         // Validate `target_auth_cap` BEFORE doing any expensive NTT / Merkle work!
-        let _ = resolve_auth_cap(&sw_p, wit.target_auth_cap)?;
+        let auth_cap = resolve_auth_cap(&sw_p, wit.target_auth_cap)?;
 
         let log_m = if n_halves == 1 { 4 } else { 5 };
         let m_hashes = 16 * n_halves;
@@ -3550,10 +3676,6 @@ pub mod prover {
         let ml = mask_layout(n_halves);
 
         // Preflight witness & balance checks
-        #[allow(clippy::absurd_extreme_comparisons)]
-        if wit.pub_total > MAX_NOTE_AMOUNT {
-            return Err("pub_total > MAX_NOTE_AMOUNT");
-        }
         if wit.pub_total == 0 && (wit.pub_asset[0].0 != 0 || wit.pub_asset[1].0 != 0) {
             return Err("pub_asset must be [0, 0] when pub_total == 0");
         }
@@ -3581,17 +3703,16 @@ pub mod prover {
             return Err("balance conservation violated");
         }
 
-        // 1. Populate witness matrix `w_mat[data_rows × row_len]` (`0..w_rows` in `0..data_cols`, `G_Lin` in `w_rows..data_rows`)
-        let mut w_mat = ZeroizeKbVec(vec![Kb::ZERO; sw_p.data_rows * sw_p.row_len]);
-        let mut w_data = ZeroizeKbVec(vec![Kb::ZERO; w_rows * sw_p.data_cols]);
+        // 1. Populate pre-mask witness matrix `w_data_base` (`0..w_rows` in `0..data_cols`) ONCE.
+        let mut w_data_base = ZeroizeKbVec(vec![Kb::ZERO; w_rows * sw_p.data_cols]);
         let mut traces = Vec::with_capacity(m_hashes);
 
         let (nf1, cm_chg, cm_bob, pk_root0, h10_out0) = populate_half(
-            &wit.in1, true, wit, &mut w_data, sw_p.data_cols, n_blks, 0, &mut traces,
+            &wit.in1, true, wit, &mut w_data_base, sw_p.data_cols, n_blks, 0, &mut traces,
         )?;
         let (nf2, pk_root1, h10_out1) = if let Some(ref in2) = wit.in2 {
             let (nf2, _, _, pr1, h10_1) = populate_half(
-                in2, false, wit, &mut w_data, sw_p.data_cols, n_blks, 1, &mut traces,
+                in2, false, wit, &mut w_data_base, sw_p.data_cols, n_blks, 1, &mut traces,
             )?;
             (nf2, pr1, h10_1)
         } else {
@@ -3599,11 +3720,11 @@ pub mod prover {
         };
         let peak_roots = [pk_root0, pk_root1];
         let h10_outs = [h10_out0, h10_out1];
-        // Commit `D10[half][0..8]` into `w_data` BEFORE `smallwood_commit` (ZERO extra rows!).
+        // Commit `D10[half][0..8]` into `w_data_base` BEFORE `smallwood_commit` (ZERO extra rows!).
         for half in 0..n_halves {
             for l in 0..8 {
                 let (dblk, dcol) = d10_cell(n_halves, half, l);
-                write_block_cell(&mut w_data, sw_p.data_cols, n_blks, dblk, dcol, h10_outs[half][l]);
+                write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, dblk, dcol, h10_outs[half][l]);
             }
         }
 
@@ -3630,23 +3751,23 @@ pub mod prover {
         let q_chg = amount_to_32_quats(chg_amt);
         let q_bob = amount_to_32_quats(bob_amt);
         for i in 0..16 {
-            write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_TR_CLO, i, q_chg[i]);
-            write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_TR_CHI, i, q_chg[16 + i]);
-            write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_TR_BLO, i, q_bob[i]);
-            write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_TR_BHI, i, q_bob[16 + i]);
+            write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_TR_CLO, i, q_chg[i]);
+            write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_TR_CHI, i, q_chg[16 + i]);
+            write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_TR_BLO, i, q_bob[i]);
+            write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_TR_BHI, i, q_bob[16 + i]);
         }
-        write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_B1, 11, Kb(c0_a));
-        write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_B1, 12, Kb(c0_b));
-        write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_B1, 13, Kb(c1_a));
-        write_block_cell(&mut w_data, sw_p.data_cols, n_blks, BLK_B1, 14, Kb(c1_b));
+        write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_B1, 11, Kb(c0_a));
+        write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_B1, 12, Kb(c0_b));
+        write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_B1, 13, Kb(c1_a));
+        write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, BLK_B1, 14, Kb(c1_b));
         if n_halves == 2 {
             let in_v0_sum = in1_v0.0 as u64 + in2_v0.0 as u64;
             let c0_in = (in_v0_sum / BASE_2_22) as u32;
             let in_v1_sum = in1_v1.0 as u64 + in2_v1.0 as u64 + c0_in as u64;
             let c1_in = (in_v1_sum / BASE_2_22) as u32;
             debug_assert!(c0_in <= 1 && c1_in <= 1);
-            write_block_cell(&mut w_data, sw_p.data_cols, n_blks, HALF0_BLOCKS + BLK_B0, 11, Kb(c0_in));
-            write_block_cell(&mut w_data, sw_p.data_cols, n_blks, HALF0_BLOCKS + BLK_B0, 12, Kb(c1_in));
+            write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, HALF0_BLOCKS + BLK_B0, 11, Kb(c0_in));
+            write_block_cell(&mut w_data_base, sw_p.data_cols, n_blks, HALF0_BLOCKS + BLK_B0, 12, Kb(c1_in));
         }
 
         // Validate computed public inputs with the EXACT same verifier preflight!
@@ -3677,8 +3798,53 @@ pub mod prover {
         };
         validate_public_inputs(&pub_in).map_err(|_| "computed public inputs failed validation")?;
 
+        // Hash pre-mask `w_data_base` canonically in LE u32 limbs ONCE before the bounded PoW retry loop!
+        let w_data_hash = {
+            let mut w_le = ZeroizeBytesVec(Vec::with_capacity(w_data_base.len() * 4));
+            for &x in w_data_base.iter() {
+                w_le.0.extend_from_slice(&x.0.to_le_bytes());
+            }
+            Zeroizing::new(h.hash_one(&w_le.0))
+        };
+        let mut pub_hdr = [0u8; 19];
+        pub_hdr[0] = pub_in.suite_id;
+        pub_hdr[1] = pub_in.has_chg as u8;
+        pub_hdr[2] = pub_in.has_bob as u8;
+        pub_hdr[3..11].copy_from_slice(&pub_in.pub_total.to_le_bytes());
+        pub_hdr[11..15].copy_from_slice(&pub_in.pub_asset[0].0.to_le_bytes());
+        pub_hdr[15..19].copy_from_slice(&pub_in.pub_asset[1].0.to_le_bytes());
+        let pub_f_hash = hash_gkr_forest_snapshot(h, pub_in.forest_roots, pub_in.forest_base_pos);
+        let pub_nf1_b = digest_to_bytes(&pub_in.nf1);
+        let pub_nf2_b = digest_to_bytes(&pub_in.nf2);
+        let pub_chg_b = digest_to_bytes(&pub_in.cm_chg);
+        let pub_bob_b = digest_to_bytes(&pub_in.cm_bob);
+        let auth_cap_le = (auth_cap as u32).to_le_bytes();
+
+        let run_attempt = |attempt: u32| -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
+        #[cfg(test)]
+        if attempt < fail_u16_below {
+            return Err(ERR_POW_U16_EXHAUSTED);
+        }
+        #[cfg(not(test))]
+        let _ = fail_u16_below;
+
+        let mut htr = HedgeTranscript::new(h, b"AUDREN-PROVER-HEDGE-V1|");
+        htr.absorb_slices(
+            b"PUB|",
+            &[&pub_hdr, &pub_f_hash, &pub_nf1_b, &pub_nf2_b, &pub_chg_b, &pub_bob_b, pub_in.domain_ctx],
+        );
+        htr.absorb_slices(b"HSEED|", &[&wit.rng_seed]);
+        htr.absorb_slices(b"HWIT|", &[&*w_data_hash]);
+        htr.absorb_slices(b"HCAP|", &[&auth_cap_le]);
+        let attempt_le = attempt.to_le_bytes();
+        htr.absorb_slices(b"HATT|", &[&attempt_le]);
+        let hedged_seed = htr.finalize();
+
+        let mut w_data = ZeroizeKbVec(w_data_base.0.clone());
+        let mut w_mat = ZeroizeKbVec(vec![Kb::ZERO; sw_p.data_rows * sw_p.row_len]);
+
         // 2. Sample ALL 100% Perfect-ZK masks (`M_14` + `G_Lin`) BEFORE SmallWood commitment (zeroized on drop!)
-        let mut mask_prg = DetPrg::new(h, &wit.rng_seed, b"AUDREN-ZK-MASKS|");
+        let mut mask_prg = DetPrg::new(h, &hedged_seed, b"AUDREN-ZK-MASKS|");
         let mut m14 = ZeroizeKb4Vec(vec![Kb4::ZERO; ml.total_kb4]);
         for i in 0..ml.total_kb4 {
             let v = mask_prg.next_kb4();
@@ -3708,7 +3874,7 @@ pub mod prover {
         drop(mask_prg);
 
         // 3. Commit to full `w_mat` via SmallWood DECS+LVCS and run DECS prefix BEFORE GKR!
-        let sw_state = smallwood_commit(h, &sw_p, &w_mat, &wit.rng_seed)?;
+        let sw_state = smallwood_commit(h, &sw_p, &w_mat, &hedged_seed)?;
         let mut tr = FsTranscript::new(h, b"AUDREN-GKR|");
         absorb_public_inputs(h, &pub_in, &mut tr);
         tr.absorb_slices(b"COM|", &[&sw_state.salt, &sw_state.merkle_root]);
@@ -4578,6 +4744,16 @@ pub mod prover {
         proof.extend_from_slice(&tail_bytes);
 
         Ok((proof, AudrenComputedPublic { nf1, nf2, cm_chg, cm_bob }))
+        };
+
+        for attempt in 0u32..MAX_PROVER_POW_ATTEMPTS {
+            match run_attempt(attempt) {
+                Ok(res) => return Ok(res),
+                Err(e) if e == ERR_POW_U16_EXHAUSTED && attempt + 1 < MAX_PROVER_POW_ATTEMPTS => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ERR_POW_U16_EXHAUSTED)
     }
 
     /// Prove an off-chain `0-TX` **Mode 3 Post-Quantum Proof Permission (`audren-permission/v2`)**
@@ -4627,11 +4803,7 @@ pub mod prover {
         let rem_amount = rem_u128 as u64;
         let asset_id = in1.asset_id;
         let pk_in = hash_pk(&in1.spend_sk, &in1.nk);
-        let mut prg = DetPrg::new(h, &rng_seed, b"AUDR-MODE3-REM-RHO|");
-        let mut rem_rho = [Kb::ZERO; 8];
-        for r in &mut rem_rho {
-            *r = prg.next_kb();
-        }
+        let rng_seed = Zeroizing::new(rng_seed);
         let ctx = compute_mode3_permission_domain_ctx(
             h,
             program_id,
@@ -4643,6 +4815,26 @@ pub mod prover {
             scope_id,
             verifier_challenge,
         );
+        let m3_in = encode_mode3_input_projection(&in1, in2.as_ref());
+        let m3_f_hash = hash_gkr_forest_snapshot(h, &forest_roots, &forest_base_pos);
+        let m3_hdr_flags = [suite_id, n_halves as u8];
+        let m3_rem_le = rem_amount.to_le_bytes();
+        let mut m3_htr = HedgeTranscript::new(h, b"AUDREN-MODE3-HEDGE-V1|");
+        m3_htr.absorb_slices(b"M3SEED|", &[&*rng_seed]);
+        m3_htr.absorb_slices(b"M3HDR|", &[&m3_hdr_flags, &m3_rem_le]);
+        m3_htr.absorb_slices(b"M3IN|", &[&m3_in.0]);
+        m3_htr.absorb_slices(b"M3FR|", &[&m3_f_hash]);
+        m3_htr.absorb_slices(b"M3CTX|", &[&ctx]);
+        let rem_rho_seed = m3_htr.finalize();
+        drop(m3_in);
+
+        let mut prg = DetPrg::new(h, &rem_rho_seed, b"AUDR-MODE3-REM-RHO|");
+        let mut rem_rho = [Kb::ZERO; 8];
+        for r in &mut rem_rho {
+            *r = prg.next_kb();
+        }
+        drop(prg);
+        drop(rem_rho_seed);
         let wit = AudrenSpendWitness {
             suite_id,
             domain_ctx: ctx.to_vec(),
@@ -4660,7 +4852,7 @@ pub mod prover {
             has_bob: false,
             pub_total: min_threshold,
             pub_asset: asset_id,
-            rng_seed,
+            rng_seed: *rng_seed,
             target_auth_cap: None,
         };
         let (pf, pub_out) = prove_audren_proof(h, &wit)?;
@@ -5196,5 +5388,385 @@ mod adaptive_negative_tests {
         let mut bad_wit = wit;
         bad_wit.in1.spend_sk[0] = Kb((bad_wit.in1.spend_sk[0].0 + 1) % KB_P);
         assert!(prove_audren_proof(HostSha256, &bad_wit).is_err());
+    }
+
+    #[test]
+    fn test_soundness_documentation_arithmetic_and_lin_chal_count() {
+        struct LinChalCountSink {
+            max_exp: usize,
+            pows: Vec<Kb4>,
+        }
+        impl LinChalCountSink {
+            fn new(lin_chal: Kb4, cap: usize) -> Self {
+                let mut pows = Vec::with_capacity(cap);
+                let mut cur = Kb4::ONE;
+                for _ in 0..cap {
+                    pows.push(cur);
+                    cur = cur.mul(lin_chal);
+                }
+                Self { max_exp: 0, pows }
+            }
+            fn observe(&mut self, w: Kb4) {
+                if let Some(pos) = self.pows.iter().position(|&p| p == w || p.neg() == w) {
+                    if pos > self.max_exp {
+                        self.max_exp = pos;
+                    }
+                }
+            }
+        }
+        impl LinearSink for LinChalCountSink {
+            fn is_rhs_only(&self) -> bool { false }
+            fn predot_eq_halves(&self, _: &[Kb4], _: usize) -> [[Kb4; 3]; 2] { [[Kb4::ZERO; 3]; 2] }
+            fn predot_eq4(&self, _: &[Kb4; 4]) -> [Kb4; 3] { [Kb4::ZERO; 3] }
+            fn predot_rg_col(&self, _: usize, _: &[Kb4; 16]) -> [Kb4; 3] { [Kb4::ZERO; 3] }
+            fn adjust_dots_cell(&self, d: &[Kb4; 3], _: usize, _: Kb4) -> [Kb4; 3] { *d }
+            fn add_block_vec_dots(&mut self, _: usize, scale: Kb4, _: &[Kb4; 16], _: &[Kb4; 3]) { self.observe(scale); }
+            fn add_block_rank1_dots(&mut self, _: usize, scale: Kb4, _: &[Kb4], _: &[Kb4; 16], _: &[Kb4; 3]) { self.observe(scale); }
+            fn add_digest_rank1_dots(&mut self, _: usize, scale: Kb4, _: &[Kb4; 8], _: &[Kb4; 16], _: &[Kb4; 3]) { self.observe(scale); }
+            fn add_block_base_vec(&mut self, _: usize, scale: Kb4, _: &[Kb; 16]) { self.observe(scale); }
+            fn add_cell(&mut self, _: usize, _: usize, w: Kb4) { self.observe(w); }
+            fn add_cell_diff(&mut self, _: usize, _: usize, _: usize, w: Kb4) { self.observe(w); }
+            fn add_col_range_pow(&mut self, _: usize, len: usize, _: usize, lam: &mut Kb4, lin_chal: Kb4) {
+                for _ in 0..len {
+                    let w = *lam;
+                    *lam = w.mul(lin_chal);
+                    self.observe(w);
+                }
+            }
+            fn add_col_pair_range_pow(&mut self, _: usize, len: usize, _: usize, _: usize, lam: &mut Kb4, lin_chal: Kb4) {
+                for _ in 0..len {
+                    let w1 = *lam;
+                    *lam = w1.mul(lin_chal);
+                    let w2 = *lam;
+                    *lam = w2.mul(lin_chal);
+                    self.observe(w1);
+                    self.observe(w2);
+                }
+            }
+            fn add_block_ones(&mut self, _: usize, w: Kb4) { self.observe(w); }
+            fn add_mask_kb4(&mut self, _: usize, w: Kb4) { self.observe(w); }
+        }
+
+        let roots = [[Kb(1); 8]; FOREST_SUBTREES];
+        let base_pos = [0u32; FOREST_SUBTREES];
+        let lin_chal = Kb4::from_base(Kb(3)); // primitive root mod KoalaBear p
+        let g8 = [Kb4::ONE; 8];
+        let qh = [Kb4::ONE; 5];
+        let eq32 = [Kb4::ONE; 32];
+        let w32 = [Kb4::ONE; P2_T];
+        let cu1 = [Kb4::ONE; P2_RP];
+        let ua = [Kb4::ONE; 11];
+        let ub = [Kb4::ONE; 10];
+        let eq_fa = [[Kb4::ONE; 16]; 2];
+        let rg_col = [[Kb4::ONE; 16]; 2];
+        let eq_unl = [Kb4::ONE; 16];
+
+        let mut max_constraints = [0usize; 2];
+        for (idx, &(suite_id, n_halves)) in [(SUITE_1IN_UNION, 1usize), (SUITE_2IN_UNION, 2usize)].iter().enumerate() {
+            let log_m = if n_halves == 1 { 4 } else { 5 };
+            let m_hashes = 16 * n_halves;
+            for has_chg in [false, true] {
+                for has_bob in [false, true] {
+                    for has_pub in [false, true] {
+                        let pub_in = AudrenPublicInputs {
+                            suite_id,
+                            domain_ctx: b"ARITH-COUNT",
+                            forest_roots: &roots,
+                            forest_base_pos: &base_pos,
+                            nf1: [Kb(2); 8],
+                            nf2: if n_halves == 2 { [Kb(3); 8] } else { [Kb::ZERO; 8] },
+                            cm_chg: if has_chg { [Kb(4); 8] } else { ZERO_NOTE_DIGEST },
+                            has_chg,
+                            cm_bob: if has_bob { [Kb(5); 8] } else { ZERO_NOTE_DIGEST },
+                            has_bob,
+                            pub_total: if has_pub { 100 } else { 0 },
+                            pub_asset: if has_pub { [Kb(7), Kb(8)] } else { [Kb::ZERO; 2] },
+                        };
+                        let li = LinearInputs {
+                            pub_in: &pub_in,
+                            n_halves,
+                            gamma_8: &g8,
+                            gamma_pos: Kb4::ONE,
+                            gamma_h: Kb4::ONE,
+                            q_h: &qh[..log_m],
+                            eq_qh: &eq32[..m_hashes],
+                            rho_r: [Kb4::ONE; 4],
+                            w_l_246: &w32,
+                            c_u1: &cu1,
+                            const_rc: Kb4::ZERO,
+                            claim_step_a_m: Kb4::ONE,
+                            u_a: &ua[..log_m + 6],
+                            eq_uha: &eq32[..m_hashes],
+                            eq_ura: [Kb4::ONE; 8],
+                            eq_uba: [Kb4::ONE; 8],
+                            eq_ja: [Kb4::ONE; 4],
+                            ga_eval_target: Kb4::ONE,
+                            s_a_tilde: [Kb4::ONE; 4],
+                            val_part_m: Kb4::ONE,
+                            claim_step_b_m: Kb4::ONE,
+                            u_b: &ub[..log_m + 5],
+                            eq_uhb: &eq32[..m_hashes],
+                            eq_urb: [Kb4::ONE; 4],
+                            eq_ubb: [Kb4::ONE; 8],
+                            eq_jb: [Kb4::ONE; 4],
+                            gb_eval_target: Kb4::ONE,
+                            s_b_tilde: [Kb4::ONE; 4],
+                            claim_forest_m: [Kb4::ONE; 2],
+                            u_fa: [[Kb4::ONE; 4]; 2],
+                            eq_fa: &eq_fa,
+                            rg_col: &rg_col,
+                            gf_eval_target: [Kb4::ONE; 2],
+                            vr_tilde: [Kb4::ONE; 2],
+                            vg_tilde: [Kb4::ONE; 2],
+                            claim_nl_m: Kb4::ONE,
+                            u_nl: [Kb4::ONE; 4],
+                            eq_unl: &eq_unl,
+                            gnl_eval_target: Kb4::ONE,
+                            nl_h_evals: [[Kb4::ONE; 12]; 2],
+                            nl_tr_evals: [Kb4::ONE; 4],
+                            lin_chal,
+                        };
+                        let mut sink = LinChalCountSink::new(lin_chal, 512);
+                        let rhs_full = emit_all_linear_constraints(&li, &mut sink);
+                        let rhs_only = emit_all_linear_constraints(&li, &mut RhsOnlySink);
+                        assert_eq!(rhs_full, rhs_only, "RhsOnlySink skip_cnt must match full sink");
+                        let count = sink.max_exp + 1;
+                        if count > max_constraints[idx] {
+                            max_constraints[idx] = count;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(max_constraints, [152, 322], "LinFold max linear constraints must match documented 152 / 322");
+
+        // Exact unrounded documentation-arithmetic verification (classical per-attempt model):
+        let log2_binom = |n: u64, k: u64| -> f64 {
+            let mut acc = 0.0f64;
+            for i in 0..k {
+                acc += ((n - i) as f64).log2() - ((i + 1) as f64).log2();
+            }
+            acc
+        };
+        let fmt2 = |bits: f64| -> String { std::format!("{bits:.2}") };
+        let p = KB_P as f64;
+        let kb4 = p.powi(4);
+        let n_dom = 1u64 << SW_1IN_UNION.log_n;
+        let k_deg1 = SW_1IN_UNION.deg_plus_1() as u64; // 45
+        let ell = SW_1IN_UNION.ell as u64;             // 8
+        let eta = SW_1IN_UNION.eta as f64;             // 26
+        let pow_open = SW_1IN_UNION.pow_bits as f64;   // 19
+
+        // DECS Theorem 1 + Lemma 1 (r = 0, s = 26, A = 48; divisor C(A-1, k) = C(47, 45) = 1,081):
+        let sec_dec_a48 = eta * p.log2() - (log2_binom(n_dom, k_deg1 + 1) - log2_binom(47, k_deg1));
+        let sec_open_a48 = log2_binom(n_dom, ell) - log2_binom(47, ell) + pow_open;
+        assert_eq!(fmt2(sec_dec_a48), "133.60");
+        assert_eq!(fmt2(sec_open_a48), "127.47");
+
+        // Plain Eq. 14 substitution + 19-bit opening PoW:
+        let sec_dec_eq14 = eta * p.log2() - log2_binom(n_dom, k_deg1 + 1);
+        let sec_open_eq14 = log2_binom(n_dom, ell) - log2_binom(k_deg1 - 1, ell) + pow_open;
+        assert_eq!(fmt2(sec_dec_eq14), "123.52");
+        assert_eq!(fmt2(sec_open_eq14), "128.30");
+
+        let eps_init = 32.0 / (kb4 * (1u64 << W_POW_INIT) as f64);
+        let eps_ae = 2.0 / (kb4 * (1u64 << W_POW_AE) as f64);
+        let eps_rho = 1.0 / (kb4 * (1u64 << crate::smallwood::SW_RHO_POW_BITS) as f64);
+        assert_eq!(fmt2(-eps_init.log2()), "128.95");
+        assert_eq!(fmt2(-eps_ae.log2()), "130.95");
+        assert_eq!(fmt2(-eps_rho.log2()), "129.95");
+
+        let expected = [
+            (1usize, 116.0f64, 18.0f64, "128.10", "129.78", "129.71", "126.64", "125.99", "123.32"),
+            (2usize, 132.0f64, 28.0f64, "128.91", "129.15", "129.62", "126.77", "126.07", "123.33"),
+        ];
+        for (idx, &(nh, deg_sum, deg_z, exp_sc, exp_z, exp_lin, exp_gkr, exp_a48, exp_eq14)) in expected.iter().enumerate() {
+            let eps_sc = deg_sum / (kb4 * (1u64 << w_pow_sc(nh)) as f64);
+            let eps_z = deg_z / (kb4 * (1u64 << W_POW_Z) as f64);
+            // LinFold: (max_exp = count - 1) for lin_chal + 1 for RHOG| -> total numerator = count
+            let eps_lin = (max_constraints[idx] as f64) / (kb4 * (1u64 << w_pow_lin(nh)) as f64);
+            assert_eq!(fmt2(-eps_sc.log2()), exp_sc);
+            assert_eq!(fmt2(-eps_z.log2()), exp_z);
+            assert_eq!(fmt2(-eps_lin.log2()), exp_lin);
+            assert!(-eps_init.log2() >= 128.09);
+            assert!(-eps_ae.log2() >= 128.09);
+            assert!(-eps_sc.log2() >= 128.09);
+            assert!(-eps_z.log2() >= 128.09);
+            assert!(-eps_lin.log2() >= 128.09);
+            assert!(-eps_rho.log2() >= 128.09);
+
+            let eps_gkr = eps_init + 2.0 * eps_ae + eps_sc + eps_z + eps_lin + eps_rho;
+            assert_eq!(fmt2(-eps_gkr.log2()), exp_gkr);
+            let eps_a48 = eps_gkr + 2.0f64.powf(-sec_dec_a48) + 2.0f64.powf(-sec_open_a48);
+            assert_eq!(fmt2(-eps_a48.log2()), exp_a48);
+            let eps_eq14 = eps_gkr + 2.0f64.powf(-sec_dec_eq14) + 2.0f64.powf(-sec_open_eq14);
+            assert_eq!(fmt2(-eps_eq14.log2()), exp_eq14);
+        }
+    }
+
+    #[test]
+    fn test_prover_hedge_reroll_portable_forest_and_mode3_projection() {
+        let alice = AudrenIdentity::from_seed([0x41u8; 32]);
+        let usdc = asset_id_from_mint(HostSha256, &[0xDDu8; 32]);
+        let mut forest = RedundantForestClient::new();
+        let rho1 = [Kb(101), Kb(102), Kb(103), Kb(104), Kb(105), Kb(106), Kb(107), Kb(108)];
+        let rho2 = [Kb(201), Kb(202), Kb(203), Kb(204), Kb(205), Kb(206), Kb(207), Kb(208)];
+        let gp1 = forest.append(hash_note_u64(&alice.owner_pk, &rho1, 50_000_000, usdc));
+        let gp2 = forest.append(hash_note_u64(&alice.owner_pk, &rho2, 30_000_000, usdc));
+        let roots = forest.forest_roots();
+        let base_pos = forest.forest_base_pos();
+
+        // 1. Portable vs native `hash_gkr_forest_snapshot` exact equality (and distinct from `AUDR-FOREST-SNAP|`)
+        let h_native = hash_gkr_forest_snapshot(HostSha256, &roots, &base_pos);
+        let h_portable = hash_gkr_forest_snapshot_portable(HostSha256, &roots, &base_pos);
+        assert_eq!(h_native, h_portable);
+
+        let make_wit = |ctx: &[u8], cap: Option<usize>| AudrenSpendWitness {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: ctx.to_vec(),
+            forest_roots: roots,
+            forest_base_pos: base_pos,
+            in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc, gp1),
+            in2: None,
+            chg_owner_pk: alice.owner_pk,
+            chg_rho: [Kb(301); 8],
+            chg_amount: 40_000_000,
+            has_chg: true,
+            bob_owner_pk: [Kb::ZERO; 8],
+            bob_rho: [Kb::ZERO; 8],
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: 10_000_000,
+            pub_asset: usdc,
+            rng_seed: [0x5Au8; 32],
+            target_auth_cap: cap,
+        };
+
+        // 2. Equivalent effective `target_auth_cap` (`None` vs `Some(max_auth_nodes)`) yields byte-identical proofs!
+        let wit_none = make_wit(b"HEDGE-CTX-A", None);
+        let wit_max = make_wit(b"HEDGE-CTX-A", Some(SW_1IN_UNION.max_auth_nodes));
+        let (pf_none, pc_none) = prove_audren_proof(HostSha256, &wit_none).expect("prove None");
+        let (pf_max, pc_max) = prove_audren_proof(HostSha256, &wit_max).expect("prove Some(max)");
+        assert_eq!(pf_none, pf_max, "None and Some(max_auth_nodes) must produce identical hedged proofs");
+        assert_eq!(pc_none.nf1, pc_max.nf1);
+
+        // 3. Reusing the same rng_seed with a different domain_ctx produces distinct salt & proof bytes!
+        let wit_ctx_b = make_wit(b"HEDGE-CTX-B", None);
+        let (pf_b, _) = prove_audren_proof(HostSha256, &wit_ctx_b).expect("prove ctx B");
+        assert_ne!(&pf_none[0..16], &pf_b[0..16], "hedged salt must differ when domain_ctx differs");
+
+        // 4. Forced attempt-0 u16 PoW exhaustion retries on attempt 1 and succeeds with a valid, distinct proof!
+        let (pf_retry, _) = prove_audren_proof_with_forced_u16_exhaustion(
+            HostSha256, &wit_none, crate::smallwood::DEFAULT_MAX_GRIND_ITERS, 1,
+        ).expect("attempt-1 retry must succeed");
+        assert_ne!(&pf_none[0..16], &pf_retry[0..16], "attempt-1 salt must differ from attempt-0");
+        let pub_in = AudrenPublicInputs {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: &wit_none.domain_ctx,
+            forest_roots: &wit_none.forest_roots,
+            forest_base_pos: &wit_none.forest_base_pos,
+            nf1: pc_none.nf1,
+            nf2: pc_none.nf2,
+            cm_chg: pc_none.cm_chg,
+            has_chg: true,
+            cm_bob: pc_none.cm_bob,
+            has_bob: false,
+            pub_total: 10_000_000,
+            pub_asset: usdc,
+        };
+        let mut sc = Box::new(AudrenVerifyScratch::zeroed());
+        verify_audren_proof(HostSha256, &pub_in, &pf_retry, &mut sc).expect("attempt-1 retried proof must verify");
+
+        // 5. Exhausting all 4 attempts returns exact u16 PoW exhaustion error!
+        let err_exhaust = prove_audren_proof_with_forced_u16_exhaustion(
+            HostSha256, &wit_none, crate::smallwood::DEFAULT_MAX_GRIND_ITERS, 4,
+        ).expect_err("4 exhausted attempts must fail");
+        assert_eq!(err_exhaust, "per-round u16 PoW nonce exhausted (re-roll rng_seed)");
+
+        // 6. Validation and budget errors propagate immediately without retry!
+        let wit_bad_cap = make_wit(b"HEDGE-CTX-A", Some(1));
+        assert!(prove_audren_proof(HostSha256, &wit_bad_cap).is_err());
+        let err_budget = prove_audren_proof_with_budget(HostSha256, &wit_none, 1)
+            .expect_err("1-iteration budget must fail immediately");
+        assert_eq!(err_budget, "PoW + auth cap work budget exhausted");
+
+        // 7. Exact `M3IN|` byte-layout fixture (121 B per input, excluding height & siblings) + Mode-3 hedge binding!
+        let in1 = forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc, gp1);
+        let in2 = forest.witness_for(alice.spend_sk, alice.nk(), rho2, 30_000_000, usdc, gp2);
+        let mut exp_in1 = Vec::with_capacity(121);
+        exp_in1.extend_from_slice(&digest_to_bytes(&in1.spend_sk));
+        exp_in1.extend_from_slice(&digest_to_bytes(&in1.nk));
+        exp_in1.extend_from_slice(&digest_to_bytes(&in1.rho));
+        exp_in1.extend_from_slice(&in1.amount.to_le_bytes());
+        exp_in1.extend_from_slice(&in1.asset_id[0].0.to_le_bytes());
+        exp_in1.extend_from_slice(&in1.asset_id[1].0.to_le_bytes());
+        exp_in1.push(in1.slot);
+        exp_in1.extend_from_slice(&in1.base_pos.to_le_bytes());
+        exp_in1.extend_from_slice(&in1.local_path.to_le_bytes());
+        assert_eq!(exp_in1.len(), 121);
+
+        let proj_1 = super::prover::encode_mode3_input_projection(&in1, None);
+        assert_eq!(proj_1.0, exp_in1);
+        let proj_2 = super::prover::encode_mode3_input_projection(&in1, Some(&in2));
+        assert_eq!(proj_2.0.len(), 242);
+        assert_eq!(&proj_2.0[..121], exp_in1.as_slice());
+
+        // Mode-3 `rem_cm` must change when `verifier_challenge` changes even with identical `rng_seed`!
+        let prog = [0x11u8; 32];
+        let vid = [0x22u8; 32];
+        let (m3_pf_a, m3_nf1_a, m3_nf2_a, rem_a) = prove_mode3_permission(
+            HostSha256, SUITE_1IN_UNION, &prog, 0, roots, base_pos,
+            forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc, gp1),
+            None, 20_000_000, 100_000, &vid, 1, &[0xAAu8; 32], [0x77u8; 32],
+        ).expect("mode3 A");
+        let (m3_pf_b, m3_nf1_b, m3_nf2_b, rem_b) = prove_mode3_permission(
+            HostSha256, SUITE_1IN_UNION, &prog, 0, roots, base_pos,
+            forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc, gp1),
+            None, 20_000_000, 100_000, &vid, 1, &[0xBBu8; 32], [0x77u8; 32],
+        ).expect("mode3 B");
+        assert_eq!(m3_nf1_a, m3_nf1_b);
+        assert_eq!(m3_nf2_a, m3_nf2_b);
+        assert_ne!(rem_a, rem_b, "Mode-3 hedged rem_rho/rem_cm must depend on verifier_challenge");
+        verify_mode3_permission(
+            HostSha256, SUITE_1IN_UNION, &prog, 0, &roots, &base_pos,
+            m3_nf1_a, m3_nf2_a, rem_a, 20_000_000, usdc, 100_000, 99_000, &vid, 1, &[0xAAu8; 32], &m3_pf_a, &mut sc,
+        ).expect("mode3 A verifies");
+        verify_mode3_permission(
+            HostSha256, SUITE_1IN_UNION, &prog, 0, &roots, &base_pos,
+            m3_nf1_b, m3_nf2_b, rem_b, 20_000_000, usdc, 100_000, 99_000, &vid, 1, &[0xBBu8; 32], &m3_pf_b, &mut sc,
+        ).expect("mode3 B verifies");
+    }
+
+    /// Internal verifier helper error codes (`8303` `batch_inv_kb4`, `8391` `read_pow_u16`/`read_pow_u32`),
+    /// Class-3 transcript-exceptional `v_eq_ga`/`v_eq_gb`/`rho_g` zero-divisor guards (`8311`–`8313`),
+    /// and Class-4 fixed-layout GKR cursor structural invariant (`8399`).
+    #[test]
+    fn internal_verifier_helper_error_codes_and_invariants() {
+        // 8303: batch_inv_kb4 rejects any zero factor cleanly
+        let mut inv_out = [Kb4::ZERO; 8];
+        assert_eq!(batch_inv_kb4(&[Kb4::ONE, Kb4::ZERO, Kb4::ONE], &mut inv_out), Err(8303));
+        assert_eq!(batch_inv_kb4(&[Kb4::ONE, Kb4::from_base(Kb(3))], &mut inv_out), Ok(()));
+        assert_eq!(inv_out[1].mul(Kb4::from_base(Kb(3))), Kb4::ONE);
+
+        // 8391: read_pow_u16 and read_pow_u32 reject short slices cleanly
+        let mut ppos = 0usize;
+        assert_eq!(read_pow_u16(&[0u8; 1], &mut ppos), Err(8391));
+        assert_eq!(read_pow_u32(&[0u8; 3], &mut ppos), Err(8391));
+        assert_eq!(read_pow_u16(&[0x34, 0x12], &mut ppos), Ok(0x1234));
+        assert_eq!(ppos, 2);
+
+        // Class-3 transcript-exceptional: eval_eq_point zero-divisor check (`8311`, `8312`) & Kb4::ZERO.inv() (`8313`)
+        assert_eq!(eval_eq_point(&[Kb4::ONE], &[Kb4::ZERO]), Kb4::ZERO);
+        assert!(eval_eq_point(&[Kb4::ONE], &[Kb4::ZERO]).inv().is_none());
+        assert!(Kb4::ZERO.inv().is_none());
+
+        // Class-4 structural invariant `8399`: fixed-layout GKR counts match deterministic formulas for both suites
+        for &(suite_id, n_halves) in &[(SUITE_1IN_UNION, 1usize), (SUITE_2IN_UNION, 2usize)] {
+            let (sw_p, nh) = suite_params(suite_id).unwrap();
+            assert_eq!(nh, n_halves);
+            let cnt = gkr_kb4_count(nh, sw_p.b_col);
+            let pow_b = gkr_pow_bytes(nh, sw_p.b_col);
+            assert!(cnt > 0 && pow_b > 0);
+        }
     }
 }

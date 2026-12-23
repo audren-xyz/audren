@@ -4,8 +4,10 @@ import { useCallback, useEffect, useRef } from "react";
 import type { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import { loadVerifiedProver, yieldToPaint } from "./demo-types";
 
-// One worker per mounted sample, reused for reruns. Browsers without workers
-// can still run the identical SDK example after the progress label paints.
+// One worker per mounted sample, reused for reruns. Browsers without workers or where
+// worker startup/dispatch fails BEFORE postMessage fall back to the main-thread prover.
+// Once a request has been dispatched via postMessage, errors retire the worker and settle
+// through `failure(error)` without replaying the dispatched request.
 export function useSampleWorker<Input, Output>(
   create: () => Worker,
   evaluate: (input: Input, prover: AudrenWasmProver) => Output,
@@ -55,12 +57,37 @@ export function useSampleWorker<Input, Output>(
       }
     };
     if (!task) return void fallback();
-    task.onmessage = ({ data }: MessageEvent<Output>) => finish(data);
-    task.onerror = fallback;
-    task.onmessageerror = fallback;
+
+    let settled = false;
+    const settleDispatchedFailure = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      task.onmessage = null;
+      task.onerror = null;
+      task.onmessageerror = null;
+      try { task.terminate(); } catch { /* ignore */ }
+      if (worker.current === task) worker.current = undefined;
+      if (mounted.current) finish(failure(error));
+    };
+
+    task.onmessage = ({ data }: MessageEvent<Output>) => {
+      if (settled) return;
+      settled = true;
+      if (mounted.current) finish(data);
+    };
+    task.onerror = (ev: ErrorEvent) =>
+      settleDispatchedFailure(new Error(ev?.message || "Sample worker failed after dispatch"));
+    task.onmessageerror = () =>
+      settleDispatchedFailure(new Error("Sample worker message deserialization failed after dispatch"));
+
     try {
       task.postMessage(input);
     } catch {
+      // Pre-dispatch synchronous postMessage failure: never reached the worker, safe to run fallback once.
+      settled = true;
+      task.onmessage = null;
+      task.onerror = null;
+      task.onmessageerror = null;
       void fallback();
     }
   };
