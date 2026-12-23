@@ -7,7 +7,7 @@ export const AUDREN = {
   programSizeBytes: 621_208,
   programSha256: "8065c4869f88f67bab799146336f9ef984dc160a6a0f029ebd11423991c1f662",
   programExecutableHash: "159cd7a12c712abedef76ce015d89f76734f7b9d294cfa5a41ea76b930f088ca",
-  verifiedCommit: "3ca967b741408b030a46b3cfa3ad9b52fcf68d8f",
+  verifiedCommit: "899a0ec564388183fabd13c20e5f7ead63bd1bea",
   /** Checked by `.github/workflows/verify-production.yml`. */
   programMetadataPublished: true,
   metadataSecurityPda: "4paoPtQ9i7sQAaYCwrmEAKrQbasMhWXdB2QzoZSsTeRc",

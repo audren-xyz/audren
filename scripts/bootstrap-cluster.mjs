@@ -32,7 +32,7 @@ import {
   AudrenLedgerState,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_HDR,
-  COMPACT_MEMO_REC,
+  COMPACT_MEMO_ENTRY,
   CT_PAGE_CAP,
   CT_PAGE_HDR,
   CT_REC_TOTAL,
@@ -289,14 +289,14 @@ if (isCatchUp) {
     if (!raw) break;
     const count = readU16LE(raw, 16);
     for (let i = 0; i < count && memoOrd < finalCfg.authMemoCount; i++) {
-      const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_REC;
+      const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
       memoHead = computeHistoryChainStep(
         DOM_MEMO_CHAIN,
         programId,
         epoch,
         memoOrd,
         memoHead,
-        raw.subarray(off, off + COMPACT_MEMO_REC),
+        raw.subarray(off, off + COMPACT_MEMO_ENTRY),
       );
       memoOrd++;
       if (expectMemoPrefix && memoOrd === expectMemoPrefix.count) {
