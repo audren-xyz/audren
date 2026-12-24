@@ -1,7 +1,7 @@
 export const AUDREN = {
   version: "1.1.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.24.1",
+  publishedSdkVersion: "1.24.2",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   maspPoolPda: "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",
   programSizeBytes: 621_208,
