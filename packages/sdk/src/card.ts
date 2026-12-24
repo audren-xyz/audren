@@ -27,6 +27,64 @@ const TAG_MSG = utf8("AUDR-CARD-MSG|");
 const TAG_REC = utf8("AUDR-CARD-REC|");
 const TAG_SWP = utf8("AUDR-CARD-SWP|");
 
+const ZERO32 = new Uint8Array(32);
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+const WSOL_MINT_B58 = "So11111111111111111111111111111111111111112";
+/** Bounded retries inside `signTapPersisted` / `signSwapPersisted` if `advanceMinTap` races with persistence. */
+const MAX_SIGN_FLOOR_RETRIES = 4;
+
+function canonicalCardMintBytes(assetKind: number, mintKey: string | Uint8Array): Uint8Array {
+  return assetKind === 0 ? ZERO32 : pubkeyBytes(mintKey);
+}
+
+/**
+ * Legacy pre-canonicalization native SOL `card_id` helper (`WSOL_MINT` hashed in `deriveCardId` while
+ * `config_hash` used `[0; 32]`). Retained strictly for read-only discovery, ownership verification, and
+ * signing/reclaiming already-funded native SOL cards; all new native SOL cards use canonical `[0; 32]`.
+ */
+export function deriveLegacyNativeSolCardId(params: {
+  cardSeed: Uint8Array;
+  recoverySeed: Uint8Array;
+  nonce32: Uint8Array;
+  reclaimDest: string | Uint8Array;
+  inactivitySlots: bigint;
+}): Uint8Array {
+  return sha256Slices(
+    utf8("AUDR-CARD-ID||"),
+    params.cardSeed,
+    params.recoverySeed,
+    params.nonce32,
+    new Uint8Array([0]),
+    pubkeyBytes(WSOL_MINT_B58),
+    pubkeyBytes(params.reclaimDest),
+    u64le(params.inactivitySlots),
+  );
+}
+
+/**
+ * Checks whether an on-chain `expectedCardId` matches the canonical `deriveCardId` for these inputs
+ * (or, for `assetKind === 0`, the legacy `WSOL_MINT`-derived native SOL `card_id`).
+ * Returns the matched 32-byte `cardId`, or `null` if neither matches.
+ */
+export function matchesDerivedCardId(params: {
+  cardSeed: Uint8Array;
+  recoverySeed: Uint8Array;
+  nonce32: Uint8Array;
+  assetKind: number;
+  mintKey: string | Uint8Array;
+  reclaimDest: string | Uint8Array;
+  inactivitySlots: bigint;
+  expectedCardId: Uint8Array;
+}): Uint8Array | null {
+  const canonical = deriveCardId(params);
+  if (bytesEqual(canonical, params.expectedCardId)) return canonical;
+  if (params.assetKind === 0) {
+    const legacy = deriveLegacyNativeSolCardId(params);
+    if (bytesEqual(legacy, params.expectedCardId)) return legacy;
+  }
+  return null;
+}
+
 /** Deterministic unique `card_id` bound to `(cardSeed, recoverySeed, nonce32, assetKind, mintKey, reclaimDest, inactivitySlots)`. */
 export function deriveCardId(params: {
   cardSeed: Uint8Array;
@@ -43,7 +101,7 @@ export function deriveCardId(params: {
     params.recoverySeed,
     params.nonce32,
     new Uint8Array([params.assetKind & 0xff]),
-    pubkeyBytes(params.mintKey),
+    canonicalCardMintBytes(params.assetKind, params.mintKey),
     pubkeyBytes(params.reclaimDest),
     u64le(params.inactivitySlots),
   );
@@ -61,7 +119,7 @@ export function computeCardConfigHash(params: {
   return sha256Slices(
     utf8("AUDR-CARD-CFG|"),
     new Uint8Array([params.assetKind & 0xff]),
-    pubkeyBytes(params.mintKey),
+    canonicalCardMintBytes(params.assetKind, params.mintKey),
     params.wotsRoot,
     params.recoveryRoot,
     pubkeyBytes(params.reclaimDest),
@@ -447,12 +505,12 @@ export function matchCardAccountToMasterSeed(
 ): PrecomputedCardNonceSeed | null {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
   const candidates = opts?.precomputedSeeds ?? precomputeCardNonceSeeds(masterSeed32, opts);
-  const mintKeyBytes = parsedCard.assetKind === 0 ? new Uint8Array(32) : pubkeyBytes(parsedCard.mintKey);
+  const mintKeyBytes = parsedCard.assetKind === 0 ? ZERO32 : pubkeyBytes(parsedCard.mintKey);
   const reclaimDestBytes = pubkeyBytes(parsedCard.reclaimDest);
 
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
-    const candId = deriveCardId({
+    const candId = matchesDerivedCardId({
       cardSeed: c.cardSeed,
       recoverySeed: c.recoverySeed,
       nonce32: c.nonce32,
@@ -460,8 +518,9 @@ export function matchCardAccountToMasterSeed(
       mintKey: mintKeyBytes,
       reclaimDest: reclaimDestBytes,
       inactivitySlots: parsedCard.inactivitySlots,
+      expectedCardId: parsedCard.cardId,
     });
-    if (!bytesEqual(candId, parsedCard.cardId)) continue;
+    if (!candId) continue;
     // `precomputedSeeds` is the caller's: a list made from another seed must not match that seed's cards.
     if (opts?.precomputedSeeds && !bytesEqual(deriveCardSeedsFromMaster(masterSeed32, c.effectiveCardNonce).cardSeed, c.cardSeed)) continue;
     const recRoot = deriveCardRecoveryRoot(c.recoverySeed, candId);
@@ -583,7 +642,12 @@ export class PqSpendingCard {
     return this._nextTap;
   }
 
-  /** Advance `nextTap` monotonically (`max(local, chain)` — NEVER decreases!). */
+  /**
+   * Advance `nextTap` monotonically (`max(local, chain)` — NEVER decreases!).
+   * Calling `advanceMinTap(k)` signals that leaves `< k` are externally consumed / off-limits.
+   * Do NOT call `advanceMinTap()` (or `DiscoveredSpendingCard.openSigner()`) from inside `persistNextTap`;
+   * `signTapPersisted` / `signSwapPersisted` advance `nextTap` automatically once `persistNextTap` resolves.
+   */
   advanceMinTap(minNextTap: number): void {
     if (minNextTap > this._nextTap) this._nextTap = minNextTap;
   }
@@ -633,16 +697,62 @@ export class PqSpendingCard {
     persistNextTap: (newNextTap: number) => void | Promise<void>;
   }): Promise<{ leafIdx: number; proof: Uint8Array }> {
     return this.runSerialized(async () => {
-      const leafIdx = params.leafIdx ?? this._nextTap;
-      if (leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
-        throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
-      }
-      const newNext = leafIdx + 1;
-      await params.persistNextTap(newNext);
-      this._nextTap = newNext;
+      // Validate ALL fixed-width arguments BEFORE reserving or persisting any tap index!
       const cardPda = pubkeyBytes(params.cardPda);
       const recipient = pubkeyBytes(params.recipient);
       const relayer = pubkeyBytes(params.relayer);
+      if (!Number.isInteger(params.flags) || params.flags < 0 || params.flags > 0xff) {
+        throw new RangeError(`Card flags out of u8 range: ${params.flags}`);
+      }
+      if (
+        params.amount < 0n ||
+        params.amount > MAX_U64 ||
+        params.fee < 0n ||
+        params.fee > MAX_U64 ||
+        params.amount + params.fee > MAX_U64
+      ) {
+        throw new RangeError("Card tap amount and fee must be valid u64 values whose sum does not overflow u64");
+      }
+      if (params.fee > 0n && (params.flags & 0x02) !== 0) {
+        throw new RangeError("Card tap cannot combine CARD_FLAGS.BIND_PAYER (0x02) with fee > 0");
+      }
+      if (params.amount === 0n && params.fee === 0n && (params.flags & 0x01) === 0) {
+        throw new RangeError("Non-closing Card tap requires amount > 0 or fee > 0");
+      }
+      if (params.expirySlot < 0n || params.expirySlot > MAX_U64) {
+        throw new RangeError("Card tap expirySlot must be a valid u64");
+      }
+      if (params.rand16 !== undefined && params.rand16.length !== 16) {
+        throw new RangeError("rand16 must be 16 bytes");
+      }
+
+      let leafIdx = -1;
+      for (let attempt = 0; attempt <= MAX_SIGN_FLOOR_RETRIES; attempt++) {
+        leafIdx = params.leafIdx ?? this._nextTap;
+        if (!Number.isInteger(leafIdx) || leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
+          throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
+        }
+        const newNext = leafIdx + 1;
+        await params.persistNextTap(newNext);
+        // Any external `advanceMinTap(k)` with `k > leafIdx` while `persistNextTap` ran means leaf `leafIdx`
+        // may already be consumed on-chain (`ERR_CARD_REPLAY`); never return it — retry up to the bound.
+        if (this._nextTap > leafIdx) {
+          if (params.leafIdx !== undefined) {
+            throw new Error(
+              `Card tap index ${leafIdx} was superseded by a newer floor (nextTap=${this._nextTap}) during persistence`,
+            );
+          }
+          if (attempt === MAX_SIGN_FLOOR_RETRIES) {
+            throw new Error(
+              `Card tap floor advanced repeatedly during persistence (nextTap=${this._nextTap}); do not call advanceMinTap() inside persistNextTap and retry signing.`,
+            );
+          }
+          continue;
+        }
+        this._nextTap = newNext;
+        break;
+      }
+
       const rand16 =
         params.rand16?.slice(0, 16) ??
         deriveCardTapRand16(
@@ -657,7 +767,6 @@ export class PqSpendingCard {
           params.fee,
           params.flags,
         );
-      if (rand16.length !== 16) throw new RangeError("rand16 must be 16 bytes");
       const digits = wotsMsgDigits(
         cardPda,
         leafIdx,
@@ -694,17 +803,54 @@ export class PqSpendingCard {
     persistNextTap: (newNextTap: number) => void | Promise<void>;
   }): Promise<{ leafIdx: number; proof: Uint8Array }> {
     return this.runSerialized(async () => {
-      const leafIdx = params.leafIdx ?? this._nextTap;
-      if (leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
-        throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
-      }
-      const newNext = leafIdx + 1;
-      await params.persistNextTap(newNext);
-      this._nextTap = newNext;
+      // Validate ALL fixed-width arguments BEFORE reserving or persisting any tap index!
       const cardPda = pubkeyBytes(params.cardPda);
       const dstAta = pubkeyBytes(params.dstAta);
       const routerProg = pubkeyBytes(params.routerProg);
       const boundPayer = pubkeyBytes(params.boundPayer);
+      if (!Number.isInteger(params.flags) || (params.flags & ~0x03) !== 0) {
+        throw new RangeError(`Card swap flags out of supported bitmask (0x00..0x03): ${params.flags}`);
+      }
+      if (params.maxIn <= 0n || params.maxIn > MAX_U64 || params.minOut <= 0n || params.minOut > MAX_U64) {
+        throw new RangeError("Card swap maxIn and minOut must be positive u64 values");
+      }
+      if (params.expirySlot < 0n || params.expirySlot > MAX_U64) {
+        throw new RangeError("Card swap expirySlot must be a valid u64");
+      }
+      if (params.routerIxHash.length !== 32 || params.routerAccsHash.length !== 32) {
+        throw new RangeError("routerIxHash and routerAccsHash must be 32 bytes");
+      }
+      if (params.rand16 !== undefined && params.rand16.length !== 16) {
+        throw new RangeError("rand16 must be 16 bytes");
+      }
+
+      let leafIdx = -1;
+      for (let attempt = 0; attempt <= MAX_SIGN_FLOOR_RETRIES; attempt++) {
+        leafIdx = params.leafIdx ?? this._nextTap;
+        if (!Number.isInteger(leafIdx) || leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
+          throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
+        }
+        const newNext = leafIdx + 1;
+        await params.persistNextTap(newNext);
+        // Any external `advanceMinTap(k)` with `k > leafIdx` while `persistNextTap` ran means leaf `leafIdx`
+        // may already be consumed on-chain (`ERR_CARD_REPLAY`); never return it — retry up to the bound.
+        if (this._nextTap > leafIdx) {
+          if (params.leafIdx !== undefined) {
+            throw new Error(
+              `Card tap index ${leafIdx} was superseded by a newer floor (nextTap=${this._nextTap}) during persistence`,
+            );
+          }
+          if (attempt === MAX_SIGN_FLOOR_RETRIES) {
+            throw new Error(
+              `Card tap floor advanced repeatedly during persistence (nextTap=${this._nextTap}); do not call advanceMinTap() inside persistNextTap and retry signing.`,
+            );
+          }
+          continue;
+        }
+        this._nextTap = newNext;
+        break;
+      }
+
       const rand16 =
         params.rand16?.slice(0, 16) ??
         deriveCardSwapRand16(
@@ -722,7 +868,6 @@ export class PqSpendingCard {
           params.routerIxHash,
           params.routerAccsHash,
         );
-      if (rand16.length !== 16) throw new RangeError("rand16 must be 16 bytes");
       const digits = wotsSwapDigits(
         cardPda,
         leafIdx,

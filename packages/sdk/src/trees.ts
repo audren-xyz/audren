@@ -68,7 +68,7 @@ import {
   XWING_PK_LEN,
 } from "./constants.js";
 import { encodeCompactAddress, encodeFullAddress } from "./address.js";
-import { PqSpendingCard, deriveCardId, deriveCardSeedsFromMaster } from "./card.js";
+import { PqSpendingCard, deriveCardId, deriveCardSeedsFromMaster, matchesDerivedCardId } from "./card.js";
 import {
   base58Encode,
   bytesCompare,
@@ -438,6 +438,9 @@ export class ImtShardClient {
   }
 
   private findLowIdx(nf32: Uint8Array): number {
+    if (nf32.length !== 32) {
+      throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf32.length})`);
+    }
     if (this.contains(nf32)) throw new Error("Nullifier already present in IMT shard");
     let bestIdx = -1;
     let bestVal: Uint8Array | null = null;
@@ -449,6 +452,10 @@ export class ImtShardClient {
       }
     }
     if (bestIdx < 0) throw new Error("No predecessor leaf in IMT shard");
+    const leaf = this.leaves[bestIdx];
+    if (!(bytesCompare(leaf.val, nf32) < 0 && bytesCompare(nf32, leaf.nextVal) < 0)) {
+      throw new Error("Invalid IMT non-membership interval");
+    }
     return bestIdx;
   }
 
@@ -1386,7 +1393,7 @@ export class AudrenLedgerState {
     const verifyMemoChain = config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authMemoCount > 0;
     for (let pageId = 0; pageId < params.memoPages.length; pageId++) {
       const d = params.memoPages[pageId];
-      if (!d) {
+      if (!d || (d.length === 0 && pageId === config.activeMemoPage)) {
         if (pageId === config.activeMemoPage) continue;
         throw new Error(`Missing historical CompactMemoPage #${pageId}`);
       }
@@ -1487,7 +1494,7 @@ export class AudrenLedgerState {
     const verifyCtChain = config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authCtCount > 0;
     for (let pageId = 0; pageId < params.ctPages.length; pageId++) {
       const d = params.ctPages[pageId];
-      if (!d) {
+      if (!d || (d.length === 0 && pageId === config.activeCtPage)) {
         if (pageId === config.activeCtPage) continue;
         throw new Error(`Missing historical CiphertextPage #${pageId}`);
       }
@@ -1958,7 +1965,7 @@ export class AudrenLedgerState {
     return state;
   }
 
-  /** Fetch & attach on-chain `ImtShard` accounts for the specified shard IDs (`0..255`). */
+  /** Fetch & attach on-chain `ImtShard` accounts for the specified shard IDs (`0..255`), batched in chunks of 100. */
   async fetchImtShards(
     rpc: GmaRpcAccountReader,
     shardIds: readonly number[],
@@ -1968,9 +1975,26 @@ export class AudrenLedgerState {
     const commitment = opts?.commitment ?? "confirmed";
     const uniq = Array.from(new Set(shardIds));
     const keys = uniq.map((s) => imtShardPda(pid, this.epoch, s).address);
-    const raw = rpc.getMultipleAccounts
-      ? await rpc.getMultipleAccounts(keys, commitment)
-      : await Promise.all(keys.map(async (k) => (await rpc.getAccountInfo(k, commitment))?.data ?? null));
+    const BATCH = 100;
+    const raw: Array<Uint8Array | null> = [];
+    for (let start = 0; start < keys.length; start += BATCH) {
+      const batch = keys.slice(start, start + BATCH);
+      if (rpc.getMultipleAccountsWithContext) {
+        const res = await rpc.getMultipleAccountsWithContext(batch, commitment);
+        for (const a of res.accounts) raw.push(a && a.owner === pid ? a.data : null);
+      } else if (rpc.getMultipleAccountsRich) {
+        const res = await rpc.getMultipleAccountsRich(batch, commitment);
+        for (const a of res) raw.push(a && a.owner === pid ? a.data : null);
+      } else if (typeof rpc.getAccountInfo === "function") {
+        const res = await Promise.all(batch.map((k) => rpc.getAccountInfo(k, commitment)));
+        for (const a of res) raw.push(a && (!a.owner || a.owner === pid) ? a.data : null);
+      } else if (rpc.getMultipleAccounts) {
+        const res = await rpc.getMultipleAccounts(batch, commitment);
+        for (const d of res) raw.push(d);
+      } else {
+        for (let j = 0; j < batch.length; j++) raw.push(null);
+      }
+    }
     for (let i = 0; i < uniq.length; i++) {
       const d = raw[i];
       if (!d) continue;
@@ -2366,17 +2390,34 @@ export class AudrenWallet {
     reclaimDest: string | Uint8Array;
     inactivitySlots: bigint;
     persistedNextTap?: number;
+    /** Optional verified on-chain `cardId` (supports resuming legacy `WSOL_MINT`-derived Native SOL cards). */
+    expectedCardId?: Uint8Array;
   }): PqSpendingCard {
     const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(this.masterSeed, params.cardNonce);
-    const cardId = deriveCardId({
-      cardSeed,
-      recoverySeed,
-      nonce32,
-      assetKind: params.assetKind,
-      mintKey: params.mintKey,
-      reclaimDest: params.reclaimDest,
-      inactivitySlots: params.inactivitySlots,
-    });
+    const cardId =
+      params.expectedCardId !== undefined
+        ? matchesDerivedCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind: params.assetKind,
+            mintKey: params.mintKey,
+            reclaimDest: params.reclaimDest,
+            inactivitySlots: params.inactivitySlots,
+            expectedCardId: params.expectedCardId,
+          })
+        : deriveCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind: params.assetKind,
+            mintKey: params.mintKey,
+            reclaimDest: params.reclaimDest,
+            inactivitySlots: params.inactivitySlots,
+          });
+    if (!cardId) {
+      throw new Error("expectedCardId does not match canonical or legacy derived Spending Card ID.");
+    }
     return PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, params.persistedNextTap ?? 0);
   }
 

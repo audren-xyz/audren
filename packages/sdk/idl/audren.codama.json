@@ -234,7 +234,7 @@
         "name": "rootHistory",
         "size": 10048,
         "docs": [
-          "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."
+          "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, 168-200 saturated concurrent appends)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -1867,7 +1867,7 @@
         "kind": "instructionNode",
         "name": "execViaEscrowMasp",
         "docs": [
-          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`."
+          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting (pass `srcMint` #9 / `dstMint` #14 as writable when the corresponding asset is Token-2022), optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`."
         ],
         "accounts": [
           {
@@ -2512,7 +2512,7 @@
         "kind": "instructionNode",
         "name": "writeProofChunk",
         "docs": [
-          "Upload <= 10,240 B chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (auto-resized up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund)."
+          "Upload a chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (initial chunk at offset 0 carries <= 10,192 B payload inside Solana's 10,240 B allocation ceiling including the 48 B header; subsequent chunks grow by <= 10,240 B up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund)."
         ],
         "accounts": [
           {
@@ -3297,7 +3297,7 @@
         "kind": "instructionNode",
         "name": "settleDefiEscrow",
         "docs": [
-          "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry."
+          "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure."
         ],
         "accounts": [
           {
@@ -3769,7 +3769,7 @@
         "kind": "instructionNode",
         "name": "cardSwap",
         "docs": [
-          "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure."
+          "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure. Pass `srcMint` (#4) as writable when closing a Token-2022 card so withheld transfer fees can be harvested before ATA closure."
         ],
         "accounts": [
           {
@@ -3959,7 +3959,7 @@
         "kind": "instructionNode",
         "name": "startResumableSpend",
         "docs": [
-          "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR+LVCS verification against `MaspPool` + `RootHistory`/`CheckpointRing` (supporting optional user-set `validUntilSlot` via `extFlags bit 5`, which also clamps `ProofState.expiry_slot` for TX B), moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState)."
+          "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR sumcheck verification and derives the LVCS row/column weights against `MaspPool` + `RootHistory`/`CheckpointRing` (supporting optional user-set `validUntilSlot` via `extFlags bit 5`, which also clamps `ProofState.expiry_slot` for TX B), moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState). Optional account #7 (`assetVault`, read-only) is required whenever `pubAmount + relayerFee > 0`."
         ],
         "accounts": [
           {
@@ -4128,7 +4128,7 @@
         "kind": "instructionNode",
         "name": "finishResumableSpend",
         "docs": [
-          "TX B of zero-conjecture 2-stage resumable verification: runs stage-2 DECS opening verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent. Optional dynamic accounts (`imtShard2`, payout block, leaf/memo/ciphertext pages, `nullifierPage2`) follow wire layout."
+          "TX B of zero-conjecture 2-stage resumable verification: completes stage-2 DECS opening and LVCS linear-combination verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent. Optional dynamic accounts (`imtShard2`, payout block, leaf/memo/ciphertext pages, `nullifierPage2`) follow wire layout."
         ],
         "accounts": [
           {

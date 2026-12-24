@@ -132,9 +132,10 @@ export function computeSpendCtx(params: {
   validUntilSlot?: bigint;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
-  const recipK = params.recipient ? pubkeyBytes(params.recipient) : ZERO32;
-  const feeK = params.feeDest ? pubkeyBytes(params.feeDest) : ZERO32;
-  const vaultK = params.assetVault ? pubkeyBytes(params.assetVault) : ZERO32;
+  const pubTotal = params.pubAmount + params.relayerFee;
+  const recipK = params.pubAmount > 0n && params.recipient ? pubkeyBytes(params.recipient) : ZERO32;
+  const feeK = params.relayerFee > 0n && params.feeDest ? pubkeyBytes(params.feeDest) : ZERO32;
+  const vaultK = pubTotal > 0n && params.assetVault ? pubkeyBytes(params.assetVault) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const bobMailHash = params.bobCh55
     ? sha256Slices(utf8("CH|"), params.bobCh55.viewTag, params.bobCh55.memo55)
@@ -186,7 +187,7 @@ export function computeDefiCtx(params: {
   validUntilSlot?: bigint;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
-  const feeK = params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
+  const feeK = params.relayerFee > 0n && params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const recHash = hashDefiRecBundle(params.recBundle);
   const rIxHash = sha256Slices(params.routerIxData);
@@ -244,7 +245,7 @@ export function computeTicketOpenCtx(params: {
   boundRelayer?: string;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
-  const feeK = params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
+  const feeK = params.relayerFee > 0n && params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const recHash = hashDefiRecBundle(params.recBundle);
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
@@ -274,6 +275,11 @@ export function computeTicketOpenCtx(params: {
   );
 }
 
+/** Maximum payload carried in the initial `0x09 WriteProofChunk` (10,240 B Solana alloc ceiling minus 48 B `ProofBuf` header). */
+const MAX_FIRST_PROOF_CHUNK_BYTES = 10_240 - 48;
+/** Maximum realloc growth per subsequent `0x09 WriteProofChunk` (`program/src/lib.rs`). */
+const MAX_SUBSEQUENT_PROOF_CHUNK_BYTES = 10_240;
+
 /**
  * Adaptive proof chunking planner for `4 kB` (today), `8 kB` (`SIMD-0742`), and `12 kB` Solana transactions.
  * If `proof.length <= maxInlineBytes`, returns `{ chunks: [], inlineTail: proof }` -> true 1-TX inline execution!
@@ -283,15 +289,33 @@ export function planProofChunks(
   maxChunkBytes: number,
   maxInlineBytes: number,
 ): { chunks: Array<{ offset: number; data: Uint8Array }>; inlineTail: Uint8Array } {
+  if (!Number.isInteger(maxInlineBytes) || maxInlineBytes < 0) {
+    throw new RangeError(`maxInlineBytes must be a non-negative integer (got ${maxInlineBytes})`);
+  }
   if (proof.length <= maxInlineBytes) {
     return { chunks: [], inlineTail: proof.slice() };
   }
+  if (!Number.isInteger(maxChunkBytes) || maxChunkBytes < 1) {
+    throw new RangeError(`maxChunkBytes must be a positive integer when buffering proof chunks (got ${maxChunkBytes})`);
+  }
   const tailLen = Math.min(proof.length, maxInlineBytes);
   const bufLen = proof.length - tailLen;
+  const MAX_PROOF_BUF_BYTES = 32_768;
+  if (bufLen > MAX_PROOF_BUF_BYTES) {
+    throw new RangeError(
+      `Buffered proof length (${bufLen} B) exceeds on-chain MAX_PROOF_BUF_BYTES (${MAX_PROOF_BUF_BYTES} B)`,
+    );
+  }
   const chunks: Array<{ offset: number; data: Uint8Array }> = [];
-  for (let off = 0; off < bufLen; off += maxChunkBytes) {
-    const end = Math.min(off + maxChunkBytes, bufLen);
+  let off = 0;
+  while (off < bufLen) {
+    const cap =
+      off === 0
+        ? Math.min(maxChunkBytes, MAX_FIRST_PROOF_CHUNK_BYTES)
+        : Math.min(maxChunkBytes, MAX_SUBSEQUENT_PROOF_CHUNK_BYTES);
+    const end = Math.min(off + cap, bufLen);
     chunks.push({ offset: off, data: proof.slice(off, end) });
+    off = end;
   }
   return { chunks, inlineTail: proof.slice(bufLen) };
 }
@@ -509,6 +533,11 @@ export function ixSpendMasp(p: {
   boundRelayer?: string;
   validUntilSlot?: bigint;
 }): SolanaInstruction {
+  if (p.suiteId !== SUITE_1IN_UNION) {
+    throw new Error(
+      `0x04 SpendMasp only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}. Use ixStartResumableSpend/ixFinishResumableSpend for SUITE_2IN_UNION.`,
+    );
+  }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const pubAmount = p.pubAmount ?? 0n;
   const relayerFee = p.relayerFee ?? 0n;
@@ -517,6 +546,21 @@ export function ixSpendMasp(p: {
   const hasSb55 = Boolean(p.sb55);
   const hasBobCh55 = Boolean(p.bobCh55);
   const hasBobXwing = Boolean(p.bobXwing);
+  if (hasBobCh55 && hasBobXwing) {
+    throw new Error("0x04 SpendMasp cannot set both bobCh55 and bobXwing.");
+  }
+  if (hasSb55 && !hasChg) {
+    throw new Error("0x04 SpendMasp requires cmChg whenever sb55 is provided.");
+  }
+  if ((hasBobCh55 || hasBobXwing) && !hasBob) {
+    throw new Error("0x04 SpendMasp requires cmBob whenever bobCh55 or bobXwing is provided.");
+  }
+  if (p.memoPage2 !== undefined && !(hasSb55 && hasBobCh55)) {
+    throw new Error("0x04 SpendMasp memoPage2 requires both sb55 and bobCh55.");
+  }
+  if (p.useCheckpoint && (p.targetSeq === undefined || p.targetSeq === 0xffff_ffff)) {
+    throw new Error("0x04 SpendMasp useCheckpoint requires an explicit non-sentinel targetSeq.");
+  }
 
   let flags = 0;
   if (p.proofBuf) flags |= SPEND_FLAGS.PROOF_IN_ACC;
@@ -651,6 +695,12 @@ export function ixExecViaEscrowMasp(p: {
 }): SolanaInstruction {
   if (p.suiteId !== SUITE_1IN_UNION) {
     throw new Error(`0x05 ExecViaEscrowMasp only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
+  }
+  if (p.sb55 && !p.cmChg) {
+    throw new Error("0x05 ExecViaEscrowMasp requires cmChg whenever sb55 is provided.");
+  }
+  if (p.useCheckpoint && p.targetSeq === 0xffff_ffff) {
+    throw new Error("0x05 ExecViaEscrowMasp useCheckpoint requires an explicit non-sentinel targetSeq.");
   }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const escAuth = escrowAuthPda(pid, p.epoch, p.nf1);
@@ -985,7 +1035,7 @@ export function ixInitSpendingCard(params: {
   return {
     instruction: { programId: pid, keys, data },
     cardAddress: card.address,
-    cardAtaAddress: cAta.address,
+    cardAtaAddress: isSol ? card.address : cAta.address,
   };
 }
 
@@ -1027,6 +1077,12 @@ export function ixOpenDefiEscrow(p: {
 }): SolanaInstruction {
   if (p.suiteId !== SUITE_1IN_UNION) {
     throw new Error(`0x0D OpenDefiEscrow only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
+  }
+  if (p.sb55 && !p.cmChg) {
+    throw new Error("0x0D OpenDefiEscrow requires cmChg whenever sb55 is provided.");
+  }
+  if (p.useCheckpoint && p.targetSeq === 0xffff_ffff) {
+    throw new Error("0x0D OpenDefiEscrow useCheckpoint requires an explicit non-sentinel targetSeq.");
   }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const ticket = defiTicketPda(pid, p.epoch, p.nf1);
@@ -1361,6 +1417,18 @@ export function ixStartResumableSpend(p: {
   const hasSb55 = Boolean(p.sb55);
   const hasBobCh55 = Boolean(p.bobCh55);
   const hasBobXwing = Boolean(p.bobXwing);
+  if (hasBobCh55 && hasBobXwing) {
+    throw new Error("0x13 StartResumableSpend cannot set both bobCh55 and bobXwing.");
+  }
+  if (hasSb55 && !hasChg) {
+    throw new Error("0x13 StartResumableSpend requires cmChg whenever sb55 is provided.");
+  }
+  if ((hasBobCh55 || hasBobXwing) && !hasBob) {
+    throw new Error("0x13 StartResumableSpend requires cmBob whenever bobCh55 or bobXwing is provided.");
+  }
+  if (p.useCheckpoint && (p.targetSeq === undefined || p.targetSeq === 0xffff_ffff)) {
+    throw new Error("0x13 StartResumableSpend useCheckpoint requires an explicit non-sentinel targetSeq.");
+  }
   const pstate = proofStatePda(pid, p.payer, p.pstateNonce);
 
   let flags = 0;
@@ -1467,6 +1535,21 @@ export function ixFinishResumableSpend(p: {
   const hasSb55 = Boolean(p.sb55);
   const hasBobCh55 = Boolean(p.bobCh55);
   const hasBobXwing = Boolean(p.bobXwing);
+  if (is2In && (!p.nf2 || p.nf2.imtWit.length === 0)) {
+    throw new Error("0x14 FinishResumableSpend requires nf2 and a non-empty imtWit when suiteId is SUITE_2IN_UNION.");
+  }
+  if (hasBobCh55 && hasBobXwing) {
+    throw new Error("0x14 FinishResumableSpend cannot set both bobCh55 and bobXwing.");
+  }
+  if (hasSb55 && !hasChg) {
+    throw new Error("0x14 FinishResumableSpend requires hasChg=true whenever sb55 is provided.");
+  }
+  if ((hasBobCh55 || hasBobXwing) && !hasBob) {
+    throw new Error("0x14 FinishResumableSpend requires hasBob=true whenever bobCh55 or bobXwing is provided.");
+  }
+  if (p.memoPage2 !== undefined && !(hasSb55 && hasBobCh55)) {
+    throw new Error("0x14 FinishResumableSpend memoPage2 requires both sb55 and bobCh55.");
+  }
 
   let finFlags = 0;
   if (autoClose) finFlags |= FINISH_FLAGS.AUTO_CLOSE_PROOF;

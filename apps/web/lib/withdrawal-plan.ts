@@ -14,9 +14,9 @@ import {
   computeCardConfigHash,
   computeToken2022TransferFee,
   deriveAssetId,
-  deriveCardId,
   deriveCardSeedsFromMaster,
   formatTokenAmount,
+  matchesDerivedCardId,
   parseTokenAmount,
   parseU64Decimal,
   pubkeyBytes,
@@ -1501,7 +1501,7 @@ export function verifyDiscoveredCardOwnership(params: {
   const isSol = p.assetKind === ASSET_KIND.NATIVE_SOL;
   const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(p.mintKey);
   const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(params.masterSeed32, params.effectiveCardNonce);
-  const expectedCardId = deriveCardId({
+  const expectedCardId = matchesDerivedCardId({
     cardSeed,
     recoverySeed,
     nonce32,
@@ -1509,8 +1509,9 @@ export function verifyDiscoveredCardOwnership(params: {
     mintKey,
     reclaimDest: p.reclaimDest,
     inactivitySlots: p.inactivitySlots,
+    expectedCardId: p.cardId,
   });
-  if (!bytesEqual(expectedCardId, p.cardId)) {
+  if (!expectedCardId) {
     return { ok: false, reason: "On-chain cardId does not match this wallet's derived Spending Card." };
   }
   const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, expectedCardId, p.nextTap);

@@ -87,6 +87,7 @@ import {
   deriveCardSeedsFromMaster,
   deriveDefiEphemeralRandom,
   deriveNativeSolAssetId,
+  matchesDerivedCardId,
   digestEqual,
   digestFromBytes,
   digestFromSeed,
@@ -567,19 +568,37 @@ function deriveCardMetaOffThread(params: {
   reclaimDest: string;
   inactivitySlots: bigint;
   programId: string;
+  expectedCardId?: Uint8Array;
 }): Promise<DerivedCardMeta> {
   const runSync = (): DerivedCardMeta => {
     const t0 = performance.now();
     const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(params.masterSeed32, params.effectiveCardNonce);
-    const cardId = deriveCardId({
-      cardSeed,
-      recoverySeed,
-      nonce32,
-      assetKind: params.assetKind,
-      mintKey: params.mintKey,
-      reclaimDest: params.reclaimDest,
-      inactivitySlots: params.inactivitySlots,
-    });
+    const cardId =
+      params.expectedCardId !== undefined
+        ? matchesDerivedCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind: params.assetKind,
+            mintKey: params.mintKey,
+            reclaimDest: params.reclaimDest,
+            inactivitySlots: params.inactivitySlots,
+            expectedCardId: params.expectedCardId,
+          })
+        : deriveCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind: params.assetKind,
+            mintKey: params.mintKey,
+            reclaimDest: params.reclaimDest,
+            inactivitySlots: params.inactivitySlots,
+          });
+    if (!cardId) {
+      cardSeed.fill(0);
+      recoverySeed.fill(0);
+      throw new Error("On-chain cardId does not match this wallet's derived Spending Card.");
+    }
     const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
     const configHash = computeCardConfigHash({
       assetKind: params.assetKind,
@@ -643,6 +662,9 @@ function deriveCardMetaOffThread(params: {
     const id = cardTreeReqId++;
     const seedCopy = new Uint8Array(params.masterSeed32);
     const mintCopy = new Uint8Array(params.mintKey);
+    const expectedCardIdCopy = params.expectedCardId ? new Uint8Array(params.expectedCardId) : undefined;
+    const transfers: ArrayBuffer[] = [seedCopy.buffer, mintCopy.buffer];
+    if (expectedCardIdCopy) transfers.push(expectedCardIdCopy.buffer);
     return new Promise<DerivedCardMeta>((resolve, reject) => {
       cardTreePending.set(id, { resolve, reject });
       try {
@@ -656,8 +678,9 @@ function deriveCardMetaOffThread(params: {
             reclaimDest: params.reclaimDest,
             inactivitySlots: params.inactivitySlots.toString(),
             programId: params.programId,
+            ...(expectedCardIdCopy ? { expectedCardId: expectedCardIdCopy } : {}),
           },
-          [seedCopy.buffer, mintCopy.buffer],
+          transfers,
         );
       } catch {
         cardTreePending.delete(id);
@@ -2015,7 +2038,8 @@ export function DemoExperience() {
       : cardNonce + clusterCardNonceOffset(reqCluster);
 
     try {
-      const metaKey = `${walletId}|${reqCluster}|${effectiveCardNonce}|${assetKind}|${bytesToHex(mintKey)}|${reclaimDest}|${inactivitySlots.toString()}`;
+      const cardIdScope = matchedSelected ? bytesToHex(matchedSelected.cardId) : "canonical";
+      const metaKey = `${walletId}|${reqCluster}|${effectiveCardNonce}|${assetKind}|${bytesToHex(mintKey)}|${reclaimDest}|${inactivitySlots.toString()}|${cardIdScope}`;
       let meta = verifiedCardMetaRef.current.get(metaKey);
       if (!meta) {
         meta = await deriveCardMetaOffThread({
@@ -2026,6 +2050,7 @@ export function DemoExperience() {
           reclaimDest,
           inactivitySlots,
           programId: AUDREN.programId,
+          expectedCardId: matchedSelected?.cardId,
         });
         if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
         verifiedCardMetaRef.current.set(metaKey, meta);
@@ -5205,7 +5230,8 @@ export function DemoExperience() {
     const effectiveCardNonce = matchedSelected
       ? matchedSelected.effectiveCardNonce
       : cardNonce + clusterCardNonceOffset(cluster);
-    const metaKey = `${walletId}|${cluster}|${effectiveCardNonce}|${assetKind}|${bytesToHex(mintKey)}|${reclaimDest}|${inactivitySlots.toString()}`;
+    const cardIdScope = matchedSelected ? bytesToHex(matchedSelected.cardId) : "canonical";
+    const metaKey = `${walletId}|${cluster}|${effectiveCardNonce}|${assetKind}|${bytesToHex(mintKey)}|${reclaimDest}|${inactivitySlots.toString()}|${cardIdScope}`;
     const cachedMeta = verifiedCardMetaRef.current.get(metaKey);
     const meta =
       cachedMeta ??
@@ -5217,6 +5243,7 @@ export function DemoExperience() {
         reclaimDest,
         inactivitySlots,
         programId: AUDREN.programId,
+        expectedCardId: matchedSelected?.cardId,
       }));
     if (!cachedMeta) verifiedCardMetaRef.current.set(metaKey, meta);
     return {
@@ -5776,14 +5803,14 @@ export function DemoExperience() {
           if (safeTap >= 1024) {
             throw new Error("All 1,024 one-time taps on this Card have been used. Reclaim remaining funds and open a fresh Card.");
           }
-          const freshCard = wallet.deriveSpendingCard({
-            cardNonce: ctx.effectiveCardNonce,
-            assetKind: ctx.assetKind,
-            mintKey: ctx.mintKey,
-            reclaimDest: ctx.reclaimDest,
-            inactivitySlots: ctx.inactivitySlots,
-            persistedNextTap: safeTap,
-          });
+          const { cardSeed, recoverySeed } = deriveCardSeedsFromMaster(wallet.masterSeed, ctx.effectiveCardNonce);
+          let freshCard: PqSpendingCard;
+          try {
+            freshCard = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, ctx.cardId, safeTap);
+          } finally {
+            cardSeed.fill(0);
+            recoverySeed.fill(0);
+          }
           return freshCard.signTapPersisted({
             cardPda: ctx.cPda,
             recipient: recipientDest,

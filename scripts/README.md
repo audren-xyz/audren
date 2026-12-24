@@ -23,8 +23,12 @@ Repeatable operator runbook for building deterministic Docker sBPFv3 artifacts, 
      --git https://github.com/solana-foundation/solana-verifiable-build \
      --tag v0.5.2 --locked
    ```
-3. **Agave CLI 4.3.0**, **Node.js 22+**, **Python 3.11+**, and **`gh` CLI** (authenticated for GitHub Releases).
-4. **Environment variables** (never commit credentials or private RPC URLs; keep them in a gitignored env file passed via `AUDREN_ENV_FILE`):
+3. **Agave CLI 4.3.0**, **Node.js 22+**, **pnpm**, **Python 3.11+**, and **`gh` CLI** (authenticated for GitHub Releases).
+4. **Build the TypeScript SDK** before running `scripts/bootstrap-cluster.mjs` or `scripts/live-cluster-e2e.mjs` (both import `packages/sdk/dist/index.js`):
+   ```bash
+   pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
+   ```
+5. **Environment variables** (never commit credentials or private RPC URLs; keep them in a gitignored env file passed via `AUDREN_ENV_FILE`):
    ```bash
    export MAINNET_RPC_URL="https://..."
    export DEVNET_RPC_URL="https://..."

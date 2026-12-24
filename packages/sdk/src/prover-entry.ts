@@ -28,17 +28,25 @@ import type { AudrenInputWitness } from "./trees.js";
 
 const FOREST_SNAPSHOT_WIRE_LEN = FOREST_SUBTREES * 36; // 9,216 B
 const INPUT_WITNESS_WIRE_LEN = 32 + 32 + 32 + 8 + 8 + 2 + 4 + 4 + MERKLE_DEPTH_4ARY * 3 * 32; // 1,178 B
+const KOALABEAR_P = 0x7f00_0001; // 2^31 - 2^24 + 1
+
+function assertKoalaBearLimb(v: number, name: string): number {
+  if (!Number.isInteger(v) || v < 0 || v >= KOALABEAR_P) {
+    throw new RangeError(`${name} out of canonical KoalaBear range [0, ${KOALABEAR_P}): ${v}`);
+  }
+  return v;
+}
 
 function writeDigestLe(dv: DataView, offset: number, d: DigestKb): number {
   for (let i = 0; i < 8; i++) {
-    dv.setUint32(offset + i * 4, d[i] >>> 0, true);
+    dv.setUint32(offset + i * 4, assertKoalaBearLimb(d[i], `digest[${i}]`), true);
   }
   return offset + 32;
 }
 
 function writeAssetIdLe(dv: DataView, offset: number, a: AssetIdKb): number {
-  dv.setUint32(offset, a[0] >>> 0, true);
-  dv.setUint32(offset + 4, a[1] >>> 0, true);
+  dv.setUint32(offset, assertKoalaBearLimb(a[0], "assetId[0]"), true);
+  dv.setUint32(offset + 4, assertKoalaBearLimb(a[1], "assetId[1]"), true);
   return offset + 8;
 }
 
@@ -71,17 +79,47 @@ function serializeForestSnapshot(
   return out;
 }
 
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+
+function assertU64(v: bigint, name: string): bigint {
+  if (typeof v !== "bigint" || v < 0n || v > MAX_U64) {
+    throw new RangeError(`${name} out of u64 range: ${String(v)}`);
+  }
+  return v;
+}
+
+function assertU32(v: number, name: string): number {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff_ffff) {
+    throw new RangeError(`${name} out of u32 range: ${v}`);
+  }
+  return v;
+}
+
+function assertU16(v: number, name: string): number {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff) {
+    throw new RangeError(`${name} out of u16 range: ${v}`);
+  }
+  return v;
+}
+
+function assertU8(v: number, name: string): number {
+  if (!Number.isInteger(v) || v < 0 || v > 0xff) {
+    throw new RangeError(`${name} out of u8 range: ${v}`);
+  }
+  return v;
+}
+
 function writeInputWitnessInto(out: Uint8Array, dv: DataView, offset: number, w: AudrenInputWitness): number {
   let p = offset;
   p = writeDigestLe(dv, p, w.spendSk);
   p = writeDigestLe(dv, p, w.nk);
   p = writeDigestLe(dv, p, w.rho);
-  dv.setBigUint64(p, w.amount, true); p += 8;
+  dv.setBigUint64(p, assertU64(w.amount, "in.amount"), true); p += 8;
   p = writeAssetIdLe(dv, p, w.assetId);
-  out[p++] = w.slot & 0xff;
-  out[p++] = w.height & 0xff;
-  dv.setUint32(p, w.basePos >>> 0, true); p += 4;
-  dv.setUint32(p, w.localPath >>> 0, true); p += 4;
+  out[p++] = assertU8(w.slot, "in.slot");
+  out[p++] = assertU8(w.height, "in.height");
+  dv.setUint32(p, assertU32(w.basePos, "in.basePos"), true); p += 4;
+  dv.setUint32(p, assertU32(w.localPath, "in.localPath"), true); p += 4;
   for (let lvl = 0; lvl < MERKLE_DEPTH_4ARY; lvl++) {
     const row = w.siblings[lvl];
     for (let s = 0; s < 3; s++) {
@@ -218,22 +256,22 @@ export function serializeSpendWitnessWire(req: WasmSpendRequest): Uint8Array {
   const dv = new DataView(out.buffer);
   try {
     let p = writeForestSnapshotInto(dv, 0, req.forestRoots, req.forestBasePos);
-    dv.setUint16(p, ctxLen, true); p += 2;
+    dv.setUint16(p, assertU16(ctxLen, "domainCtx.length"), true); p += 2;
     out.set(req.domainCtx, p); p += ctxLen;
     p = writeInputWitnessInto(out, dv, p, req.in1);
     out[p++] = req.in2 ? 1 : 0;
     if (req.in2) p = writeInputWitnessInto(out, dv, p, req.in2);
     if (req.chgOwnerPk) p = writeDigestLe(dv, p, req.chgOwnerPk); else p += 32;
     if (req.chgRho) p = writeDigestLe(dv, p, req.chgRho); else p += 32;
-    dv.setBigUint64(p, req.chgAmount ?? 0n, true); p += 8;
+    dv.setBigUint64(p, assertU64(req.chgAmount ?? 0n, "chgAmount"), true); p += 8;
     out[p++] = req.hasChg ? 1 : 0;
     if (req.bobOwnerPk) p = writeDigestLe(dv, p, req.bobOwnerPk); else p += 32;
     if (req.bobRho) p = writeDigestLe(dv, p, req.bobRho); else p += 32;
-    dv.setBigUint64(p, req.bobAmount ?? 0n, true); p += 8;
+    dv.setBigUint64(p, assertU64(req.bobAmount ?? 0n, "bobAmount"), true); p += 8;
     out[p++] = req.hasBob ? 1 : 0;
-    dv.setBigUint64(p, req.pubTotal ?? 0n, true); p += 8;
+    dv.setBigUint64(p, assertU64(req.pubTotal ?? 0n, "pubTotal"), true); p += 8;
     p = writeAssetIdLe(dv, p, req.pubAsset ?? [0, 0]);
-    dv.setUint16(p, (req.targetAuthCap ?? 0) & 0xffff, true);
+    dv.setUint16(p, assertU16(req.targetAuthCap ?? 0, "targetAuthCap"), true);
     return out;
   } catch (err) {
     out.fill(0);
@@ -246,7 +284,7 @@ export function serializeSpendPublicWire(req: Omit<WasmVerifySpendRequest, "suit
   const zeroNote = digestToBytes(ZERO_NOTE_DIGEST);
   return concatBytes(
     serializeForestSnapshot(req.forestRoots, req.forestBasePos),
-    u16le(req.domainCtx.length),
+    u16le(assertU16(req.domainCtx.length, "domainCtx.length")),
     req.domainCtx,
     req.nf1,
     req.nf2 ?? z32,
@@ -254,7 +292,7 @@ export function serializeSpendPublicWire(req: Omit<WasmVerifySpendRequest, "suit
     new Uint8Array([req.hasChg ? 1 : 0]),
     req.cmBob ?? zeroNote,
     new Uint8Array([req.hasBob ? 1 : 0]),
-    u64le(req.pubTotal),
+    u64le(assertU64(req.pubTotal, "pubTotal")),
     assetIdToBytes(req.pubAsset),
   );
 }
@@ -280,15 +318,15 @@ export function serializeMode3ProveWire(req: WasmMode3ProveRequest): Uint8Array 
   try {
     let p = 0;
     out.set(pid, p); p += 32;
-    dv.setUint32(p, req.epoch >>> 0, true); p += 4;
+    dv.setUint32(p, assertU32(req.epoch, "epoch"), true); p += 4;
     p = writeForestSnapshotInto(dv, p, req.forestRoots, req.forestBasePos);
     p = writeInputWitnessInto(out, dv, p, req.in1);
     out[p++] = req.in2 ? 1 : 0;
     if (req.in2) p = writeInputWitnessInto(out, dv, p, req.in2);
-    dv.setBigUint64(p, req.minThreshold, true); p += 8;
-    dv.setBigUint64(p, req.expiresAtSlot, true); p += 8;
+    dv.setBigUint64(p, assertU64(req.minThreshold, "minThreshold"), true); p += 8;
+    dv.setBigUint64(p, assertU64(req.expiresAtSlot, "expiresAtSlot"), true); p += 8;
     out.set(req.verifierId, p); p += 32;
-    dv.setUint32(p, req.scopeId >>> 0, true); p += 4;
+    dv.setUint32(p, assertU32(req.scopeId, "scopeId"), true); p += 4;
     out.set(req.verifierChallenge, p);
     return out;
   } catch (err) {
@@ -300,17 +338,17 @@ export function serializeMode3ProveWire(req: WasmMode3ProveRequest): Uint8Array 
 export function serializeMode3VerifyWire(req: Omit<WasmMode3VerifyRequest, "suiteId" | "proofBytes">): Uint8Array {
   return concatBytes(
     pubkeyBytes(req.programId),
-    u32le(req.epoch),
+    u32le(assertU32(req.epoch, "epoch")),
     serializeForestSnapshot(req.forestRoots, req.forestBasePos),
     req.nf1,
     req.nf2 ?? new Uint8Array(32),
     req.remCm,
-    u64le(req.minThreshold),
+    u64le(assertU64(req.minThreshold, "minThreshold")),
     assetIdToBytes(req.assetId),
-    u64le(req.expiresAtSlot),
-    u64le(req.currentSlot),
+    u64le(assertU64(req.expiresAtSlot, "expiresAtSlot")),
+    u64le(assertU64(req.currentSlot, "currentSlot")),
     req.verifierId,
-    u32le(req.scopeId),
+    u32le(assertU32(req.scopeId, "scopeId")),
     req.verifierChallenge,
   );
 }

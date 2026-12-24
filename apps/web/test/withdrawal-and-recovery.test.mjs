@@ -43,6 +43,7 @@ import {
   deriveAssetId,
   deriveCardId,
   deriveCardSeedsFromMaster,
+  deriveLegacyNativeSolCardId,
   digestToBytes,
   generateEd25519Signer,
   ixCardReclaim,
@@ -2487,4 +2488,73 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
     maxLegacyBytes: 1_000,
   });
   assert.equal(forcedSplit.mode, "split_2tx");
+});
+
+test("Round 2 Blue Team: verifyDiscoveredCardOwnership accepts legacy WSOL_MINT-derived Native SOL card while rejecting spoofed roots", () => {
+  const masterSeed32 = new Uint8Array(32).fill(0x3a);
+  const owner = generateEd25519Signer().signer.publicKey;
+  const effectiveCardNonce = 2;
+  const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
+  const legacyCardId = deriveLegacyNativeSolCardId({
+    cardSeed,
+    recoverySeed,
+    nonce32,
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  });
+  const legacySigner = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, legacyCardId, 0);
+  const legacyCfgHash = computeCardConfigHash({
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    wotsRoot: legacySigner.root,
+    recoveryRoot: legacySigner.recoveryRoot,
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  });
+  const legacyPda = cardPda(PROGRAM_ID, legacyCardId, legacyCfgHash).address;
+  const parsedCard = {
+    tombstone: false,
+    cardId: legacyCardId,
+    wotsRoot: legacySigner.root,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    decimals: 9,
+    nextTap: 0,
+    mintKey: base58Encode(new Uint8Array(32)),
+    tokProgKey: base58Encode(new Uint8Array(32)),
+    recoveryRoot: legacySigner.recoveryRoot,
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+    reclaimAfterSlot: 0n,
+    cardAtaKey: base58Encode(new Uint8Array(32)),
+    configHash: legacyCfgHash,
+  };
+  const verified = verifyDiscoveredCardOwnership({
+    masterSeed32,
+    effectiveCardNonce,
+    parsedCard,
+    cardPdaAddress: legacyPda,
+    programId: PROGRAM_ID,
+  });
+  assert.equal(verified.ok, true, "legacy WSOL_MINT-derived Native SOL card must pass ownership verification");
+  assert.deepEqual(verified.signer.cardId, legacyCardId);
+
+  // Look-alike spoofed wotsRoot MUST still be rejected!
+  const spoofedRoot = new Uint8Array(32).fill(0xee);
+  const spoofCfgHash = computeCardConfigHash({
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    wotsRoot: spoofedRoot,
+    recoveryRoot: legacySigner.recoveryRoot,
+    reclaimDest: owner,
+    inactivitySlots: 432_000n,
+  });
+  const spoofPda = cardPda(PROGRAM_ID, legacyCardId, spoofCfgHash).address;
+  const rejected = verifyDiscoveredCardOwnership({
+    masterSeed32,
+    effectiveCardNonce,
+    parsedCard: { ...parsedCard, wotsRoot: spoofedRoot, configHash: spoofCfgHash },
+    cardPdaAddress: spoofPda,
+    programId: PROGRAM_ID,
+  });
+  assert.equal(rejected.ok, false, "spoofed wotsRoot on legacy native SOL card must still fail ownership verification");
 });

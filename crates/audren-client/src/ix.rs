@@ -77,9 +77,10 @@ pub fn compute_spend_ctx(
     valid_until_slot: Option<u64>,
 ) -> [u8; 32] {
     let zero32 = [0u8; 32];
-    let recip_k: &[u8] = recip.map(|a| a.as_ref()).unwrap_or(&zero32);
-    let fee_k: &[u8] = fee_dest.map(|a| a.as_ref()).unwrap_or(&zero32);
-    let vault_k: &[u8] = asset_vault.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let pub_total = pub_amount.saturating_add(relayer_fee);
+    let recip_k: &[u8] = if pub_amount > 0 { recip.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
+    let fee_k: &[u8] = if relayer_fee > 0 { fee_dest.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
+    let vault_k: &[u8] = if pub_total > 0 { asset_vault.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
     let sb_hash = match sb44 {
         Some((vt, s)) => sha256_slices(&[vt, s]),
         None => zero32,
@@ -258,7 +259,7 @@ pub fn compute_defi_ctx(
     valid_until_slot: Option<u64>,
 ) -> [u8; 32] {
     let zero32 = [0u8; 32];
-    let fee_k: &[u8] = fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let fee_k: &[u8] = if relayer_fee > 0 { fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
     let sb_hash = match sb44 {
         Some((vt, s)) => sha256_slices(&[vt, s]),
         None => zero32,
@@ -320,7 +321,7 @@ pub fn compute_ticket_open_ctx(
     bound_relayer: Option<&Address>,
 ) -> [u8; 32] {
     let zero32 = [0u8; 32];
-    let fee_k: &[u8] = fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let fee_k: &[u8] = if relayer_fee > 0 { fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
     let sb_hash = match sb44 {
         Some((vt, s)) => sha256_slices(&[vt, s]),
         None => zero32,
@@ -371,12 +372,27 @@ pub fn plan_proof_chunks(
     if max_chunk_bytes == 0 {
         return Err("max_chunk_bytes must be > 0 when the proof does not fit inline");
     }
+    // On-chain `0x09 WriteProofChunk` allocates `48 + offset + len` on chunk 0 (capped at 10,240 B -> 10,192 B payload)
+    // and grows via Solana `realloc` by at most 10,240 B per subsequent chunk (`program/src/lib.rs:1085-1119`).
+    const MAX_FIRST_PROOF_CHUNK_BYTES: usize = 10_240 - 48;
+    const MAX_SUBSEQUENT_PROOF_CHUNK_BYTES: usize = 10_240;
+    const MAX_PROOF_BUF_BYTES: usize = 32_768;
     let buf_len = proof.len() - max_inline_bytes;
-    let chunks = proof[..buf_len]
-        .chunks(max_chunk_bytes)
-        .enumerate()
-        .map(|(i, c)| (i * max_chunk_bytes, c.to_vec()))
-        .collect();
+    if buf_len > MAX_PROOF_BUF_BYTES {
+        return Err("buffered proof length exceeds on-chain MAX_PROOF_BUF_BYTES (32,768 B)");
+    }
+    let mut chunks = Vec::new();
+    let mut off = 0usize;
+    while off < buf_len {
+        let cap = if off == 0 {
+            max_chunk_bytes.min(MAX_FIRST_PROOF_CHUNK_BYTES)
+        } else {
+            max_chunk_bytes.min(MAX_SUBSEQUENT_PROOF_CHUNK_BYTES)
+        };
+        let end = (off + cap).min(buf_len);
+        chunks.push((off, proof[off..end].to_vec()));
+        off = end;
+    }
     Ok((chunks, proof[buf_len..].to_vec()))
 }
 
@@ -1102,7 +1118,11 @@ pub fn ix_init_spending_card(
     reclaim_dest: &Address,
     inactivity_slots: u64,
 ) -> (Instruction, Address, Address) {
-    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
+    let mint_bytes = if asset_kind == ASSET_NATIVE_SOL {
+        [0u8; 32]
+    } else {
+        mint.map(|m| *m.as_array()).unwrap_or([0u8; 32])
+    };
     let config_hash = audren_prover::compute_card_config_hash(
         audren_prover::HostSha256,
         asset_kind,
@@ -1138,7 +1158,8 @@ pub fn ix_init_spending_card(
         accounts.push(AccountMeta::new(card_ata, false));
         accounts.push(AccountMeta::new_readonly(*reclaim_dest, false));
     }
-    (Instruction::new_with_bytes(*pid, &data, accounts), card_pda, card_ata)
+    let funding_addr = if asset_kind == ASSET_NATIVE_SOL { card_pda } else { card_ata };
+    (Instruction::new_with_bytes(*pid, &data, accounts), card_pda, funding_addr)
 }
 
 /// Parameters for `0x0D OpenDefiEscrow` (`SUITE_1IN_UNION`).

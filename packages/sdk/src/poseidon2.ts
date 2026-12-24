@@ -285,10 +285,15 @@ export function digestFromBytes(b: Uint8Array): DigestKb | null {
 }
 
 export function assetIdToBytes(assetId: AssetIdKb): Uint8Array {
+  const a0 = assetId[0];
+  const a1 = assetId[1];
+  if (!Number.isInteger(a0) || a0 < 0 || a0 >= KB_P || !Number.isInteger(a1) || a1 < 0 || a1 >= KB_P) {
+    throw new RangeError(`assetId limbs must be canonical KoalaBear elements in [0, ${KB_P})`);
+  }
   const out = new Uint8Array(8);
   const dv = new DataView(out.buffer);
-  dv.setUint32(0, assetId[0] >>> 0, true);
-  dv.setUint32(4, assetId[1] >>> 0, true);
+  dv.setUint32(0, a0, true);
+  dv.setUint32(4, a1, true);
   return out;
 }
 

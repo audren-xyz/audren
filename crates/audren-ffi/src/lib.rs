@@ -1303,12 +1303,13 @@ pub fn audren_card_derive(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
-    let card = w.derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, 0);
+    let card = w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, 0);
     let cfg_h = compute_card_config_hash(
         HostSha256,
         asset_kind,
-        &mint,
+        &canon_mint,
         &card.root,
         &card.recovery_root,
         rdest.as_array(),
@@ -1372,13 +1373,14 @@ pub fn audren_card_sign_tap(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
     let recip = parse_addr(&recipient, "recipient")?;
     let rel = opt_addr(relayer, "relayer")?.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
     let mut card =
-        w.derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, persisted_next_tap);
+        w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, persisted_next_tap);
     let cfg_h = compute_card_config_hash(
-        HostSha256, asset_kind, &mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
+        HostSha256, asset_kind, &canon_mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
     );
     let (cpda, _) = pda::card_pda(&pid, &card.card_id, &cfg_h);
     let pf = sign_card_tap(
@@ -1456,12 +1458,13 @@ pub fn audren_card_sign_swap(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
     let bp = opt_addr(bound_payer, "bound_payer")?.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
     let mut card =
-        w.derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, persisted_next_tap);
+        w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, persisted_next_tap);
     let cfg_h = compute_card_config_hash(
-        HostSha256, asset_kind, &mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
+        HostSha256, asset_kind, &canon_mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
     );
     let (cpda, _) = pda::card_pda(&pid, &card.card_id, &cfg_h);
     let pf = sign_card_swap(
@@ -1536,10 +1539,11 @@ pub fn audren_card_sign_reclaim(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
-    let card = w.derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, 0);
+    let card = w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, 0);
     let cfg_h = compute_card_config_hash(
-        HostSha256, asset_kind, &mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
+        HostSha256, asset_kind, &canon_mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
     );
     let (cpda, _) = pda::card_pda(&pid, &card.card_id, &cfg_h);
     Ok(card.sign_reclaim(HostSha256, cpda.as_array(), rdest.as_array()).to_vec())
@@ -3208,3 +3212,48 @@ redacted_display!(
     FfiMatchedCardAccount,
     FfiTxViewKey,
 );
+
+#[cfg(test)]
+mod round3_card_tests {
+    use super::*;
+
+    #[test]
+    fn native_sol_ffi_canonicalizes_wsol_mint_in_derive_tap_and_reclaim() {
+        let pid = Address::new_from_array(audren_core::DEFAULT_PROGRAM_ID).to_string();
+        let seed = vec![0x44u8; 32];
+        let zero_mint = vec![0u8; 32];
+        let wsol_mint = vec![
+            0x06, 0x9b, 0x88, 0x57, 0xfe, 0xab, 0x81, 0x84, 0xfb, 0x68, 0x7f, 0x63, 0x46, 0x18, 0xc0, 0x35,
+            0xda, 0xc4, 0x39, 0xdc, 0x1a, 0xeb, 0x3b, 0x55, 0x98, 0xa0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let owner = Address::new_from_array([0x77u8; 32]).to_string();
+
+        let d_zero = audren_card_derive(pid.clone(), seed.clone(), 0, 0, zero_mint.clone(), owner.clone(), 432_000)
+            .expect("derive zero");
+        let d_wsol = audren_card_derive(pid.clone(), seed.clone(), 0, 0, wsol_mint.clone(), owner.clone(), 432_000)
+            .expect("derive wsol");
+        assert_eq!(d_zero.card_id, d_wsol.card_id);
+        assert_eq!(d_zero.config_hash, d_wsol.config_hash);
+        assert_eq!(d_zero.card_pda, d_wsol.card_pda);
+
+        let tap_wsol = audren_card_sign_tap(
+            pid.clone(), seed.clone(), 0, 0, wsol_mint.clone(), owner.clone(), 432_000, 0, 0, owner.clone(), None,
+            1_000, 0, 0, 10_000,
+        )
+        .expect("sign tap");
+        assert!(
+            audren_card_verify_tap(
+                d_zero.card_id.clone(), d_zero.card_pda.clone(), d_zero.wots_root.clone(), 0, 10_000,
+                owner.clone(), None, 1_000, 0, 0, tap_wsol,
+            )
+            .expect("verify tap")
+        );
+
+        let rec_wsol = audren_card_sign_reclaim(pid, seed, 0, 0, wsol_mint, owner.clone(), 432_000)
+            .expect("sign reclaim");
+        assert!(
+            audren_card_verify_reclaim(d_zero.card_id, d_zero.card_pda, d_zero.recovery_root, owner, rec_wsol)
+                .expect("verify reclaim")
+        );
+    }
+}

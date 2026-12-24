@@ -114,7 +114,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrowMasp": {
-        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`.",
+        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting (pass `srcMint` #9 / `dstMint` #14 as writable when the corresponding asset is Token-2022), optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -157,7 +157,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
     "WriteProofChunk": {
-        "docs": "Upload <= 10,240 B chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (auto-resized up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund).",
+        "docs": "Upload a chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (initial chunk at offset 0 carries <= 10,192 B payload inside Solana's 10,240 B allocation ceiling including the 48 B header; subsequent chunks grow by <= 10,240 B up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund).",
         "accounts": [("authority", True, True), ("proofBuf", False, True), ("systemProgram", False, False)],
         "args": [("nonce", "u64"), ("bump", "u8"), ("offset", "u16"), ("totalLen", "u16"), ("chunk", "bytes")],
     },
@@ -201,7 +201,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "SettleDefiEscrow": {
-        "docs": "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry.",
+        "docs": "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("ticketPda", False, True), ("srcVault", False, True),
@@ -231,7 +231,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("mode", "u8"), ("optionalColdSig576", "bytes")],
     },
     "CardSwap": {
-        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure.",
+        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure. Pass `srcMint` (#4) as writable when closing a Token-2022 card so withheld transfer fees can be harvested before ATA closure.",
         "accounts": [
             ("payer", True, True), ("cardPda", False, True), ("cardAta", False, True),
             ("dstAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
@@ -245,7 +245,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "StartResumableSpend": {
-        "docs": "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR+LVCS verification against `MaspPool` + `RootHistory`/`CheckpointRing` (supporting optional user-set `validUntilSlot` via `extFlags bit 5`, which also clamps `ProofState.expiry_slot` for TX B), moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState).",
+        "docs": "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR sumcheck verification and derives the LVCS row/column weights against `MaspPool` + `RootHistory`/`CheckpointRing` (supporting optional user-set `validUntilSlot` via `extFlags bit 5`, which also clamps `ProofState.expiry_slot` for TX B), moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState). Optional account #7 (`assetVault`, read-only) is required whenever `pubAmount + relayerFee > 0`.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, False), ("histOrCheckpoint", False, False),
             ("poolConfig", False, False), ("proofBuf", False, False), ("proofState", False, True),
@@ -258,7 +258,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "FinishResumableSpend": {
-        "docs": "TX B of zero-conjecture 2-stage resumable verification: runs stage-2 DECS opening verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent. Optional dynamic accounts (`imtShard2`, payout block, leaf/memo/ciphertext pages, `nullifierPage2`) follow wire layout.",
+        "docs": "TX B of zero-conjecture 2-stage resumable verification: completes stage-2 DECS opening and LVCS linear-combination verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent. Optional dynamic accounts (`imtShard2`, payout block, leaf/memo/ciphertext pages, `nullifierPage2`) follow wire layout.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("proofState", False, True), ("proofBuf", False, True),
@@ -288,7 +288,7 @@ def account_specs(consts):
         ("PoolConfig", "MAGIC_CFG", consts["POOL_CONFIG_SIZE"], "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248])."),
         ("ImtShard", "MAGIC_IMT", consts["IMT_SHARD_SIZE"], "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."),
         ("MaspPool", "MAGIC_POOL", consts["MASP_POOL_SIZE"], "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
-        ("RootHistory", "MAGIC_HIST", consts["ROOT_HIST_SIZE"], "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
+        ("RootHistory", "MAGIC_HIST", consts["ROOT_HIST_SIZE"], "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, 168-200 saturated concurrent appends)."),
         ("CheckpointRing", "MAGIC_CKPT", consts["CHECKPOINT_RING_SIZE"], "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."),
         ("ProofState", "MAGIC_PROOF_STATE", consts["PROOF_STATE_SIZE"], "Authenticated 2-stage resumable verification state PDA (payer-scoped, TTL-bounded, 100% rent-refunded on TX B or close)."),
         ("LeafPage", "MAGIC_LEAF", consts["LEAF_PAGE_SIZE"], "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."),

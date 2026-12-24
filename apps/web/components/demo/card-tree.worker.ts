@@ -11,6 +11,7 @@ import {
   computeCardConfigHash,
   deriveCardId,
   deriveCardSeedsFromMaster,
+  matchesDerivedCardId,
 } from "@audren-xyz/sdk";
 
 interface CardTreeRequest {
@@ -22,6 +23,7 @@ interface CardTreeRequest {
   reclaimDest: string;
   inactivitySlots: string; // bigint decimal string for structured clone safety
   programId: string;
+  expectedCardId?: Uint8Array;
 }
 
 self.onmessage = (ev: MessageEvent<CardTreeRequest>) => {
@@ -32,15 +34,36 @@ self.onmessage = (ev: MessageEvent<CardTreeRequest>) => {
     const t0 = performance.now();
     const inactivitySlots = BigInt(msg.inactivitySlots);
     const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(seed, msg.effectiveCardNonce);
-    const cardId = deriveCardId({
-      cardSeed,
-      recoverySeed,
-      nonce32,
-      assetKind: msg.assetKind,
-      mintKey: msg.mintKey,
-      reclaimDest: msg.reclaimDest,
-      inactivitySlots,
-    });
+    const expectedCardId =
+      msg.expectedCardId instanceof Uint8Array
+        ? msg.expectedCardId
+        : msg.expectedCardId
+          ? new Uint8Array(msg.expectedCardId)
+          : undefined;
+    const cardId =
+      expectedCardId !== undefined
+        ? matchesDerivedCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind: msg.assetKind,
+            mintKey: msg.mintKey,
+            reclaimDest: msg.reclaimDest,
+            inactivitySlots,
+            expectedCardId,
+          })
+        : deriveCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind: msg.assetKind,
+            mintKey: msg.mintKey,
+            reclaimDest: msg.reclaimDest,
+            inactivitySlots,
+          });
+    if (!cardId) {
+      throw new Error("On-chain cardId does not match this wallet's derived Spending Card.");
+    }
     const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
     const configHash = computeCardConfigHash({
       assetKind: msg.assetKind,

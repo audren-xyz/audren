@@ -25,6 +25,7 @@ import {
   computeCardConfigHash,
   deriveCardId,
   deriveCardSeedsFromMaster,
+  deriveLegacyNativeSolCardId,
   matchCardAccountToMasterSeed,
   precomputeCardNonceSeeds,
   signCardColdReclaim,
@@ -34,7 +35,9 @@ import {
   CARD_ACCOUNT_SIZE,
   CARD_MAX_TAPS,
   CHECKPOINT_RING_SIZE,
+  COMPACT_MEMO_CAP,
   COMPACT_MEMO_PAGE_SIZE,
+  CT_PAGE_CAP,
   CT_PAGE_SIZE,
   DEFAULT_PROGRAM_ID,
   DEFI_TICKET_SIZE,
@@ -42,6 +45,7 @@ import {
   MAGIC,
   MASP_POOL_SIZE,
   NF_PAGE_SIZE,
+  POOL_CFG_AUTH_VERSION_V1,
   POOL_CONFIG_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
@@ -503,7 +507,8 @@ export async function syncLedgerFromGateway(
       );
     }
 
-    // Substitute RPC-authoritative mutable active memo & ciphertext pages so a Gateway can NEVER withhold recent entries!
+    // Substitute RPC-authoritative mutable active memo & ciphertext pages AND any historical pages containing
+    // records not yet covered by PoolConfig's authenticated rolling SHA-256 history heads!
     memoPages[gwCfg.activeMemoPage] =
       onchainActiveMemoAcc && (!onchainActiveMemoAcc.owner || onchainActiveMemoAcc.owner === expectedProgramId)
         ? onchainActiveMemoAcc.data
@@ -512,6 +517,37 @@ export async function syncLedgerFromGateway(
       onchainActiveCtAcc && (!onchainActiveCtAcc.owner || onchainActiveCtAcc.owner === expectedProgramId)
         ? onchainActiveCtAcc.data
         : null;
+
+    const firstUncoveredMemoPage =
+      onchainCfg.authVersion === POOL_CFG_AUTH_VERSION_V1
+        ? Math.floor(onchainCfg.authMemoCount / COMPACT_MEMO_CAP)
+        : 0;
+    const firstUncoveredCtPage =
+      onchainCfg.authVersion === POOL_CFG_AUTH_VERSION_V1
+        ? Math.floor(onchainCfg.authCtCount / CT_PAGE_CAP)
+        : 0;
+    const uncoveredTargets: Array<{ kind: "memo" | "ct"; pageId: number; address: string }> = [];
+    for (let p = firstUncoveredMemoPage; p < onchainCfg.activeMemoPage; p++) {
+      uncoveredTargets.push({ kind: "memo", pageId: p, address: memoPagePda(expectedProgramId, gwPool.epoch, p).address });
+    }
+    for (let p = firstUncoveredCtPage; p < onchainCfg.activeCtPage; p++) {
+      uncoveredTargets.push({ kind: "ct", pageId: p, address: ctPagePda(expectedProgramId, gwPool.epoch, p).address });
+    }
+    if (uncoveredTargets.length > 0) {
+      const uncoveredAccs = await readAccountsBatched(
+        opts.rpc,
+        uncoveredTargets.map((t) => t.address),
+        commitment,
+      );
+      for (let i = 0; i < uncoveredTargets.length; i++) {
+        const t = uncoveredTargets[i];
+        const acc = uncoveredAccs[i];
+        const data = acc && (!acc.owner || acc.owner === expectedProgramId) ? acc.data : null;
+        if (t.kind === "memo") memoPages[t.pageId] = data;
+        else ctPages[t.pageId] = data;
+      }
+    }
+
     poolData = onchainPoolAcc.data;
     cfgData = onchainCfgAcc.data;
     ckptData =
@@ -966,108 +1002,130 @@ export async function discoverSpendingCards(
       for (const inactivitySlots of slotsList) {
         let gap = 0;
         let searchedInBranch = 0;
-        const deriveCand = (i: number) => {
+        const deriveCands = (i: number) => {
           const displayCardNonce = startNonce + i;
           const effectiveCardNonce = nonceOffset + displayCardNonce;
           const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-          const cardId = deriveCardId({
-            cardSeed,
-            recoverySeed,
-            nonce32,
-            assetKind,
-            mintKey,
-            reclaimDest,
-            inactivitySlots,
-          });
-          const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-          const cfgHash = computeCardConfigHash({
-            assetKind,
-            mintKey,
-            wotsRoot: signer.root,
-            recoveryRoot: signer.recoveryRoot,
-            reclaimDest,
-            inactivitySlots,
-          });
-          const address = cardPda(programId, cardId, cfgHash).address;
-          return { displayCardNonce, effectiveCardNonce, cardSeed, recoverySeed, address };
-        };
-
-        const precomputed =
-          explicitGapLimit === null && rpc.getMultipleAccountsRich
-            ? Array.from({ length: gmaCount }, (_, i) => deriveCand(i))
-            : null;
-        const fetchedRich =
-          precomputed && rpc.getMultipleAccountsRich
-            ? await rpc.getMultipleAccountsRich(
-                precomputed.map((c) => c.address),
-                commitment,
-              )
-            : null;
-
-        for (let i = 0; i < gmaCount; i++) {
-          searchedInBranch = i + 1;
-          const cand = precomputed ? precomputed[i] : deriveCand(i);
-          if (seenPda.has(cand.address)) continue;
-          const acc = fetchedRich ? fetchedRich[i] : await rpc.getAccountInfo(cand.address, commitment);
-          if (!acc || acc.owner !== programId) {
-            gap += 1;
-            if (explicitGapLimit !== null && gap >= explicitGapLimit) {
-              stoppedEarly = true;
-              break;
-            }
-            continue;
-          }
-          seenPda.add(cand.address);
-          let state;
-          try {
-            state = parseCardState(acc.data);
-            if (!isSol && !state.tombstone && state.cardAtaKey !== cardAtaPda(programId, cand.address).address) {
-              throw new Error("The card names a token account that is not its own");
-            }
-          } catch {
-            gap += 1;
-            if (explicitGapLimit !== null && gap >= explicitGapLimit) {
-              stoppedEarly = true;
-              break;
-            }
-            continue;
-          }
-          gap = 0;
-          if (state.tombstone) {
-            closed.push({
-              address: cand.address,
-              effectiveCardNonce: cand.effectiveCardNonce,
-              displayCardNonce: cand.displayCardNonce,
-              nonceOffset,
+          const cardIds = [
+            deriveCardId({
+              cardSeed,
+              recoverySeed,
+              nonce32,
               assetKind,
-              mint: isSol ? WSOL_MINT : asset.mint,
+              mintKey,
               reclaimDest,
               inactivitySlots,
-              status: "closed",
-            });
-          } else {
-            let bal = 0n;
-            if (isSol) {
-              const lam = acc.lamports ?? (rpc.getBalance ? await rpc.getBalance(cand.address, commitment) : 0n);
-              bal = lam > cardRent ? lam - cardRent : 0n;
-            } else {
-              const ataAcc = await rpc.getAccountInfo(state.cardAtaKey, commitment);
-              bal = readSplTokenAmount(ataAcc?.data);
-            }
-            active.push(
-              buildDiscovered(
-                cand.address,
-                state,
-                {
-                  effectiveCardNonce: cand.effectiveCardNonce,
-                  displayCardNonce: cand.displayCardNonce,
-                  nonceOffset,
-                  cardSeed: cand.cardSeed,
-                  recoverySeed: cand.recoverySeed,
-                },
-                bal,
-              ),
+            }),
+          ];
+          if (isSol) {
+            cardIds.push(
+              deriveLegacyNativeSolCardId({
+                cardSeed,
+                recoverySeed,
+                nonce32,
+                reclaimDest,
+                inactivitySlots,
+              }),
             );
+          }
+          return cardIds.map((cardId) => {
+            const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
+            const cfgHash = computeCardConfigHash({
+              assetKind,
+              mintKey,
+              wotsRoot: signer.root,
+              recoveryRoot: signer.recoveryRoot,
+              reclaimDest,
+              inactivitySlots,
+            });
+            const address = cardPda(programId, cardId, cfgHash).address;
+            return { displayCardNonce, effectiveCardNonce, cardSeed, recoverySeed, address };
+          });
+        };
+
+        const precomputedGroups =
+          explicitGapLimit === null && rpc.getMultipleAccountsRich
+            ? Array.from({ length: gmaCount }, (_, i) => deriveCands(i))
+            : null;
+        let fetchedRichFlat: Array<{ lamports?: bigint; owner: string; data: Uint8Array } | null> | null = null;
+        if (precomputedGroups && rpc.getMultipleAccountsRich) {
+          const allAddrs = precomputedGroups.flatMap((g) => g.map((c) => c.address));
+          fetchedRichFlat = [];
+          for (let off = 0; off < allAddrs.length; off += 100) {
+            const batch = await rpc.getMultipleAccountsRich(allAddrs.slice(off, off + 100), commitment);
+            fetchedRichFlat.push(...batch);
+          }
+        }
+
+        let flatIdx = 0;
+        for (let i = 0; i < gmaCount; i++) {
+          searchedInBranch = i + 1;
+          const group = precomputedGroups ? precomputedGroups[i] : deriveCands(i);
+          let matchedInNonce = false;
+          for (const cand of group) {
+            const richAcc = fetchedRichFlat ? fetchedRichFlat[flatIdx++] : undefined;
+            if (seenPda.has(cand.address)) {
+              matchedInNonce = true;
+              continue;
+            }
+            const acc = fetchedRichFlat ? richAcc : await rpc.getAccountInfo(cand.address, commitment);
+            if (!acc || acc.owner !== programId) continue;
+            seenPda.add(cand.address);
+            let state;
+            try {
+              state = parseCardState(acc.data);
+              if (!isSol && !state.tombstone && state.cardAtaKey !== cardAtaPda(programId, cand.address).address) {
+                throw new Error("The card names a token account that is not its own");
+              }
+            } catch {
+              continue;
+            }
+            matchedInNonce = true;
+            if (state.tombstone) {
+              closed.push({
+                address: cand.address,
+                effectiveCardNonce: cand.effectiveCardNonce,
+                displayCardNonce: cand.displayCardNonce,
+                nonceOffset,
+                assetKind,
+                mint: isSol ? WSOL_MINT : asset.mint,
+                reclaimDest,
+                inactivitySlots,
+                status: "closed",
+              });
+            } else {
+              let bal = 0n;
+              if (isSol) {
+                const lam = acc.lamports ?? (rpc.getBalance ? await rpc.getBalance(cand.address, commitment) : 0n);
+                bal = lam > cardRent ? lam - cardRent : 0n;
+              } else {
+                const ataAcc = await rpc.getAccountInfo(state.cardAtaKey, commitment);
+                bal = readSplTokenAmount(ataAcc?.data);
+              }
+              active.push(
+                buildDiscovered(
+                  cand.address,
+                  state,
+                  {
+                    effectiveCardNonce: cand.effectiveCardNonce,
+                    displayCardNonce: cand.displayCardNonce,
+                    nonceOffset,
+                    cardSeed: cand.cardSeed,
+                    recoverySeed: cand.recoverySeed,
+                  },
+                  bal,
+                ),
+              );
+            }
+          }
+          if (matchedInNonce) {
+            gap = 0;
+          } else {
+            gap += 1;
+            if (explicitGapLimit !== null && gap >= explicitGapLimit) {
+              stoppedEarly = true;
+              break;
+            }
           }
         }
         if (searchedInBranch < minFullySearched) {
@@ -1127,54 +1185,78 @@ export async function findNextUnusedCardNonce(
   const offset = params.nonceOffset ?? clusterCardNonceOffset(cluster);
   const start = Math.max(0, Math.trunc(params.startDisplayNonce ?? 0));
   const maxScan = Math.min(Math.max(1, params.maxScan ?? 32), 256);
-  const mintBytes = params.assetKind === ASSET_KIND.NATIVE_SOL ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
+  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
+  const mintBytes = isSol ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
   const closedNonces: number[] = [];
 
   for (let i = 0; i < maxScan; i++) {
     const displayCardNonce = start + i;
     const effectiveCardNonce = offset + displayCardNonce;
     const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-    const cardId = deriveCardId({
-      cardSeed,
-      recoverySeed,
-      nonce32,
-      assetKind: params.assetKind,
-      mintKey: mintBytes,
-      reclaimDest: params.reclaimDest,
-      inactivitySlots: params.inactivitySlots,
-    });
-    const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-    const cfgHash = computeCardConfigHash({
-      assetKind: params.assetKind,
-      mintKey: mintBytes,
-      wotsRoot: signer.root,
-      recoveryRoot: signer.recoveryRoot,
-      reclaimDest: params.reclaimDest,
-      inactivitySlots: params.inactivitySlots,
-    });
-    const address = cardPda(programId, cardId, cfgHash).address;
-    const ataAddress = params.assetKind === ASSET_KIND.NATIVE_SOL ? address : cardAtaPda(programId, address).address;
-    const acc = await rpc.getAccountInfo(address, commitment);
-    if (!acc || acc.owner !== programId) {
+    const derivePdaForId = (cid: Uint8Array) => {
+      const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cid, 0);
+      const cfgHash = computeCardConfigHash({
+        assetKind: params.assetKind,
+        mintKey: mintBytes,
+        wotsRoot: signer.root,
+        recoveryRoot: signer.recoveryRoot,
+        reclaimDest: params.reclaimDest,
+        inactivitySlots: params.inactivitySlots,
+      });
+      return cardPda(programId, cid, cfgHash).address;
+    };
+    const canonicalAddress = derivePdaForId(
+      deriveCardId({
+        cardSeed,
+        recoverySeed,
+        nonce32,
+        assetKind: params.assetKind,
+        mintKey: mintBytes,
+        reclaimDest: params.reclaimDest,
+        inactivitySlots: params.inactivitySlots,
+      }),
+    );
+    const candidateAddrs = isSol
+      ? [
+          canonicalAddress,
+          derivePdaForId(
+            deriveLegacyNativeSolCardId({
+              cardSeed,
+              recoverySeed,
+              nonce32,
+              reclaimDest: params.reclaimDest,
+              inactivitySlots: params.inactivitySlots,
+            }),
+          ),
+        ]
+      : [canonicalAddress];
+    let sawTombstone = false;
+    for (const addr of candidateAddrs) {
+      const acc = await rpc.getAccountInfo(addr, commitment);
+      if (!acc || acc.owner !== programId) continue;
+      if (parseCardState(acc.data).tombstone) {
+        sawTombstone = true;
+        continue;
+      }
       return {
         displayCardNonce,
         effectiveCardNonce,
-        status: "uninitialized",
-        address,
-        ataAddress,
+        status: "active",
+        address: addr,
+        ataAddress: isSol ? addr : cardAtaPda(programId, addr).address,
         closedNonces,
       };
     }
-    if (parseCardState(acc.data).tombstone) {
+    if (sawTombstone) {
       closedNonces.push(displayCardNonce);
       continue;
     }
     return {
       displayCardNonce,
       effectiveCardNonce,
-      status: "active",
-      address,
-      ataAddress,
+      status: "uninitialized",
+      address: canonicalAddress,
+      ataAddress: isSol ? canonicalAddress : cardAtaPda(programId, canonicalAddress).address,
       closedNonces,
     };
   }
@@ -1220,7 +1302,8 @@ export async function findNextFreshCardNonce(
   const offset = params.nonceOffset ?? clusterCardNonceOffset(cluster);
   const rawStart = Math.trunc(params.startDisplayNonce ?? 0);
   const start = ((rawStart % CARD_NUMBERS) + CARD_NUMBERS) % CARD_NUMBERS;
-  const mintBytes = params.assetKind === ASSET_KIND.NATIVE_SOL ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
+  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
+  const mintBytes = isSol ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
   const activeNonces: number[] = [];
   const closedNonces: number[] = [];
 
@@ -1228,43 +1311,65 @@ export async function findNextFreshCardNonce(
     const displayCardNonce = (start + step) % CARD_NUMBERS;
     const effectiveCardNonce = offset + displayCardNonce;
     const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-    const cardId = deriveCardId({
-      cardSeed,
-      recoverySeed,
-      nonce32,
-      assetKind: params.assetKind,
-      mintKey: mintBytes,
-      reclaimDest: params.reclaimDest,
-      inactivitySlots: params.inactivitySlots,
-    });
-    const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-    const cfgHash = computeCardConfigHash({
-      assetKind: params.assetKind,
-      mintKey: mintBytes,
-      wotsRoot: signer.root,
-      recoveryRoot: signer.recoveryRoot,
-      reclaimDest: params.reclaimDest,
-      inactivitySlots: params.inactivitySlots,
-    });
-    const address = cardPda(programId, cardId, cfgHash).address;
-    const ataAddress = params.assetKind === ASSET_KIND.NATIVE_SOL ? address : cardAtaPda(programId, address).address;
-    const acc = await rpc.getAccountInfo(address, commitment);
-    if (!acc || acc.owner !== programId) {
+    const derivePdaForId = (cid: Uint8Array) => {
+      const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cid, 0);
+      const cfgHash = computeCardConfigHash({
+        assetKind: params.assetKind,
+        mintKey: mintBytes,
+        wotsRoot: signer.root,
+        recoveryRoot: signer.recoveryRoot,
+        reclaimDest: params.reclaimDest,
+        inactivitySlots: params.inactivitySlots,
+      });
+      return cardPda(programId, cid, cfgHash).address;
+    };
+    const canonicalAddress = derivePdaForId(
+      deriveCardId({
+        cardSeed,
+        recoverySeed,
+        nonce32,
+        assetKind: params.assetKind,
+        mintKey: mintBytes,
+        reclaimDest: params.reclaimDest,
+        inactivitySlots: params.inactivitySlots,
+      }),
+    );
+    const candidateAddrs = isSol
+      ? [
+          canonicalAddress,
+          derivePdaForId(
+            deriveLegacyNativeSolCardId({
+              cardSeed,
+              recoverySeed,
+              nonce32,
+              reclaimDest: params.reclaimDest,
+              inactivitySlots: params.inactivitySlots,
+            }),
+          ),
+        ]
+      : [canonicalAddress];
+    let sawActive = false;
+    let sawTombstone = false;
+    for (const addr of candidateAddrs) {
+      const acc = await rpc.getAccountInfo(addr, commitment);
+      if (!acc || acc.owner !== programId) continue;
+      if (parseCardState(acc.data).tombstone) sawTombstone = true;
+      else sawActive = true;
+    }
+    if (sawActive) {
+      activeNonces.push(displayCardNonce);
+    } else if (sawTombstone) {
+      closedNonces.push(displayCardNonce);
+    } else {
       return {
         displayCardNonce,
         effectiveCardNonce,
         status: "uninitialized",
-        address,
-        ataAddress,
+        address: canonicalAddress,
+        ataAddress: isSol ? canonicalAddress : cardAtaPda(programId, canonicalAddress).address,
         activeNonces,
         closedNonces,
       };
-    }
-    const state = parseCardState(acc.data);
-    if (state.tombstone) {
-      closedNonces.push(displayCardNonce);
-    } else {
-      activeNonces.push(displayCardNonce);
     }
   }
   throw new Error(
@@ -1496,7 +1601,7 @@ export async function discoverOpenDefiEscrows(
   const parsedVaults = new Map<string, ReturnType<typeof parseAssetVault>>();
   for (let i = 0; i < vaultList.length; i++) {
     const acc = vaultAccs[i];
-    if (!acc) continue;
+    if (!acc || (acc.owner && acc.owner !== programId)) continue;
     try {
       parsedVaults.set(vaultList[i], parseAssetVault(acc.data));
     } catch {

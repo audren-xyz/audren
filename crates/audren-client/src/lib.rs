@@ -642,13 +642,14 @@ impl AudrenWallet {
         let mut card_seed = Zeroizing::new(sha256_slices(&[b"AUDR-CARD-SEED|", &*self.master_seed, &cn]));
         let mut recovery_seed = Zeroizing::new(sha256_slices(&[b"AUDR-CARD-RECOVER|", &*self.master_seed, &cn]));
         let nonce_32 = sha256_slices(&[b"AUDR-CARD-NONCE|", &cn]);
+        let canon_mint = if asset_kind == 0 { [0u8; 32] } else { *mint_key };
         let card_id = derive_card_id(
             HostSha256,
             &card_seed,
             &recovery_seed,
             &nonce_32,
             asset_kind,
-            mint_key,
+            &canon_mint,
             reclaim_dest,
             inactivity_slots,
         );
@@ -662,6 +663,70 @@ impl AudrenWallet {
         card_seed.zeroize();
         recovery_seed.zeroize();
         card
+    }
+
+    /// Derive a `PqSpendingCard` matching an existing verified on-chain `expected_card_id`
+    /// (supports both canonical native SOL cards and legacy `WSOL_MINT`-derived native SOL cards).
+    pub fn derive_spending_card_for_id(
+        &self,
+        card_nonce: u64,
+        asset_kind: u8,
+        mint_key: &[u8; 32],
+        reclaim_dest: &[u8; 32],
+        inactivity_slots: u64,
+        expected_card_id: &[u8; 32],
+        persisted_next_tap: u16,
+    ) -> Result<PqSpendingCard, &'static str> {
+        let cn = card_nonce.to_le_bytes();
+        let mut card_seed = Zeroizing::new(sha256_slices(&[b"AUDR-CARD-SEED|", &*self.master_seed, &cn]));
+        let mut recovery_seed = Zeroizing::new(sha256_slices(&[b"AUDR-CARD-RECOVER|", &*self.master_seed, &cn]));
+        let nonce_32 = sha256_slices(&[b"AUDR-CARD-NONCE|", &cn]);
+        let canon_mint = if asset_kind == 0 { [0u8; 32] } else { *mint_key };
+        let canonical = derive_card_id(
+            HostSha256,
+            &card_seed,
+            &recovery_seed,
+            &nonce_32,
+            asset_kind,
+            &canon_mint,
+            reclaim_dest,
+            inactivity_slots,
+        );
+        let matched = if canonical == *expected_card_id {
+            true
+        } else if asset_kind == 0 {
+            const LEGACY_WSOL_MINT_BYTES: [u8; 32] = [
+                0x06, 0x9b, 0x88, 0x57, 0xfe, 0xab, 0x81, 0x84, 0xfb, 0x68, 0x7f, 0x63, 0x46, 0x18, 0xc0, 0x35,
+                0xda, 0xc4, 0x39, 0xdc, 0x1a, 0xeb, 0x3b, 0x55, 0x98, 0xa0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x01,
+            ];
+            derive_card_id(
+                HostSha256,
+                &card_seed,
+                &recovery_seed,
+                &nonce_32,
+                0,
+                &LEGACY_WSOL_MINT_BYTES,
+                reclaim_dest,
+                inactivity_slots,
+            ) == *expected_card_id
+        } else {
+            false
+        };
+        if !matched {
+            card_seed.zeroize();
+            recovery_seed.zeroize();
+            return Err("expected_card_id does not match canonical or legacy derived card_id");
+        }
+        let card = PqSpendingCard::from_persisted_state(
+            HostSha256,
+            *card_seed,
+            *recovery_seed,
+            *expected_card_id,
+            persisted_next_tap,
+        );
+        card_seed.zeroize();
+        recovery_seed.zeroize();
+        Ok(card)
     }
 
     /// Derive the deterministic 32-byte `bearer_seed` for this wallet's `link_index`-th outbound Claim Link,
@@ -1318,6 +1383,10 @@ pub fn match_card_account_to_seed(
         offset => vec![offset, 0],
     };
     let offsets = nonce_offsets.unwrap_or(&default_offsets);
+    const LEGACY_WSOL_MINT_BYTES: [u8; 32] = [
+        0x06, 0x9b, 0x88, 0x57, 0xfe, 0xab, 0x81, 0x84, 0xfb, 0x68, 0x7f, 0x63, 0x46, 0x18, 0xc0, 0x35,
+        0xda, 0xc4, 0x39, 0xdc, 0x1a, 0xeb, 0x3b, 0x55, 0x98, 0xa0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
     let mint_key = if parsed.asset_kind == 0 { [0u8; 32] } else { parsed.mint_key };
 
     for &nonce_offset in offsets {
@@ -1327,7 +1396,7 @@ pub fn match_card_account_to_seed(
             let card_seed = Zeroizing::new(sha256_slices(&[b"AUDR-CARD-SEED|", master_seed, &cn]));
             let recovery_seed = Zeroizing::new(sha256_slices(&[b"AUDR-CARD-RECOVER|", master_seed, &cn]));
             let nonce_32 = sha256_slices(&[b"AUDR-CARD-NONCE|", &cn]);
-            let cand_id = derive_card_id(
+            let mut cand_id = derive_card_id(
                 HostSha256,
                 &card_seed,
                 &recovery_seed,
@@ -1338,7 +1407,23 @@ pub fn match_card_account_to_seed(
                 parsed.inactivity_slots,
             );
             if cand_id != parsed.card_id {
-                continue;
+                if parsed.asset_kind != 0 {
+                    continue;
+                }
+                let legacy_id = derive_card_id(
+                    HostSha256,
+                    &card_seed,
+                    &recovery_seed,
+                    &nonce_32,
+                    0,
+                    &LEGACY_WSOL_MINT_BYTES,
+                    &parsed.reclaim_dest,
+                    parsed.inactivity_slots,
+                );
+                if legacy_id != parsed.card_id {
+                    continue;
+                }
+                cand_id = legacy_id;
             }
             if derive_card_recovery_root(&recovery_seed, &cand_id) != parsed.recovery_root {
                 continue;
@@ -2276,5 +2361,76 @@ mod authenticated_scan_tests {
         assert!(derive_sender_bearer_seed(&[0x91u8; 32], &[0x11u8; 32], "", 0, 0).is_err());
         assert!(alice.derive_sender_bearer_seed(&[0x11u8; 32], " \t", 0, 0).is_err());
         assert!(alice.derive_sender_bearer_seed(&[0x11u8; 32], "devnet", 0, 0).is_ok());
+    }
+
+    #[test]
+    fn native_sol_spending_card_canonicalizes_and_recovers_legacy_wsol_card_id() {
+        let seed = [0x44u8; 32];
+        let wallet = AudrenWallet::from_seed(seed);
+        let reclaim = [0x99u8; 32];
+        let wsol_mint: [u8; 32] = [
+            0x06, 0x9b, 0x88, 0x57, 0xfe, 0xab, 0x81, 0x84, 0xfb, 0x68, 0x7f, 0x63, 0x46, 0x18, 0xc0, 0x35,
+            0xda, 0xc4, 0x39, 0xdc, 0x1a, 0xeb, 0x3b, 0x55, 0x98, 0xa0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ];
+
+        let c_zero = wallet.derive_spending_card(0, 0, &[0u8; 32], &reclaim, 432_000, 0);
+        let c_wsol = wallet.derive_spending_card(0, 0, &wsol_mint, &reclaim, 432_000, 0);
+        assert_eq!(c_zero.card_id, c_wsol.card_id, "native SOL derive_spending_card must canonicalize WSOL_MINT to ZERO32");
+        assert_eq!(c_zero.root, c_wsol.root);
+
+        // Legacy WSOL_MINT-derived native SOL card must still match master seed during recovery
+        let cn = 0u64.to_le_bytes();
+        let card_seed = sha256_slices(&[b"AUDR-CARD-SEED|", &seed, &cn]);
+        let rec_seed = sha256_slices(&[b"AUDR-CARD-RECOVER|", &seed, &cn]);
+        let nonce32 = sha256_slices(&[b"AUDR-CARD-NONCE|", &cn]);
+        let legacy_card_id = derive_card_id(HostSha256, &card_seed, &rec_seed, &nonce32, 0, &wsol_mint, &reclaim, 432_000);
+        let legacy_card = PqSpendingCard::from_persisted_state(HostSha256, card_seed, rec_seed, legacy_card_id, 0);
+        let legacy_cfg_hash = compute_card_config_hash(
+            HostSha256,
+            0,
+            &[0u8; 32],
+            &legacy_card.root,
+            &legacy_card.recovery_root,
+            &reclaim,
+            432_000,
+        );
+        let parsed = ParsedCardAccount {
+            card_id: legacy_card_id,
+            wots_root: legacy_card.root,
+            asset_kind: 0,
+            decimals: 9,
+            card_bump: 0,
+            next_tap: 0,
+            mint_key: [0u8; 32],
+            tok_prog_key: [0u8; 32],
+            recovery_root: legacy_card.recovery_root,
+            reclaim_dest: reclaim,
+            inactivity_slots: 432_000,
+            reclaim_after_slot: 0,
+            card_ata_key: [0u8; 32],
+            config_hash: legacy_cfg_hash,
+        };
+        let matched = match_card_account_to_seed(&seed, &parsed, "mainnet-beta", 4, Some(&[0]))
+            .expect("legacy WSOL_MINT native SOL card must recover from master seed");
+        assert_eq!(matched.display_card_nonce, 0);
+        assert_eq!(matched.effective_card_nonce, 0);
+        let resumed = wallet
+            .derive_spending_card_for_id(0, 0, &[0u8; 32], &reclaim, 432_000, &legacy_card_id, 0)
+            .expect("derive_spending_card_for_id must resume legacy native SOL card");
+        assert_eq!(resumed.card_id, legacy_card_id);
+        assert_eq!(resumed.root, legacy_card.root);
+    }
+
+    #[test]
+    fn plan_proof_chunks_respects_solana_realloc_limits() {
+        let proof = vec![9u8; 20_480];
+        let (chunks, inline) = crate::ix::plan_proof_chunks(&proof, 12_000, 0).expect("chunk plan");
+        assert!(inline.is_empty());
+        let sizes: Vec<(usize, usize)> = chunks.iter().map(|(off, bytes)| (*off, bytes.len())).collect();
+        assert_eq!(sizes, vec![(0, 10_192), (10_192, 10_240), (20_432, 48)]);
+        assert!(
+            crate::ix::plan_proof_chunks(&vec![9u8; 32_769], 10_240, 0).is_err(),
+            "buffered proofs > 32,768 B must be rejected"
+        );
     }
 }
