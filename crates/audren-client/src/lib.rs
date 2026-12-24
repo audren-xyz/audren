@@ -667,6 +667,7 @@ impl AudrenWallet {
 
     /// Derive a `PqSpendingCard` matching an existing verified on-chain `expected_card_id`
     /// (supports both canonical native SOL cards and legacy `WSOL_MINT`-derived native SOL cards).
+    #[allow(clippy::too_many_arguments)]
     pub fn derive_spending_card_for_id(
         &self,
         card_nonce: u64,
