@@ -76,6 +76,7 @@ def discover_mutants(target: str) -> list[Mutant]:
         lines = strip_test_tail(path.read_text(encoding="utf-8").splitlines())
         in_card_pq = (rel != "crates/audren-stark-core/src/wallet.rs")
         in_prover_mod = False
+        in_xwing_check = False
         per_err_counter: dict[str, int] = {}
 
         for i, line in enumerate(lines):
@@ -102,11 +103,16 @@ def discover_mutants(target: str) -> list[Mutant]:
                 if i + 1 < 105 or i + 1 > 165:
                     continue
             if rel == "program/src/lib.rs":
-                # Scope to 0x06 RegisterStealthDir FIPS 203 check + 0x07/0x08 catch-up maintenance checks
+                # Scope to `validate_xwing_pk_onchain` (FIPS 203 check) + 0x07/0x08 catch-up maintenance checks
+                if stripped.startswith("fn validate_xwing_pk_onchain("):
+                    in_xwing_check = True
+                elif in_xwing_check and line == "}":
+                    in_xwing_check = False
+                    continue
                 if target == "program-unit":
-                    if not (1362 <= i + 1 <= 1388):
+                    if not in_xwing_check:
                         continue
-                elif not ((640 <= i + 1 <= 1030) or (1362 <= i + 1 <= 1388)):
+                elif not ((640 <= i + 1 <= 1060) or in_xwing_check):
                     continue
             if rel == "program/src/helpers.rs":
                 if target == "program-unit":
