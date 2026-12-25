@@ -2279,6 +2279,34 @@ pub mod card_pq {
         digest_to_wots_digits(&d)
     }
 
+    /// Domain-separated `dst_ata` commitment for `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04`.
+    /// Binds the canonical MASP vault ATA and every shielded note + dynamic memo recovery field into
+    /// the WOTS+ signature so no relayer can substitute `epoch`, `owner_pk`, `rho`, or memo material.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_card_swap_reshield_dst<H: Sha256Backend>(
+        h: H,
+        dst_ata: &[u8; 32],
+        epoch: u32,
+        owner_pk: &[u8; 32],
+        rho: &[u8; 32],
+        defi_nonce: &[u8; 12],
+        vt_dst: &[u8; 3],
+        mask_dst: &[u8; 16],
+    ) -> [u8; 32] {
+        let ep_b = epoch.to_le_bytes();
+        h.hash_slices(&[
+            b"AUDR-CSWP-SHD|",
+            dst_ata,
+            &ep_b,
+            owner_pk,
+            rho,
+            defi_nonce,
+            vt_dst,
+            mask_dst,
+        ])
+    }
+
     /// WOTS+ digest for `0x12 CardSwap` binding `(card_pda, leaf_idx, expiry_slot, rand16, dst_ata, router_prog, bound_payer, max_in, min_out, flags, router_ix_hash, router_accs_hash)`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]

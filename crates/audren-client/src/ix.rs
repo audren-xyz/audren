@@ -2,12 +2,15 @@
 //! and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
 
 use audren_core::{
-    is_valid_mlkem768_pk, ASSET_NATIVE_SOL, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, DEFI_REC_LEN,
-    DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, EXEC_EXT_HAS_VALID_UNTIL, EXEC_EXT_USE_CHECKPOINT,
+    is_valid_mlkem768_pk, ASSET_NATIVE_SOL, CARD_FLAG_RE_SHIELD, CARD_PROOF_LEN,
+    CARD_RECLAIM_SIG_LEN, CARD_RESHIELD_TAIL_LEN, DEFI_REC_LEN, DEP_DEFI_DST_MEMO_LEN,
+    DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, EXEC_EXT_HAS_VALID_UNTIL,
+    EXEC_EXT_USE_CHECKPOINT,
     EXEC_FLAG_AUTO_CLOSE_PROOF, EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG, EXEC_FLAG_HAS_SB55,
     EXEC_FLAG_MEMO_PAGE2, EXEC_FLAG_PRIVATE_OUT, EXEC_FLAG_PROOF_IN_ACC,
     EXEC_FLAG_REFUND_LEFTOVER, FINISH_FLAG_AUTO_CLOSE_PROOF, FINISH_FLAG_HAS_MEMO_PAGE2,
-    HISTORY_CATCH_UP_MODE, KB_P, KEM_MODE_XWING, MLKEM768_EK_LEN, SELF_BACKUP_LEN,
+    HISTORY_CATCH_UP_MODE, KB_P, KEM_MODE_XWING, MAX_ROUTER_ACCOUNTS, MLKEM768_EK_LEN,
+    SELF_BACKUP_LEN,
     SPEND_EXT_HAS_MEMO_PAGE2, SPEND_EXT_HAS_PUB_AMOUNT, SPEND_EXT_HAS_RELAYER_FEE,
     SPEND_EXT_HAS_TARGET_SEQ, SPEND_EXT_HAS_VALID_UNTIL, SPEND_EXT_USE_CHECKPOINT,
     SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB,
@@ -577,6 +580,87 @@ pub fn ix_deposit_masp(
     if let Some((_, _, mp_id)) = sb55 {
         accounts.push(AccountMeta::new(pda::memo_page_pda(pid, epoch, mp_id).0, false));
     }
+    if let Some((_, cp_id)) = xwing_mail {
+        accounts.push(AccountMeta::new(pda::ct_page_pda(pid, epoch, cp_id).0, false));
+    }
+    if let Some(att) = deposit_attester {
+        accounts.push(AccountMeta::new_readonly(*att, true));
+    }
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x03 DepositMasp` with `DEP_FLAG_HAS_DEFI_DST = 0x04` (1-TX SOL or SPL/Token-2022 -> MASP note +
+/// on-chain `MEMO_FLAG_DEFI_DST = 2` computed over exact post-transfer-fee `net_credit`!).
+#[allow(clippy::too_many_arguments)]
+pub fn ix_deposit_masp_defi_dst(
+    pid: &Address,
+    depositor: &Address,
+    epoch: u32,
+    asset_kind: u8,
+    mint: Option<&Address>,
+    token_prog: Option<&Address>,
+    user_ata: Option<&Address>,
+    gross_amount: u64,
+    owner_pk: &Digest,
+    rho: &Digest,
+    leaf_page_id: u32,
+    defi_nonce: [u8; 12],
+    view_tag: [u8; VIEW_TAG_LEN],
+    mask_16: [u8; 16],
+    memo_page_id: u32,
+    xwing_mail: Option<([u8; STEALTH_XWING_MAIL_LEN], u32)>,
+    deposit_attester: Option<&Address>,
+) -> Instruction {
+    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
+    let asset_id = audren_prover::derive_asset_id(&mint_bytes);
+    let (pool, _) = pda::masp_pool_pda(pid, epoch);
+    let (hist, _) = pda::root_hist_pda(pid, epoch);
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (vault, _) = pda::asset_vault_pda(pid, epoch, asset_id);
+    let (vauth, _) = pda::vault_auth_pda(pid, epoch, asset_id);
+    let (vata, _) = pda::vault_ata_pda(pid, epoch, asset_id);
+    let (leaf_page, _) = pda::leaf_page_pda(pid, epoch, leaf_page_id);
+    let (memo_page, _) = pda::memo_page_pda(pid, epoch, memo_page_id);
+
+    let mut flags = DEP_FLAG_HAS_DEFI_DST;
+    if xwing_mail.is_some() {
+        flags |= DEP_FLAG_HAS_XWING;
+    }
+
+    let mut data = Vec::with_capacity(74 + DEP_DEFI_DST_MEMO_LEN + STEALTH_XWING_MAIL_LEN);
+    data.push(0x03);
+    data.push(flags);
+    data.extend_from_slice(&gross_amount.to_le_bytes());
+    data.extend_from_slice(&digest_to_bytes(owner_pk));
+    data.extend_from_slice(&digest_to_bytes(rho));
+    data.extend_from_slice(&defi_nonce);
+    data.extend_from_slice(&view_tag);
+    data.extend_from_slice(&mask_16);
+    if let Some((mail, _)) = xwing_mail {
+        data.extend_from_slice(&mail);
+    }
+
+    let mut accounts = vec![
+        AccountMeta::new(*depositor, true),
+        AccountMeta::new(pool, false),
+        AccountMeta::new(hist, false),
+        AccountMeta::new(cfg, false),
+        AccountMeta::new(vault, false),
+        if asset_kind == ASSET_NATIVE_SOL {
+            AccountMeta::new(vauth, false)
+        } else {
+            AccountMeta::new_readonly(vauth, false)
+        },
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+    ];
+    if asset_kind != ASSET_NATIVE_SOL {
+        accounts.push(AccountMeta::new(*user_ata.expect("user_ata"), false));
+        accounts.push(AccountMeta::new(vata, false));
+        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+    }
+    accounts.push(AccountMeta::new(leaf_page, false));
+    accounts.push(AccountMeta::new(memo_page, false));
     if let Some((_, cp_id)) = xwing_mail {
         accounts.push(AccountMeta::new(pda::ct_page_pda(pid, epoch, cp_id).0, false));
     }
@@ -1533,6 +1617,111 @@ pub fn ix_card_swap(
     accounts.extend_from_slice(router_accs);
     normalize_router_metas_in_place(&mut accounts, router_at, router_accs.len(), card_pda);
     Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// Parameters for `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (1-TX WOTS+ swap directly into MASP!).
+pub struct CardSwapReshieldParams<'a> {
+    pub pid: &'a Address,
+    pub payer: &'a Address,
+    pub card_pda: &'a Address,
+    pub card_ata: &'a Address,
+    pub src_mint: &'a Address,
+    pub src_mint_writable: bool,
+    pub src_tok_prog: &'a Address,
+    pub dst_mint: &'a Address,
+    pub dst_tok_prog: &'a Address,
+    pub router_prog: &'a Address,
+    pub router_accs: &'a [AccountMeta],
+    pub flags: u8,
+    pub leaf_idx: u16,
+    pub max_in: u64,
+    pub min_out: u64,
+    pub expiry_slot: u64,
+    pub proof: &'a [u8; CARD_PROOF_LEN],
+    pub router_ix_data: &'a [u8],
+    pub epoch: u32,
+    pub owner_pk: &'a Digest,
+    pub rho: &'a Digest,
+    pub defi_nonce: [u8; 12],
+    pub view_tag: [u8; VIEW_TAG_LEN],
+    pub mask_16: [u8; 16],
+    pub leaf_page_id: u32,
+    pub memo_page_id: u32,
+    pub deposit_attester: Option<&'a Address>,
+}
+
+/// `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (`926 + router_ix.len() + 100` B):
+/// delivers router proceeds directly into Audren's canonical `dst_vault_ata` and atomically mints a
+/// shielded MASP note + canonical `MEMO_FLAG_DEFI_DST = 2` dynamic recovery memo in 1 TX!
+pub fn ix_card_swap_reshield(p: &CardSwapReshieldParams<'_>) -> Instruction {
+    assert!(
+        (p.flags & CARD_FLAG_RE_SHIELD) != 0 && (p.flags & !0x07) == 0,
+        "ix_card_swap_reshield requires CARD_FLAG_RE_SHIELD (0x04) in signed flags (0x04..=0x07)"
+    );
+    assert!(
+        !p.router_accs.is_empty() && p.router_accs.len() <= MAX_ROUTER_ACCOUNTS,
+        "ix_card_swap_reshield requires 1..=64 router accounts"
+    );
+    assert!(
+        p.router_ix_data.len() <= u16::MAX as usize,
+        "ix_card_swap_reshield router_ix_data exceeds u16::MAX"
+    );
+    let dst_asset_id = audren_prover::derive_asset_id(p.dst_mint.as_array());
+    let (masp_pool, _) = pda::masp_pool_pda(p.pid, p.epoch);
+    let (root_hist, _) = pda::root_hist_pda(p.pid, p.epoch);
+    let (pool_cfg, _) = pda::pool_config_pda(p.pid, p.epoch);
+    let (dst_vault, _) = pda::asset_vault_pda(p.pid, p.epoch, dst_asset_id);
+    let (dst_vata, _) = pda::vault_ata_pda(p.pid, p.epoch, dst_asset_id);
+    let (leaf_page, _) = pda::leaf_page_pda(p.pid, p.epoch, p.leaf_page_id);
+    let (memo_page, _) = pda::memo_page_pda(p.pid, p.epoch, p.memo_page_id);
+
+    let flags = p.flags;
+    let mut data = Vec::with_capacity(30 + CARD_PROOF_LEN + p.router_ix_data.len() + CARD_RESHIELD_TAIL_LEN);
+    data.push(0x12);
+    data.push(flags);
+    data.extend_from_slice(&p.leaf_idx.to_le_bytes());
+    data.extend_from_slice(&p.max_in.to_le_bytes());
+    data.extend_from_slice(&p.min_out.to_le_bytes());
+    data.extend_from_slice(&p.expiry_slot.to_le_bytes());
+    data.extend_from_slice(&(p.router_ix_data.len() as u16).to_le_bytes());
+    data.extend_from_slice(p.proof);
+    data.extend_from_slice(p.router_ix_data);
+    data.push(p.router_accs.len() as u8);
+    data.extend_from_slice(&p.epoch.to_le_bytes());
+    data.extend_from_slice(&digest_to_bytes(p.owner_pk));
+    data.extend_from_slice(&digest_to_bytes(p.rho));
+    data.extend_from_slice(&p.defi_nonce);
+    data.extend_from_slice(&p.view_tag);
+    data.extend_from_slice(&p.mask_16);
+
+    let mut accounts = vec![
+        AccountMeta::new(*p.payer, true),
+        AccountMeta::new(*p.card_pda, false),
+        AccountMeta::new(*p.card_ata, false),
+        AccountMeta::new(dst_vata, false),
+        if p.src_mint_writable {
+            AccountMeta::new(*p.src_mint, false)
+        } else {
+            AccountMeta::new_readonly(*p.src_mint, false)
+        },
+        AccountMeta::new_readonly(*p.src_tok_prog, false),
+        AccountMeta::new_readonly(*p.dst_mint, false),
+        AccountMeta::new_readonly(*p.dst_tok_prog, false),
+        AccountMeta::new_readonly(*p.router_prog, false),
+    ];
+    let router_at = accounts.len();
+    accounts.extend_from_slice(p.router_accs);
+    normalize_router_metas_in_place(&mut accounts, router_at, p.router_accs.len(), p.card_pda);
+    accounts.push(AccountMeta::new(masp_pool, false));
+    accounts.push(AccountMeta::new(root_hist, false));
+    accounts.push(AccountMeta::new(pool_cfg, false));
+    accounts.push(AccountMeta::new(dst_vault, false));
+    accounts.push(AccountMeta::new(leaf_page, false));
+    accounts.push(AccountMeta::new(memo_page, false));
+    if let Some(att) = p.deposit_attester {
+        accounts.push(AccountMeta::new_readonly(*att, true));
+    }
+    Instruction::new_with_bytes(*p.pid, &data, accounts)
 }
 
 /// Parameters for `0x13 StartResumableSpend` (TX A of Zero-Conjecture 2-Stage Resumable Verification).

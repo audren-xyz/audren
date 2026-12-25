@@ -38,6 +38,7 @@ use audren_prover::{
     Kb, PqSpendingCard, XWingScanner, CH_DIR_INIT_TO_RESP,
 };
 pub use audren_prover::{DOM_CARD_SWAP_RAND16, DOM_CARD_TAP_RAND16};
+pub use audren_stark_core::wallet::card_pq::compute_card_swap_reshield_dst;
 use audren_stark_core::wallet::pq_wallet::{send_stealth_xwing_deterministic, DecryptedNote};
 use sha2::{Digest as Sha2Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};

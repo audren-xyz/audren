@@ -54,7 +54,7 @@ export const MAX_ROUTER_ACCOUNTS = 64;
 
 /** Canonical `audren_prover.wasm` integrity pins (`0 B` proving key — zero trusted setup!). */
 export const CANONICAL_WASM_BYTES = 652_586;
-export const CANONICAL_WASM_SHA256 = "52c3a69d6b70a5f5fd3837beaf3744d1024eb7b47759011171e292dde50091c3";
+export const CANONICAL_WASM_SHA256 = "758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71";
 export const CANONICAL_PROVING_KEY_BYTES = 0;
 
 /** Canonical 19 PDA seeds (`audren_*`, 100% disjoint). */
@@ -233,7 +233,9 @@ export const IX_TAG = {
 export const DEP_FLAGS = {
   HAS_SB55: 0x01,
   HAS_XWING: 0x02,
+  HAS_DEFI_DST: 0x04,
 } as const;
+export const DEP_DEFI_DST_MEMO_LEN = 31;
 
 export const SPEND_FLAGS = {
   PROOF_IN_ACC: 0x01,
@@ -289,7 +291,9 @@ export const TKT_FLAGS = {
 export const CARD_FLAGS = {
   CLOSE_CARD: 0x01,
   BIND_PAYER: 0x02,
+  RE_SHIELD: 0x04,
 } as const;
+export const CARD_RESHIELD_TAIL_LEN = 100;
 
 export const ADMIN_ACTION = {
   INSTANT_PAUSE_TIGHTEN: 0,
@@ -462,4 +466,5 @@ export const CU_LIMITS = {
   CARD_PAY: 90_000,
   CARD_RECLAIM: 90_000,
   CARD_SWAP_BASE: 120_000,
+  CARD_SWAP_RESHLD: 180_000,
 } as const;

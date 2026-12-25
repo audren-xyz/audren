@@ -45,8 +45,8 @@ test("llms.txt and llms-full.txt match crates/audren-core, the package versions,
   }
 
   // 2. Canonical WASM digest & DECS soundness framing present in both llms.txt and llms-full.txt
-  assert.match(llms, /52c3a69d6b70a5f5fd3837beaf3744d1024eb7b47759011171e292dde50091c3/);
-  assert.match(llmsFull, /52c3a69d6b70a5f5fd3837beaf3744d1024eb7b47759011171e292dde50091c3/);
+  assert.match(llms, /758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71/);
+  assert.match(llmsFull, /758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71/);
   assert.doesNotMatch(llmsFull, /136\.99|EVERY interactive & batching event is >= 128\.10/);
   assert.match(llmsFull, /133\.60 b/);
   assert.match(llmsFull, /127\.47 b/);

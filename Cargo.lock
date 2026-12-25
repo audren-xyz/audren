@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "audren-client"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "audren-core",
  "audren-prover",
@@ -460,11 +460,11 @@ dependencies = [
 
 [[package]]
 name = "audren-core"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "audren-cpi"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "audren-core",
  "pinocchio",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "audren-ffi"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "audren-client",
  "audren-core",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "audren-prover"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "audren-core",
  "audren-stark-core",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "audren-stark-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "audren-core",
  "chacha20poly1305",

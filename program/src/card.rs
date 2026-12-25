@@ -20,12 +20,14 @@
 //!     -> sweeps remaining balance to `reclaim_dest` under the same fee, tombstone-rent, and SPL/Token-2022 excess-rent rules
 //!     and permanently tombstones the card!
 
-use audren_core::MAX_ROUTER_ACCOUNTS;
+use audren_core::{CARD_FLAG_RE_SHIELD, CARD_RESHIELD_TAIL_LEN, MAX_ROUTER_ACCOUNTS};
 use audren_stark_core::{
+    field::{amount_to_limbs, digest_from_bytes, Digest},
+    poseidon2::hash_note,
     sha_backend::Sha256Backend,
     wallet::card_pq::{
-        compute_card_config_hash, verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig,
-        CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
+        compute_card_config_hash, compute_card_swap_reshield_dst, verify_card_reclaim_sig,
+        verify_card_sig, verify_card_swap_sig, CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
     },
 };
 use pinocchio::{
@@ -630,31 +632,189 @@ pub(crate) fn ix_card_reclaim(
     Ok(())
 }
 
+struct CardReshieldSpec {
+    epoch: u32,
+    owner_pk: Digest,
+    rho: Digest,
+    defi_nonce: [u8; 12],
+    vt_dst: [u8; VIEW_TAG_BYTES],
+    mask_dst: [u8; 16],
+    dst_asset_id: [audren_stark_core::field::Kb; 2],
+    dst_min_deposit: u64,
+    tail_start: usize,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn validate_card_swap_reshield(
+    program_id: &Address,
+    accounts: &[AccountView],
+    tail_bytes: &[u8],
+    dst_ata_key: &[u8; 32],
+    dst_mint_key: &[u8; 32],
+    dst_tp_key: &[u8; 32],
+) -> Result<(usize, [u8; 32], CardReshieldSpec), ProgramError> {
+    if tail_bytes.len() != CARD_RESHIELD_TAIL_LEN {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let n_router = tail_bytes[0] as usize;
+    if n_router == 0 || n_router > MAX_ROUTER_ACCOUNTS {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let epoch = read_u32_le(tail_bytes, 1);
+    let owner_pk_raw: [u8; 32] = tail_bytes[5..37].try_into().unwrap();
+    let rho_raw: [u8; 32] = tail_bytes[37..69].try_into().unwrap();
+    if is_all_zero(&owner_pk_raw) || is_all_zero(&rho_raw) {
+        return Err(ProgramError::Custom(ERR_BAD_NOTE));
+    }
+    let owner_pk = digest_from_bytes(&owner_pk_raw).map_err(ProgramError::Custom)?;
+    let rho = digest_from_bytes(&rho_raw).map_err(ProgramError::Custom)?;
+    let defi_nonce: [u8; 12] = tail_bytes[69..81].try_into().unwrap();
+    let vt_dst: [u8; VIEW_TAG_BYTES] = tail_bytes[81..84].try_into().unwrap();
+    let mask_dst: [u8; 16] = tail_bytes[84..100].try_into().unwrap();
+
+    let t = 9 + n_router;
+    if accounts.len() < t + 6 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    for i in 0..6 {
+        if !accounts[t + i].is_writable() {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+    }
+    // Validate MaspPool + RootHistory + PoolConfig for `epoch` and enforce PAUSE_LIVE.
+    {
+        if !accounts[t].owned_by(program_id) || !accounts[t + 1].owned_by(program_id) {
+            return Err(ProgramError::Custom(ERR_BAD_OWNER));
+        }
+        let pd = accounts[t].try_borrow()?;
+        if pd.len() != MASP_POOL_SIZE || pd[0..8] != MAGIC_POOL || read_u32_le(&pd, 8) != epoch {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        let ep_b = epoch.to_le_bytes();
+        check_pda(program_id, &accounts[t], &[b"audren_masp", &ep_b, &[pd[12]]])?;
+        check_pda(program_id, &accounts[t + 1], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+    }
+    let cfg = read_pool_config(program_id, &accounts[t + 2], epoch)?;
+    if cfg.paused != PAUSE_LIVE {
+        return Err(ProgramError::Custom(ERR_PAUSED));
+    }
+
+    // Validate `dst_asset_vault` matches `(epoch, dst_mint_key, dst_tp_key, dst_ata == dst_vault_ata)`.
+    let vm = read_asset_vault(program_id, &accounts[t + 3], epoch)?;
+    if (vm.asset_kind != ASSET_SPL_TOKEN && vm.asset_kind != ASSET_TOKEN_2022)
+        || vm.mint_key != *dst_mint_key
+        || vm.tok_prog_key != *dst_tp_key
+        || vm.canon_vault_key != *dst_ata_key
+    {
+        return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
+    }
+
+    // Optional per-vault deposit attester gate (`[0; 32]` = 100% permissionless, exact account count!).
+    if !is_all_zero(&vm.deposit_attester) {
+        if accounts.len() != t + 7
+            || !accounts[t + 6].is_signer()
+            || accounts[t + 6].address().as_ref() != vm.deposit_attester
+        {
+            return Err(ProgramError::Custom(ERR_ATTESTER_REQUIRED));
+        }
+    } else if accounts.len() != t + 6 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+
+    let effective_dst = compute_card_swap_reshield_dst(
+        SolSha256,
+        dst_ata_key,
+        epoch,
+        &owner_pk_raw,
+        &rho_raw,
+        &defi_nonce,
+        &vt_dst,
+        &mask_dst,
+    );
+    Ok((
+        n_router,
+        effective_dst,
+        CardReshieldSpec {
+            epoch,
+            owner_pk,
+            rho,
+            defi_nonce,
+            vt_dst,
+            mask_dst,
+            dst_asset_id: vm.asset_id,
+            dst_min_deposit: vm.min_deposit_amount,
+            tail_start: t,
+        },
+    ))
+}
+
+#[inline(never)]
+fn finish_card_swap_reshield(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    spec: &CardReshieldSpec,
+    net_credit: u64,
+) -> ProgramResult {
+    if net_credit < spec.dst_min_deposit {
+        return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
+    }
+    let (_, tail) = accounts.split_at_mut(spec.tail_start);
+    // tail layout: [0]=masp_pool, [1]=root_hist, [2]=pool_config, [3]=dst_vault, [4]=leaf_page, [5]=memo_page
+    record_vault_inflow_and_tvl(&mut tail[3], net_credit, true)?;
+    let (v0, v1, v2) = amount_to_limbs(net_credit);
+    let cm = hash_note(&spec.owner_pk, &spec.rho, v0, v1, v2, spec.dst_asset_id);
+    let global_pos = {
+        let (p_s, h_s) = tail.split_at_mut(1);
+        append_note_to_masp(&mut p_s[0], &mut h_s[0], cm)?
+    };
+    append_leaf_to_page(program_id, &mut tail[4], spec.epoch, global_pos, &cm)?;
+    let (cfg_s, memo_s) = tail.split_at_mut(5);
+    append_defi_dyn_memo(
+        program_id,
+        &mut cfg_s[2],
+        &mut memo_s[0],
+        spec.epoch,
+        global_pos,
+        false,
+        &spec.defi_nonce,
+        &spec.vt_dst,
+        &spec.mask_dst,
+        net_credit,
+        spec.dst_asset_id,
+    )?;
+    Ok(())
+}
+
 /// `0x12 CardSwap` — Instant `1-TX` Post-Quantum WOTS+ Spending Card -> Jupiter / DEX Swap!
 /// Supports up to `64` router accounts via heap-backed `RouterArena` (`< 60k CU` overhead -> `~1.34M CU` free for DEX!).
+/// With `CARD_FLAG_RE_SHIELD` (`flags & 0x04`), delivers swap output directly into Audren's canonical
+/// `dst_vault_ata` and atomically mints a shielded MASP note + canonical `MEMO_FLAG_DEFI_DST = 2` memo in 1 TX!
 ///
 /// Accounts:
 /// - `[0]` `payer` (signer, writable)
 /// - `[1]` `card_pda` (writable)
 /// - `[2]` `card_ata` (writable, canonical `card.card_ata_key`)
-/// - `[3]` `dst_ata` (writable, output token account for `(dst_tok_prog, dst_mint)`)
+/// - `[3]` `dst_ata` (writable, output token account for `(dst_tok_prog, dst_mint)`; MUST equal `dst_vault_ata` when `re_shield`!)
 /// - `[4]` `src_mint` (readonly, or writable if T22 close harvest)
 /// - `[5]` `src_tok_prog` (readonly)
 /// - `[6]` `dst_mint` (readonly)
 /// - `[7]` `dst_tok_prog` (readonly)
 /// - `[8]` `router_prog` (readonly)
 /// - `[9 .. 9 + n_router]` `router_accs` (`1..=64`)
+/// - When `re_shield`: `[masp_pool(W), root_hist(W), pool_config(W), dst_asset_vault(W), leaf_page(W), memo_page(W), (deposit_attester(S))?]`
 ///
-/// Data (`30 + 896 + router_ix_len`):
+/// Data (`30 + 896 + router_ix_len [+ 100 if re_shield]`):
 /// - `[0]`       `disc = 0x12`
-/// - `[1]`       `flags` (`bit 0 = close_card`, `bit 1 = bind_payer`)
+/// - `[1]`       `flags` (`bit 0 = close_card`, `bit 1 = bind_payer`, `bit 2 = re_shield`)
 /// - `[2..4]`    `leaf_idx: u16` (`card.next_tap <= leaf_idx < 1024`)
 /// - `[4..12]`   `max_in: u64` (`> 0`)
 /// - `[12..20]`  `min_out: u64` (`> 0`)
 /// - `[20..28]`  `expiry_slot: u64` (`Clock::slot <= expiry_slot`)
 /// - `[28..30]`  `router_ix_len: u16`
 /// - `[30..926]` `proof: [u8; 896]`
-/// - `[926..]`   `router_ix_data`
+/// - `[926..926+router_ix_len]` `router_ix_data`
+/// - Optional when `re_shield` (`100 B`): `[n_router(1), epoch(4), owner_pk(32), rho(32), defi_nonce(12), vt_dst(3), mask_dst(16)]`
 #[inline(never)]
 pub(crate) fn ix_card_swap(
     program_id: &Address,
@@ -681,30 +841,27 @@ pub(crate) fn ix_card_swap(
     }
 
     let flags = data[1];
-    if (flags & !0x03) != 0 {
+    if (flags & !0x07) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let close_card = (flags & 1) != 0;
     let bind_payer = (flags & 2) != 0;
+    let re_shield = (flags & CARD_FLAG_RE_SHIELD) != 0;
     let leaf_idx = read_u16_le(data, 2);
     let max_in = read_u64_le(data, 4);
     let min_out = read_u64_le(data, 12);
     let expiry_slot = read_u64_le(data, 20);
     let router_ix_len = read_u16_le(data, 28) as usize;
-    if max_in == 0 || min_out == 0 || data.len() != HDR_LEN + router_ix_len {
+    let expected_len = HDR_LEN + router_ix_len + if re_shield { CARD_RESHIELD_TAIL_LEN } else { 0 };
+    if max_in == 0 || min_out == 0 || data.len() != expected_len {
         return Err(ProgramError::Custom(if max_in == 0 || min_out == 0 { ERR_BAD_AMOUNT } else { ERR_BAD_IX }));
     }
     let proof = &data[30..HDR_LEN];
-    let router_ix_data = &data[HDR_LEN..];
+    let router_ix_data = &data[HDR_LEN..HDR_LEN + router_ix_len];
 
     let now_slot = Clock::get()?.slot;
     if now_slot > expiry_slot {
         return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
-    }
-
-    let n_router = accounts.len() - 9;
-    if n_router == 0 || n_router > MAX_ROUTER_ACCOUNTS {
-        return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
     let (
@@ -755,6 +912,23 @@ pub(crate) fn ix_card_swap(
 
     let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
     let dst_ata_key: [u8; 32] = accounts[3].address().as_ref().try_into().unwrap();
+    let (n_router, sig_dst_key, reshield_opt) = if re_shield {
+        let (nr, edst, spec) = validate_card_swap_reshield(
+            program_id,
+            accounts,
+            &data[HDR_LEN + router_ix_len..],
+            &dst_ata_key,
+            &dst_mint_key,
+            &dst_tp_key,
+        )?;
+        (nr, edst, Some(spec))
+    } else {
+        let nr = accounts.len() - 9;
+        if nr == 0 || nr > MAX_ROUTER_ACCOUNTS {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        (nr, dst_ata_key, None)
+    };
     let in_pre = read_verified_token_balance(&accounts[2], &tok_prog_key, &mint_key, Some(&card_pda_key), true)?;
     let dst_owned_by_card = {
         let d = accounts[3].try_borrow()?;
@@ -803,7 +977,7 @@ pub(crate) fn ix_card_swap(
         &wots_root,
         leaf_idx,
         expiry_slot,
-        &dst_ata_key,
+        &sig_dst_key,
         router_id.as_ref().try_into().unwrap(),
         &bound_payer,
         max_in,
@@ -852,6 +1026,11 @@ pub(crate) fn ix_card_swap(
     let got = out_post.checked_sub(out_pre).ok_or(ProgramError::Custom(ERR_SLIPPAGE))?;
     if got < min_out {
         return Err(ProgramError::Custom(ERR_SLIPPAGE));
+    }
+
+    // 4b. Atomic MASP re-shielding (`CARD_FLAG_RE_SHIELD = 0x04`) over exact post-transfer-fee `got`!
+    if let Some(ref spec) = reshield_opt {
+        finish_card_swap_reshield(program_id, accounts, spec, got)?;
     }
 
     // 5. Optional card closure + permanent tombstone when emptied

@@ -10,6 +10,8 @@ import { shake256 } from "@noble/hashes/sha3.js";
 import {
   ASSET_KIND,
   CARD_ACCOUNT_SIZE,
+  CARD_FLAGS,
+  CARD_RESHIELD_TAIL_LEN,
   CARD_TOMBSTONE_SIZE,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_ENTRY,
@@ -21,6 +23,8 @@ import {
   CT_REC_HDR,
   CT_REC_TOTAL,
   DEFAULT_PROGRAM_ID,
+  DEP_DEFI_DST_MEMO_LEN,
+  DEP_FLAGS,
   DOM_MAIL_CHAIN,
   DOM_MEMO_CHAIN,
   KEM_MODE_XWING,
@@ -60,6 +64,7 @@ import {
   clearSenderBearerScanCache,
   clearVerifiedLedgerPageCache,
   computeCardConfigHash,
+  computeCardSwapReshieldDst,
   computeHistoryChainStep,
   computeLedgerSnapshotId,
   createSenderBearerClaimLink,
@@ -67,22 +72,32 @@ import {
   deriveAssetId,
   deriveCardId,
   deriveCardSeedsFromMaster,
+  deriveDefiEphemeral,
   digestToBytes,
   discoverSpendingCardsGmaAll,
   findNextFreshCardNonce,
   findNextUnusedCardNonce,
   getSenderBearerScanCacheStats,
   getVerifiedLedgerPageCacheStats,
+  hashRouterSpec,
   hexToBytes,
   imtShardPda,
   isValidMlKem768PublicKey,
+  ixCardSwap,
   ixCatchUpCiphertextPage,
   ixCatchUpCompactMemoPage,
+  ixDepositMasp,
   ixRegisterStealthDir,
+  SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  vaultAtaPda,
+  verifyCardSwapSig,
   leafPagePda,
   maspPoolPda,
   memoPagePda,
   nfPagePda,
+  normalizeRouterAccountsForHash,
   parseMaspPool,
   parsePoolConfig,
   poolConfigPda,
@@ -1259,4 +1274,243 @@ test("Hardening regression: syncFromRpc maxAttempts=1 evicts bad cached epoch & 
   );
   assert.ok(calls >= 4 && calls <= 6, `expected bounded retries, got ${calls}`);
   assert.ok(timestamps[timestamps.length - 1] - timestamps[0] >= 20, "409 retry must apply backoff delay");
+});
+
+test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FLAGS.RE_SHIELD wire + WOTS+ binding", async () => {
+  const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x73));
+  const defi = deriveDefiEphemeral(wallet.spendSk, wallet.defiViewKey, new Uint8Array(12).fill(0x21));
+  const payer = makeFakeEdPubkey(0x11);
+  const srcMint = makeFakeEdPubkey(0x22);
+  const dstMint = makeFakeEdPubkey(0x33);
+  const userAta = makeFakeEdPubkey(0x44);
+  const cardPdaAddr = makeFakeEdPubkey(0x55);
+  const cardAtaAddr = makeFakeEdPubkey(0x66);
+  const routerProg = makeFakeEdPubkey(0x77);
+
+  // 1. ixDepositMasp with defiDst (0x04)
+  const depIx = ixDepositMasp({
+    depositor: payer,
+    epoch: 0,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    grossAmount: 500_000n,
+    ownerPk: defi.ephemPk,
+    rho: defi.dstRho,
+    leafPageId: 0,
+    defiDst: {
+      defiNonce: defi.defiNonce,
+      viewTag: defi.viewTagDst,
+      mask16: defi.maskDst,
+      memoPageId: 0,
+    },
+  });
+  assert.equal(depIx.data[0], 0x03);
+  assert.equal(depIx.data[1], DEP_FLAGS.HAS_DEFI_DST);
+  assert.equal(depIx.data.length, 74 + DEP_DEFI_DST_MEMO_LEN);
+  assert.equal(depIx.keys[3].isWritable, true, "PoolConfig must be writable for defiDst");
+  assert.equal(depIx.keys.length, 9, "SOL deposit + leafPage + memoPage");
+
+  // Mutually exclusive with sb55 (0x01 | 0x04)
+  assert.throws(
+    () =>
+      ixDepositMasp({
+        depositor: payer,
+        epoch: 0,
+        assetKind: ASSET_KIND.SPL_TOKEN,
+        mint: srcMint,
+        tokenProg: SPL_TOKEN_PROGRAM_ID,
+        userAta,
+        grossAmount: 100n,
+        ownerPk: defi.ephemPk,
+        rho: defi.dstRho,
+        leafPageId: 0,
+        sb55: { viewTag: new Uint8Array(3), backup55: new Uint8Array(55), memoPageId: 0 },
+        defiDst: {
+          defiNonce: defi.defiNonce,
+          viewTag: defi.viewTagDst,
+          mask16: defi.maskDst,
+          memoPageId: 0,
+        },
+      }),
+    /cannot combine sb55/i,
+  );
+
+  // 2. ixCardSwap with CARD_FLAGS.RE_SHIELD (0x04) + computeCardSwapReshieldDst WOTS+ verification
+  const dstAssetId = deriveAssetId(base58Decode(dstMint));
+  const dstVaultAta = vaultAtaPda(DEFAULT_PROGRAM_ID, 0, dstAssetId).address;
+  const sigDst = computeCardSwapReshieldDst({
+    dstAta: dstVaultAta,
+    epoch: 0,
+    ownerPk: digestToBytes(defi.ephemPk),
+    rho: digestToBytes(defi.dstRho),
+    defiNonce: defi.defiNonce,
+    viewTag: defi.viewTagDst,
+    mask16: defi.maskDst,
+  });
+  assert.equal(sigDst.length, 32);
+
+  const cardSeeds = deriveCardSeedsFromMaster(new Uint8Array(32).fill(0x73), 0);
+  const card = PqSpendingCard.fromPersistedState(
+    cardSeeds.cardSeed,
+    cardSeeds.recoverySeed,
+    new Uint8Array(32).fill(0x99),
+    0,
+  );
+  const routerAccs = [
+    { pubkey: cardPdaAddr, isSigner: false, isWritable: false },
+    { pubkey: cardAtaAddr, isSigner: false, isWritable: true },
+    { pubkey: dstVaultAta, isSigner: false, isWritable: true },
+  ];
+  const routerIx = new Uint8Array([1, 2, 3, 4]);
+  const outerWritable = new Set([payer, cardPdaAddr, cardAtaAddr, dstVaultAta]);
+  const normalizedRouterAccs = normalizeRouterAccountsForHash(routerAccs, {
+    demoteCardPda: cardPdaAddr,
+    outerWritablePubkeys: outerWritable,
+  });
+  const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIx, normalizedRouterAccs);
+  const { leafIdx, proof } = await card.signSwapPersisted({
+    cardPda: cardPdaAddr,
+    dstAta: sigDst,
+    routerProg,
+    boundPayer: new Uint8Array(32),
+    maxIn: 10_000_000n,
+    minOut: 9_000_000n,
+    flags: CARD_FLAGS.RE_SHIELD,
+    expirySlot: 999_999n,
+    routerIxHash,
+    routerAccsHash,
+    persistNextTap: () => {},
+  });
+  assert.equal(leafIdx, 0);
+  const swapIx = ixCardSwap({
+    payer,
+    cardPda: cardPdaAddr,
+    cardAta: cardAtaAddr,
+    dstAta: dstVaultAta,
+    srcMint,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint,
+    dstTokProg: TOKEN_2022_PROGRAM_ID,
+    routerProg,
+    routerAccs: normalizedRouterAccs,
+    flags: CARD_FLAGS.RE_SHIELD,
+    leafIdx,
+    maxIn: 10_000_000n,
+    minOut: 9_000_000n,
+    expirySlot: 999_999n,
+    proof,
+    routerIxData: routerIx,
+    reShield: {
+      epoch: 0,
+      ownerPk: defi.ephemPk,
+      rho: defi.dstRho,
+      defiNonce: defi.defiNonce,
+      viewTag: defi.viewTagDst,
+      mask16: defi.maskDst,
+      leafPageId: 0,
+      memoPageId: 0,
+      // Zero attester (SYSTEM_PROGRAM_ID) from permissionless AssetVault must be normalized out
+      depositAttester: SYSTEM_PROGRAM_ID,
+    },
+  });
+  assert.equal(swapIx.data[0], 0x12);
+  assert.equal(swapIx.data[1], CARD_FLAGS.RE_SHIELD);
+  assert.equal(swapIx.data.length, 926 + routerIx.length + CARD_RESHIELD_TAIL_LEN);
+  assert.equal(swapIx.keys.length, 9 + routerAccs.length + 6);
+  // Verify the proof directly against the emitted instruction's router accounts and data!
+  const emittedRouter = swapIx.keys.slice(9, 9 + routerAccs.length);
+  const emittedRouteHashes = hashRouterSpec(
+    swapIx.data.subarray(926, 926 + routerIx.length),
+    normalizeRouterAccountsForHash(emittedRouter, {
+      demoteCardPda: cardPdaAddr,
+      outerWritablePubkeys: new Set(swapIx.keys.filter((k) => k.isWritable).map((k) => k.pubkey)),
+    }),
+  );
+  assert.equal(
+    verifyCardSwapSig({
+      cardId: card.cardId,
+      cardPda: cardPdaAddr,
+      expectedRoot: card.root,
+      leafIdx,
+      expirySlot: 999_999n,
+      dstAta: sigDst,
+      routerProg,
+      boundPayer: new Uint8Array(32),
+      maxIn: 10_000_000n,
+      minOut: 9_000_000n,
+      flags: swapIx.data[1],
+      routerIxHash: emittedRouteHashes.routerIxHash,
+      routerAccsHash: emittedRouteHashes.routerAccsHash,
+      proof,
+    }),
+    true,
+  );
+
+  // Fail-closed builder guards:
+  // a) flags missing 0x04 when reShield provided
+  assert.throws(
+    () =>
+      ixCardSwap({
+        payer, cardPda: cardPdaAddr, cardAta: cardAtaAddr, dstAta: dstVaultAta,
+        srcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint, dstTokProg: TOKEN_2022_PROGRAM_ID,
+        routerProg, routerAccs: normalizedRouterAccs, flags: 0, leafIdx, maxIn: 10_000_000n,
+        minOut: 9_000_000n, expirySlot: 999_999n, proof, routerIxData: routerIx,
+        reShield: {
+          epoch: 0, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
+          viewTag: defi.viewTagDst, mask16: defi.maskDst, leafPageId: 0, memoPageId: 0,
+        },
+      }),
+    /require CARD_FLAGS\.RE_SHIELD/i,
+  );
+  // b) flags sets 0x04 without reShield
+  assert.throws(
+    () =>
+      ixCardSwap({
+        payer, cardPda: cardPdaAddr, cardAta: cardAtaAddr, dstAta: dstVaultAta,
+        srcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint, dstTokProg: TOKEN_2022_PROGRAM_ID,
+        routerProg, routerAccs: normalizedRouterAccs, flags: CARD_FLAGS.RE_SHIELD, leafIdx,
+        maxIn: 10_000_000n, minOut: 9_000_000n, expirySlot: 999_999n, proof, routerIxData: routerIx,
+      }),
+    /without reShield/i,
+  );
+  // c) noncanonical dstAta with reShield
+  assert.throws(
+    () =>
+      ixCardSwap({
+        payer, cardPda: cardPdaAddr, cardAta: cardAtaAddr, dstAta: userAta,
+        srcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint, dstTokProg: TOKEN_2022_PROGRAM_ID,
+        routerProg, routerAccs: normalizedRouterAccs, flags: CARD_FLAGS.RE_SHIELD, leafIdx,
+        maxIn: 10_000_000n, minOut: 9_000_000n, expirySlot: 999_999n, proof, routerIxData: routerIx,
+        reShield: {
+          epoch: 0, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
+          viewTag: defi.viewTagDst, mask16: defi.maskDst, leafPageId: 0, memoPageId: 0,
+        },
+      }),
+    /canonical dstVaultAta/i,
+  );
+  // d) routerAccs count out of 1..=64 (0, 65, 256)
+  for (const badCount of [0, 65, 256]) {
+    assert.throws(
+      () =>
+        ixCardSwap({
+          payer, cardPda: cardPdaAddr, cardAta: cardAtaAddr, dstAta: dstVaultAta,
+          srcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint, dstTokProg: TOKEN_2022_PROGRAM_ID,
+          routerProg, routerAccs: Array.from({ length: badCount }, () => normalizedRouterAccs[0]),
+          flags: CARD_FLAGS.RE_SHIELD, leafIdx, maxIn: 10_000_000n, minOut: 9_000_000n,
+          expirySlot: 999_999n, proof, routerIxData: routerIx,
+          reShield: {
+            epoch: 0, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
+            viewTag: defi.viewTagDst, mask16: defi.maskDst, leafPageId: 0, memoPageId: 0,
+          },
+        }),
+      /router accounts/i,
+    );
+  }
+  // e) zero depositAttester normalized out in ixDepositMasp
+  const depZeroAtt = ixDepositMasp({
+    depositor: payer, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 500_000n,
+    ownerPk: defi.ephemPk, rho: defi.dstRho, leafPageId: 0,
+    defiDst: { defiNonce: defi.defiNonce, viewTag: defi.viewTagDst, mask16: defi.maskDst, memoPageId: 0 },
+    depositAttester: SYSTEM_PROGRAM_ID,
+  });
+  assert.equal(depZeroAtt.keys.length, 9, "zero attester must not append System Program signer");
 });

@@ -9,7 +9,7 @@ Enforces:
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
 5. Byte-identical `audren_prover.wasm` mirrors across `target/`, `packages/sdk/wasm/`, and `apps/web/public/wasm/`
-6. Version `1.1.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
+6. Version `1.2.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
 7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `APEX`, `APX8`, `v8.3`, `LMS_H10`, etc.)
 """
 
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TS_CONSTANTS = ROOT / "packages" / "sdk" / "src" / "constants.ts"
-EXPECTED_VERSION = "1.1.0"
+EXPECTED_VERSION = "1.2.0"
 EXPECTED_VERIFY_BASE_IMAGE = (
     "solanafoundation/solana-verifiable-build@sha256:"
     "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
@@ -200,6 +200,12 @@ def check_idl_parity(gen) -> list[str]:
     cs_arg_names = [a["name"] for a in cs_ix["args"]]
     if cs_arg_names != ["flags", "leafIdx", "maxIn", "minOut", "expirySlot", "routerIxLen", "proof", "routerIxData"]:
         errs.append(f"CardSwap IDL arg order drifted: {cs_arg_names}")
+    cs_codama = next(i for i in codama_obj["program"]["instructions"] if i["name"] == "cardSwap")
+    for label, doc_list in (("Anchor", cs_ix["docs"]), ("Codama", cs_codama["docs"])):
+        doc_str = " ".join(doc_list)
+        for token in ("CARD_FLAG_RE_SHIELD=0x04", "n_router:u8", "defi_nonce:[u8;12]", "dstAssetVault(W)"):
+            if token not in doc_str:
+                errs.append(f"{label} IDL cardSwap missing re-shield trailer specification ({token})")
 
     for ix in anchor_obj["instructions"]:
         min_req = MIN_PROGRAM_ACCOUNTS.get(ix["name"])
@@ -261,6 +267,8 @@ def check_idl_parity(gen) -> list[str]:
     for rust_name, ts_name in (
         ("CU_LIMIT_REGISTER_STEALTH_DIR", "REGISTER_STEALTH_DIR"),
         ("CU_LIMIT_HISTORY_CATCH_UP", "HISTORY_CATCH_UP"),
+        ("CU_LIMIT_CARD_SWAP_BASE", "CARD_SWAP_BASE"),
+        ("CU_LIMIT_CARD_SWAP_RESHLD", "CARD_SWAP_RESHLD"),
     ):
         r_val = consts.get(rust_name)
         t_val = ts_cu.get(ts_name)

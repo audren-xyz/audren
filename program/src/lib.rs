@@ -493,10 +493,12 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
 
 // =============================================================================
 // 0x03 DepositMasp (1-TX today & with ML-DSA-44! Full u64 amounts, O(1) <= 1 Poseidon2 hash,
-//   optional vault_tvl_cap & deposit_attester, pause-checked, sequential 55 B / 1,166 B memos!):
+//   optional vault_tvl_cap & deposit_attester, pause-checked, sequential 55 B / dynamic DeFi / 1,166 B memos!):
 //   data: [disc(1), flags(1), gross_amount(8), owner_pk(32), rho(32),
-//          optional (view_tag(3) + sb55(55)), optional xwing_mail(1,166)]
-//     flags: bit 0 = has_sb55, bit 1 = has_xwing_mail
+//          optional (view_tag(3) + sb55(55)) if bit 0,
+//          optional (defi_nonce(12) + vt_dst(3) + mask_dst(16)) if bit 2 (mutually exclusive with bit 0),
+//          optional xwing_mail(1,166) if bit 1]
+//     flags: bit 0 = has_sb55, bit 1 = has_xwing_mail, bit 2 = has_defi_dst (MEMO_FLAG_DEFI_DST = 2 over post-fee net_credit)
 //   accounts (SOL):     [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, system_prog,
 //                        leaf_page, (memo_page?), (ct_page?), (deposit_attester?)]
 //   accounts (SPL/T22): [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, system_prog,
@@ -514,11 +516,15 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     check_sys_prog(&accounts[6])?;
 
     let flags = data[1];
-    if (flags & !0x03) != 0 {
+    if (flags & !0x07) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let has_sb55 = (flags & 1) != 0;
     let has_xwing = (flags & 2) != 0;
+    let has_defi_dst = (flags & 4) != 0;
+    if has_sb55 && has_defi_dst {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
 
     let gross_amount = read_u64_le(data, 2);
     if gross_amount == 0 {
@@ -544,6 +550,18 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
         (vt, s)
     } else {
         ([0u8; VIEW_TAG_BYTES], &[])
+    };
+    let (defi_nonce, vt_defi, mask_defi): ([u8; 12], [u8; VIEW_TAG_BYTES], [u8; 16]) = if has_defi_dst {
+        if data.len() < pos + 12 + VIEW_TAG_BYTES + 16 {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        let dn: [u8; 12] = data[pos..pos + 12].try_into().unwrap();
+        let vt: [u8; VIEW_TAG_BYTES] = data[pos + 12..pos + 15].try_into().unwrap();
+        let mk: [u8; 16] = data[pos + 15..pos + 31].try_into().unwrap();
+        pos += 31;
+        (dn, vt, mk)
+    } else {
+        ([0u8; 12], [0u8; VIEW_TAG_BYTES], [0u8; 16])
     };
     let mail_slice: &[u8] = if has_xwing {
         if data.len() < pos + STEALTH_XWING_MAIL_BYTES {
@@ -577,7 +595,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     if cfg.paused != PAUSE_LIVE {
         return Err(ProgramError::Custom(ERR_PAUSED));
     }
-    if (has_sb55 || has_xwing) && !accounts[3].is_writable() {
+    if (has_sb55 || has_defi_dst || has_xwing) && !accounts[3].is_writable() {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
@@ -595,7 +613,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     // Optional per-vault deposit attester co-signature gate (`[0; 32]` = 100% permissionless!)
     if !is_all_zero(&vm.deposit_attester) {
         let base_tail = if vm.asset_kind == ASSET_NATIVE_SOL { 7usize } else { 11usize };
-        let att_idx = base_tail + 1 + usize::from(has_sb55) + usize::from(has_xwing);
+        let att_idx = base_tail + 1 + usize::from(has_sb55 || has_defi_dst) + usize::from(has_xwing);
         if accounts.len() <= att_idx
             || !accounts[att_idx].is_signer()
             || accounts[att_idx].address().as_ref() != vm.deposit_attester
@@ -648,6 +666,16 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
         }
         let (left, right) = accounts.split_at_mut(cur);
         append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, global_pos, MEMO_FLAG_DEPOSIT_SB, &vt_sb, sb55)?;
+        cur += 1;
+    } else if has_defi_dst {
+        if accounts.len() <= cur || !accounts[cur].is_writable() {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        let (left, right) = accounts.split_at_mut(cur);
+        append_defi_dyn_memo(
+            program_id, &mut left[3], &mut right[0], epoch, global_pos, false,
+            &defi_nonce, &vt_defi, &mask_defi, net_credit, vm.asset_id,
+        )?;
         cur += 1;
     }
     if has_xwing {

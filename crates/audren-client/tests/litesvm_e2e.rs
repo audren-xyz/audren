@@ -15,14 +15,15 @@ use audren_client::disclosure::{
 use audren_client::ix::{
     compute_defi_ctx, compute_spend_ctx, compute_ticket_open_ctx, compute_timelock_hash,
     encode_defi_rec_bundle, hash_router_spec, ix_admin_control, ix_card_pay, ix_card_reclaim,
-    ix_card_swap, ix_catch_up_ciphertext_page, ix_catch_up_compact_memo_page, ix_close_proof_buf,
-    ix_close_proof_state, ix_deposit_masp, ix_exec_via_escrow_masp, ix_finish_resumable_spend,
+    ix_card_swap, ix_card_swap_reshield, ix_catch_up_ciphertext_page,
+    ix_catch_up_compact_memo_page, ix_close_proof_buf, ix_close_proof_state, ix_deposit_masp,
+    ix_deposit_masp_defi_dst, ix_exec_via_escrow_masp, ix_finish_resumable_spend,
     ix_init_ciphertext_page, ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch,
     ix_init_spending_card, ix_open_defi_escrow, ix_pin_checkpoint, ix_register_asset_vault,
     ix_register_stealth_dir, ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend,
     ix_write_proof_chunk, normalize_router_accounts_for_hash, plan_proof_chunks,
-    try_ix_register_stealth_dir, ExecViaEscrowParams, FinishResumableSpendParams,
-    OpenDefiEscrowParams, SpendMaspParams, StartResumableSpendParams,
+    try_ix_register_stealth_dir, CardSwapReshieldParams, ExecViaEscrowParams,
+    FinishResumableSpendParams, OpenDefiEscrowParams, SpendMaspParams, StartResumableSpendParams,
 };
 use audren_client::pda;
 use audren_client::trees::{
@@ -30,14 +31,17 @@ use audren_client::trees::{
     ParsedCheckpointRing, ParsedImtShard, ParsedMaspPool, ParsedPoolConfig,
     ParsedPoolConfigHistory, SnapshotFloors,
 };
-use audren_client::{scan_incoming_with_ivk, AudrenWallet, NoteRecoverySource};
+use audren_client::{
+    compute_card_swap_reshield_dst, scan_incoming_with_ivk, AudrenWallet, NoteRecoverySource,
+};
 use audren_core::{
     ADMIN_ACCEPT_AUTHORITY, ADMIN_CANCEL_TIMELOCK, ADMIN_EXECUTE_TIMELOCK,
     ADMIN_INSTANT_PAUSE_TIGHTEN, ADMIN_SCHEDULE_TIMELOCK, ASSET_NATIVE_SOL, ASSET_SPL_TOKEN,
-    ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
-    COMPACT_MEMO_HDR, CT_PAGE_HDR, CT_REC_TOTAL, DEFAULT_PROGRAM_ID, DOM_MAIL_CHAIN,
-    DOM_MEMO_CHAIN, IMT_DEPTH, IMT_SHARD_SIZE, INV_REF_LEN, KB_P, MAGIC_CARD_CLOSED, MAGIC_IMT,
-    PAUSE_HARD, PAUSE_LIVE, PAUSE_SOFT, POOL_CFG_AUTH_VERSION_V1, SPEND_FLAG_AUTO_CLOSE_PROOF,
+    ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, CARD_FLAG_CLOSE_CARD, CARD_FLAG_RE_SHIELD,
+    COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY, COMPACT_MEMO_HDR, CT_PAGE_HDR, CT_REC_TOTAL,
+    DEFAULT_PROGRAM_ID, DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DOM_MAIL_CHAIN, DOM_MEMO_CHAIN,
+    IMT_DEPTH, IMT_SHARD_SIZE, INV_REF_LEN, KB_P, MAGIC_CARD_CLOSED, MAGIC_IMT, PAUSE_HARD,
+    PAUSE_LIVE, PAUSE_SOFT, POOL_CFG_AUTH_VERSION_V1, SPEND_FLAG_AUTO_CLOSE_PROOF,
     SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55,
     SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC,
     SPL_TOKEN_PROGRAM_ID, SUITE_1IN_UNION, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
@@ -5200,5 +5204,555 @@ fn litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim() {
     record_continuity_receipt("litesvm_e2e", elf_bytes, &raw_sha, &exec_hash, head_commit.as_deref());
     println!(
         "[T19] Upgrade continuity (baseline={has_v1_0_0_baseline}): 0x14={cu_finish_post} CU, 0x0E={cu_settle_post} CU | catch-up: memo={cu_catchup_memo} CU, ct={cu_catchup_ct} CU, full-128={cu_full_128_catchup} CU | 0x06: create={cu_06_create} CU, rotate={cu_06_rotate} CU, prefund={cu_06_prefund} CU | atomic 0x11+0x0C: SOL={cu_atomic_sol} CU, SPL={cu_atomic_spl} CU, T22={cu_atomic_t22} CU PASS!"
+    );
+}
+
+/// T20: Audren `v1.2.0` — `0x03 DepositMasp` (`DEP_FLAG_HAS_DEFI_DST = 0x04`) & `0x12 CardSwap`
+/// (`CARD_FLAG_RE_SHIELD = 0x04`): SOL + Token-2022 2.5% Transfer-Fee exact post-fee `MEMO_FLAG_DEFI_DST = 2`,
+/// watch-only FVK + cold-seed gMA recovery + real `0x04 SpendMasp` of re-shielded notes, atomic close+tombstone,
+/// and adversarial tamper / wrong-vault / firewall / pause / attester rejection.
+#[test]
+fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
+    let (candidate_elf, _, _, _, _) = resolve_verified_audren_elf();
+    let mut svm = LiteSVM::new();
+    let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
+    let deploy = workspace_root().join("target/deploy");
+    svm.add_program_from_file(pid, &candidate_elf).expect("load candidate v1.2.0 ELF");
+    svm.add_program_from_file(MOCK_ROUTER_ID, deploy.join("audren_mock_router.so")).expect("load mock router");
+
+    let cur_slot = 800u64;
+    svm.warp_to_slot(cur_slot);
+    let authority = Keypair::new();
+    let guardian = Keypair::new();
+    let attester = Keypair::new();
+    svm.airdrop(&authority.pubkey(), 200_000_000_000).unwrap();
+    svm.airdrop(&guardian.pubkey(), 10_000_000_000).unwrap();
+    svm.airdrop(&attester.pubkey(), 10_000_000_000).unwrap();
+    setup_program_data(&mut svm, &pid, &authority.pubkey());
+
+    let spl_id = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
+    let t22_id = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
+    let epoch = 0u32;
+
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 20, &guardian.pubkey()),
+            ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
+            ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
+            ix_init_ciphertext_page(&pid, &authority.pubkey(), epoch, 0),
+        ],
+    )
+    .expect("Init epoch 0 + pages");
+
+    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let usdc_mint = Keypair::new().pubkey();
+    let t22_mint = Keypair::new().pubkey();
+    let attested_mint = Keypair::new().pubkey();
+    let t22_asset = derive_asset_id(t22_mint.as_array());
+    let attested_asset = derive_asset_id(attested_mint.as_array());
+    create_spl_mint(&mut svm, usdc_mint, 6, Some(authority.pubkey()));
+    create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% TransferFee
+    create_spl_mint(&mut svm, attested_mint, 6, Some(authority.pubkey()));
+
+    let auth_usdc = Keypair::new().pubkey();
+    let auth_t22 = Keypair::new().pubkey();
+    let auth_attested = Keypair::new().pubkey();
+    create_token_account(&mut svm, auth_usdc, spl_id, usdc_mint, authority.pubkey(), 500_000_000, false);
+    create_token_account(&mut svm, auth_t22, t22_id, t22_mint, authority.pubkey(), 500_000_000, true);
+    create_token_account(&mut svm, auth_attested, spl_id, attested_mint, authority.pubkey(), 100_000_000, false);
+
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0, 0, None),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), false, true, 1, 0, 0, 0, 0, None),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), false, true, 1, 0, 0, 0, 0, Some(&attester.pubkey())),
+        ],
+    )
+    .expect("Register SOL, USDC, T22, and Attested vaults");
+
+    let alice = AudrenWallet::from_seed([0x91u8; 32]);
+    let fvk = alice.read_only_view_key();
+
+    // 1. `0x03 DepositMasp` with `DEP_FLAG_HAS_DEFI_DST = 0x04` (Native SOL + Token-2022 2.5% fee)
+    let b_sol = alice.derive_defi_ephemeral([0xA1u8; 12]).unwrap();
+    let cu_dep_sol = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_deposit_masp_defi_dst(
+            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+            1_234_567_890, &b_sol.ephem_pk, &b_sol.dst_rho, 0,
+            b_sol.defi_nonce, b_sol.view_tag_dst, b_sol.mask_dst, 0, None, None,
+        )],
+    )
+    .expect("0x03 DepositMasp SOL + DEP_FLAG_HAS_DEFI_DST");
+
+    let b_t22 = alice.derive_defi_ephemeral([0xA2u8; 12]).unwrap();
+    let cu_dep_t22 = send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_deposit_masp_defi_dst(
+            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id),
+            Some(&auth_t22), 20_000_000, &b_t22.ephem_pk, &b_t22.dst_rho, 0,
+            b_t22.defi_nonce, b_t22.view_tag_dst, b_t22.mask_dst, 0, None, None,
+        )],
+    )
+    .expect("0x03 DepositMasp T22 (2.5% fee) + DEP_FLAG_HAS_DEFI_DST");
+
+    // 1b. Negative checks on `0x03 DEP_FLAG_HAS_DEFI_DST`:
+    //   - combining bit 0 (SB55) + bit 2 (DEFI_DST) -> 7101
+    let mut bad_combo = ix_deposit_masp_defi_dst(
+        &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+        10_000, &b_sol.ephem_pk, &b_sol.dst_rho, 0,
+        b_sol.defi_nonce, b_sol.view_tag_dst, b_sol.mask_dst, 0, None, None,
+    );
+    bad_combo.data[1] = DEP_FLAG_HAS_SB55 | DEP_FLAG_HAS_DEFI_DST;
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![bad_combo]), 7101, "0x03 SB55|DEFI_DST rejected");
+
+    //   - read-only PoolConfig -> 7101
+    let mut bad_ro_cfg = ix_deposit_masp_defi_dst(
+        &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+        10_000, &b_sol.ephem_pk, &b_sol.dst_rho, 0,
+        b_sol.defi_nonce, b_sol.view_tag_dst, b_sol.mask_dst, 0, None, None,
+    );
+    bad_ro_cfg.accounts[3].is_writable = false;
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![bad_ro_cfg]), 7101, "0x03 DEFI_DST readonly PoolConfig rejected");
+
+    //   - attested vault missing attester signer -> 7148, with valid attester -> succeeds!
+    let b_att = alice.derive_defi_ephemeral([0xA3u8; 12]).unwrap();
+    assert_custom_err(
+        send_ixs(
+            &mut svm, &authority, &[],
+            vec![ix_deposit_masp_defi_dst(
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id),
+                Some(&auth_attested), 5_000_000, &b_att.ephem_pk, &b_att.dst_rho, 0,
+                b_att.defi_nonce, b_att.view_tag_dst, b_att.mask_dst, 0, None, None,
+            )],
+        ),
+        7148,
+        "0x03 DEFI_DST missing deposit_attester rejected",
+    );
+    send_ixs(
+        &mut svm, &authority, &[&attester],
+        vec![ix_deposit_masp_defi_dst(
+            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id),
+            Some(&auth_attested), 5_000_000, &b_att.ephem_pk, &b_att.dst_rho, 0,
+            b_att.defi_nonce, b_att.view_tag_dst, b_att.mask_dst, 0, None, Some(&attester.pubkey()),
+        )],
+    )
+    .expect("0x03 DEFI_DST with deposit_attester succeeds");
+
+    // 2. `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (USDC Card -> Mock Router -> Shielded T22 MASP Vault in 1 TX!)
+    let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![Instruction::new_with_bytes(
+            MOCK_ROUTER_ID,
+            &[0u8],
+            vec![
+                AccountMeta::new(authority.pubkey(), true),
+                AccountMeta::new(dex_pool, false),
+                AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+            ],
+        )],
+    )
+    .expect("Init mock DEX pool");
+    let dex_usdc_vault = Keypair::new().pubkey();
+    let dex_t22_vault = Keypair::new().pubkey();
+    let dex_att_vault = Keypair::new().pubkey();
+    create_token_account(&mut svm, dex_usdc_vault, spl_id, usdc_mint, dex_pool, 500_000_000, false);
+    create_token_account(&mut svm, dex_t22_vault, t22_id, t22_mint, dex_pool, 500_000_000, true);
+    create_token_account(&mut svm, dex_att_vault, spl_id, attested_mint, dex_pool, 500_000_000, false);
+
+    let reclaim_usdc = Keypair::new().pubkey();
+    let other_t22 = Keypair::new().pubkey();
+    create_token_account(&mut svm, reclaim_usdc, spl_id, usdc_mint, authority.pubkey(), 0, false);
+    create_token_account(&mut svm, other_t22, t22_id, t22_mint, authority.pubkey(), 0, true);
+
+    let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc.as_array(), 200, 0);
+    let (ix_card_init, card_pda, card_ata) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
+        &card.card_id, &card.root, &card.recovery_root, &reclaim_usdc, 200,
+    );
+    send_ixs(&mut svm, &authority, &[], vec![ix_card_init]).expect("Init USDC card");
+    let mut ca = svm.get_account(&card_ata).unwrap();
+    ca.data[64..72].copy_from_slice(&40_000_000u64.to_le_bytes());
+    svm.set_account(card_ata, ca).unwrap();
+
+    let (t22_vault_pda, _) = pda::asset_vault_pda(&pid, epoch, t22_asset);
+    let (t22_vault_ata, _) = pda::vault_ata_pda(&pid, epoch, t22_asset);
+    let (masp_pool_pda, _) = pda::masp_pool_pda(&pid, epoch);
+    let (att_vault_ata, _) = pda::vault_ata_pda(&pid, epoch, attested_asset);
+
+    let b_cswap = alice.derive_defi_ephemeral([0xA4u8; 12]).unwrap();
+    let cswap_router_accs = vec![
+        AccountMeta::new_readonly(card_pda, false),
+        AccountMeta::new(card_ata, false),
+        AccountMeta::new(dex_usdc_vault, false),
+        AccountMeta::new_readonly(dex_pool, false),
+        AccountMeta::new(dex_t22_vault, false),
+        AccountMeta::new(t22_vault_ata, false),
+        AccountMeta::new_readonly(usdc_mint, false),
+        AccountMeta::new_readonly(t22_mint, false),
+        AccountMeta::new_readonly(spl_id, false),
+        AccountMeta::new_readonly(t22_id, false),
+    ];
+    let mut cswap_router_ix = vec![1u8];
+    cswap_router_ix.extend_from_slice(&15_000_000u64.to_le_bytes());
+    cswap_router_ix.extend_from_slice(&14_000_000u64.to_le_bytes()); // gross -> 13,650,000 net after 2.5% T22 fee
+    cswap_router_ix.push(6);
+    cswap_router_ix.push(6);
+    let (cs_ix_h, cs_acc_h) = hash_router_spec(&cswap_router_ix, &cswap_router_accs);
+    let ephem_pk_bytes = digest_to_bytes(&b_cswap.ephem_pk);
+    let dst_rho_bytes = digest_to_bytes(&b_cswap.dst_rho);
+    let sig_dst = compute_card_swap_reshield_dst(
+        HostSha256,
+        t22_vault_ata.as_array(),
+        epoch,
+        &ephem_pk_bytes,
+        &dst_rho_bytes,
+        &b_cswap.defi_nonce,
+        &b_cswap.view_tag_dst,
+        &b_cswap.mask_dst,
+    );
+    let pf_reshield = card
+        .sign_swap_persisted(
+            HostSha256, card_pda.as_array(), 0, &sig_dst, MOCK_ROUTER_ID.as_array(),
+            &[0u8; 32], 15_000_000, 13_650_000, CARD_FLAG_RE_SHIELD, cur_slot + 100,
+            &cs_ix_h, &cs_acc_h, [0x44; 16], |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+
+    // 2a. Negative adversarial checks BEFORE valid execution:
+    //   - Tampered `owner_pk` (relayer note theft attempt) -> rejected `8601`!
+    let mut tampered_owner = ix_card_swap_reshield(&CardSwapReshieldParams {
+        pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+        src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+        max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+        proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+        owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+        view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+        memo_page_id: 0, deposit_attester: None,
+    });
+    let owner_off = 926 + cswap_router_ix.len() + 5;
+    tampered_owner.data[owner_off] ^= 0x01;
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![tampered_owner]), 8601, "CardSwap re-shield tampered owner_pk rejected");
+
+    //   - Tampered `defi_nonce` -> rejected `8601`!
+    let mut tampered_nonce = ix_card_swap_reshield(&CardSwapReshieldParams {
+        pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+        src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+        max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+        proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+        owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+        view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+        memo_page_id: 0, deposit_attester: None,
+    });
+    let nonce_off = 926 + cswap_router_ix.len() + 69;
+    tampered_nonce.data[nonce_off] ^= 0x01;
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![tampered_nonce]), 8601, "CardSwap re-shield tampered defi_nonce rejected");
+
+    //   - Wrong `dst_ata` (not canonical `dst_vault_ata`) -> rejected `7119`!
+    let mut bad_dst_ata = ix_card_swap_reshield(&CardSwapReshieldParams {
+        pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+        src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+        max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+        proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+        owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+        view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+        memo_page_id: 0, deposit_attester: None,
+    });
+    bad_dst_ata.accounts[3] = AccountMeta::new(other_t22, false);
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![bad_dst_ata]), 7119, "CardSwap re-shield wrong dst_ata rejected");
+
+    //   - Extra trailing account when deposit_attester == 0 -> rejected `7101`!
+    let mut extra_tail = ix_card_swap_reshield(&CardSwapReshieldParams {
+        pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+        src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+        max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+        proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+        owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+        view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+        memo_page_id: 0, deposit_attester: None,
+    });
+    extra_tail.accounts.push(AccountMeta::new_readonly(other_t22, false));
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![extra_tail]), 7101, "CardSwap re-shield extra tail account rejected");
+
+    //   - Firewall: smuggling `masp_pool` into `router_accs` -> rejected `7125`!
+    let mut fw_accs = cswap_router_accs.clone();
+    fw_accs.push(AccountMeta::new_readonly(masp_pool_pda, false));
+    let fw_ix = ix_card_swap_reshield(&CardSwapReshieldParams {
+        pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+        src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        router_accs: &fw_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+        max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+        proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+        owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+        view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+        memo_page_id: 0, deposit_attester: None,
+    });
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![fw_ix]), 7125, "CardSwap re-shield masp_pool in router_accs rejected");
+
+    //   - Attested dst vault missing attester signer -> rejected `7148`!
+    let att_router_accs = vec![
+        AccountMeta::new_readonly(card_pda, false),
+        AccountMeta::new(card_ata, false),
+        AccountMeta::new(dex_usdc_vault, false),
+        AccountMeta::new_readonly(dex_pool, false),
+        AccountMeta::new(dex_att_vault, false),
+        AccountMeta::new(att_vault_ata, false),
+        AccountMeta::new_readonly(usdc_mint, false),
+        AccountMeta::new_readonly(attested_mint, false),
+        AccountMeta::new_readonly(spl_id, false),
+        AccountMeta::new_readonly(spl_id, false),
+    ];
+    let missing_att = ix_card_swap_reshield(&CardSwapReshieldParams {
+        pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+        src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+        dst_mint: &attested_mint, dst_tok_prog: &spl_id, router_prog: &MOCK_ROUTER_ID,
+        router_accs: &att_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+        max_in: 15_000_000, min_out: 13_000_000, expiry_slot: cur_slot + 100,
+        proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+        owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+        view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+        memo_page_id: 0, deposit_attester: None,
+    });
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![missing_att]), 7148, "CardSwap re-shield missing attester rejected");
+
+    // 2b. Execute valid 1-TX `0x12 CardSwap + CARD_FLAG_RE_SHIELD`!
+    let tvl_before = u64::from_le_bytes(svm.get_account(&t22_vault_pda).unwrap().data[200..208].try_into().unwrap());
+    let cu_cswap_reshield = send_ixs(
+        &mut svm, &authority, &[],
+        vec![ix_card_swap_reshield(&CardSwapReshieldParams {
+            pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+            src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+            dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+            router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+            max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+            proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
+            owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+            view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+            memo_page_id: 0, deposit_attester: None,
+        })],
+    )
+    .expect("1-TX 0x12 CardSwap + CARD_FLAG_RE_SHIELD succeeds!");
+    assert_eq!(read_token_amount(&svm, &card_ata), 25_000_000);
+    let tvl_after = u64::from_le_bytes(svm.get_account(&t22_vault_pda).unwrap().data[200..208].try_into().unwrap());
+    assert_eq!(tvl_after - tvl_before, 13_650_000, "exact post-2.5%-fee net_credit recorded in AssetVault");
+
+    // 2c. Execute valid 1-TX `0x12 CardSwap` with `CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD` (0x05) -> drains card & tombstones!
+    let b_cswap_close = alice.derive_defi_ephemeral([0xA5u8; 12]).unwrap();
+    let mut close_router_ix = vec![1u8];
+    close_router_ix.extend_from_slice(&25_000_000u64.to_le_bytes());
+    close_router_ix.extend_from_slice(&20_000_000u64.to_le_bytes()); // -> 19,500,000 net
+    close_router_ix.push(6);
+    close_router_ix.push(6);
+    let (cl_ix_h, cl_acc_h) = hash_router_spec(&close_router_ix, &cswap_router_accs);
+    let cl_sig_dst = compute_card_swap_reshield_dst(
+        HostSha256,
+        t22_vault_ata.as_array(),
+        epoch,
+        &digest_to_bytes(&b_cswap_close.ephem_pk),
+        &digest_to_bytes(&b_cswap_close.dst_rho),
+        &b_cswap_close.defi_nonce,
+        &b_cswap_close.view_tag_dst,
+        &b_cswap_close.mask_dst,
+    );
+    let pf_close_rs = card
+        .sign_swap_persisted(
+            HostSha256, card_pda.as_array(), 1, &cl_sig_dst, MOCK_ROUTER_ID.as_array(),
+            &[0u8; 32], 25_000_000, 19_500_000, CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD,
+            cur_slot + 100, &cl_ix_h, &cl_acc_h, [0x55; 16], |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    let cu_cswap_close = send_ixs(
+        &mut svm, &authority, &[],
+        vec![ix_card_swap_reshield(&CardSwapReshieldParams {
+            pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
+            src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+            dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+            router_accs: &cswap_router_accs, flags: CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD,
+            leaf_idx: 1, max_in: 25_000_000, min_out: 19_500_000, expiry_slot: cur_slot + 100,
+            proof: &pf_close_rs, router_ix_data: &close_router_ix, epoch,
+            owner_pk: &b_cswap_close.ephem_pk, rho: &b_cswap_close.dst_rho,
+            defi_nonce: b_cswap_close.defi_nonce, view_tag: b_cswap_close.view_tag_dst,
+            mask_16: b_cswap_close.mask_dst, leaf_page_id: 0, memo_page_id: 0,
+            deposit_attester: None,
+        })],
+    )
+    .expect("1-TX 0x12 CardSwap CLOSE_CARD | RE_SHIELD succeeds!");
+    assert_eq!(&svm.get_account(&card_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
+
+    // 3. Pure-gMA Ledger Sync + Watch-Only FVK + Cold-Seed Recovery across ALL 5 shielded notes!
+    let pool_raw = svm.get_account(&pda::masp_pool_pda(&pid, epoch).0).unwrap().data;
+    let cfg_raw = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
+    let lp0 = svm.get_account(&pda::leaf_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let mp0 = svm.get_account(&pda::memo_page_pda(&pid, epoch, 0).0).unwrap().data;
+    let ledger = AudrenLedgerState::from_gma_verified_for_program(
+        pid.as_array(),
+        epoch,
+        &pool_raw,
+        &cfg_raw,
+        &[lp0.as_slice()],
+        &[Some(mp0.as_slice())],
+        &[None],
+        SnapshotFloors::default(),
+    )
+    .expect("Verified pure-gMA ledger recovery for v1.2.0 notes");
+    assert_eq!(ledger.pool.next_seq, 5);
+
+    let (fvk_hints, _) = fvk.scan_credits(&ledger, 16);
+    assert_eq!(fvk_hints.len(), 5, "Watch-only FVK sees all 5 MEMO_FLAG_DEFI_DST notes");
+    let (cold_notes, _) = alice.recover_all_from_gma(&ledger, None, 16);
+    assert_eq!(cold_notes.len(), 5, "Cold seed recovers all 5 spendable notes");
+    let recovered_t22_amounts: Vec<u64> = cold_notes
+        .iter()
+        .filter(|n| n.asset_id == t22_asset)
+        .map(|n| n.amount)
+        .collect();
+    assert_eq!(recovered_t22_amounts, vec![19_500_000, 13_650_000, 19_500_000]);
+    assert!(cold_notes.iter().any(|n| n.asset_id == sol_asset && n.amount == 1_234_567_890));
+    assert!(cold_notes.iter().any(|n| n.asset_id == attested_asset && n.amount == 5_000_000));
+
+    // 4. Prove the CardSwap re-shielded T22 note (`13,650,000`) is 100% genuinely spendable via `0x04 SpendMasp`!
+    let cswap_note = cold_notes
+        .iter()
+        .find(|n| n.asset_id == t22_asset && n.amount == 13_650_000)
+        .expect("find CardSwap re-shielded T22 note");
+    let in1 = ledger.forest.witness_for(
+        cswap_note.ephem_spend_sk.unwrap(),
+        cswap_note.ephem_nk.unwrap(),
+        cswap_note.rho,
+        cswap_note.amount,
+        t22_asset,
+        cswap_note.global_pos,
+    );
+    let nf1 = cswap_note.nullifier.unwrap();
+    let imt = ImtClient::new();
+    let imt_wit = imt.build_witness(&nf1).unwrap();
+    let dest_t22 = Keypair::new().pubkey();
+    create_token_account(&mut svm, dest_t22, t22_id, t22_mint, authority.pubkey(), 0, true);
+    let spend_flags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
+    let ctx = compute_spend_ctx(
+        &pid, epoch, SUITE_1IN_UNION, spend_flags, u32::MAX, 13_650_000, 0,
+        Some(&dest_t22), None, Some(&t22_vault_pda), None, None, None, None, None,
+    );
+    let (proof_bytes, pub_sp) = prove_audren_proof(
+        HostSha256,
+        &AudrenSpendWitness {
+            suite_id: SUITE_1IN_UNION,
+            domain_ctx: ctx.to_vec(),
+            forest_roots: ledger.forest.forest_roots(),
+            forest_base_pos: ledger.forest.forest_base_pos(),
+            in1,
+            in2: None,
+            chg_owner_pk: [Kb::ZERO; 8],
+            chg_rho: [Kb::ZERO; 8],
+            chg_amount: 0,
+            has_chg: false,
+            bob_owner_pk: [Kb::ZERO; 8],
+            bob_rho: [Kb::ZERO; 8],
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: 13_650_000,
+            pub_asset: t22_asset,
+            rng_seed: [0xD9; 32],
+            target_auth_cap: None,
+        },
+    )
+    .expect("prove 0x04 SpendMasp of CardSwap re-shielded T22 note");
+    assert_eq!(digest_to_bytes(&pub_sp.nf1), nf1);
+    let nonce = 1200u64;
+    let (pbuf, tail) = upload_proof_chunks(&mut svm, &pid, &authority, nonce, &proof_bytes, 3_600, 3_200);
+    let spend_ix = ix_spend_masp(&SpendMaspParams {
+        pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
+        target_seq: None, use_checkpoint: false, live_next_seq: ledger.pool.next_seq,
+        live_nf_count: ledger.pool.nf_count, nf1, imt_wit1: &imt_wit,
+        cm_chg: None, cm_bob: None, pub_amount: 13_650_000, relayer_fee: 0,
+        asset_kind: ASSET_TOKEN_2022, asset_id: t22_asset, mint: Some(&t22_mint),
+        token_prog: Some(&t22_id), recipient: Some(&dest_t22), fee_dest: None,
+        sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None,
+        ct_page: None, proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail,
+        bound_relayer: None, valid_until_slot: None,
+    });
+    let cu_spend_reshield = send_ixs(&mut svm, &authority, &[], vec![spend_ix])
+        .expect("0x04 SpendMasp spends CardSwap re-shielded T22 note!");
+    assert_eq!(read_token_amount(&svm, &dest_t22), 13_308_750, "13,650,000 minus 2.5% T22 exit fee");
+
+    // 5. Verify paused pool (`PAUSE_SOFT`) rejects `0x12 CardSwap + CARD_FLAG_RE_SHIELD` with `7138`!
+    send_ixs(
+        &mut svm, &guardian, &[],
+        vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_SOFT], None)],
+    )
+    .expect("Soft pause");
+    let mut card2 = alice.derive_spending_card(1, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc.as_array(), 200, 0);
+    let (ix_c2, card2_pda, card2_ata) = ix_init_spending_card(
+        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
+        &card2.card_id, &card2.root, &card2.recovery_root, &reclaim_usdc, 200,
+    );
+    send_ixs(&mut svm, &authority, &[], vec![ix_c2]).unwrap();
+    let mut ca2 = svm.get_account(&card2_ata).unwrap();
+    ca2.data[64..72].copy_from_slice(&20_000_000u64.to_le_bytes());
+    svm.set_account(card2_ata, ca2).unwrap();
+    let paused_router_accs = vec![
+        AccountMeta::new_readonly(card2_pda, false),
+        AccountMeta::new(card2_ata, false),
+        AccountMeta::new(dex_usdc_vault, false),
+        AccountMeta::new_readonly(dex_pool, false),
+        AccountMeta::new(dex_t22_vault, false),
+        AccountMeta::new(t22_vault_ata, false),
+        AccountMeta::new_readonly(usdc_mint, false),
+        AccountMeta::new_readonly(t22_mint, false),
+        AccountMeta::new_readonly(spl_id, false),
+        AccountMeta::new_readonly(t22_id, false),
+    ];
+    let (p_ix_h, p_acc_h) = hash_router_spec(&cswap_router_ix, &paused_router_accs);
+    let pf_paused = card2
+        .sign_swap_persisted(
+            HostSha256, card2_pda.as_array(), 0, &sig_dst, MOCK_ROUTER_ID.as_array(),
+            &[0u8; 32], 15_000_000, 13_650_000, CARD_FLAG_RE_SHIELD, cur_slot + 100,
+            &p_ix_h, &p_acc_h, [0x66; 16], |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    assert_custom_err(
+        send_ixs(
+            &mut svm, &authority, &[],
+            vec![ix_card_swap_reshield(&CardSwapReshieldParams {
+                pid: &pid, payer: &authority.pubkey(), card_pda: &card2_pda, card_ata: &card2_ata,
+                src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
+                dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+                router_accs: &paused_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
+                max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
+                proof: &pf_paused, router_ix_data: &cswap_router_ix, epoch,
+                owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
+                view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
+                memo_page_id: 0, deposit_attester: None,
+            })],
+        ),
+        7138,
+        "CardSwap re-shield rejected when pool paused",
+    );
+
+    println!(
+        "[T20] v1.2.0 0x03 DEFI_DST (SOL={cu_dep_sol} CU, T22={cu_dep_t22} CU) + 0x12 CardSwap RE_SHIELD ({cu_cswap_reshield} CU, close={cu_cswap_close} CU) + 0x04 SpendMasp ({cu_spend_reshield} CU) PASS!"
     );
 }

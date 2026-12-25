@@ -298,6 +298,9 @@ impl IxTag {
 /// `0x03 DepositMasp` flags.
 pub const DEP_FLAG_HAS_SB55: u8 = 0x01;
 pub const DEP_FLAG_HAS_XWING: u8 = 0x02;
+pub const DEP_FLAG_HAS_DEFI_DST: u8 = 0x04;
+/// Payload length of `DEP_FLAG_HAS_DEFI_DST` memo bundle (`defi_nonce[12] + view_tag[3] + mask_16[16]`).
+pub const DEP_DEFI_DST_MEMO_LEN: usize = 12 + VIEW_TAG_LEN + 16; // 31 B
 
 /// `0x04 SpendMasp` & `0x13 StartResumableSpend` primary & extended flags.
 pub const SPEND_FLAG_PROOF_IN_ACC: u8 = 0x01;
@@ -344,6 +347,12 @@ pub const TKT_FLAG_USE_CHECKPOINT: u8 = 0x40;
 /// `0x0F CardPay` & `0x12 CardSwap` flags.
 pub const CARD_FLAG_CLOSE_CARD: u8 = 0x01;
 pub const CARD_FLAG_BIND_PAYER: u8 = 0x02;
+/// `0x12 CardSwap`-only flag: atomically re-shield exact post-transfer-fee swap proceeds directly into
+/// Audren `MaspPool` (`dst_ata == dst_vault_ata`) with canonical `MEMO_FLAG_DEFI_DST = 2` recovery memo.
+pub const CARD_FLAG_RE_SHIELD: u8 = 0x04;
+/// Trailing payload length of `0x12 CardSwap` when `CARD_FLAG_RE_SHIELD` is set:
+/// `n_router(1) + epoch(4) + owner_pk(32) + rho(32) + defi_nonce(12) + view_tag(3) + mask_16(16)`.
+pub const CARD_RESHIELD_TAIL_LEN: usize = 1 + 4 + 32 + 32 + 12 + VIEW_TAG_LEN + 16; // 100 B
 
 /// `0x10 AdminControl` actions & timelock sub-actions.
 pub const ADMIN_INSTANT_PAUSE_TIGHTEN: u8 = 0;
@@ -540,6 +549,9 @@ pub const CU_LIMIT_INIT_CARD: u32 = 60_000;
 pub const CU_LIMIT_CARD_PAY: u32 = 90_000;
 pub const CU_LIMIT_CARD_RECLAIM: u32 = 90_000;
 pub const CU_LIMIT_CARD_SWAP_BASE: u32 = 120_000;
+/// Compute budget overhead (excluding router CPI CU) for `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04`
+/// (empirically measured up to 137,976 CU across 600 runs including MASP append + dynamic memo + close).
+pub const CU_LIMIT_CARD_SWAP_RESHLD: u32 = 180_000;
 
 #[cfg(test)]
 mod tests {

@@ -18,6 +18,7 @@ import {
   IX_TAG,
   KB_P,
   KEM_MODE_XWING,
+  MAX_ROUTER_ACCOUNTS,
   MLKEM768_EK_LEN,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
@@ -426,7 +427,7 @@ export function ixRegisterAssetVault(params: {
   return { programId: pid, keys, data };
 }
 
-/** `0x03 DepositMasp` (Native SOL or SPL/Token-2022, 1-TX today! Optional `55 B` SelfBackup, `1,166 B` X-Wing, & `depositAttester`). */
+/** `0x03 DepositMasp` (Native SOL or SPL/Token-2022, 1-TX today! Optional `55 B` SelfBackup OR `31 B` dynamic DeFi memo, `1,166 B` X-Wing, & `depositAttester`). */
 export function ixDepositMasp(params: {
   programId?: string;
   depositor: string;
@@ -440,9 +441,13 @@ export function ixDepositMasp(params: {
   rho: DigestKb;
   leafPageId: number;
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array; memoPageId: number };
+  defiDst?: { defiNonce: Uint8Array; viewTag: Uint8Array; mask16: Uint8Array; memoPageId: number };
   xwingMail?: { mail1166: Uint8Array; ctPageId: number };
   depositAttester?: string;
 }): SolanaInstruction {
+  if (params.sb55 && params.defiDst) {
+    throw new RangeError("ixDepositMasp cannot combine sb55 (0x01) and defiDst (0x04)");
+  }
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
   const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
@@ -450,6 +455,7 @@ export function ixDepositMasp(params: {
   let flags = 0;
   if (params.sb55) flags |= DEP_FLAGS.HAS_SB55;
   if (params.xwingMail) flags |= DEP_FLAGS.HAS_XWING;
+  if (params.defiDst) flags |= DEP_FLAGS.HAS_DEFI_DST;
 
   const parts: Uint8Array[] = [
     new Uint8Array([IX_TAG.DepositMasp, flags]),
@@ -458,9 +464,15 @@ export function ixDepositMasp(params: {
     digestToBytes(params.rho),
   ];
   if (params.sb55) parts.push(params.sb55.viewTag, params.sb55.backup55);
+  if (params.defiDst) {
+    if (params.defiDst.defiNonce.length !== 12 || params.defiDst.viewTag.length !== 3 || params.defiDst.mask16.length !== 16) {
+      throw new RangeError("ixDepositMasp defiDst requires 12 B defiNonce, 3 B viewTag, and 16 B mask16");
+    }
+    parts.push(params.defiDst.defiNonce, params.defiDst.viewTag, params.defiDst.mask16);
+  }
   if (params.xwingMail) parts.push(params.xwingMail.mail1166);
 
-  const cfgW = Boolean(params.sb55 || params.xwingMail);
+  const cfgW = Boolean(params.sb55 || params.defiDst || params.xwingMail);
   const keys: AccountMeta[] = [
     { pubkey: params.depositor, isSigner: true, isWritable: true },
     { pubkey: maspPoolPda(pid, params.epoch).address, isSigner: false, isWritable: true },
@@ -481,11 +493,13 @@ export function ixDepositMasp(params: {
   keys.push({ pubkey: leafPagePda(pid, params.epoch, params.leafPageId).address, isSigner: false, isWritable: true });
   if (params.sb55) {
     keys.push({ pubkey: memoPagePda(pid, params.epoch, params.sb55.memoPageId).address, isSigner: false, isWritable: true });
+  } else if (params.defiDst) {
+    keys.push({ pubkey: memoPagePda(pid, params.epoch, params.defiDst.memoPageId).address, isSigner: false, isWritable: true });
   }
   if (params.xwingMail) {
     keys.push({ pubkey: ctPagePda(pid, params.epoch, params.xwingMail.ctPageId).address, isSigner: false, isWritable: true });
   }
-  if (params.depositAttester) {
+  if (params.depositAttester && params.depositAttester !== SYSTEM_PROGRAM_ID) {
     keys.push({ pubkey: params.depositAttester, isSigner: true, isWritable: false });
   }
   return { programId: pid, keys, data: concatBytes(...parts) };
@@ -1330,7 +1344,7 @@ export function ixCardReclaim(p: {
   return { programId: pid, keys, data };
 }
 
-/** `0x12 CardSwap` (`926 + routerIxData.length` B) */
+/** `0x12 CardSwap` (`926 + routerIxData.length [+ 100 if reShield]` B) */
 export function ixCardSwap(p: {
   programId?: string;
   payer: string;
@@ -1351,34 +1365,99 @@ export function ixCardSwap(p: {
   expirySlot: bigint;
   proof: Uint8Array;
   routerIxData: Uint8Array;
+  reShield?: {
+    epoch: number;
+    ownerPk: DigestKb;
+    rho: DigestKb;
+    defiNonce: Uint8Array;
+    viewTag: Uint8Array;
+    mask16: Uint8Array;
+    leafPageId: number;
+    memoPageId: number;
+    depositAttester?: string;
+  };
 }): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B CardSwap proof`);
+  if (!Number.isInteger(p.flags) || (p.flags & ~0x07) !== 0) {
+    throw new RangeError(`ixCardSwap flags out of supported bitmask (0x00..0x07): ${p.flags}`);
+  }
+  if (p.routerAccs.length === 0 || p.routerAccs.length > MAX_ROUTER_ACCOUNTS) {
+    throw new RangeError(`ixCardSwap requires 1..=${MAX_ROUTER_ACCOUNTS} router accounts, got ${p.routerAccs.length}`);
+  }
+  if (p.routerIxData.length > 0xffff) {
+    throw new RangeError(`ixCardSwap routerIxData exceeds u16 max (${p.routerIxData.length} B)`);
+  }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const rs = p.reShield;
+  const hasReShieldFlag = (p.flags & 0x04) !== 0;
+  if (hasReShieldFlag !== Boolean(rs)) {
+    throw new RangeError(
+      hasReShieldFlag
+        ? "ixCardSwap flags sets CARD_FLAGS.RE_SHIELD (0x04) without reShield parameters"
+        : "ixCardSwap reShield parameters require CARD_FLAGS.RE_SHIELD (0x04) in signed flags",
+    );
+  }
+  if (rs && (rs.defiNonce.length !== 12 || rs.viewTag.length !== 3 || rs.mask16.length !== 16)) {
+    throw new RangeError("ixCardSwap reShield requires 12 B defiNonce, 3 B viewTag, and 16 B mask16");
+  }
+  const flags = p.flags & 0xff;
+  if (rs) {
+    const expectedVaultAta = vaultAtaPda(pid, rs.epoch, deriveAssetId(pubkeyBytes(p.dstMint))).address;
+    if (p.dstAta !== expectedVaultAta) {
+      throw new RangeError(
+        `ixCardSwap reShield requires canonical dstVaultAta (${expectedVaultAta}), got ${p.dstAta}`,
+      );
+    }
+  }
   const keys: [AccountMeta, ...AccountMeta[]] = [
     { pubkey: p.payer, isSigner: true, isWritable: true },
     { pubkey: p.cardPda, isSigner: false, isWritable: true },
     { pubkey: p.cardAta, isSigner: false, isWritable: true },
     { pubkey: p.dstAta, isSigner: false, isWritable: true },
-    { pubkey: p.srcMint, isSigner: false, isWritable: p.srcMintWritable ?? ((p.flags & 1) !== 0 && p.srcTokProg === TOKEN_2022_PROGRAM_ID) },
+    { pubkey: p.srcMint, isSigner: false, isWritable: p.srcMintWritable ?? ((flags & 1) !== 0 && p.srcTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
     { pubkey: p.dstMint, isSigner: false, isWritable: false },
     { pubkey: p.dstTokProg, isSigner: false, isWritable: false },
     { pubkey: p.routerProg, isSigner: false, isWritable: false },
     ...p.routerAccs,
   ];
+  const dataParts: Uint8Array[] = [
+    new Uint8Array([IX_TAG.CardSwap, flags]),
+    u16le(p.leafIdx),
+    u64le(p.maxIn),
+    u64le(p.minOut),
+    u64le(p.expirySlot),
+    u16le(p.routerIxData.length),
+    p.proof,
+    p.routerIxData,
+  ];
+  if (rs) {
+    const dstAssetId = deriveAssetId(pubkeyBytes(p.dstMint));
+    keys.push(
+      { pubkey: maspPoolPda(pid, rs.epoch).address, isSigner: false, isWritable: true },
+      { pubkey: rootHistPda(pid, rs.epoch).address, isSigner: false, isWritable: true },
+      { pubkey: poolConfigPda(pid, rs.epoch).address, isSigner: false, isWritable: true },
+      { pubkey: assetVaultPda(pid, rs.epoch, dstAssetId).address, isSigner: false, isWritable: true },
+      { pubkey: leafPagePda(pid, rs.epoch, rs.leafPageId).address, isSigner: false, isWritable: true },
+      { pubkey: memoPagePda(pid, rs.epoch, rs.memoPageId).address, isSigner: false, isWritable: true },
+    );
+    if (rs.depositAttester && rs.depositAttester !== SYSTEM_PROGRAM_ID) {
+      keys.push({ pubkey: rs.depositAttester, isSigner: true, isWritable: false });
+    }
+    dataParts.push(
+      new Uint8Array([p.routerAccs.length]),
+      u32le(rs.epoch),
+      digestToBytes(rs.ownerPk),
+      digestToBytes(rs.rho),
+      rs.defiNonce,
+      rs.viewTag,
+      rs.mask16,
+    );
+  }
   return {
     programId: pid,
     keys,
-    data: concatBytes(
-      new Uint8Array([IX_TAG.CardSwap, p.flags & 0xff]),
-      u16le(p.leafIdx),
-      u64le(p.maxIn),
-      u64le(p.minOut),
-      u64le(p.expirySlot),
-      u16le(p.routerIxData.length),
-      p.proof,
-      p.routerIxData,
-    ),
+    data: concatBytes(...dataParts),
   };
 }
 

@@ -3,7 +3,7 @@
 [![CI](https://github.com/audren-xyz/audren/actions/workflows/ci.yml/badge.svg)](https://github.com/audren-xyz/audren/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**Audren** (`v1.1.0`, `PROTOCOL_VERSION = 1`) is an open-source, neutral protocol for **private payments built natively into Solana**. From one recovery seed, users can keep SOL, SPL, and compatible Token-2022 assets in a shared shielded pool, send privately or via shareable Claim Links (`audb1…`), load an Everyday Spending Card for fast retail checkout, interact with compatible Solana apps and DeFi programs via isolated escrows, and share scoped zero-knowledge balance proofs—without trusting a custodian, indexer, or gateway.
+**Audren** (`v1.2.0`, `PROTOCOL_VERSION = 1`) is an open-source, neutral protocol for **private payments built natively into Solana**. From one recovery seed, users can keep SOL, SPL, and compatible Token-2022 assets in a shared shielded pool, send privately or via shareable Claim Links (`audb1…`), load an Everyday Spending Card for fast retail checkout, interact with compatible Solana apps and DeFi programs via isolated escrows, and share scoped zero-knowledge balance proofs—without trusting a custodian, indexer, or gateway.
 
 > **Cryptographic Posture:** Spend proofs (`125.99 b` 1-in / `126.07 b` 2-in combined classical per-attempt union bound; `133.60 b` DECS decoding and `127.47 b` opening via `r = 0, s = 26, A = 48`, zero proximity-gap conjecture), nullifier checks, and Spending Card signatures are hash-based with no trusted setup and no elliptic-curve spend proofs. First-contact recipient memos use hybrid post-quantum `X-Wing` (`ML-KEM-768 + X25519`), and repeat memos use compact `55 B` symmetric channels. Outer Solana transaction envelopes still use Ed25519 at the validator layer today and align with Solana's planned `SIMD-0759` `ML-DSA-44` upgrade.
 
@@ -25,7 +25,7 @@
 | **Everyday Spending Cards** | Disposable 1,024-tap cards settling in a single Solana transaction across SOL, SPL, and compatible Token-2022, with cold-seed reclaim back to your configured wallet. |
 | **Two-Way Solana Composability** | **Outbound Escrow CPI (`0x05` / `0x0D`–`0x0E`):** invoke any compatible Solana program, DEX, aggregator, or vault (`~1.3M CU` free on 2-step `0x0D`/`0x0E` tickets; compact single-step swaps on `0x05`), partial-fill re-shielding, and router firewall (`AudrenSwapRouter` supports Jupiter, bloXroute, Titan, DFlow, OKX, Bedrock, and custom routers; plus Kamino & Jupiter Lend helpers). **Inbound Program CPI (`#![no_std]` `audren-cpi`):** any Solana program can deposit straight into the pool. |
 | **Scoped View Keys & Proof Permissions** | Scoped Single-TX View Keys (`audtx1…`), Multi-TX Audit Bundles (`audren-disclosure-bundle/v1`), 10-mode revocable balance Proof Permissions (`audren-permission/v2`), and 3-tier viewing keys (`audfvk1…` / `audivk1…`)—`0` Solana transactions. |
-| **Neutral Protocol (Zero Lock-In)** | Integrate directly from raw Solana RPC + published Codama/Anchor IDLs ([Zero-SDK Guide](docs/INTEGRATION_GUIDE.md#9-zero-sdk-raw-solana-integration-direct-rpc--published-idls)), or optionally use our Rust, TypeScript (`@audren-xyz/sdk@1.24.2`), Swift, Kotlin, `#![no_std]` `audren-cpi`, or self-hosted Gateway packages. |
+| **Neutral Protocol (Zero Lock-In)** | Integrate directly from raw Solana RPC + published Codama/Anchor IDLs ([Zero-SDK Guide](docs/INTEGRATION_GUIDE.md#9-zero-sdk-raw-solana-integration-direct-rpc--published-idls)), or optionally use our Rust, TypeScript (`@audren-xyz/sdk@1.25.0`), Swift, Kotlin, `#![no_std]` `audren-cpi`, or self-hosted Gateway packages. |
 
 ---
 
@@ -40,7 +40,7 @@
 | `crates/audren-cpi/` | `#![no_std]` zero-allocation Solana program CPI SDK (`pinocchio` + `--no-default-features`). |
 | `crates/audren-client/` | Native Rust SDK, `AudrenWallet`, `FullViewingKey`/`IncomingViewingKey`, `ContactChannel`, DeFi escrow instruction builders (`0x05`/`0x0D`/`0x0E`), and LiteSVM E2E suite. |
 | `crates/audren-ffi/` | Zero-panic UniFFI `0.32.2` native bridge for Swift & Kotlin (`<REDACTED>` secret types). |
-| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.24.2`, `/idl`, `/prover`, `/worker`). |
+| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.25.0`, `/idl`, `/prover`, `/worker`). |
 | `packages/swift/` | Native Swift SDK (`AudrenSDK`, iOS 15+ / macOS 13+). |
 | `packages/kotlin/` | Native Kotlin SDK (`xyz.audren.sdk`, Android / JVM 21). |
 | `apps/web/` | Static-exported Next.js 16 + Cloudflare Worker web app, Wallet Vault, Permissions, Sandbox & Gateways Builder (`https://audren.xyz`). |

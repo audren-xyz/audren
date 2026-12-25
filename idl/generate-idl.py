@@ -90,7 +90,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "DepositMasp": {
-        "docs": "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 55 B SelfBackup (`CompactMemoPage`, incl. 88-bit encrypted inv_ref) / 1,166 B Hybrid X-Wing stealth mail (`CiphertextPage`).",
+        "docs": "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 55 B SelfBackup (`DEP_FLAG_HAS_SB55=0x01`) OR 31 B dynamic DeFi destination memo (`DEP_FLAG_HAS_DEFI_DST=0x04`, mutually exclusive with 0x01, emitting canonical `MEMO_FLAG_DEFI_DST=2` over exact post-transfer-fee `net_credit` in `CompactMemoPage`), plus optional 1,166 B Hybrid X-Wing stealth mail (`DEP_FLAG_HAS_XWING=0x02`, `CiphertextPage`).",
         "accounts": [
             ("depositor", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("assetVault", False, True), ("vaultAuth", False, True),
@@ -231,7 +231,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("mode", "u8"), ("optionalColdSig576", "bytes")],
     },
     "CardSwap": {
-        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure. Pass `srcMint` (#4) as writable when closing a Token-2022 card so withheld transfer fees can be harvested before ATA closure.",
+        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU plain / ~99k–138k CU re-shield overhead, CU_LIMIT_CARD_SWAP_RESHLD=180,000, ~1.26M–1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, optional 1-TX MASP re-shielding (`CARD_FLAG_RE_SHIELD=0x04`: delivers proceeds directly into canonical `dst_vault_ata`, binds `compute_card_swap_reshield_dst` into WOTS+, appends shielded note + canonical `MEMO_FLAG_DEFI_DST=2` memo over exact post-transfer-fee output with conditional 100 B trailer `[n_router:u8, epoch:u32, owner_pk:[u8;32], rho:[u8;32], defi_nonce:[u8;12], vt_dst:[u8;3], mask_dst:[u8;16]]` immediately after `routerIxData` and 6–7 ordered tail accounts `[maspPool(W), rootHist(W), poolConfig(W), dstAssetVault(W), leafPage(W), memoPage(W), depositAttester(S)?]`), and optional permanent tombstone closure. Pass `srcMint` (#4) as writable when closing a Token-2022 card so withheld transfer fees can be harvested before ATA closure.",
         "accounts": [
             ("payer", True, True), ("cardPda", False, True), ("cardAta", False, True),
             ("dstAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
@@ -354,7 +354,7 @@ def build_anchor(canonical_pid: str, ixs, errs, magics, consts) -> dict:
         "address": canonical_pid,
         "metadata": {
             "name": "audren",
-            "version": "1.1.0",
+            "version": "1.2.0",
             "spec": "0.1.0",
             "description": "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders.",
         },
@@ -397,7 +397,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, consts) -> dict:
             "kind": "programNode",
             "name": "audren",
             "publicKey": canonical_pid,
-            "version": "1.1.0",
+            "version": "1.2.0",
             "origin": "audren-core",
             "docs": [
                 "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana.",

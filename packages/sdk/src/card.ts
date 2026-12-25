@@ -16,7 +16,7 @@ import {
   WOTS_N,
   WOTS_SIG_LEN,
 } from "./constants.js";
-import { bytesEqual, pubkeyBytes, sha256Slices, u16le, u64le, utf8 } from "./pda.js";
+import { bytesEqual, pubkeyBytes, sha256Slices, u16le, u32le, u64le, utf8 } from "./pda.js";
 
 const REC_LEAF_DOMAIN = 0xffff;
 const TAG_WOTS = utf8("AUDR-WOTS|");
@@ -304,6 +304,38 @@ export function verifyCardSig(params: {
     params.flags,
   );
   return verifyWotsTreeProof(params.cardId, params.expectedRoot, params.leafIdx, digits, params.proof);
+}
+
+/**
+ * Domain-separated `dstAta` commitment for `0x12 CardSwap` with `CARD_FLAGS.RE_SHIELD (0x04)`.
+ * Byte-identical to `compute_card_swap_reshield_dst` in `audren-stark-core`: binds the canonical
+ * MASP vault ATA and every shielded note + dynamic recovery memo field into the WOTS+ signature.
+ */
+export function computeCardSwapReshieldDst(params: {
+  dstAta: string | Uint8Array;
+  epoch: number;
+  ownerPk: Uint8Array;
+  rho: Uint8Array;
+  defiNonce: Uint8Array;
+  viewTag: Uint8Array;
+  mask16: Uint8Array;
+}): Uint8Array {
+  if (params.ownerPk.length !== 32 || params.rho.length !== 32) {
+    throw new RangeError("ownerPk and rho must be 32 bytes");
+  }
+  if (params.defiNonce.length !== 12 || params.viewTag.length !== 3 || params.mask16.length !== 16) {
+    throw new RangeError("defiNonce (12 B), viewTag (3 B), and mask16 (16 B) lengths invalid");
+  }
+  return sha256Slices(
+    utf8("AUDR-CSWP-SHD|"),
+    pubkeyBytes(params.dstAta),
+    u32le(params.epoch),
+    params.ownerPk,
+    params.rho,
+    params.defiNonce,
+    params.viewTag,
+    params.mask16,
+  );
 }
 
 /** Verify one `0x12 CardSwap` `896 B` WOTS+ + Depth-10 Merkle signature offline. */
@@ -808,8 +840,8 @@ export class PqSpendingCard {
       const dstAta = pubkeyBytes(params.dstAta);
       const routerProg = pubkeyBytes(params.routerProg);
       const boundPayer = pubkeyBytes(params.boundPayer);
-      if (!Number.isInteger(params.flags) || (params.flags & ~0x03) !== 0) {
-        throw new RangeError(`Card swap flags out of supported bitmask (0x00..0x03): ${params.flags}`);
+      if (!Number.isInteger(params.flags) || (params.flags & ~0x07) !== 0) {
+        throw new RangeError(`Card swap flags out of supported bitmask (0x00..0x07): ${params.flags}`);
       }
       if (params.maxIn <= 0n || params.maxIn > MAX_U64 || params.minOut <= 0n || params.minOut > MAX_U64) {
         throw new RangeError("Card swap maxIn and minOut must be positive u64 values");

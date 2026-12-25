@@ -10,8 +10,9 @@
 pub use audren_core::{self, is_valid_mlkem768_pk};
 
 use audren_core::{
-    IxTag, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, KB_P, KEM_MODE_XWING, MLKEM768_EK_LEN,
-    SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN, XWING_PK_LEN,
+    IxTag, DEP_DEFI_DST_MEMO_LEN, DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING,
+    KB_P, KEM_MODE_XWING, MLKEM768_EK_LEN, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
+    XWING_PK_LEN,
 };
 
 /// Stack-encoded `0x02 RegisterAssetVault` payload (`83 B`).
@@ -80,6 +81,69 @@ pub fn encode_deposit_with_sb55(
     out[74..77].copy_from_slice(view_tag);
     out[77..77 + SELF_BACKUP_LEN].copy_from_slice(sb55);
     out
+}
+
+/// Stack-encoded `0x03 DepositMasp` with `31 B` dynamic DeFi destination memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`, `105 B`).
+/// Audren computes `MEMO_FLAG_DEFI_DST = 2` on-chain over exact post-transfer-fee `net_credit`!
+#[inline]
+pub fn encode_deposit_with_defi_dst(
+    gross_amount: u64,
+    owner_pk: &[u8; 32],
+    rho: &[u8; 32],
+    defi_nonce: &[u8; 12],
+    view_tag: &[u8; VIEW_TAG_LEN],
+    mask_16: &[u8; 16],
+) -> [u8; 74 + DEP_DEFI_DST_MEMO_LEN] {
+    let mut out = [0u8; 74 + DEP_DEFI_DST_MEMO_LEN];
+    out[0] = IxTag::DepositMasp as u8;
+    out[1] = DEP_FLAG_HAS_DEFI_DST;
+    out[2..10].copy_from_slice(&gross_amount.to_le_bytes());
+    out[10..42].copy_from_slice(owner_pk);
+    out[42..74].copy_from_slice(rho);
+    out[74..86].copy_from_slice(defi_nonce);
+    out[86..89].copy_from_slice(view_tag);
+    out[89..105].copy_from_slice(mask_16);
+    out
+}
+
+/// Encode `0x03 DepositMasp` with `31 B` dynamic DeFi destination memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`)
+/// and optional `1,166 B` Hybrid X-Wing stealth mail (`0x06` combined) into `dst`.
+/// Returns the exact written byte length, or `None` if `dst` is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_deposit_defi_dst_into(
+    gross_amount: u64,
+    owner_pk: &[u8; 32],
+    rho: &[u8; 32],
+    defi_nonce: &[u8; 12],
+    view_tag: &[u8; VIEW_TAG_LEN],
+    mask_16: &[u8; 16],
+    xwing_mail: Option<&[u8; STEALTH_XWING_MAIL_LEN]>,
+    dst: &mut [u8],
+) -> Option<usize> {
+    let need = 74
+        + DEP_DEFI_DST_MEMO_LEN
+        + usize::from(xwing_mail.is_some()) * STEALTH_XWING_MAIL_LEN;
+    if dst.len() < need {
+        return None;
+    }
+    let mut flags = DEP_FLAG_HAS_DEFI_DST;
+    if xwing_mail.is_some() {
+        flags |= DEP_FLAG_HAS_XWING;
+    }
+    dst[0] = IxTag::DepositMasp as u8;
+    dst[1] = flags;
+    dst[2..10].copy_from_slice(&gross_amount.to_le_bytes());
+    dst[10..42].copy_from_slice(owner_pk);
+    dst[42..74].copy_from_slice(rho);
+    dst[74..86].copy_from_slice(defi_nonce);
+    dst[86..89].copy_from_slice(view_tag);
+    dst[89..105].copy_from_slice(mask_16);
+    let mut p = 74 + DEP_DEFI_DST_MEMO_LEN;
+    if let Some(mail) = xwing_mail {
+        dst[p..p + STEALTH_XWING_MAIL_LEN].copy_from_slice(mail);
+        p += STEALTH_XWING_MAIL_LEN;
+    }
+    Some(p)
 }
 
 /// Encode `0x03 DepositMasp` with optional `55 B` self-backup and/or `1,166 B` Hybrid X-Wing stealth mail into `dst`.
@@ -194,8 +258,8 @@ pub mod cpi {
     };
 
     use crate::{
-        encode_deposit_bare, encode_deposit_with_sb55, encode_init_page, encode_pin_checkpoint,
-        encode_register_stealth_dir,
+        encode_deposit_bare, encode_deposit_with_defi_dst, encode_deposit_with_sb55,
+        encode_init_page, encode_pin_checkpoint, encode_register_stealth_dir,
     };
     use audren_core::{IxTag, SELF_BACKUP_LEN, VIEW_TAG_LEN, XWING_PK_LEN};
 
@@ -392,6 +456,162 @@ pub mod cpi {
         }
     }
 
+    /// Zero-alloc CPI into Audren `0x03 DepositMasp` for Native SOL with dynamic DeFi memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`),
+    /// with optional `deposit_attester` co-signer for attested vaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cpi_deposit_sol_defi_dst(
+        audren_program: &Address,
+        depositor: &AccountView,
+        masp_pool: &AccountView,
+        root_hist: &AccountView,
+        pool_config: &AccountView,
+        asset_vault: &AccountView,
+        vault_auth: &AccountView,
+        sys_prog: &AccountView,
+        leaf_page: &AccountView,
+        memo_page: &AccountView,
+        deposit_attester: Option<&AccountView>,
+        gross_amount: u64,
+        owner_pk: &[u8; 32],
+        rho: &[u8; 32],
+        defi_nonce: &[u8; 12],
+        view_tag: &[u8; VIEW_TAG_LEN],
+        mask_16: &[u8; 16],
+        signers: &[Signer],
+    ) -> ProgramResult {
+        let data = encode_deposit_with_defi_dst(
+            gross_amount, owner_pk, rho, defi_nonce, view_tag, mask_16,
+        );
+        if let Some(att) = deposit_attester {
+            let metas = [
+                InstructionAccount::writable_signer(depositor.address()),
+                InstructionAccount::writable(masp_pool.address()),
+                InstructionAccount::writable(root_hist.address()),
+                InstructionAccount::writable(pool_config.address()),
+                InstructionAccount::writable(asset_vault.address()),
+                InstructionAccount::writable(vault_auth.address()),
+                InstructionAccount::readonly(sys_prog.address()),
+                InstructionAccount::writable(leaf_page.address()),
+                InstructionAccount::writable(memo_page.address()),
+                InstructionAccount::readonly_signer(att.address()),
+            ];
+            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+            invoke_signed(
+                &ix,
+                &[
+                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
+                    sys_prog, leaf_page, memo_page, att,
+                ],
+                signers,
+            )
+        } else {
+            let metas = [
+                InstructionAccount::writable_signer(depositor.address()),
+                InstructionAccount::writable(masp_pool.address()),
+                InstructionAccount::writable(root_hist.address()),
+                InstructionAccount::writable(pool_config.address()),
+                InstructionAccount::writable(asset_vault.address()),
+                InstructionAccount::writable(vault_auth.address()),
+                InstructionAccount::readonly(sys_prog.address()),
+                InstructionAccount::writable(leaf_page.address()),
+                InstructionAccount::writable(memo_page.address()),
+            ];
+            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+            invoke_signed(
+                &ix,
+                &[
+                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
+                    sys_prog, leaf_page, memo_page,
+                ],
+                signers,
+            )
+        }
+    }
+
+    /// Zero-alloc CPI into Audren `0x03 DepositMasp` for SPL / Token-2022 with dynamic DeFi memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`),
+    /// with optional `deposit_attester` co-signer for attested vaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cpi_deposit_token_defi_dst(
+        audren_program: &Address,
+        depositor: &AccountView,
+        masp_pool: &AccountView,
+        root_hist: &AccountView,
+        pool_config: &AccountView,
+        asset_vault: &AccountView,
+        vault_auth: &AccountView,
+        sys_prog: &AccountView,
+        user_ata: &AccountView,
+        vault_ata: &AccountView,
+        mint: &AccountView,
+        token_prog: &AccountView,
+        leaf_page: &AccountView,
+        memo_page: &AccountView,
+        deposit_attester: Option<&AccountView>,
+        gross_amount: u64,
+        owner_pk: &[u8; 32],
+        rho: &[u8; 32],
+        defi_nonce: &[u8; 12],
+        view_tag: &[u8; VIEW_TAG_LEN],
+        mask_16: &[u8; 16],
+        signers: &[Signer],
+    ) -> ProgramResult {
+        let data = encode_deposit_with_defi_dst(
+            gross_amount, owner_pk, rho, defi_nonce, view_tag, mask_16,
+        );
+        if let Some(att) = deposit_attester {
+            let metas = [
+                InstructionAccount::writable_signer(depositor.address()),
+                InstructionAccount::writable(masp_pool.address()),
+                InstructionAccount::writable(root_hist.address()),
+                InstructionAccount::writable(pool_config.address()),
+                InstructionAccount::writable(asset_vault.address()),
+                InstructionAccount::readonly(vault_auth.address()),
+                InstructionAccount::readonly(sys_prog.address()),
+                InstructionAccount::writable(user_ata.address()),
+                InstructionAccount::writable(vault_ata.address()),
+                InstructionAccount::readonly(mint.address()),
+                InstructionAccount::readonly(token_prog.address()),
+                InstructionAccount::writable(leaf_page.address()),
+                InstructionAccount::writable(memo_page.address()),
+                InstructionAccount::readonly_signer(att.address()),
+            ];
+            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+            invoke_signed(
+                &ix,
+                &[
+                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
+                    sys_prog, user_ata, vault_ata, mint, token_prog, leaf_page, memo_page, att,
+                ],
+                signers,
+            )
+        } else {
+            let metas = [
+                InstructionAccount::writable_signer(depositor.address()),
+                InstructionAccount::writable(masp_pool.address()),
+                InstructionAccount::writable(root_hist.address()),
+                InstructionAccount::writable(pool_config.address()),
+                InstructionAccount::writable(asset_vault.address()),
+                InstructionAccount::readonly(vault_auth.address()),
+                InstructionAccount::readonly(sys_prog.address()),
+                InstructionAccount::writable(user_ata.address()),
+                InstructionAccount::writable(vault_ata.address()),
+                InstructionAccount::readonly(mint.address()),
+                InstructionAccount::readonly(token_prog.address()),
+                InstructionAccount::writable(leaf_page.address()),
+                InstructionAccount::writable(memo_page.address()),
+            ];
+            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+            invoke_signed(
+                &ix,
+                &[
+                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
+                    sys_prog, user_ata, vault_ata, mint, token_prog, leaf_page, memo_page,
+                ],
+                signers,
+            )
+        }
+    }
+
     /// Zero-alloc CPI into Audren `0x06 RegisterStealthDir`.
     #[allow(clippy::too_many_arguments)]
     pub fn cpi_register_stealth_dir(
@@ -478,8 +698,25 @@ mod tests {
         assert_eq!(dep_sb.len(), 132);
         assert_eq!(dep_sb[1], DEP_FLAG_HAS_SB55);
 
-        let mut big = [0u8; 1310];
+        let dn = [0x66u8; 12];
+        let mk = [0x77u8; 16];
+        let dep_defi = encode_deposit_with_defi_dst(777, &pk, &rho, &dn, &vt, &mk);
+        assert_eq!(dep_defi.len(), 105);
+        assert_eq!(dep_defi[0], 0x03);
+        assert_eq!(dep_defi[1], DEP_FLAG_HAS_DEFI_DST);
+        assert_eq!(&dep_defi[74..86], &dn);
+        assert_eq!(&dep_defi[86..89], &vt);
+        assert_eq!(&dep_defi[89..105], &mk);
+
+        let mut big_defi = [0u8; 1310];
         let mail = [0x44u8; STEALTH_XWING_MAIL_LEN];
+        let n_defi =
+            encode_deposit_defi_dst_into(42, &pk, &rho, &dn, &vt, &mk, Some(&mail), &mut big_defi)
+                .unwrap();
+        assert_eq!(n_defi, 74 + DEP_DEFI_DST_MEMO_LEN + STEALTH_XWING_MAIL_LEN);
+        assert_eq!(big_defi[1], DEP_FLAG_HAS_DEFI_DST | DEP_FLAG_HAS_XWING);
+
+        let mut big = [0u8; 1310];
         let n = encode_deposit_into(42, &pk, &rho, Some((&vt, &sb)), Some(&mail), &mut big).unwrap();
         assert_eq!(n, 74 + 3 + SELF_BACKUP_LEN + STEALTH_XWING_MAIL_LEN);
         assert_eq!(big[1], DEP_FLAG_HAS_SB55 | DEP_FLAG_HAS_XWING);
