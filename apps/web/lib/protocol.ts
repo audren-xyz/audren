@@ -1,13 +1,13 @@
 export const AUDREN = {
   version: "1.2.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.25.0",
+  publishedSdkVersion: "1.24.2",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   maspPoolPda: "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",
   programSizeBytes: 630_136,
   programSha256: "1e792b05eb2631929ab161bf1b61c1baa24b13d7a77c0b3e06dfa5e92eea8dd0",
   programExecutableHash: "3a08c4888eb99179371a733381de4e3ee919c613d41e6347a75a4d1cbf91ac1d",
-  verifiedCommit: "899a0ec564388183fabd13c20e5f7ead63bd1bea",
+  verifiedCommit: "86772d896f849d2fd8d7f70a46b0152126906302",
   /** Checked by `.github/workflows/verify-production.yml`. */
   programMetadataPublished: true,
   metadataSecurityPda: "4paoPtQ9i7sQAaYCwrmEAKrQbasMhWXdB2QzoZSsTeRc",
