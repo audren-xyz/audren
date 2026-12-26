@@ -25,7 +25,6 @@ import {
   computeCardConfigHash,
   deriveCardId,
   deriveCardSeedsFromMaster,
-  deriveLegacyNativeSolCardId,
   matchCardAccountToMasterSeed,
   precomputeCardNonceSeeds,
   signCardColdReclaim,
@@ -1006,41 +1005,26 @@ export async function discoverSpendingCards(
           const displayCardNonce = startNonce + i;
           const effectiveCardNonce = nonceOffset + displayCardNonce;
           const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-          const cardIds = [
-            deriveCardId({
-              cardSeed,
-              recoverySeed,
-              nonce32,
-              assetKind,
-              mintKey,
-              reclaimDest,
-              inactivitySlots,
-            }),
-          ];
-          if (isSol) {
-            cardIds.push(
-              deriveLegacyNativeSolCardId({
-                cardSeed,
-                recoverySeed,
-                nonce32,
-                reclaimDest,
-                inactivitySlots,
-              }),
-            );
-          }
-          return cardIds.map((cardId) => {
-            const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-            const cfgHash = computeCardConfigHash({
-              assetKind,
-              mintKey,
-              wotsRoot: signer.root,
-              recoveryRoot: signer.recoveryRoot,
-              reclaimDest,
-              inactivitySlots,
-            });
-            const address = cardPda(programId, cardId, cfgHash).address;
-            return { displayCardNonce, effectiveCardNonce, cardSeed, recoverySeed, address };
+          const cardId = deriveCardId({
+            cardSeed,
+            recoverySeed,
+            nonce32,
+            assetKind,
+            mintKey,
+            reclaimDest,
+            inactivitySlots,
           });
+          const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
+          const cfgHash = computeCardConfigHash({
+            assetKind,
+            mintKey,
+            wotsRoot: signer.root,
+            recoveryRoot: signer.recoveryRoot,
+            reclaimDest,
+            inactivitySlots,
+          });
+          const address = cardPda(programId, cardId, cfgHash).address;
+          return [{ displayCardNonce, effectiveCardNonce, cardSeed, recoverySeed, address }];
         };
 
         const precomputedGroups =
@@ -1216,40 +1200,20 @@ export async function findNextUnusedCardNonce(
         inactivitySlots: params.inactivitySlots,
       }),
     );
-    const candidateAddrs = isSol
-      ? [
-          canonicalAddress,
-          derivePdaForId(
-            deriveLegacyNativeSolCardId({
-              cardSeed,
-              recoverySeed,
-              nonce32,
-              reclaimDest: params.reclaimDest,
-              inactivitySlots: params.inactivitySlots,
-            }),
-          ),
-        ]
-      : [canonicalAddress];
-    let sawTombstone = false;
-    for (const addr of candidateAddrs) {
-      const acc = await rpc.getAccountInfo(addr, commitment);
-      if (!acc || acc.owner !== programId) continue;
+    const acc = await rpc.getAccountInfo(canonicalAddress, commitment);
+    if (acc && acc.owner === programId) {
       if (parseCardState(acc.data).tombstone) {
-        sawTombstone = true;
+        closedNonces.push(displayCardNonce);
         continue;
       }
       return {
         displayCardNonce,
         effectiveCardNonce,
         status: "active",
-        address: addr,
-        ataAddress: isSol ? addr : cardAtaPda(programId, addr).address,
+        address: canonicalAddress,
+        ataAddress: isSol ? canonicalAddress : cardAtaPda(programId, canonicalAddress).address,
         closedNonces,
       };
-    }
-    if (sawTombstone) {
-      closedNonces.push(displayCardNonce);
-      continue;
     }
     return {
       displayCardNonce,
@@ -1334,32 +1298,13 @@ export async function findNextFreshCardNonce(
         inactivitySlots: params.inactivitySlots,
       }),
     );
-    const candidateAddrs = isSol
-      ? [
-          canonicalAddress,
-          derivePdaForId(
-            deriveLegacyNativeSolCardId({
-              cardSeed,
-              recoverySeed,
-              nonce32,
-              reclaimDest: params.reclaimDest,
-              inactivitySlots: params.inactivitySlots,
-            }),
-          ),
-        ]
-      : [canonicalAddress];
-    let sawActive = false;
-    let sawTombstone = false;
-    for (const addr of candidateAddrs) {
-      const acc = await rpc.getAccountInfo(addr, commitment);
-      if (!acc || acc.owner !== programId) continue;
-      if (parseCardState(acc.data).tombstone) sawTombstone = true;
-      else sawActive = true;
-    }
-    if (sawActive) {
-      activeNonces.push(displayCardNonce);
-    } else if (sawTombstone) {
-      closedNonces.push(displayCardNonce);
+    const acc = await rpc.getAccountInfo(canonicalAddress, commitment);
+    if (acc && acc.owner === programId) {
+      if (parseCardState(acc.data).tombstone) {
+        closedNonces.push(displayCardNonce);
+      } else {
+        activeNonces.push(displayCardNonce);
+      }
     } else {
       return {
         displayCardNonce,

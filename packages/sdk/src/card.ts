@@ -29,7 +29,6 @@ const TAG_SWP = utf8("AUDR-CARD-SWP|");
 
 const ZERO32 = new Uint8Array(32);
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
-const WSOL_MINT_B58 = "So11111111111111111111111111111111111111112";
 /** Bounded retries inside `signTapPersisted` / `signSwapPersisted` if `advanceMinTap` races with persistence. */
 const MAX_SIGN_FLOOR_RETRIES = 4;
 
@@ -38,33 +37,8 @@ function canonicalCardMintBytes(assetKind: number, mintKey: string | Uint8Array)
 }
 
 /**
- * Legacy pre-canonicalization native SOL `card_id` helper (`WSOL_MINT` hashed in `deriveCardId` while
- * `config_hash` used `[0; 32]`). Retained strictly for read-only discovery, ownership verification, and
- * signing/reclaiming already-funded native SOL cards; all new native SOL cards use canonical `[0; 32]`.
- */
-export function deriveLegacyNativeSolCardId(params: {
-  cardSeed: Uint8Array;
-  recoverySeed: Uint8Array;
-  nonce32: Uint8Array;
-  reclaimDest: string | Uint8Array;
-  inactivitySlots: bigint;
-}): Uint8Array {
-  return sha256Slices(
-    utf8("AUDR-CARD-ID||"),
-    params.cardSeed,
-    params.recoverySeed,
-    params.nonce32,
-    new Uint8Array([0]),
-    pubkeyBytes(WSOL_MINT_B58),
-    pubkeyBytes(params.reclaimDest),
-    u64le(params.inactivitySlots),
-  );
-}
-
-/**
- * Checks whether an on-chain `expectedCardId` matches the canonical `deriveCardId` for these inputs
- * (or, for `assetKind === 0`, the legacy `WSOL_MINT`-derived native SOL `card_id`).
- * Returns the matched 32-byte `cardId`, or `null` if neither matches.
+ * Checks whether an on-chain `expectedCardId` matches the canonical `deriveCardId` for these inputs.
+ * Returns the matched 32-byte `cardId`, or `null` if it does not match.
  */
 export function matchesDerivedCardId(params: {
   cardSeed: Uint8Array;
@@ -77,12 +51,7 @@ export function matchesDerivedCardId(params: {
   expectedCardId: Uint8Array;
 }): Uint8Array | null {
   const canonical = deriveCardId(params);
-  if (bytesEqual(canonical, params.expectedCardId)) return canonical;
-  if (params.assetKind === 0) {
-    const legacy = deriveLegacyNativeSolCardId(params);
-    if (bytesEqual(legacy, params.expectedCardId)) return legacy;
-  }
-  return null;
+  return bytesEqual(canonical, params.expectedCardId) ? canonical : null;
 }
 
 /** Deterministic unique `card_id` bound to `(cardSeed, recoverySeed, nonce32, assetKind, mintKey, reclaimDest, inactivitySlots)`. */

@@ -2390,7 +2390,7 @@ export class AudrenWallet {
     reclaimDest: string | Uint8Array;
     inactivitySlots: bigint;
     persistedNextTap?: number;
-    /** Optional verified on-chain `cardId` (supports resuming legacy `WSOL_MINT`-derived Native SOL cards). */
+    /** Optional verified on-chain `cardId` (must match the canonical derived Spending Card ID). */
     expectedCardId?: Uint8Array;
   }): PqSpendingCard {
     const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(this.masterSeed, params.cardNonce);
@@ -2416,7 +2416,7 @@ export class AudrenWallet {
             inactivitySlots: params.inactivitySlots,
           });
     if (!cardId) {
-      throw new Error("expectedCardId does not match canonical or legacy derived Spending Card ID.");
+      throw new Error("expectedCardId does not match canonical derived Spending Card ID.");
     }
     return PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, params.persistedNextTap ?? 0);
   }

@@ -55,7 +55,6 @@ import {
   deriveAssetId,
   deriveCardId,
   deriveCardSeedsFromMaster,
-  deriveLegacyNativeSolCardId,
   digestToBytes,
   discoverSpendingCards,
   findNextFreshCardNonce,
@@ -521,46 +520,48 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
   );
   assert.ok(raceCard.nextTap < 10, `bounded retries must not exhaust 1,024 taps (nextTap=${raceCard.nextTap})`);
 
-  // HIGH #2: legacy WSOL_MINT-derived Native SOL card discovered via BOTH matchCardAccountToMasterSeed AND gMA mode!
+  // Canonical Native SOL card (ZERO32 mint) discovered via gMA mode & nonce finders!
   const master = new Uint8Array(32).fill(0x74);
   const owner = fakeKey(0x88);
   const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(master, 0);
-  const legacyCardId = deriveLegacyNativeSolCardId({
+  const canonicalCardId = deriveCardId({
     cardSeed,
     recoverySeed,
     nonce32,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: WSOL_MINT,
     reclaimDest: owner,
     inactivitySlots: 432_000n,
   });
-  const legacySigner = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, legacyCardId, 0);
-  const legacyCfgHash = computeCardConfigHash({
+  const cardSigner = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, canonicalCardId, 0);
+  const cardCfgHash = computeCardConfigHash({
     assetKind: ASSET_KIND.NATIVE_SOL,
     mintKey: new Uint8Array(32),
-    wotsRoot: legacySigner.root,
-    recoveryRoot: legacySigner.recoveryRoot,
+    wotsRoot: cardSigner.root,
+    recoveryRoot: cardSigner.recoveryRoot,
     reclaimDest: owner,
     inactivitySlots: 432_000n,
   });
-  const legacyPda = cardPda(DEFAULT_PROGRAM_ID, legacyCardId, legacyCfgHash).address;
-  const legacyRaw = new Uint8Array(288);
-  legacyRaw.set(utf8(MAGIC.CARD), 0);
-  legacyRaw.set(legacyCardId, 8);
-  legacyRaw.set(legacySigner.root, 40);
-  legacyRaw[72] = ASSET_KIND.NATIVE_SOL;
-  legacyRaw[73] = 9;
-  legacyRaw.set(legacySigner.recoveryRoot, 144);
-  legacyRaw.set(new Uint8Array(32).fill(0x88), 176);
-  new DataView(legacyRaw.buffer).setBigUint64(208, 432_000n, true);
-  legacyRaw.set(legacyCfgHash, 256);
+  const canonPda = cardPda(DEFAULT_PROGRAM_ID, canonicalCardId, cardCfgHash).address;
+  const canonRaw = new Uint8Array(288);
+  canonRaw.set(utf8(MAGIC.CARD), 0);
+  canonRaw.set(canonicalCardId, 8);
+  canonRaw.set(cardSigner.root, 40);
+  canonRaw[72] = ASSET_KIND.NATIVE_SOL;
+  canonRaw[73] = 9;
+  canonRaw.set(cardSigner.recoveryRoot, 144);
+  canonRaw.set(new Uint8Array(32).fill(0x88), 176);
+  new DataView(canonRaw.buffer).setBigUint64(208, 432_000n, true);
+  canonRaw.set(cardCfgHash, 256);
 
   const gmaDisc = await discoverSpendingCards(
     master,
     {
       async getAccountInfo(addr) {
-        return addr === legacyPda ? { data: legacyRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n } : null;
+        return addr === canonPda ? { data: canonRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n } : null;
       },
       async getMultipleAccountsRich(addrs) {
-        return addrs.map((addr) => (addr === legacyPda ? { data: legacyRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n } : null));
+        return addrs.map((addr) => (addr === canonPda ? { data: canonRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n } : null));
       },
       async getMinimumBalanceForRentExemption() {
         return 2_000_000n;
@@ -574,25 +575,25 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
       assets: [{ mint: WSOL_MINT, symbol: "SOL", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID, isNativeSol: true }],
     },
   );
-  assert.equal(gmaDisc.active.length, 1, "gMA discovery must find legacy WSOL_MINT-derived Native SOL card");
-  assert.equal(gmaDisc.active[0].address, legacyPda);
-  assert.equal(bytesEqual(gmaDisc.active[0].cardId, legacyCardId), true);
+  assert.equal(gmaDisc.active.length, 1, "gMA discovery must find canonical Native SOL card");
+  assert.equal(gmaDisc.active[0].address, canonPda);
+  assert.equal(bytesEqual(gmaDisc.active[0].cardId, canonicalCardId), true);
   assert.equal(gmaDisc.active[0].balance, 3_000_000n);
 
-  // MEDIUM #1 (Round 3): findNextUnusedCardNonce & findNextFreshCardNonce recognize legacy active cards AND tombstones!
-  const legacyActiveRpc = {
+  // findNextUnusedCardNonce & findNextFreshCardNonce recognize canonical active cards AND tombstones!
+  const activeRpc = {
     async getAccountInfo(addr) {
-      return addr === legacyPda ? { data: legacyRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n } : null;
+      return addr === canonPda ? { data: canonRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n } : null;
     },
   };
-  const unusedActive = await findNextUnusedCardNonce(master, legacyActiveRpc, {
+  const unusedActive = await findNextUnusedCardNonce(master, activeRpc, {
     assetKind: ASSET_KIND.NATIVE_SOL, mintKey: WSOL_MINT, reclaimDest: owner, inactivitySlots: 432_000n,
   });
   assert.equal(unusedActive.displayCardNonce, 0);
   assert.equal(unusedActive.status, "active");
-  assert.equal(unusedActive.address, legacyPda);
+  assert.equal(unusedActive.address, canonPda);
 
-  const freshPastActive = await findNextFreshCardNonce(master, legacyActiveRpc, {
+  const freshPastActive = await findNextFreshCardNonce(master, activeRpc, {
     assetKind: ASSET_KIND.NATIVE_SOL, mintKey: WSOL_MINT, reclaimDest: owner, inactivitySlots: 432_000n,
   });
   assert.equal(freshPastActive.displayCardNonce, 1);
@@ -600,17 +601,17 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
 
   const tombstoneRaw = new Uint8Array(16);
   tombstoneRaw.set(utf8(MAGIC.CARD_CLOSED), 0);
-  const legacyTombRpc = {
+  const tombRpc = {
     async getAccountInfo(addr) {
-      return addr === legacyPda ? { data: tombstoneRaw, owner: DEFAULT_PROGRAM_ID, lamports: 1_000_000n } : null;
+      return addr === canonPda ? { data: tombstoneRaw, owner: DEFAULT_PROGRAM_ID, lamports: 1_000_000n } : null;
     },
   };
-  const unusedPastTomb = await findNextUnusedCardNonce(master, legacyTombRpc, {
+  const unusedPastTomb = await findNextUnusedCardNonce(master, tombRpc, {
     assetKind: ASSET_KIND.NATIVE_SOL, mintKey: WSOL_MINT, reclaimDest: owner, inactivitySlots: 432_000n,
   });
   assert.equal(unusedPastTomb.displayCardNonce, 1);
   assert.deepEqual(unusedPastTomb.closedNonces, [0]);
-  const freshPastTomb = await findNextFreshCardNonce(master, legacyTombRpc, {
+  const freshPastTomb = await findNextFreshCardNonce(master, tombRpc, {
     assetKind: ASSET_KIND.NATIVE_SOL, mintKey: WSOL_MINT, reclaimDest: owner, inactivitySlots: 432_000n,
   });
   assert.equal(freshPastTomb.displayCardNonce, 1);
@@ -717,20 +718,28 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
     "buffered proof > 32,768 B MAX_PROOF_BUF_BYTES must throw RangeError",
   );
 
-  // Round 4 MEDIUM #1: wallet.deriveSpendingCard({ expectedCardId }) resumes legacy WSOL_MINT native SOL card
-  const legacyWallet = AudrenWallet.fromSeed(master);
-  const resumedLegacy = legacyWallet.deriveSpendingCard({
+  // wallet.deriveSpendingCard({ expectedCardId }) resumes canonical native SOL card and rejects mismatched IDs
+  const canonWallet = AudrenWallet.fromSeed(master);
+  const resumedCanon = canonWallet.deriveSpendingCard({
     cardNonce: 0, assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: owner,
-    inactivitySlots: 432_000n, expectedCardId: legacyCardId,
+    inactivitySlots: 432_000n, expectedCardId: canonicalCardId,
   });
-  assert.equal(bytesEqual(resumedLegacy.cardId, legacyCardId), true);
-  assert.equal(bytesEqual(resumedLegacy.root, legacySigner.root), true);
+  assert.equal(bytesEqual(resumedCanon.cardId, canonicalCardId), true);
+  assert.equal(bytesEqual(resumedCanon.root, cardSigner.root), true);
+  assert.throws(
+    () =>
+      canonWallet.deriveSpendingCard({
+        cardNonce: 0, assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: owner,
+        inactivitySlots: 432_000n, expectedCardId: new Uint8Array(32).fill(0xab),
+      }),
+    /canonical derived Spending Card ID/,
+  );
 
   // Round 4 LOW #1: invalid card tap/swap operations must reject BEFORE consuming a persisted tap index!
   let badPersists = 0;
   await assert.rejects(
     () =>
-      resumedLegacy.signTapPersisted({
+      resumedCanon.signTapPersisted({
         cardPda: fakeKey(1), recipient: fakeKey(2), relayer: SYSTEM_PROGRAM_ID,
         amount: 0n, fee: 0n, flags: 0, expirySlot: 10_000n, persistNextTap: () => { badPersists++; },
       }),
@@ -738,7 +747,7 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
   );
   await assert.rejects(
     () =>
-      resumedLegacy.signTapPersisted({
+      resumedCanon.signTapPersisted({
         cardPda: fakeKey(1), recipient: fakeKey(2), relayer: fakeKey(3),
         amount: 100n, fee: 10n, flags: 2, expirySlot: 10_000n, persistNextTap: () => { badPersists++; },
       }),
@@ -746,7 +755,7 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
   );
   await assert.rejects(
     () =>
-      resumedLegacy.signSwapPersisted({
+      resumedCanon.signSwapPersisted({
         cardPda: fakeKey(1), dstAta: fakeKey(2), routerProg: fakeKey(3), boundPayer: SYSTEM_PROGRAM_ID,
         maxIn: 100n, minOut: 0n, flags: 0, expirySlot: 10_000n,
         routerIxHash: new Uint8Array(32).fill(1), routerAccsHash: new Uint8Array(32).fill(2),
@@ -755,5 +764,5 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
     RangeError,
   );
   assert.equal(badPersists, 0, "invalid card tap/swap arguments must never invoke persistNextTap");
-  assert.equal(resumedLegacy.nextTap, 0);
+  assert.equal(resumedCanon.nextTap, 0);
 });
