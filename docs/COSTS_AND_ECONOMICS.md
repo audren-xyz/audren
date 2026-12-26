@@ -15,7 +15,7 @@ The table below lists **protocol execution transactions** (as relayed by a Gatew
 | `0x05 ExecViaEscrowMasp` (1-step DeFi escrow CPI) | `1,235k–1,354k CU` | `5` | `2` / `4` | `2` / `2` | `ProofBuf` refunded; amortized output `LeafPage` + `CompactMemoPage` |
 | `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `1,156k–1,164k` · TX B `819k–848k CU` | `7` | `5` / `7` | `4` / `5` | `~0.00067 SOL` (`674,654` lamports) repeat Contact Channel vs `~0.00364 SOL` (`3,637,191` lamports) first-contact X-Wing (`2×` `32 B` `NullifierPage` slots; `ProofBuf` + `ProofState` rent refunded) |
 | `0x0D` + `0x0E` Heavy-DeFi Ticket | `1,237k–1,241k` + `53k–99k CU` (`~1.3M CU` free for the router) | `6` | `3` / `5` | `3` / `3` | `DefiTicket` (`480 B`) refunded on settle/timeout |
-| `0x11 CardReclaim` (`576 B` cold-seed) | `46k–59k CU` | `1` | `1` / `1` | `1` / `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDCL` tombstone) |
+| `0x11 CardReclaim` (`576 B` cold-seed) | `35k–59k CU` (`~35k` SOL; `48k–59k` SPL/T22) | `1` | `1` / `1` | `1` / `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDCL` tombstone) |
 | `0x16 PinCheckpoint` (permissionless) | `5.4k–5.8k CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (in-place ring overwrite) |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | Off-chain (`0` on-chain CU) | **`0`** | **`0`** | **`0`** | **`0 lamports`** |
 

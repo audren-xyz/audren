@@ -72,7 +72,7 @@
 | `0x0E` | `settleDefiEscrow` | `53k–99k` | TX 2 of 2-TX Heavy-DeFi Ticket: execute router CPI (`~1.3M CU` free) & re-shield output (`mode=0`), or refund an expired swap to its owner (`mode=1`, callable by anyone; gateways send it automatically). |
 | `0x0F` | `cardPay` | `45k–57k` | 1-TX everyday WOTS+ Spending Card tap (`924 B` ix data, `$0` per-tap nullifier rent). |
 | `0x10` | `adminControl` | `~2k` | Instant `PoolGuardian` `PAUSE_SOFT` max, instant Authority `PAUSE_HARD`, timelocked (`100` slots–`14d` at 200ms slots) unpause & 2-step authority transfer, `VaultGuard` & `vault_tvl_cap`/`deposit_attester` governance. |
-| `0x11` | `cardReclaim` | `46k–59k` | Close Card via instant `576 B` stateless cold-seed proof (`mode=0`) or inactivity timeout (`mode=1`) + permanent `16 B` `AUDRCDCL` tombstone. |
+| `0x11` | `cardReclaim` | `35k–59k` | Close Card via instant `576 B` stateless cold-seed proof (`mode=0`; `~35k` SOL, `48k–59k` SPL/T22) or inactivity timeout (`mode=1`) + permanent `16 B` `AUDRCDCL` tombstone. |
 | `0x12` | `cardSwap` | `~55k–138k` | 1-TX WOTS+ Spending Card DEX swap (`~1.26M–1.34M CU` free) with optional `CARD_FLAG_RE_SHIELD = 0x04` 1-TX atomic MASP re-shielding. |
 | `0x13` | `startResumableSpend` | `1,156k–1,164k` | TX A of 2-Stage Resumable Verification (`SUITE_2IN_UNION` or `SUITE_1IN_UNION`): verifies proof stage 1/2 up to checkpoint & writes `4,288 B` `ProofState` PDA (moves 0 funds; verification completes in `0x14`). |
 | `0x14` | `finishResumableSpend` | `819k–848k` | TX B of 2-Stage Resumable Verification: completes proof verification, inserts fresh Depth-30 IMT witness(es) + `NullifierPage`, settles outputs, closes `ProofState` unconditionally, and auto-closes `ProofBuf` when `FINISH_FLAGS.AUTO_CLOSE_PROOF` is set (default in SDK & Gateway; 100% rent refunded). |
@@ -279,7 +279,7 @@ Raw integrators (zero Audren SDK, zero Gateway) can read canonical on-chain acco
 
 ## 8. Adaptive Solana TX Sizing & Measured Unit Economics
 
-| Operation | Measured Wire Size (`4 kB` Tx v1 Ed25519 / `8–12 kB` Tx v2 `ML-DSA-44`) | TX Count (`4 kB` -> `8 kB` -> `12 kB`) | Amortized Rent / Notes |
+| Operation | Measured Wire Size (`4 kB` Tx v1 Ed25519 / `8 kB` `SIMD-0742`–hypothetical `12 kB` Tx v2 `ML-DSA-44`) | TX Count (`4 kB` -> `8 kB` -> hypothetical `12 kB`) | Amortized Rent / Notes |
 |---|---|---|---|
 | `0x03 DepositMasp` | SOL `579 B` / `4,249 B` · SPL `711 B` / `4,381 B` | `1 -> 1 -> 1` | `~0.00024 SOL` amortized `LeafPage` + `CompactMemoPage` |
 | `0x0F CardPay` | SOL `1,173 B` / `4,843 B` · SPL `1,272 B` / `4,942 B` | `1 -> 1 -> 1` | **`0 lamports`** permanent pool rent; `0.157 ms` WASM sign |
