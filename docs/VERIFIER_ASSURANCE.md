@@ -92,4 +92,6 @@ Empirically measured on stock `LiteSVM 0.18.3` against the immutable `v1.0.0` EL
 | `0x06 RegisterStealthDir` (create / rotate / prefunded PDA) | `12,948–21,948 CU` / `11,839–20,839 CU` / `15,451 CU` | FIPS 203 §7.2 `EncapsulationKeyCheck` across all 768 coeffs (`7110`), fits inside legacy `25,000 CU` & `40,000 CU` SDK budget |
 | Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL / SPL / T22) | `46,578 CU` / `74,938 CU` / `60,126 CU` | Atomic card replacement + permanent `AUDRCDCL` tombstone + full rollback when `0x0C` fails |
 | `0x05 ExecViaEscrowMasp` high-water mark (USDC -> T22 2.5% fee + partial refund) | `1,354,128 CU` | Cleanly under `1,400,000 CU` ceiling with rolling-history memo auth |
+| `v1.2.0` `0x03 DepositMasp` (`DEP_FLAG_HAS_DEFI_DST = 0x04`, SOL / SPL) | `42k–74k CU` | Atomic 1-TX inbound DeFi-to-MASP settlement writing `55 B` `MEMO_FLAG_DEFI_DST = 2` recovered purely from cold seed |
+| `v1.2.0` `0x12 CardSwap` (`CARD_FLAG_RE_SHIELD = 0x04`, SPL / T22) | `99k–138k CU` | 1-TX WOTS+ Spending Card swap + atomic MASP re-shield (`~1.26M–1.30M CU` headroom left for router CPI) |
 | Worst-case Depth-30 IMT (`n = 1,073,741,823`, `act_d = 30`) `1-in` / `2-in` TX A / `2-in` TX B | `1,232,524 CU` / `1,158,152 CU` / `848,247 CU` | Full `167k–552k CU` headroom under Solana's `1.4M CU` cap |
