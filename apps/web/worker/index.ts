@@ -375,6 +375,13 @@ interface UpstreamOptions {
   passClientErrorReason: boolean;
   /** Credentials sent to this upstream; they are removed from any reason passed on. */
   secrets?: readonly string[];
+  /**
+   * For Solana `sendTransaction` calls, the validated JSON-RPC request `id`. Some RPC providers
+   * (e.g. QuickNode) return HTTP 500 with a JSON-RPC `-32602` or `-32002` error body when a signed
+   * transaction's blockhash expires; matching only that exact error code, response `id`, and expiry
+   * phrase maps it to a static JSON-RPC `-32002` error without ever echoing upstream text.
+   */
+  rpcSendTransactionId?: string | number | null;
 }
 
 /** Why an upstream body could not be relayed to its end. */
@@ -548,7 +555,8 @@ async function openUpstream(
     return { ok: false, response: tooManyRequests("Upstream rate limit reached; retry shortly", seconds) };
   }
   const clientError = CLIENT_ERROR_STATUSES_WITH_REASON.has(upstream.status);
-  if (!upstream.ok && !(clientError && opts.passClientErrorReason)) {
+  const inspectSendTx500 = upstream.status === 500 && opts.rpcSendTransactionId !== undefined;
+  if (!upstream.ok && !(clientError && opts.passClientErrorReason) && !inspectSendTx500) {
     await discard();
     return { ok: false, response: jsonError(`Upstream returned HTTP ${upstream.status}`, 502) };
   }
@@ -617,7 +625,54 @@ async function openUpstream(
     }, UPSTREAM_TRANSFER_CEILING_MS);
     body = opened;
   }
-  if (!upstream.ok) return { ok: false, response: await clientErrorResponse(upstream.status, body, opts.secrets ?? []) };
+  if (!upstream.ok) {
+    if (inspectSendTx500) {
+      if (body) {
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        try {
+          for (let chunk = await body.next(); chunk !== null; chunk = await body.next()) {
+            chunks.push(chunk);
+            total += chunk.byteLength;
+            if (total > MAX_UPSTREAM_REASON_BYTES) break;
+          }
+        } catch {
+          total = Number.POSITIVE_INFINITY;
+        }
+        body.stop();
+        if (total <= MAX_UPSTREAM_REASON_BYTES) {
+          try {
+            const parsed: unknown = JSON.parse(new TextDecoder().decode(concatBytes(chunks)));
+            if (
+              isPlainObject(parsed) &&
+              parsed.jsonrpc === "2.0" &&
+              parsed.id === opts.rpcSendTransactionId &&
+              isPlainObject(parsed.error) &&
+              (parsed.error.code === -32602 || parsed.error.code === -32002) &&
+              typeof parsed.error.message === "string" &&
+              /\b(?:expired blockhash|blockhash not found|blockhash expired)\b/i.test(parsed.error.message)
+            ) {
+              return {
+                ok: false,
+                response: new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: opts.rpcSendTransactionId,
+                    error: { code: -32002, message: "Transaction blockhash expired before broadcast" },
+                  }),
+                  { status: 200, headers: UPSTREAM_RESPONSE_HEADERS },
+                ),
+              };
+            }
+          } catch {
+            // Fall through to generic 502 below; never leak upstream body.
+          }
+        }
+      }
+      return { ok: false, response: jsonError("Upstream returned HTTP 500", 502) };
+    }
+    return { ok: false, response: await clientErrorResponse(upstream.status, body, opts.secrets ?? []) };
+  }
   return { ok: true, status: upstream.status, body };
 }
 
@@ -1132,7 +1187,13 @@ async function handleRpcProxy(request: Request, upstreamUrl: string, cluster: st
   return proxyUpstream(
     upstreamUrl,
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(checked.call) },
-    { maxBytes: MAX_RPC_RESPONSE_BYTES, passClientErrorReason: false },
+    {
+      maxBytes: MAX_RPC_RESPONSE_BYTES,
+      passClientErrorReason: false,
+      ...(checked.call.method === "sendTransaction"
+        ? { rpcSendTransactionId: (checked.call.id ?? null) as string | number | null }
+        : {}),
+    },
   );
 }
 

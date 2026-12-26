@@ -610,7 +610,7 @@ export function ShareTxAuditPanel(props: {
             <div style={{ fontSize: 13.5 }}>
               <strong>{selectedItems.length} transaction{selectedItems.length === 1 ? "" : "s"} selected</strong>{" "}
               <span style={{ color: "var(--muted)", fontSize: 12.5 }}>
-                — Auditor sees ONLY these {selectedItems.length} payment{selectedItems.length === 1 ? "" : "s"} (max {MAX_DISCLOSURE_BUNDLE_RECEIPTS}; zero other history or balances).
+                — Auditor sees ONLY {selectedItems.length === 1 ? "this 1 payment" : `these ${selectedItems.length} payments`} (max {MAX_DISCLOSURE_BUNDLE_RECEIPTS}; zero other history or balances).
               </span>
             </div>
             <button

@@ -149,4 +149,10 @@ test("An HTTP error from the RPC endpoint is said as that, with the pause it ask
   const down = explainOperationError(new SolanaRpcHttpError(503, "Solana RPC getSlot HTTP 503: error 7109 Custom(7109)"));
   assert.equal(down, "Solana RPC answered with an error (HTTP 503).", "an error page is never read as a program error");
   for (const text of [limited, down]) assert.equal(/getProgramAccounts|getSlot|html|7109/.test(text), false);
+  const expiredBh = explainOperationError(new Error("Solana RPC sendTransaction error (-32002): Transaction blockhash expired before broadcast"));
+  assert.match(expiredBh, /blockhash expired before broadcast/i);
+  assert.doesNotMatch(expiredBh, /no funds moved|retry/i);
+  // Compound multi-step errors mentioning blockhash expiry must NOT be overwritten with a generic retry string.
+  const compoundErr = explainOperationError(new Error("Funds moved to escrow, then Solana RPC sendTransaction error (-32002): blockhash expired"));
+  assert.match(compoundErr, /Funds moved to escrow/);
 });

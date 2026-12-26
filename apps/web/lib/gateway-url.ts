@@ -158,5 +158,9 @@ export function explainOperationError(err: unknown): string {
   if (err instanceof HttpBoundsError) return explainUnusableAnswer(err);
   if (err instanceof SolanaRpcHttpError) return explainRpcHttpError(err);
   if (err instanceof Error && FINAL_TEXT_ERRORS.has(err.name)) return err.message;
-  return describeAudrenError(err instanceof Error ? err.message : String(err));
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/^Solana RPC sendTransaction error \(-32(?:002|602)\):.*\b(?:expired blockhash|blockhash not found|blockhash expired)\b/i.test(raw)) {
+    return "The transaction's Solana blockhash expired before broadcast (~45–60 s).";
+  }
+  return describeAudrenError(raw);
 }

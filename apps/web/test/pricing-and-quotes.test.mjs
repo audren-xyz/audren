@@ -176,6 +176,95 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
     }).status,
     "reconfirm",
   );
+  // (7b) Free (0-fee) quote with null preview proceeds immediately (no double-click just to confirm $0),
+  // and a strictly lower fee on a valid non-expired preview also proceeds without bouncing.
+  assert.equal(
+    verifySendFeeConfirmation({
+      preview: null,
+      fresh: sponsoredPreview,
+      format: { decimals: 6, symbol: "USDC" },
+    }).status,
+    "proceed",
+  );
+  assert.equal(
+    verifySendFeeConfirmation({
+      preview: repeatPreview,
+      fresh: { ...repeatPreview, feeLam: repeatPreview.feeLam - 1_000n, quoteId: "q-cheaper" },
+      format: { decimals: 6, symbol: "USDC" },
+      nowMs: t0 + 10_000,
+    }).status,
+    "proceed",
+  );
+  // (7c) Favorable relay-fee drop on withdrawal proceeds cleanly, and custom actionLabel propagates on reconfirm.
+  const cheaperExit = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 50_000_000n,
+    notes: exitNotes,
+    poolPauseState: PAUSE_STATE.LIVE,
+    isDirect: false,
+    hasTransferFee: false,
+    transferFeeBps: 0,
+    transferFeeMax: 0n,
+    fetchQuote: async (op) => ({
+      operation: op,
+      feeAmt: 12_000n,
+      quoteId: "q-exit-cheaper",
+      expiresAtMs: t0 + 120_000,
+    }),
+  });
+  assert.equal(
+    verifyWithdrawalExecutionPlan({
+      previewPlan: expiredExitPrev,
+      freshPlan: cheaperExit,
+      isDirect: false,
+      format: { decimals: 6, symbol: "USDC" },
+      nowMs: t0 + 10_000,
+    }).status,
+    "proceed",
+  );
+  // Switching from Gateway preview to Direct Self-Pay (0 fee) must NOT skip confirmation as a favorable fee drop.
+  const directExit = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 50_000_000n,
+    notes: exitNotes,
+    poolPauseState: PAUSE_STATE.LIVE,
+    isDirect: true,
+    hasTransferFee: false,
+    transferFeeBps: 0,
+    transferFeeMax: 0n,
+  });
+  assert.equal(
+    verifyWithdrawalExecutionPlan({
+      previewPlan: expiredExitPrev,
+      freshPlan: directExit,
+      isDirect: true,
+      format: { decimals: 6, symbol: "USDC" },
+      nowMs: t0 + 10_000,
+      contextChanged: true,
+    }).status,
+    "reconfirm",
+  );
+  // Changing destination or gateway while fee drops must ALSO reconfirm via contextChanged.
+  assert.equal(
+    verifyWithdrawalExecutionPlan({
+      previewPlan: expiredExitPrev,
+      freshPlan: cheaperExit,
+      isDirect: false,
+      format: { decimals: 6, symbol: "USDC" },
+      nowMs: t0 + 10_000,
+      contextChanged: true,
+    }).status,
+    "reconfirm",
+  );
+  const customLabelReconfirm = verifyWithdrawalExecutionPlan({
+    previewPlan: null,
+    freshPlan: cheaperExit,
+    isDirect: false,
+    format: { decimals: 6, symbol: "USDC" },
+    actionLabel: "Full Exit USDC",
+  });
+  assert.equal(customLabelReconfirm.status, "reconfirm");
+  assert.match(customLabelReconfirm.reason, /click Full Exit USDC again/i);
 
   // (8) Insufficient balance:
   // (8a) Requesting more than spendable balance resolves cleanly to insufficient_balance

@@ -838,7 +838,7 @@ export function LandingExperience() {
               <h2 id="defi-primitives" tabIndex={-1}>What’s public in a swap?</h2>
               <p>
                 A vault swap uses a temporary account for the public trade, then returns the proceeds to a private note.
-                A Spending Card swap has a public output.
+                A Spending Card swap runs in one transaction and can either pay out to a public token account or re-shield directly into a private note.
               </p>
             </div>
             <EscrowRail selectedId={params.get("swap")} onSelect={(id) => chooseExample("swap", id)} />

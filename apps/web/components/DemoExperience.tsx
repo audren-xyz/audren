@@ -1002,6 +1002,7 @@ export function DemoExperience() {
   const [customMints, setCustomMints] = useState<string[]>([]);
   const [customMintInput, setCustomMintInput] = useState("");
   const [showEmptyAssets, setShowEmptyAssets] = useState(false);
+  const [assetFilterQuery, setAssetFilterQuery] = useState("");
   const [stealthDirStatus, setStealthDirStatus] = useState<"none" | "matched" | "mismatch">("none");
 
   // Contact Channels
@@ -1094,6 +1095,8 @@ export function DemoExperience() {
   const [exitPreviewCtx, setExitPreviewCtx] = useState<(WithdrawalPreviewContext & { assetKey: string; plan: ResolvedWithdrawalPlan }) | null>(null);
 
   // Operation Feedback
+  const UNREGISTERED_RECIPIENT_ERROR =
+    "No active short Audren address was found on-chain for that recipient — ask them for their audpq1… full address, or send them a private Claim Link right now.";
   const [opBusy, setOpBusy] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
@@ -1107,6 +1110,7 @@ export function DemoExperience() {
     confirmedBy?: SpendConfirmation;
     detail?: string;
     txViewKey?: string;
+    claimLinkUrl?: string;
   } | null>(null);
 
   // Direct Self-Pay Pending Burner Recovery
@@ -1522,19 +1526,39 @@ export function DemoExperience() {
     wallet && ledger ? formatCompactBalance(a.shieldedBalance, a.decimals, digits) : "—";
 
   const visibleVaultAssets = useMemo(() => {
-    if (showEmptyAssets) return assetsWithShielded;
+    if (showEmptyAssets) {
+      const q = assetsWithShielded.length > 8 || assetFilterQuery.length > 0 ? assetFilterQuery.trim().toLowerCase() : "";
+      if (!q) return assetsWithShielded;
+      return assetsWithShielded.filter(
+        (a) =>
+          a.symbol.toLowerCase().includes(q) ||
+          a.mint.toLowerCase().includes(q) ||
+          (a.isNativeSol && "sol".includes(q)),
+      );
+    }
     const customSet = new Set(customMints);
-    const nonEmpty = assetsWithShielded.filter(
+    const priority = assetsWithShielded.filter(
       (a) =>
         a.isNativeSol ||
         a.shieldedBalance > 0n ||
-        isDisplayableBalance(a.publicBalance, a.decimals) ||
+        (a.verified && isDisplayableBalance(a.publicBalance, a.decimals)) ||
         a.assetKey === selectedAssetKey ||
         customSet.has(a.mint),
     );
-    return nonEmpty.length > 0 ? nonEmpty : assetsWithShielded;
-  }, [assetsWithShielded, showEmptyAssets, selectedAssetKey, customMints]);
-  const hiddenEmptyAssetCount = Math.max(0, assetsWithShielded.length - visibleVaultAssets.length);
+    return priority.length > 0 ? priority : assetsWithShielded;
+  }, [assetsWithShielded, showEmptyAssets, assetFilterQuery, selectedAssetKey, customMints]);
+  const hiddenEmptyAssetCount = useMemo(() => {
+    const customSet = new Set(customMints);
+    const priorityCount = assetsWithShielded.filter(
+      (a) =>
+        a.isNativeSol ||
+        a.shieldedBalance > 0n ||
+        (a.verified && isDisplayableBalance(a.publicBalance, a.decimals)) ||
+        a.assetKey === selectedAssetKey ||
+        customSet.has(a.mint),
+    ).length;
+    return Math.max(0, assetsWithShielded.length - (priorityCount > 0 ? priorityCount : assetsWithShielded.length));
+  }, [assetsWithShielded, selectedAssetKey, customMints]);
 
   const unresolvedShieldedNotes = useMemo(() => {
     const known = new Set(assetsWithShielded.map((a) => assetIdKey(a.assetId)));
@@ -4214,10 +4238,13 @@ export function DemoExperience() {
       const accounts = await readDepositAccounts(ledger, activeAsset);
       if (grossAmount > accounts.maxDeposit) {
         const available = `${formatCompactBalance(accounts.maxDeposit, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} available`;
+        const hasSplitTokenAccounts = !activeAsset.isNativeSol && activeAsset.publicBalance > activeAsset.canonicalPublicBalance;
         throw new Error(
           activeAsset.isNativeSol
             ? `Amount exceeds the SOL you can shield after transaction fees${accounts.pageRent > 0n ? " and the rent of the new ledger page this deposit opens" : ""} (${available}).`
-            : `Amount exceeds your default ${tokenLabel(activeAsset)} token account balance (${available}).`,
+            : hasSplitTokenAccounts
+              ? `Amount exceeds your default ${tokenLabel(activeAsset)} token account balance (${available}).`
+              : `Amount exceeds your wallet's ${tokenLabel(activeAsset)} balance (${available}).`,
         );
       }
 
@@ -4380,7 +4407,6 @@ export function DemoExperience() {
 
   async function handlePrivateSend(opts?: { bearerMode?: boolean; selfConsolidate?: boolean; amountOverride?: string }) {
     if (!wallet || !activeAsset || !ledger) return;
-    setOpBusy("Syncing pool state…");
     setOpError(null);
     setOpSuccess(null);
     setFeeBlock(null);
@@ -4388,10 +4414,49 @@ export function DemoExperience() {
     let broadcastAttempted = false;
     try {
       assertSubmissionRouteReady();
+
+      // Synchronous client-side validation BEFORE syncing Solana state or requesting Gateway fee quotes.
+      const preRawRecip = opts?.selfConsolidate ? "" : sendRecipient.trim();
+      if (!opts?.bearerMode && !opts?.selfConsolidate) {
+        if (!preRawRecip) {
+          throw new Error("Enter a recipient address (or open Manage balance below to combine your top 2 notes).");
+        }
+        if (
+          !decodeFullAddress(preRawRecip) &&
+          !decodeCompactAddress(preRawRecip) &&
+          !isValidSolanaPubkey(preRawRecip)
+        ) {
+          throw new Error("Enter a valid audpq1… full address, aud1… compact address, or registered Solana address.");
+        }
+      }
+      const preRawAmt = opts?.bearerMode ? (opts.amountOverride ?? linkAmount) : (opts?.amountOverride ?? sendAmount);
+      const preRawInv = opts?.bearerMode ? linkInvRef : sendInvRef;
+      if (!opts?.selfConsolidate) {
+        const preAmt = parseStrictWebAmount(preRawAmt, activeAsset.decimals);
+        if (preAmt <= 0n) {
+          throw new Error("Enter an amount greater than 0.");
+        }
+      }
+      if (preRawInv.trim()) {
+        normalizeInvRef(preRawInv.trim());
+      }
+
+      setOpBusy("Syncing pool state…");
       const freshLedger = await syncLedger();
       setLedger(freshLedger);
       const rec = wallet.recoverFromLedger(freshLedger);
       updateRecoveredNotesIfChanged(rec.unspent);
+      if (!opts?.selfConsolidate) {
+        const freshAssetBal = rec.unspent
+          .filter((n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1])
+          .reduce((sum, n) => sum + n.amount, 0n);
+        const preAmt = parseStrictWebAmount(preRawAmt, activeAsset.decimals);
+        if (preAmt > freshAssetBal) {
+          throw new Error(
+            `Amount exceeds your shielded ${tokenLabel(activeAsset)} balance (${formatCompactBalance(freshAssetBal, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} available).`,
+          );
+        }
+      }
 
       const isSol = Boolean(activeAsset.isNativeSol);
       const assetKind = isSol
@@ -4431,7 +4496,7 @@ export function DemoExperience() {
           // names the recipient to the RPC provider. A full audpq1… address avoids it.
           const sdInfo = await rpc.getAccountInfo(stealthDirPda(AUDREN.programId, dirOwner).address, "confirmed");
           if (!sdInfo || sdInfo.owner !== AUDREN.programId) {
-            throw new Error("Recipient has not registered a short address on-chain yet — ask them for their audpq1… full address.");
+            throw new Error(UNREGISTERED_RECIPIENT_ERROR);
           }
           const parsedDir = parseStealthDir(sdInfo.data);
           if (
@@ -4917,6 +4982,7 @@ export function DemoExperience() {
           ? `Proved locally in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B).${contactSaveWarning}`
           : awaitingChainDetail(viaGateway, "payment"),
         txViewKey: sentTxViewKey,
+        claimLinkUrl: txConfirmed && bearerLinkCreated ? (savedBearerRec?.link ?? undefined) : undefined,
       });
     } catch (e) {
       if (savedBearerRec) {
@@ -5339,12 +5405,14 @@ export function DemoExperience() {
 
   async function handleFundCardPrivately() {
     if (!wallet || !activeCardAsset || !ledger) return;
-    setOpBusy("Privately funding Spending Card from your Shielded Vault…");
     setOpError(null);
     setOpSuccess(null);
     setFeeBlock(null);
     try {
       assertSubmissionRouteReady();
+      const amt = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
+      if (amt <= 0n) throw new Error("Enter an amount greater than 0.");
+      setOpBusy("Privately funding Spending Card from your Shielded Vault…");
       const ctx = await resolveActiveCardContext();
       // Fund only the Card on display, and only while Solana still shows it as an active 288 B CardAccount: SOL sent
       // to the 16 B tombstone of a closed Card is locked for good.
@@ -5369,8 +5437,6 @@ export function DemoExperience() {
       ) {
         throw new Error("On-chain Spending Card signing key does not match this wallet — refused to fund.");
       }
-      const amt = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
-      if (amt <= 0n) throw new Error("Enter an amount greater than 0.");
       let preCardAtaBal: bigint | null = null;
       let t22CardBps = activeCardAsset.transferFeeBps ?? 0;
       let t22CardMax = activeCardAsset.transferFeeMax ?? 0n;
@@ -5426,6 +5492,14 @@ export function DemoExperience() {
       const freshLedger = await syncLedger();
       const rec = wallet.recoverFromLedger(freshLedger);
       updateRecoveredNotesIfChanged(rec.unspent);
+      const freshCardAssetBal = rec.unspent
+        .filter((n) => n.assetId[0] === activeCardAsset.assetId[0] && n.assetId[1] === activeCardAsset.assetId[1])
+        .reduce((sum, n) => sum + n.amount, 0n);
+      if (amt > freshCardAssetBal) {
+        throw new Error(
+          `Amount exceeds your shielded ${tokenLabel(activeCardAsset)} balance (${formatCompactBalance(freshCardAssetBal, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} available).`,
+        );
+      }
       const dest = ctx.isSol ? ctx.cPda : ctx.cAta;
       const cardQuoteMint = quoteMintForAsset(activeCardAsset);
       let relayerFee = 0n;
@@ -5666,20 +5740,20 @@ export function DemoExperience() {
 
   async function handleCardPay1Tx() {
     if (!activeCardAsset || !wallet) return;
-    setOpBusy("Checking live Card state & signing payment…");
     setOpError(null);
     setOpSuccess(null);
     setFeeBlock(null);
     try {
       assertSubmissionRouteReady();
-      const ctx = await resolveActiveCardContext();
-      if (!cardLiveInfo || cardLiveInfo.address !== ctx.cPda || cardLiveInfo.status !== "active") {
-        throw new Error("This Spending Card is not active on-chain. Create or select an active Card first.");
-      }
       const recipOwner = cardPayRecipient.trim();
       if (!isValidSolanaPubkey(recipOwner)) throw new Error("Enter a valid Solana recipient address.");
       const amt = parseStrictWebAmount(cardPayAmount, activeCardAsset.decimals);
       if (amt <= 0n) throw new Error("Enter a payment amount greater than 0.");
+      setOpBusy("Checking live Card state & signing payment…");
+      const ctx = await resolveActiveCardContext();
+      if (!cardLiveInfo || cardLiveInfo.address !== ctx.cPda || cardLiveInfo.status !== "active") {
+        throw new Error("This Spending Card is not active on-chain. Create or select an active Card first.");
+      }
       const recipientDest = ctx.isSol
         ? recipOwner
         : associatedTokenAddress(recipOwner, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
@@ -5732,6 +5806,12 @@ export function DemoExperience() {
         ? firstSolPaymentRefusal({ lamports: amt, recipientExists: liveRecipInfo !== null, minimum: emptyWalletMinimum })
         : null;
       if (refusal) throw new Error(`${refusal} No tap was used.`);
+      if (liveCardBalance < amt) {
+        await refreshCardInfo();
+        throw new Error(
+          `Amount exceeds Card #${cardNonce}'s live balance (${formatCompactBalance(liveCardBalance, activeCardAsset.decimals, 6)} ${tokenLabel(activeCardAsset)} available).`,
+        );
+      }
       const needsRecipientAta = !ctx.isSol && !liveRecipInfo;
 
       let payer = connectedPubkey ?? "";
@@ -7011,7 +7091,6 @@ export function DemoExperience() {
 
   async function handleWithdrawOrExit() {
     if (!wallet || !activeAsset || !ledger) return;
-    setOpBusy("Checking live withdrawal terms & syncing pool…");
     setOpError(null);
     setOpSuccess(null);
     setFeeBlock(null);
@@ -7025,14 +7104,24 @@ export function DemoExperience() {
         (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
       );
       const targetAmt = exitAmount.trim() ? parseStrictWebAmount(exitAmount, activeAsset.decimals) : null;
+      if (targetAmt !== null && targetAmt <= 0n) {
+        throw new Error("Enter an amount greater than 0, or leave blank for maximum available.");
+      }
       const expectedTargetAmt = targetAmt ?? largestTwoTotal(preSyncNotes);
 
+      setOpBusy("Checking live withdrawal terms & syncing pool…");
       const freshLedger = await syncLedger();
       const rec = wallet.recoverFromLedger(freshLedger);
       const notesForAsset = rec.unspent.filter(
         (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
       );
       if (notesForAsset.length === 0) throw new Error(`No shielded ${tokenLabel(activeAsset)} notes available to withdraw.`);
+      const freshAssetTotal = notesForAsset.reduce((sum, n) => sum + n.amount, 0n);
+      if (targetAmt !== null && targetAmt > freshAssetTotal) {
+        throw new Error(
+          `Amount exceeds your shielded ${tokenLabel(activeAsset)} balance (${formatCompactBalance(freshAssetTotal, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} available).`,
+        );
+      }
 
       const isSol = Boolean(activeAsset.isNativeSol);
       // Refresh live Token-2022 transfer-fee parameters on-chain right before withdrawal (same as Deposit)!
@@ -7141,13 +7230,31 @@ export function DemoExperience() {
                 : undefined,
             });
 
+      const sameAssetPreview =
+        exitPreviewCtx && exitPreviewCtx.assetKey === activeAsset.assetKey ? exitPreviewCtx : null;
+      const exitContextChanged = Boolean(
+        sameAssetPreview &&
+          (sameAssetPreview.mint !== freshCtx.mint ||
+            sameAssetPreview.dstOwner !== freshCtx.dstOwner ||
+            sameAssetPreview.gatewayUrl !== freshCtx.gatewayUrl ||
+            sameAssetPreview.targetAmt !== freshCtx.targetAmt ||
+            sameAssetPreview.dstAtaMissing !== freshCtx.dstAtaMissing),
+      );
+      const withdrawActionLabel =
+        freshPlan.route === "full_exit" &&
+        freshPlan.plan.selection.ok &&
+        freshPlan.plan.selection.selected.length === notesForAsset.length
+          ? `Full Exit ${tokenLabel(activeAsset)}`
+          : `Withdraw ${tokenLabel(activeAsset)}`;
       const verdict = verifyWithdrawalExecutionPlan({
-        previewPlan: exitPreviewCtx && exitPreviewCtx.assetKey === activeAsset.assetKey ? exitPreviewCtx.plan : null,
+        previewPlan: sameAssetPreview ? sameAssetPreview.plan : null,
         freshPlan,
         isDirect: submissionMode === "direct",
         expectedTargetAmt,
         format: { decimals: activeAsset.decimals, symbol: tokenLabel(activeAsset) },
-        nowMs: withdrawNowMs,
+        nowMs: currentTimestampMs(),
+        actionLabel: withdrawActionLabel,
+        contextChanged: exitContextChanged,
       });
       if (verdict.status === "blocked") throw new Error(verdict.reason);
       if (verdict.status === "reconfirm") {
@@ -7424,6 +7531,11 @@ export function DemoExperience() {
       (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
     );
   }, [activeAsset, recoveredNotes]);
+  const maxSwapSingleNoteAtomic = useMemo(() => {
+    if (!activeAsset) return 0n;
+    const largest = activeAssetNotes.reduce((m, n) => (n.amount > m ? n.amount : m), 0n);
+    return largest > 0n ? largest : activeAsset.shieldedBalance;
+  }, [activeAsset, activeAssetNotes]);
   const activeSendFeePreview =
     activeAsset &&
     sendFeePreview &&
@@ -8285,15 +8397,31 @@ export function DemoExperience() {
                     {hiddenEmptyAssetCount > 0 || showEmptyAssets ? (
                       <button
                         type="button"
-                        onClick={() => setShowEmptyAssets((v) => !v)}
+                        onClick={() => {
+                          setShowEmptyAssets((v) => {
+                            if (v) setAssetFilterQuery("");
+                            return !v;
+                          });
+                        }}
                         style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
                       >
-                        {showEmptyAssets ? "Hide empty & dust" : `Show all (${hiddenEmptyAssetCount} empty/dust)`}
+                        {showEmptyAssets ? "Verified & shielded only" : `Show all (+${hiddenEmptyAssetCount} more)`}
                       </button>
                     ) : (
                       <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Loaded from your wallet</span>
                     )}
                   </div>
+                  {showEmptyAssets && (assetsWithShielded.length > 8 || assetFilterQuery.length > 0) && (
+                    <input
+                      name="assetFilterQuery"
+                      aria-label="Filter assets by symbol or mint"
+                      type="text"
+                      value={assetFilterQuery}
+                      onChange={(e) => setAssetFilterQuery(e.target.value)}
+                      placeholder="Filter by symbol or mint…"
+                      style={{ ...INPUT_STYLE, marginBottom: 8, fontSize: 12, padding: "7px 10px" }}
+                    />
+                  )}
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
                     {visibleVaultAssets.map((a) => {
                       const active = activeAsset?.assetKey === a.assetKey;
@@ -8305,6 +8433,11 @@ export function DemoExperience() {
                             if (a.assetKey !== selectedAssetKey) {
                               invalidateSwapQuote();
                               setSelectedAssetKey(a.assetKey);
+                              if (!opBusy) {
+                                setSelectedDiscoveredCard(null);
+                                resetCardSelectionState();
+                                setCardAssetKey(a.assetKey);
+                              }
                               setSendFeePreview(null);
                               setLinkCreateFeePreview(null);
                               setExitPreview(null);
@@ -8735,8 +8868,24 @@ export function DemoExperience() {
                   </div>
                 )}
                 {opError && (
-                  <div role="alert" style={{ marginBottom: 14, padding: 12, borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 13, display: "flex", gap: 8 }}>
-                    <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} /> <span>{opError}</span>
+                  <div role="alert" style={{ marginBottom: 14, padding: 12, borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 13, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ display: "flex", gap: 8, flex: "1 1 260px" }}>
+                      <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} /> <span>{opError}</span>
+                    </div>
+                    {opError === UNREGISTERED_RECIPIENT_ERROR && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 12, padding: "6px 11px", whiteSpace: "nowrap" }}
+                        onClick={() => {
+                          setLinkAmount(sendAmount);
+                          setLinkInvRef(sendInvRef);
+                          selectWalletTab("links");
+                        }}
+                      >
+                        Send via Claim Link instead →
+                      </button>
+                    )}
                   </div>
                 )}
                 {feeBlock && (
@@ -8808,6 +8957,22 @@ export function DemoExperience() {
                             linkTitle={`Look up gateway-reported transaction ${sig} on Solscan`}
                           />
                         ))}
+                      </div>
+                    )}
+                    {opSuccess.claimLinkUrl && (
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--vault-rule)" }}>
+                        <code style={{ flex: "1 1 220px", fontSize: 11.5, wordBreak: "break-all", padding: "5px 8px", borderRadius: 4, background: "var(--sheet)", border: "1px solid var(--rule)" }}>
+                          {opSuccess.claimLinkUrl}
+                        </code>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ fontSize: 12, padding: "6px 12px", whiteSpace: "nowrap" }}
+                          onClick={() => void copyText("op-claim-link", opSuccess.claimLinkUrl!)}
+                        >
+                          {copiedId === "op-claim-link" ? <Check size={12} /> : <Copy size={12} />}{" "}
+                          {copiedId === "op-claim-link" ? "Copied link" : "Copy Claim Link"}
+                        </button>
                       </div>
                     )}
                     {opSuccess.txViewKey && (
@@ -8909,8 +9074,34 @@ export function DemoExperience() {
                       />
                     </label>
                     <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                      Who pays: your connected Solana wallet (1 tx) · Public on Solana: deposit amount, asset, your connected wallet address, and the deposit&apos;s recipient owner key (a later private spend does not show which deposit it came from).
+                      Who pays: your connected Solana wallet (1 tx) · Public on Solana: deposit amount, asset, your connected wallet address, and your vault&apos;s receiving key (a later private spend does not show which deposit it came from).
                     </div>
+                    {connectedPubkey && depositAmount.trim() && !activeAsset.balanceUnavailable && (() => {
+                      try {
+                        const parsed = parseStrictWebAmount(depositAmount, activeAsset.decimals);
+                        if (parsed <= 0n) {
+                          return <div role="note" style={{ fontSize: 12, color: "var(--vermilion)" }}>Enter an amount greater than 0.</div>;
+                        }
+                        if (parsed > activeAsset.canonicalPublicBalance) {
+                          const hasSplit = !activeAsset.isNativeSol && activeAsset.publicBalance > activeAsset.canonicalPublicBalance;
+                          return (
+                            <div role="note" style={{ fontSize: 12, color: "var(--vermilion)", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                              <span>
+                                Exceeds {hasSplit ? `your default ${tokenLabel(activeAsset)} token account` : `your wallet's ${tokenLabel(activeAsset)}`} balance ({formatCompactBalance(activeAsset.canonicalPublicBalance, activeAsset.decimals, 6)} available).
+                              </span>
+                              {activeAsset.canonicalPublicBalance > 0n && (
+                                <button type="button" onClick={() => void fillMaxDeposit()} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}>
+                                  Use max
+                                </button>
+                              )}
+                            </div>
+                          );
+                        }
+                        return null;
+                      } catch (e) {
+                        return <div role="note" style={{ fontSize: 12, color: "var(--vermilion)" }}>{e instanceof Error ? e.message : "Enter a valid decimal amount."}</div>;
+                      }
+                    })()}
                     <div>
                       <button
                         type="button"
@@ -8938,6 +9129,24 @@ export function DemoExperience() {
                 {/* TAB 2: PRIVATE SEND */}
                 {walletTab === "send" && activeAsset && (
                   <div id="wallet-panel-send" role="tabpanel" aria-labelledby="wallet-tab-send" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
+                    {wallet && ledger && activeAsset.shieldedBalance === 0n && (() => {
+                      const canShield = !activeAsset.balanceUnavailable && !activeAsset.unsupportedReason && (activeAsset.isNativeSol ? activeAsset.canonicalPublicBalance > 10_000_000n : activeAsset.canonicalPublicBalance > 0n);
+                      return (
+                        <div style={{ padding: "10px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span style={{ color: "var(--ink)" }}>
+                            Your private Vault holds <strong>0 {tokenLabel(activeAsset)}</strong>.{" "}
+                            {canShield
+                              ? `You have ${formatCompactBalance(activeAsset.canonicalPublicBalance, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} ready in your wallet.`
+                              : "Shield a supported asset or switch to an asset with a shielded balance above."}
+                          </span>
+                          {canShield && (
+                            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} onClick={() => selectWalletTab("deposit")}>
+                              Shield {tokenLabel(activeAsset)} →
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
                     <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
                       Shielded <strong style={{ color: "var(--ink)" }}>{tokenLabel(activeAsset)}</strong> balance:{" "}
                       <strong style={{ color: "var(--ink)" }}>{shieldedText(activeAsset, 6)} {tokenLabel(activeAsset)}</strong>.
@@ -9082,6 +9291,16 @@ export function DemoExperience() {
                 {/* TAB 3: CLAIM LINKS (First-Class Primitive: Create / Redeem / Saved) */}
                 {walletTab === "links" && activeAsset && (
                   <div id="wallet-panel-links" role="tabpanel" aria-labelledby="wallet-tab-links" style={{ display: "flex", flexDirection: "column", gap: 18, maxWidth: 680 }}>
+                    {wallet && ledger && activeAsset.shieldedBalance === 0n && !activeAsset.balanceUnavailable && !activeAsset.unsupportedReason && (activeAsset.isNativeSol ? activeAsset.canonicalPublicBalance > 10_000_000n : activeAsset.canonicalPublicBalance > 0n) && (
+                      <div style={{ padding: "10px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ color: "var(--ink)" }}>
+                          Your private Vault holds <strong>0 {tokenLabel(activeAsset)}</strong> to create a link ({formatCompactBalance(activeAsset.canonicalPublicBalance, activeAsset.decimals, 6)} {tokenLabel(activeAsset)} in your wallet). You can still redeem an incoming link below.
+                        </span>
+                        <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} onClick={() => selectWalletTab("deposit")}>
+                          Shield {tokenLabel(activeAsset)} →
+                        </button>
+                      </div>
+                    )}
                     <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
                       Share private cash links (<code>audb1…</code>) for any compatible SOL, SPL, or Token-2022 asset—even if the recipient does not have an Audren address yet.
                     </div>
@@ -9845,7 +10064,7 @@ export function DemoExperience() {
                     ) : (
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 230px), 1fr))", gap: 14 }}>
                         <div style={{ padding: 16, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", display: "flex", flexDirection: "column", gap: 10 }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                             <strong style={{ fontSize: 13.5 }}>Load Card privately from Vault</strong>
                             {activeCardAsset.shieldedBalance > 0n && (
                               <button
@@ -9865,6 +10084,10 @@ export function DemoExperience() {
                               </button>
                             )}
                           </div>
+                          <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                            Available shielded {tokenLabel(activeCardAsset)}:{" "}
+                            <strong style={{ color: "var(--ink)" }}>{shieldedText(activeCardAsset, 6)} {tokenLabel(activeCardAsset)}</strong>
+                          </span>
                           <input
                             name="cardFundAmount"
                             aria-label="Amount to load onto Spending Card"
@@ -9918,6 +10141,11 @@ export function DemoExperience() {
 
                         <div style={{ padding: 16, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", display: "flex", flexDirection: "column", gap: 10 }}>
                           <strong style={{ fontSize: 13.5 }}>Pay from Card</strong>
+                          {cardLiveInfo.balance <= 0n && (
+                            <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                              Load funds onto Card #{cardNonce} first before making a payment.
+                            </span>
+                          )}
                           <input
                             name="cardPayRecipient"
                             aria-label="Spending Card recipient Solana address"
@@ -10060,6 +10288,24 @@ export function DemoExperience() {
 
                     {defiSubView === "swap" ? (
                       <>
+                        {wallet && ledger && cluster !== "devnet" && !activeAsset.isNativeSol && activeAsset.shieldedBalance === 0n && (() => {
+                          const canShield = !activeAsset.balanceUnavailable && !activeAsset.unsupportedReason && activeAsset.canonicalPublicBalance > 0n;
+                          return (
+                            <div style={{ padding: "10px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                              <span style={{ color: "var(--ink)" }}>
+                                Your private Vault holds <strong>0 {tokenLabel(activeAsset)}</strong>.{" "}
+                                {canShield
+                                  ? `Shield ${tokenLabel(activeAsset)} first (${formatCompactBalance(activeAsset.canonicalPublicBalance, activeAsset.decimals, 6)} available in your wallet) to execute a private swap.`
+                                  : "Shield a supported SPL/Token-2022 asset first to execute a private swap."}
+                              </span>
+                              {canShield && (
+                                <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} onClick={() => selectWalletTab("deposit")}>
+                                  Shield {tokenLabel(activeAsset)} →
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()}
                         <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
                           Routes shielded <strong style={{ color: "var(--ink)" }}>{tokenLabel(activeAsset)}</strong> through a one-time escrow into your chosen Solana aggregator{" "}
                           <strong style={{ color: "var(--ink)" }}>
@@ -10100,9 +10346,25 @@ export function DemoExperience() {
                           </div>
                         )}
                         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))", gap: 10 }}>
-                          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
-                            <span>Input amount ({tokenLabel(activeAsset)})</span>
+                          <label htmlFor="swapAmount" style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                              <span>Input amount ({tokenLabel(activeAsset)})</span>
+                              {activeAsset.shieldedBalance > 0n && !activeAsset.isNativeSol && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    invalidateSwapQuote();
+                                    setSwapAmount(formatTokenAmount(maxSwapSingleNoteAtomic, activeAsset.decimals, activeAsset.decimals));
+                                  }}
+                                  style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, color: "var(--vault)", textDecoration: "underline" }}
+                                >
+                                  Max{activeAssetNotes.length > 1 ? " (largest note: " : " ("}
+                                  {formatCompactBalance(maxSwapSingleNoteAtomic, activeAsset.decimals, 4)})
+                                </button>
+                              )}
+                            </div>
                             <input
+                              id="swapAmount"
                               name="swapAmount"
                               type="text"
                               inputMode="decimal"
@@ -10114,6 +10376,21 @@ export function DemoExperience() {
                               placeholder="0.00"
                               style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                             />
+                            {swapAmount.trim() && !activeAsset.isNativeSol && activeAsset.shieldedBalance > 0n && (() => {
+                              try {
+                                const parsed = parseStrictWebAmount(swapAmount, activeAsset.decimals);
+                                if (parsed > activeAsset.shieldedBalance) {
+                                  return (
+                                    <span role="note" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                                      Exceeds your shielded {tokenLabel(activeAsset)} balance ({formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} available).
+                                    </span>
+                                  );
+                                }
+                                return null;
+                              } catch {
+                                return null;
+                              }
+                            })()}
                           </label>
                           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                             <span>Output asset</span>
@@ -10312,7 +10589,8 @@ export function DemoExperience() {
                         </p>
                         <ul style={{ margin: 0, paddingLeft: 18, color: "var(--ink-secondary)", display: "flex", flexDirection: "column", gap: 4 }}>
                           <li><strong>Outbound Escrow CPI (<code>0x05</code> / <code>0x0D</code>–<code>0x0E</code>):</strong> Your app supplies any compatible router/program ID, up to 64 accounts, instruction bytes, and a minimum output floor.</li>
-                          <li><strong>Inbound Program CPI (<code>#![no_std] audren-cpi</code>):</strong> Any Solana program (payroll, merchant checkout, settlement vault) can shield SOL or SPL/Token-2022 directly into the shared pool via <code>cpi_deposit_sol</code> / <code>cpi_deposit_token</code>.</li>
+                          <li><strong>1-TX Card Swap with Atomic Re-Shield (<code>0x12 CardSwap</code>, <code>CARD_FLAG_RE_SHIELD = 0x04</code>):</strong> Swaps directly from a Spending Card through any compatible DEX router in one Solana transaction and optionally re-shields proceeds straight into a private Vault note.</li>
+                          <li><strong>Inbound Program CPI (<code>#![no_std] audren-cpi</code>, <code>0x03 DepositMasp</code>):</strong> Any Solana program (payroll, merchant checkout, settlement vault) can shield SOL or SPL/Token-2022 directly into the shared pool via <code>cpi_deposit_sol</code> / <code>cpi_deposit_token</code>, or use <code>cpi_deposit_sol_defi_dst</code> / <code>cpi_deposit_token_defi_dst</code> (<code>DEP_FLAG_HAS_DEFI_DST = 0x04</code>) for deterministic zero-X-Wing vault-note outputs.</li>
                         </ul>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                           <Link href="/developers/" className="btn-secondary" style={{ display: "inline-flex", padding: "8px 13px", fontSize: 12.5 }}>
@@ -10330,8 +10608,27 @@ export function DemoExperience() {
                 {/* TAB 6: WITHDRAW / FULL EXIT */}
                 {walletTab === "exit" && activeAsset && (
                   <div id="wallet-panel-exit" role="tabpanel" aria-labelledby="wallet-tab-exit" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
+                    {wallet && ledger && activeAsset.shieldedBalance === 0n && (() => {
+                      const canShield = !activeAsset.balanceUnavailable && !activeAsset.unsupportedReason && (activeAsset.isNativeSol ? activeAsset.canonicalPublicBalance > 10_000_000n : activeAsset.canonicalPublicBalance > 0n);
+                      return (
+                        <div style={{ padding: "10px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span style={{ color: "var(--ink)" }}>
+                            Your private Vault holds <strong>0 {tokenLabel(activeAsset)}</strong> to withdraw.{" "}
+                            {canShield
+                              ? `You have ${formatCompactBalance(activeAsset.canonicalPublicBalance, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} in your public wallet.`
+                              : "Select an asset with a shielded balance above."}
+                          </span>
+                          {canShield && (
+                            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} onClick={() => selectWalletTab("deposit")}>
+                              Shield {tokenLabel(activeAsset)} →
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
                     <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
-                      Withdraw <strong style={{ color: "var(--ink)" }}>{tokenLabel(activeAsset)}</strong> to any public Solana address. Partial withdrawals
+                      Withdraw <strong style={{ color: "var(--ink)" }}>{tokenLabel(activeAsset)}</strong> (shielded balance:{" "}
+                      <strong style={{ color: "var(--ink)" }}>{shieldedText(activeAsset, 6)} {tokenLabel(activeAsset)}</strong>) to any public Solana address. Partial withdrawals
                       return private change automatically, and full exits within each token&apos;s withdrawal cap stay open during a soft pause.
                     </div>
                     <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>

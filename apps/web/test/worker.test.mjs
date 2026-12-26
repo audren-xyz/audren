@@ -1037,6 +1037,52 @@ test("An upstream's error body never reaches the client as sent: auth and server
     assert.equal(r.status, 502);
     assert.doesNotMatch(await r.text(), /private\.example|ENOTFOUND/);
   });
+
+  // QuickNode returns HTTP 500 with a JSON-RPC -32602 body when a signed tx's blockhash expires.
+  // For sendTransaction only, map that exact condition to a static JSON-RPC -32002 error without echoing upstream text.
+  const sendTxCall = {
+    jsonrpc: "2.0",
+    id: 7,
+    method: "sendTransaction",
+    params: [Buffer.alloc(128, 1).toString("base64"), { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed" }],
+  };
+  await withFetch(
+    async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 7,
+          error: { code: -32602, message: `transaction contains an expired blockhash (${SECRET})` },
+        }),
+        { status: 500, headers: { "content-type": "application/json" } },
+      ),
+    async () => {
+      const r = await worker.fetch(rpcRequest(sendTxCall), env);
+      assert.equal(r.status, 200);
+      const body = await r.json();
+      assert.deepEqual(body, {
+        jsonrpc: "2.0",
+        id: 7,
+        error: { code: -32002, message: "Transaction blockhash expired before broadcast" },
+      });
+      assert.doesNotMatch(JSON.stringify(body), /SUPERSECRET|private\.example/);
+    },
+  );
+  // Non-blockhash, wrong-code, or mismatched-id HTTP 500 on sendTransaction still returns generic 502 with zero upstream leak.
+  for (const badBody of [
+    { error: SECRET },
+    { jsonrpc: "2.0", id: 99, error: { code: -32602, message: "transaction contains an expired blockhash" } },
+    { jsonrpc: "2.0", id: 7, error: { code: -32016, message: "Blockhash not found" } },
+  ]) {
+    await withFetch(
+      async () => new Response(JSON.stringify(badBody), { status: 500 }),
+      async () => {
+        const r = await worker.fetch(rpcRequest(sendTxCall), env);
+        assert.equal(r.status, 502);
+        assert.deepEqual(await r.json(), { error: "Upstream returned HTTP 500" });
+      },
+    );
+  }
 });
 
 test("The upstream deadline covers the wait for headers; the body has an idle timeout that only runs while the upstream is awaited, and a five-minute ceiling", async (t) => {

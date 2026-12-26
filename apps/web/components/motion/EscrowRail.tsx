@@ -32,9 +32,9 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     tab: "Card swap",
     stops: ["Spending Card", "DEX aggregator"],
     stopNotes: ["One transaction", "Public trade"],
-    chips: ["card balance", "20 USDC", "WSOL ≥ min out", "token account"],
+    chips: ["card balance", "20 USDC", "WSOL ≥ min out", "public or private note"],
     caption:
-      "The card swaps 20 USDC in one transaction. The card balance, trade and receiving token account are all public. The proceeds go to that account.",
+      "The card swaps 20 USDC in one transaction. The card balance and trade are public; proceeds can settle to a public token account or re-shield directly into a private vault note.",
   },
   {
     id: "lend",
@@ -133,7 +133,7 @@ export function EscrowRail({ selectedId, onSelect }: {
             <span className={r.bandLabel}>Public on Solana</span>
           </div>
           <div className={r.privateBand} data-side="end">
-            <span className={r.bandLabel}>{flow.id === "card-swap" ? "Public Output" : "Private"}</span>
+            <span className={r.bandLabel}>{flow.id === "card-swap" ? "Public or Private" : "Private"}</span>
           </div>
 
           {[
@@ -141,8 +141,8 @@ export function EscrowRail({ selectedId, onSelect }: {
             { title: flow.stops[0], note: flow.stopNotes[0] },
             { title: flow.stops[1], note: flow.stopNotes[1] },
             {
-              title: flow.id === "card-swap" ? "Token account" : "Shared pool",
-              note: flow.id === "card-swap" ? "Public payout" : "New private note",
+              title: flow.id === "card-swap" ? "Token account or Vault" : "Shared pool",
+              note: flow.id === "card-swap" ? "Public or re-shielded note" : "New private note",
             },
           ].map((node, idx) => (
             <div key={idx} className={r.node} data-idx={idx} data-reached={phase >= idx ? "true" : "false"}>

@@ -928,7 +928,7 @@ export function DemoPermissionsView(props: {
                   : "Sample mode:"}
           </strong>{" "}
           {isLiveBacked
-            ? `Backed by your shielded ${tokenLabel(activeAsset!)} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — proves >= your chosen minimum while keeping exact excess hidden).`
+            ? `Backed by ${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} ${tokenLabel(activeAsset!)} across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"}${activeAsset!.shieldedBalance > liveEligibleSelection!.totalSelected ? ` (of ${formatCompactBalance(activeAsset!.shieldedBalance, activeAsset!.decimals, 6)} total in your Vault; up to 2 largest notes = ${formatCompactBalance(maxProvableLive, activeAsset!.decimals, 6)} provable in one proof)` : ""} — proves ≥ your chosen minimum while keeping your exact balance hidden.`
             : !activeAsset && sampleSymbol
               ? `Use sample ${sampleSymbol} while wallet data is unavailable. This check does not use a live balance.`
             : parsedThreshold <= 0n && activeAsset && activeAsset.shieldedBalance > 0n
@@ -936,7 +936,7 @@ export function DemoPermissionsView(props: {
             : needsNoteConsolidation && activeAsset
               ? `Your ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} spans 3+ notes (max 2-note proof right now: ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}). Lower the threshold to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)}, combine notes in Private Send, or try an offline sample.`
               : activeAsset && activeAsset.shieldedBalance > 0n
-                ? `Threshold exceeds your provable ${tokenLabel(activeAsset)} (${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} max right now). Lower it to prove live holdings, or try a clearly labeled offline sample.`
+                ? `Threshold exceeds your provable ${tokenLabel(activeAsset)} (${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} max right now${activeAsset.shieldedBalance > maxProvableLive ? ` of ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} total across 3+ notes` : ""}). Lower it to prove live holdings, or try a clearly labeled offline sample.`
                 : `No shielded ${activeAsset ? tokenLabel(activeAsset) : "asset"} balance yet — you can try a clearly labeled offline sample now, or shield funds in Wallet to prove live holdings.`}
         </div>
 

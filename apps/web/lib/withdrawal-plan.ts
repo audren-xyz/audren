@@ -524,8 +524,9 @@ function fmtRouteLabel(route: ResolvedWithdrawalRoute): string {
 
 /**
  * Compares the withdrawal terms shown to the user in the preview against the freshly resolved click plan.
- * Any difference in route, Token-2022 hop count, relay fee, recipient net or private change is reported, so
- * a quote that changes between preview and click never alters the payout without the user confirming it.
+ * Any difference in route, Token-2022 hop count, selected notes, payer mode, or non-favorable fee/payout
+ * change is reported; a strictly lower relay fee under identical route, notes, payer mode, and target
+ * (with non-decreasing net payout and private change) is allowed without forcing an extra click.
  */
 export function checkWithdrawalQuoteDrift(
   preview: ResolvedWithdrawalPlan,
@@ -550,17 +551,28 @@ export function checkWithdrawalQuoteDrift(
     const freshRate = `${(fresh.transferFeeBps / 100).toFixed(2)}%${fmtCap(fresh.transferFeeMax)}`;
     changes.push(`Token-2022 transfer fee config changed (${prevRate} → ${freshRate})`);
   }
-  if (fresh.feeAmt !== preview.feeAmt) {
-    changes.push(`relay fee changed (${fmtDriftPair(preview.feeAmt, fresh.feeAmt, fmt)})`);
-  }
-  if (fresh.recipientNet !== preview.recipientNet) {
-    changes.push(`recipient net changed (${fmtDriftPair(preview.recipientNet, fresh.recipientNet, fmt)})`);
-  }
-  if (fresh.privateChange !== preview.privateChange) {
-    changes.push(`private change changed (${fmtDriftPair(preview.privateChange, fresh.privateChange, fmt)})`);
-  }
   const prevSel = preview.plan.selection.ok ? formatWithdrawalNotesKey(preview.plan.selection.selected) : "";
   const freshSel = fresh.plan.selection.ok ? formatWithdrawalNotesKey(fresh.plan.selection.selected) : "";
+  const strictlyFavorableFeeDrop =
+    changes.length === 0 &&
+    prevSel === freshSel &&
+    Boolean(preview.quote) === Boolean(fresh.quote) &&
+    preview.quote?.feeMint === fresh.quote?.feeMint &&
+    preview.targetAmt === fresh.targetAmt &&
+    fresh.feeAmt < preview.feeAmt &&
+    fresh.recipientNet >= preview.recipientNet &&
+    fresh.privateChange >= preview.privateChange;
+  if (!strictlyFavorableFeeDrop) {
+    if (fresh.feeAmt !== preview.feeAmt) {
+      changes.push(`relay fee changed (${fmtDriftPair(preview.feeAmt, fresh.feeAmt, fmt)})`);
+    }
+    if (fresh.recipientNet !== preview.recipientNet) {
+      changes.push(`recipient net changed (${fmtDriftPair(preview.recipientNet, fresh.recipientNet, fmt)})`);
+    }
+    if (fresh.privateChange !== preview.privateChange) {
+      changes.push(`private change changed (${fmtDriftPair(preview.privateChange, fresh.privateChange, fmt)})`);
+    }
+  }
   if (prevSel !== freshSel) {
     changes.push("selected shielded notes changed");
   }
@@ -594,8 +606,12 @@ export function verifyWithdrawalExecutionPlan(params: {
   format?: WithdrawalFormatOptions;
   /** Optional current wall-clock ms; when supplied, forces explicit reconfirmation if `previewPlan.quote` had expired. */
   nowMs?: number;
+  /** Optional button label for user-facing reconfirmation text (e.g. "Full Exit WSOL", "Withdraw USDC"). */
+  actionLabel?: string;
+  /** True when recipient, gateway, payer mode, or target changed relative to the displayed preview. */
+  contextChanged?: boolean;
 }): WithdrawalExecutionCheck {
-  const { previewPlan, freshPlan, isDirect, expectedTargetAmt, format, nowMs } = params;
+  const { previewPlan, freshPlan, isDirect, expectedTargetAmt, format, nowMs, actionLabel = "Withdraw", contextChanged = false } = params;
   if (
     freshPlan.route === "blocked" ||
     freshPlan.route === "insufficient_balance" ||
@@ -618,7 +634,7 @@ export function verifyWithdrawalExecutionPlan(params: {
         freshPlan,
         changes: ["preview quote loaded"],
         reason:
-          "Live withdrawal quote just loaded — review the route, fee, and net payout below, then click Withdraw again to confirm.",
+          `Live withdrawal quote just loaded — review the route, fee, and net payout below, then click ${actionLabel} again to confirm.`,
       };
     }
     if (
@@ -631,7 +647,7 @@ export function verifyWithdrawalExecutionPlan(params: {
         status: "reconfirm",
         freshPlan,
         changes: [targetChange],
-        reason: `Live shielded notes changed before submission (${targetChange}). Review the updated withdrawal preview below and click Withdraw again to confirm.`,
+        reason: `Live shielded notes changed before submission (${targetChange}). Review the updated withdrawal preview below and click ${actionLabel} again to confirm.`,
       };
     }
     if (freshPlan.transferFeeKey.startsWith("1:")) {
@@ -640,7 +656,7 @@ export function verifyWithdrawalExecutionPlan(params: {
         freshPlan,
         changes: ["live Token-2022 transfer fee loaded"],
         reason:
-          "Live Token-2022 transfer fee just loaded — review the route, transfer fee, and net payout below, then click Withdraw again to confirm.",
+          `Live Token-2022 transfer fee just loaded — review the route, transfer fee, and net payout below, then click ${actionLabel} again to confirm.`,
       };
     }
     return { status: "proceed", plan: freshPlan };
@@ -657,7 +673,15 @@ export function verifyWithdrawalExecutionPlan(params: {
       freshPlan,
       changes: ["previous quote expired"],
       reason:
-        "Previous withdrawal quote expired — refreshed with a live quote below. Review the updated preview and click Withdraw again to confirm.",
+        `Previous withdrawal quote expired — refreshed with a live quote below. Review the updated preview and click ${actionLabel} again to confirm.`,
+    };
+  }
+  if (contextChanged) {
+    return {
+      status: "reconfirm",
+      freshPlan,
+      changes: ["withdrawal parameters changed"],
+      reason: `Withdrawal terms updated for the new destination or route — review the updated preview below and click ${actionLabel} again to confirm.`,
     };
   }
   const drift = checkWithdrawalQuoteDrift(previewPlan, freshPlan, format);
@@ -666,7 +690,7 @@ export function verifyWithdrawalExecutionPlan(params: {
       status: "reconfirm",
       freshPlan,
       changes: drift.changes,
-      reason: `Live withdrawal quote changed before submission (${drift.reason}). Review the updated withdrawal preview below and click Withdraw again to confirm.`,
+      reason: `Live withdrawal quote changed before submission (${drift.reason}). Review the updated withdrawal preview below and click ${actionLabel} again to confirm.`,
     };
   }
   return { status: "proceed", plan: freshPlan };
@@ -921,9 +945,10 @@ export function shownQuote(params: {
 }
 
 /**
- * Confirmation gate for Send (`0x04 SpendMasp`): requires explicit reconfirmation whenever the live
- * relay fee just loaded or changed relative to the displayed preview, so Send never executes at a fee
- * the user was not shown.
+ * Confirmation gate for Send (`0x04 SpendMasp`) and Card loads/taps: requires explicit reconfirmation
+ * whenever a non-zero live relay fee just loaded, expired, changed context (`mint`, `kemCount`,
+ * `gatewayUrl`), or increased relative to the displayed preview. Free (`0`) quotes and strictly lower
+ * fees under the same non-expired context proceed without forcing an extra click.
  */
 export function verifySendFeeConfirmation(params: {
   preview: SendFeePreviewRecord | null;
@@ -938,8 +963,16 @@ export function verifySendFeeConfirmation(params: {
   const freshLabel = format
     ? `${formatTokenAmount(fresh.feeLam, format.decimals, Math.max(6, format.decimals))} ${format.symbol}`
     : `${fresh.feeLam}`;
+  if (!preview) {
+    if (fresh.feeLam === 0n) {
+      return { status: "proceed" };
+    }
+    return {
+      status: "reconfirm",
+      reason: `Live fee quote loaded (${freshLabel}) — review the fee below, then click ${actionLabel} again to confirm.`,
+    };
+  }
   if (
-    !preview ||
     preview.mint !== fresh.mint ||
     preview.kemCount !== fresh.kemCount ||
     preview.gatewayUrl !== fresh.gatewayUrl
@@ -960,7 +993,7 @@ export function verifySendFeeConfirmation(params: {
       reason: `Previous quote expired — refreshed live fee (${freshLabel}). Review the fee below, then click ${actionLabel} again to confirm.`,
     };
   }
-  if (fresh.feeLam !== preview.feeLam) {
+  if (fresh.feeLam > preview.feeLam) {
     return {
       status: "reconfirm",
       reason: `Live fee changed before submission (${fmtDriftPair(preview.feeLam, fresh.feeLam, format)}). Review the updated fee below and click ${actionLabel} again to confirm.`,
