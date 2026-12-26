@@ -425,7 +425,8 @@ export function DevelopersExperience() {
                     <td className={s.tableLead}>1-TX Everyday Spending Cards</td>
                     <td>
                       <code>deriveSpendingCard</code> · <code>ixInitSpendingCard</code> ·{" "}
-                      <code>signTapPersisted</code> · <code>ixCardPay</code> · <code>ixCardReclaim</code>
+                      <code>signTapPersisted</code> · <code>ixCardPay</code> · <code>ixCardSwap</code> ·{" "}
+                      <code>computeCardSwapReshieldDst</code> · <code>ixCardReclaim</code>
                     </td>
                     <td><code>0x0C</code> · <code>0x0F</code> · <code>0x11</code> · <code>0x12</code></td>
                     <td>
@@ -451,9 +452,11 @@ export function DevelopersExperience() {
                   <tr>
                     <td className={s.tableLead}>Inbound Solana Program CPI</td>
                     <td>
-                      <code>audren_cpi::cpi::cpi_deposit_sol</code> · <code>cpi_deposit_token</code> (<code>#![no_std]</code>)
+                      <code>audren_cpi::cpi::cpi_deposit_sol</code> · <code>cpi_deposit_token</code> ·{" "}
+                      <code>cpi_deposit_sol_defi_dst</code> · <code>cpi_deposit_token_defi_dst</code> (<code>#![no_std]</code>) ·{" "}
+                      <code>deriveDefiEphemeral</code>
                     </td>
-                    <td><code>0x03</code> (via CPI)</td>
+                    <td><code>0x03</code> (plain / <code>0x04</code> DeFi-dst)</td>
                     <td>
                       <a className={s.textLink} href={`${AUDREN.githubCore}/tree/main/crates/audren-cpi`} target="_blank" rel="noreferrer">
                         crates/audren-cpi

@@ -1,6 +1,6 @@
-# Audren Verifier Assurance & Cryptographic Testing Register (`v1.1.0`)
+# Audren Verifier Assurance & Cryptographic Testing Register (`v1.2.0`)
 
-This document records the verifier error-code completeness matrix, the static `unsafe` inventory, date-pinned nightly Miri execution, check-disabling verifier mutation testing, bounded zero-panic fuzzing, and verifiable-ELF live-state upgrade continuity gates for **Audren `v1.1.0`**.
+This document records the verifier error-code completeness matrix, the static `unsafe` inventory, date-pinned nightly Miri execution, check-disabling verifier mutation testing, bounded zero-panic fuzzing, and verifiable-ELF live-state upgrade continuity gates for **Audren `v1.2.0`**.
 
 All gates described below run automatically in [`.github/workflows/verifier-assurance.yml`](../.github/workflows/verifier-assurance.yml) (on push to `main`, daily cron, and `workflow_dispatch`) alongside [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
@@ -32,7 +32,7 @@ Static audit of all non-test `unsafe` sites in `crates/audren-stark-core/src/` (
 | `poseidon2.rs` | 4 | `472`, `476`, `479`, `482` | `Poseidon2Trace::drop` — `core::ptr::write_volatile` secret-trace zeroization. |
 | `smallwood.rs` | 4 | `801`, `804`, `920`, `923` | `SwCommitState::drop` & prover chunk-buffer wipe — `core::ptr::write_volatile` witness/mask polynomial zeroization. |
 | `gkr.rs` | 16 | `1821`, `1827`, `1865`, `1891`, `1918`, `3042`, `3045`, `3048`, `3081`, `3084`, `3112`, `3131`, `3152`, `3171`, `3179`, `3375` | 5 zero-copy little-endian byte-slice views (`from_raw_parts` over `#[repr(transparent)] Kb(u32)` / `Kb4([Kb; 4])` under `#[cfg(target_endian = "little")]`) + 11 `core::ptr::write_volatile` prover witness/trace zeroizers. |
-| `wallet.rs` | 3 | `1107`, `1115`, `2556` | `zeroize_bytes`, `zeroize_kb_slice`, and WOTS+ secret key wipe (`core::ptr::write_volatile`). |
+| `wallet.rs` | 3 | `1107`, `1115`, `2584` | `zeroize_bytes`, `zeroize_kb_slice`, and WOTS+ secret key wipe (`core::ptr::write_volatile`). |
 
 ---
 
@@ -77,11 +77,11 @@ python3 scripts/mutate-verifier.py \
 
 ---
 
-## 6. Verifiable-ELF Live-State Upgrade Continuity (`v1.0.0 -> v1.1.0`)
+## 6. Verifiable-ELF Live-State Upgrade Continuity (`v1.0.0 -> v1.2.0`)
 
-Both `crates/audren-client/tests/litesvm_e2e.rs` (`T19: litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim`) and `crates/audren-ffi/tests/cross_sdk_litesvm.rs` support manifest-checked verifiable ELF resolution (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`) and emit `program/target/deploy/audren.continuity.json` (`AUDREN_WRITE_CONTINUITY_RECEIPT=1`), which `scripts/upgrade-program.sh` requires before any Devnet or Mainnet deploy.
+Both `crates/audren-client/tests/litesvm_e2e.rs` (`T19: litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim` plus `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST` & `0x12 CardSwap RE_SHIELD` tests) and `crates/audren-ffi/tests/cross_sdk_litesvm.rs` support manifest-checked verifiable ELF resolution (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`) and emit `program/target/deploy/audren.continuity.json` (`AUDREN_WRITE_CONTINUITY_RECEIPT=1`), which `scripts/upgrade-program.sh` requires before any Devnet or Mainnet deploy.
 
-Empirically measured on stock `LiteSVM 0.18.3` against the immutable `v1.0.0` ELF (`395c541b…`) upgraded in-place to `v1.1.0` without resetting any accounts:
+Empirically measured on stock `LiteSVM 0.18.3` against the immutable `v1.0.0` ELF (`395c541b…`) upgraded in-place to `v1.2.0` without resetting any accounts (preserving all `v1.1.0` continuity invariants plus additive `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST = 0x04` and `0x12 CARD_FLAG_RE_SHIELD = 0x04`):
 
 | Scenario / Instruction | Measured CU (LiteSVM 0.18.3) | Verified Property |
 |---|---:|---|

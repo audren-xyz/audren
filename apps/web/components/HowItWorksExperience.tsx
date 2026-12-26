@@ -96,7 +96,7 @@ export function HowItWorksExperience() {
                     Settles in a single Solana transaction (up to 1,024 taps per card across SOL, SPL, and compatible
                     Token-2022 assets) for Solana’s tiny base fee or a sponsored gateway tap.
                   </li>
-                  <li>Zero pool ledger growth per tap and ~96% compute headroom left free for direct card swaps.</li>
+                  <li>Zero pool ledger growth per tap and ~90–96% compute headroom left free for direct card swaps (plain public payout or atomic 1-TX MASP re-shield).</li>
                   <li>
                     Lost-phone safe: each active Card taps from one device at a time, and your recovery seed sweeps
                     unused funds back to your reclaim destination in one transaction (minus any Token-2022 transfer fee
