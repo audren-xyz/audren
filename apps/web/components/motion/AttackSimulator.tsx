@@ -46,7 +46,7 @@ const ATTEMPTS: readonly Attempt[] = [
     tab: "Pay out more than the note holds",
     failAt: 1,
     skip: [3],
-    error: "BadNote · 7110",
+    error: "VerifierReject · 8xxx",
     verdict:
       "The zero-knowledge proof enforces strict 64-bit balance conservation across inputs, outputs, and fees. No forged proof can pass on-chain verification.",
   },
@@ -55,7 +55,7 @@ const ATTEMPTS: readonly Attempt[] = [
     tab: "Gateway swaps in its own recipient",
     failAt: 1,
     skip: [3],
-    error: "BadNote / RelayerMismatch · 7110 / 7131",
+    error: "VerifierReject / RelayerMismatch · 8xxx / 7131",
     verdict:
       "Your proof commits cryptographically to every output, destination, and gateway fee. Modifying a single byte in transit breaks verification.",
   },

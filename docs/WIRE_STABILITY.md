@@ -21,7 +21,7 @@ Single source of truth: `crates/audren-core/src/lib.rs`, with generated Codama I
 | `ProofState` | `AUDRPST1` | `["audren_pstate", payer_32b, nonce_u64]` | `4,288 B` (2-stage resumable checkpoint, auto-closed on TX B!) |
 | `DefiTicket` | `AUDRTKT1` | `["audren_dtkt", epoch, nf1_32b]` | `480 B` (closed on settle/refund) |
 | `CardAccount` | `AUDRCRD1` | `["audren_crd", card_id_32b, cfg_hash_32b]` | `288 B` |
-| `CardTombstone` | `AUDRCDCL` | Same PDA as `CardAccount` after `0x11` | `16 B` (permanent) |
+| `CardTombstone` | `AUDRCDCL` | Same PDA as `CardAccount` after `0x11` or `CARD_FLAG_CLOSE_CARD` (`0x0F`/`0x12`) | `16 B` (permanent) |
 
 Additional canonical signer/custody PDA seeds (no custom header):
 - `audren_vauth` (`["audren_vauth", epoch, asset_id_8b]`) — vault authority PDA

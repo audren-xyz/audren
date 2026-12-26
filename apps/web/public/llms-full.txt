@@ -269,10 +269,10 @@ Raw integrators (zero Audren SDK, zero Gateway) can read canonical on-chain acco
 | `NullifierPage` (`AUDRNFP1`) | `8,256 B` | `0..8` magic · `8..12` `epoch` · `12..16` `page_id` · `16..18` `count: u16` · `64 + slot * 32` `nullifier[32]` |
 | `CompactMemoPage` (`AUDRMEM1`) | `8,256 B` | `0..8` magic · `16..18` `count: u16` · `128` entries × `64 B` at `64 + i * 64` (`[0]` tree_idx, `[1..5]` global_pos, `[5]` flags, `[6..9]` 24-bit view_tag, `[9..64]` `55 B` AEAD payload) |
 | `CiphertextPage` (`AUDRCTP1`) | `9,600 B` | `0..8` magic · `16..18` `write_off: u16` · sequential framed `1,166 B` X-Wing stealth mail records |
-| `CardAccount` (`AUDRCRD1`) | `288 B` | `8..40` `card_id` · `72` `asset_kind` · `80..112` `mint_key` · `112..144` `wots_root` · `144..176` `recovery_root` · `176..208` `reclaim_dest` · `208..216` `inactivity_slots` |
+| `CardAccount` (`AUDRCRD1`) | `288 B` | `8..40` `card_id` · `40..72` `wots_root` · `72` `asset_kind` · `80..112` `mint_key` · `112..144` `tok_prog_key` · `144..176` `recovery_root` · `176..208` `reclaim_dest` · `208..216` `inactivity_slots` |
 | `DefiTicket` (`AUDRTKT1`) | `480 B` | `16..24` `swap_in_amount: u64` · `24..32` `min_out: u64` · `32..40` `expiry_slot: u64` (`0x0E mode=1` unlocks when `current_slot > expiry_slot`) |
 
-- **Zero-SDK Spending Card Ownership & PDA Derivation:** Canonical `canonMint32` is ALWAYS **`[0u8; 32]`** for Native SOL (`asset_kind = 0`, no WSOL fallback), or the 32-byte mint for SPL (`1`) / Token-2022 (`2`). Match locally with `cardSeed = SHA256("AUDR-CARD-SEED|" || seed || nonce_u64_le)`, `recSeed = SHA256("AUDR-CARD-RECOVER|" || seed || nonce_u64_le)`, `nonce32 = SHA256("AUDR-CARD-NONCE|" || nonce_u64_le)`, `cardId = SHA256("AUDR-CARD-ID||" || cardSeed || recSeed || nonce32 || asset_kind || canonMint32 || reclaim_dest || inactivity_slots_u64_le)`, `configHash = SHA256("AUDR-CARD-CFG|" || asset_kind || canonMint32 || wots_root || recovery_root || reclaim_dest || inactivity_slots_u64_le)`, `cardPda = PDA(["audren_crd", cardId, configHash])` (always verify both `wots_root` at `112..144` and `recovery_root` at `144..176` before funding).
+- **Zero-SDK Spending Card Ownership & PDA Derivation:** Canonical `canonMint32` is ALWAYS **`[0u8; 32]`** for Native SOL (`asset_kind = 0`, no WSOL fallback), or the 32-byte mint for SPL (`1`) / Token-2022 (`2`). Match locally with `cardSeed = SHA256("AUDR-CARD-SEED|" || seed || nonce_u64_le)`, `recSeed = SHA256("AUDR-CARD-RECOVER|" || seed || nonce_u64_le)`, `nonce32 = SHA256("AUDR-CARD-NONCE|" || nonce_u64_le)`, `cardId = SHA256("AUDR-CARD-ID||" || cardSeed || recSeed || nonce32 || asset_kind || canonMint32 || reclaim_dest || inactivity_slots_u64_le)`, `configHash = SHA256("AUDR-CARD-CFG|" || asset_kind || canonMint32 || wots_root || recovery_root || reclaim_dest || inactivity_slots_u64_le)`, `cardPda = PDA(["audren_crd", cardId, configHash])` (always verify both `wots_root` at `40..72` and `recovery_root` at `144..176` before funding).
 - **Zero-SDK Seed-Derived Claim Link Derivation:** `bearerSeed = SHA256("AUDR-BEARER-SENDER-V2|" || program_id_32 || cluster_len_u16_le || cluster_utf8 || epoch_u32_le || master_seed_32 || link_index_u64_le)`.
 
 ---
@@ -281,12 +281,12 @@ Raw integrators (zero Audren SDK, zero Gateway) can read canonical on-chain acco
 
 | Operation | Measured Wire Size (`4 kB` Tx v1 Ed25519 / `8 kB` `SIMD-0742`–hypothetical `12 kB` Tx v2 `ML-DSA-44`) | TX Count (`4 kB` -> `8 kB` -> hypothetical `12 kB`) | Amortized Rent / Notes |
 |---|---|---|---|
-| `0x03 DepositMasp` | SOL `579 B` / `4,249 B` · SPL `711 B` / `4,381 B` | `1 -> 1 -> 1` | `~0.00024 SOL` amortized `LeafPage` + `CompactMemoPage` |
+| `0x03 DepositMasp` | SOL `579 B` / `4,249 B` · SPL `711 B` / `4,381 B` | `1 -> 1 -> 1` | `~0.00025 SOL` amortized `LeafPage` + `CompactMemoPage` |
 | `0x0F CardPay` | SOL `1,173 B` / `4,843 B` · SPL `1,272 B` / `4,942 B` | `1 -> 1 -> 1` | **`0 lamports`** permanent pool rent; `0.157 ms` WASM sign |
 | `0x12 CardSwap` (SPL/T22) | `926 B` + router IX (+ `100 B` if `RE_SHIELD = 0x04`) | `1 -> 1 -> 1` | `~55k` / `~99k–138k CU` (`~1.26M–1.34M CU` free); pass explicit `computeUnitLimit` on Gateway |
 | `0x16 PinCheckpoint` | `282 B` / `3,952 B` | `1 -> 1 -> 1` | **`0 lamports`** (in-place 6-slot ring overwrite) |
 | `0x04 SpendMasp` (`SUITE_1IN_UNION`) | `~15,039–15,103 B` proof via `0x09 WriteProofChunk` (`<= 10,192 B`/chunk) | `5 -> 2 (4 PQ) -> 2 (2 PQ)` | `$0` nullifier PDA rent; `~83.4%` rent drop on repeat Contact Channels (`55 B` vs `1,166 B`) |
-| `0x05 ExecViaEscrowMasp` | `~15.1 KB` proof + 1-step router CPI (`1,235k–1,354k CU`) | `5 -> 2 (4 PQ) -> 2 (2 PQ)` | `ProofBuf` refunded; amortized output `LeafPage` + `CompactMemoPage` |
+| `0x05 ExecViaEscrowMasp` | `~15.1 KB` proof + 1-step router CPI (`1,235k–1,354k CU`) | `5 -> 3 (4 PQ) -> 2 (2 PQ)` | `ProofBuf` refunded; amortized output `LeafPage` + `CompactMemoPage` |
 | `0x13`+`0x14` Resumable (`SUITE_2IN_UNION`) | `~18,293 B` proof, 2-stage resumable | `7 -> 5 (7 PQ) -> 4 (5 PQ)` | `ProofBuf` & `ProofState` 100% rent-refunded on TX B |
 | `0x0D`+`0x0E` Heavy-DeFi Ticket | `~15.1 KB` proof + TX 2 (`~1.3M CU` free) | `6 -> 3 (5 PQ) -> 3 (3 PQ)` | `DefiTicket` (`480 B`) 100% rent-refunded on settle/timeout |
 | Mode 1 `audtx1…` / Mode 3 Permissions | Off-chain verification against live Solana RPC | **`0`** | **`0 lamports`** |

@@ -58,8 +58,8 @@ import {
 export const SOLANA_TX_V1_PREFIX = 0x81;
 export const SOLANA_TX_V2_PREFIX = 0x82; // SIMD-0759 Typed Transaction Signers (VersionByte = 130)
 export const SOLANA_TX_V1_MAX_SIZE = 4_096;
-export const SOLANA_TX_SIZE_SIMD_0742 = 8_192; // Jan 2027 (SIMD-0742)
-export const SOLANA_TX_SIZE_12KB = 12_288; // Feb 2027 (Anza PQ expressivity target)
+export const SOLANA_TX_SIZE_SIMD_0742 = 8_192; // Planned SIMD-0742 (merged, pending activation)
+export const SOLANA_TX_SIZE_12KB = 12_288; // Hypothetical 12 kB ceiling (not an accepted SIMD)
 export const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
 export const SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 = 128; // SIMD-0743 (merged Nov 30, 2026)
 export const SOLANA_TX_V1_MAX_SIGNATURES = 12;
@@ -749,7 +749,7 @@ export interface ProofUploadChunkPlan {
 
 /**
  * Computes optimal dynamic proof chunking for `0x09 WriteProofChunk` + `0x04 SpendMasp` / `0x05 ExecViaEscrowMasp` / `0x0D OpenDefiEscrow`
- * across today's `4,096 B` TxV1, Jan 2027 `8,192 B` (`SIMD-0742`), and Feb 2027 `12,288 B` (`SIMD-0759` ML-DSA-44).
+ * across today's `4,096 B` TxV1, planned `8,192 B` (`SIMD-0742`), and hypothetical `12,288 B` (`SIMD-0759` ML-DSA-44).
  *
  * When `proofBytes <= tailMax`, returns `estimatedUploadTxs = 0, estimatedTotalTxs = 1` (true 1-TX inline execution!).
  */

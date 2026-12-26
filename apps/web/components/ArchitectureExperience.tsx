@@ -119,8 +119,9 @@ export function ArchitectureExperience() {
               <code>TokenMetadata</code>, <code>GroupPointer</code>, <code>TokenGroup</code>,{" "}
               <code>GroupMemberPointer</code>, <code>TokenGroupMember</code>); dangerous extensions like{" "}
               <code>PermanentDelegate</code>, <code>TransferHook</code>, and <code>Pausable</code> are hard-blocked.
-              Every spend and DeFi proof (<code>0x04</code>, <code>0x05</code>, <code>0x0D</code>, <code>0x13/0x14</code>)
-              supports user-set on-chain slot expiry (<code>validUntilSlot</code>) bound into Fiat-Shamir{" "}
+              Every spend and 1-step DeFi proof (<code>0x04</code>, <code>0x05</code>, <code>0x13/0x14</code>)
+              supports optional user-set on-chain slot expiry (<code>validUntilSlot</code>), and{" "}
+              <code>0x0D</code> enforces a required <code>expirySlot</code> bound into Fiat-Shamir{" "}
               <code>domain_ctx</code>.
             </p>
           </div>
