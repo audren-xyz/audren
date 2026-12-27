@@ -139,3 +139,15 @@ test("Public balances apply only to the connected wallet that requested the snap
   assert.equal(assetsForWallet(snapshot, null)[0].canonicalPublicBalance, 0n);
   assert.equal(snapshot.assets[0].publicBalance, 202n);
 });
+
+test("A partial refresh cannot substitute native SOL for a pending token or Card", async () => {
+  const { selectedAsset, NATIVE_SOL_ASSET_KEY } = await loadLib("asset-discovery");
+  const sol = { assetKey: NATIVE_SOL_ASSET_KEY, shieldedBalance: 500n };
+  const usdc = { assetKey: USDC_MINT, shieldedBalance: 20n };
+  const token = { assetKey: HONEST, shieldedBalance: 0n };
+  assert.equal(selectedAsset([], HONEST), null);
+  assert.equal(selectedAsset([sol, usdc], HONEST), null);
+  assert.equal(selectedAsset([sol, usdc], USDC_MINT), usdc);
+  assert.equal(selectedAsset([sol, usdc, token], HONEST), token);
+  assert.equal(selectedAsset([sol, usdc, token], NATIVE_SOL_ASSET_KEY), sol);
+});

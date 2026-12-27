@@ -18,7 +18,13 @@ export function useCopyText(text: string, readValue?: () => string) {
   async function copy() {
     const id = ++attempt.current;
     try {
-      await navigator.clipboard.writeText(readValue ? readValue() : text);
+      const value = readValue ? readValue() : text;
+      // A builder may have rejected the draft and already shown a specific error.
+      if (!value) {
+        setResult(null);
+        return;
+      }
+      await navigator.clipboard.writeText(value);
       if (attempt.current === id) setResult({ value: text, status: "copied" });
     } catch {
       if (attempt.current === id) setResult({ value: text, status: "manual" });

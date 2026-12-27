@@ -38,6 +38,11 @@ export interface DiscoveredAsset extends TokenDescriptor {
   unsupportedReason?: string;
 }
 
+/** Never show a different token, balance, or Card while the requested mint is missing. */
+export function selectedAsset<T extends Pick<DiscoveredAsset, "assetKey">>(assets: readonly T[], key: string): T | null {
+  return assets.find((asset) => asset.assetKey === key) ?? null;
+}
+
 export type AssetSnapshot = { owner: string | null; assets: DiscoveredAsset[] };
 
 /** Discovery can outlive an account change. Keep the asset list while withholding another wallet’s numbers. */

@@ -18,6 +18,7 @@ import { AUDREN } from "@/lib/protocol";
 
 export type AppMode = "wallet" | "permissions" | "sandbox";
 export type WalletTab = "deposit" | "send" | "links" | "card" | "defi" | "exit";
+export type VaultReadStatus = "syncing" | "locked" | "unavailable" | "ready";
 export type ClusterId = "mainnet-beta" | "devnet";
 export type SubmissionMode = "gateway" | "custom" | "direct";
 

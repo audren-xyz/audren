@@ -1,6 +1,8 @@
 "use client";
 
+import { receiptSelection } from "@/lib/receipt-selection";
 import { formatBalance } from "@/lib/wallet-input";
+import { WalletCopyButton } from "./WalletCopyButton";
 
 import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -10,13 +12,8 @@ import { SamplePaymentLinks } from "./SandboxPayment";
 import {
   AlertCircle,
   AlertTriangle,
-  Check,
   CheckCircle2,
-  Copy,
   Download,
-  FileJson,
-  KeyRound,
-  Link2,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -76,6 +73,7 @@ import {
   randomBytes,
   type ClusterId,
   type SavedOutgoingReceiptRecord,
+  type VaultReadStatus,
 } from "./demo-types";
 
 const INPUT_STYLE = {
@@ -149,6 +147,7 @@ export function ShareTxAuditPanel(props: {
   rpc: SolanaRpcClient;
   wallet: AudrenWallet | null;
   ledger: AudrenLedgerState | null;
+  vaultStatus: VaultReadStatus;
   allVaultNotes: readonly RecoveredNote[];
   outgoingReceipts: readonly SavedOutgoingReceiptRecord[];
   contactBook: ContactChannelBook;
@@ -161,6 +160,7 @@ export function ShareTxAuditPanel(props: {
     rpc,
     wallet,
     ledger,
+    vaultStatus,
     allVaultNotes,
     outgoingReceipts,
     contactBook,
@@ -171,24 +171,8 @@ export function ShareTxAuditPanel(props: {
 
   const { selectedIds, setSelectedIds, bundleLabel, setBundleLabel, includeTxSig, setIncludeTxSig } = props.draft;
   const [bundleError, setBundleError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [manualCopyFallback, setManualCopyFallback] = useState<{ label: string; value: string } | null>(null);
   const [recoveringOut, setRecoveringOut] = useState(false);
   const [recoverOutMsg, setRecoverOutMsg] = useState<string | null>(null);
-
-  const copyText = useCallback(async (id: string, text: string, label: string) => {
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error("Clipboard API unavailable");
-      }
-      await navigator.clipboard.writeText(text);
-      setManualCopyFallback(null);
-      setCopiedKey(id);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === id ? null : cur)), 2000);
-    } catch {
-      setManualCopyFallback({ label, value: text });
-    }
-  }, []);
 
   const assetByIdKey = useMemo(() => {
     const map = new Map<string, DiscoveredAsset>();
@@ -305,18 +289,13 @@ export function ShareTxAuditPanel(props: {
     };
   }, [allVaultNotes, outgoingReceipts, wallet, ledger, cluster, assetByIdKey]);
 
-  const validSelectedSet = useMemo(() => {
-    const existing = new Set(shareableItems.map((i) => i.id));
-    return new Set(selectedIds.filter((id) => existing.has(id)));
-  }, [selectedIds, shareableItems]);
-
-  const selectedItems = useMemo(
-    () => shareableItems.filter((item) => validSelectedSet.has(item.id)),
-    [shareableItems, validSelectedSet],
+  const { validSelectedSet, selectedItems, missingReceipts, copyScope } = useMemo(
+    () => receiptSelection(shareableItems, selectedIds, cluster, bundleLabel, includeTxSig),
+    [shareableItems, selectedIds, cluster, bundleLabel, includeTxSig],
   );
-
   const bundleLabelBytes = utf8ByteLength(bundleLabel.trim());
   const bundleValidationError = useMemo(() => {
+    if (missingReceipts > 0) return "Some selected receipts are unavailable. Retry sync or clear the selection before sharing.";
     if (selectedItems.length === 0) return null;
     if (selectedItems.length > MAX_DISCLOSURE_BUNDLE_RECEIPTS) {
       return `An Audit Bundle can include at most ${MAX_DISCLOSURE_BUNDLE_RECEIPTS} transactions (currently ${selectedItems.length} selected).`;
@@ -328,7 +307,7 @@ export function ShareTxAuditPanel(props: {
       return `Audit Bundle label must be 64 UTF-8 bytes or fewer (currently ${bundleLabelBytes} bytes).`;
     }
     return null;
-  }, [selectedItems.length, bundleLabelBytes]);
+  }, [selectedItems.length, bundleLabelBytes, missingReceipts]);
 
   function receiptWithOptions(item: ShareableTxItem): PaymentReceiptEnvelope {
     if (includeTxSig) return item.receipt;
@@ -521,7 +500,7 @@ export function ShareTxAuditPanel(props: {
             <input
               type="checkbox"
               checked={includeTxSig}
-              onChange={(e) => setIncludeTxSig(e.target.checked)}
+              onChange={(e) => { setIncludeTxSig(e.target.checked); setBundleError(null); }}
             />
             Include claimed Solana TX signature (unverified metadata)
           </label>
@@ -545,40 +524,12 @@ export function ShareTxAuditPanel(props: {
         </div>
       )}
 
-      {/* Manual copy fallback whenever browser blocks clipboard access */}
-      {manualCopyFallback && (
-        <div
-          role="alert"
-          style={{
-            padding: "10px 12px",
-            borderRadius: 4,
-            border: "1px solid #c97a16",
-            background: "rgba(201, 122, 22, 0.08)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-            fontSize: 12.5,
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <strong>Clipboard access blocked — copy {manualCopyFallback.label} manually:</strong>
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ fontSize: 11.5, padding: "3px 8px" }}
-              onClick={() => setManualCopyFallback(null)}
-            >
-              Dismiss
-            </button>
-          </div>
-          <input
-            type="text"
-            readOnly
-            aria-label={`Manual copy value for ${manualCopyFallback.label}`}
-            value={manualCopyFallback.value}
-            onFocus={(e) => e.currentTarget.select()}
-            style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 11.5 }}
-          />
+      {vaultStatus !== "ready" && (
+        <div role="status" style={{ fontSize: 13, lineHeight: 1.5, color: "var(--ink-secondary)" }}>
+          {vaultStatus === "locked" ? "Open your Vault to see its receipts."
+            : vaultStatus === "syncing" ? "Checking your Vault for receipts…"
+            : ledger ? "Showing receipts from the last successful sync. Retry sync to check for newer payments."
+            : "Vault receipts are unavailable. Retry sync to load them."}
         </div>
       )}
 
@@ -604,7 +555,7 @@ export function ShareTxAuditPanel(props: {
       )}
 
       {/* Selected subset Multi-TX Audit Bundle bar */}
-      {selectedItems.length > 0 && (
+      {selectedIds.length > 0 && (
         <div
           style={{
             padding: "14px 16px",
@@ -618,9 +569,11 @@ export function ShareTxAuditPanel(props: {
         >
           <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <div style={{ fontSize: 13.5 }}>
-              <strong>{selectedItems.length} transaction{selectedItems.length === 1 ? "" : "s"} selected</strong>{" "}
+              <strong>{selectedIds.length} transaction{selectedIds.length === 1 ? "" : "s"} selected</strong>{" "}
               <span style={{ color: "var(--muted)", fontSize: 12.5 }}>
-                — Auditor sees ONLY {selectedItems.length === 1 ? "this 1 payment" : `these ${selectedItems.length} payments`} (max {MAX_DISCLOSURE_BUNDLE_RECEIPTS}; zero other history or balances).
+                {missingReceipts > 0
+                  ? `(${missingReceipts} unavailable)`
+                  : `Only ${selectedItems.length === 1 ? "this payment is" : "these payments are"} included. Up to ${MAX_DISCLOSURE_BUNDLE_RECEIPTS} per bundle.`}
               </span>
             </div>
             <button
@@ -647,18 +600,15 @@ export function ShareTxAuditPanel(props: {
               placeholder="Audit label (1–64 UTF-8 bytes, e.g., Q4 Vendor Invoices)"
               style={{ ...INPUT_STYLE, flex: "1 1 200px", maxWidth: 320, fontSize: 12.5 }}
             />
-            <button
-              type="button"
+            <WalletCopyButton
+              key={copyScope}
+              scope={bundleValidationError ? "" : copyScope}
+              sensitive
+              label="Copy Audit Bundle JSON"
+              read={() => tryBuildSelectedBundleJson() ?? ""}
               className="btn-primary"
-              disabled={Boolean(bundleValidationError)}
               style={{ fontSize: 12.5, padding: "8px 12px" }}
-              onClick={() => {
-                const json = tryBuildSelectedBundleJson();
-                if (json) void copyText("bundle-json", json, "Audit Bundle JSON");
-              }}
-            >
-              {copiedKey === "bundle-json" ? <Check size={13} /> : <FileJson size={13} />} Copy Audit Bundle JSON
-            </button>
+            />
             <button
               type="button"
               className="btn-secondary"
@@ -703,7 +653,7 @@ export function ShareTxAuditPanel(props: {
       >
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 10, borderBottom: "1px solid var(--rule)" }}>
           <div>
-            <strong style={{ fontSize: 15 }}>Your Vault &amp; Sent Transactions ({shareableItems.length})</strong>
+            <strong style={{ fontSize: 15 }}>Your Vault &amp; Sent Transactions{(shareableItems.length > 0 || vaultStatus === "ready") && ` (${shareableItems.length})`}</strong>
             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
               Includes both unspent and spent notes—single-transaction view keys keep verifying even after you spend the funds.
             </div>
@@ -731,7 +681,7 @@ export function ShareTxAuditPanel(props: {
           )}
         </div>
 
-        {shareableItems.length === 0 ? (
+        {shareableItems.length === 0 && vaultStatus !== "ready" ? null : shareableItems.length === 0 ? (
           <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
             <strong style={{ color: "var(--ink)" }}>No synced Vault transactions on {cluster === "devnet" ? "Devnet" : "Mainnet"} yet.</strong>{" "}
             Shield funds or send a private payment in the <strong>Wallet</strong> tab (or restore an existing recovery seed) to generate
@@ -794,23 +744,9 @@ export function ShareTxAuditPanel(props: {
                       </div>
                     </div>
                   </label>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ fontSize: 12, padding: "6px 10px" }}
-                      onClick={() => void copyText(`key:${item.id}`, txKey, "audtx1… view key")}
-                    >
-                      {copiedKey === `key:${item.id}` ? <Check size={12} /> : <Copy size={12} />} Copy audtx1…
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ fontSize: 12, padding: "6px 10px" }}
-                      onClick={() => void copyText(`link:${item.id}`, verifyUrl, "Auditor verify link")}
-                    >
-                      {copiedKey === `link:${item.id}` ? <Check size={12} /> : <Link2 size={12} />} Copy Auditor Link
-                    </button>
+                  <div key={`${includeTxSig}:${checked}`} style={{ display: "flex", flexWrap: "wrap", gap: 6, minWidth: 0 }}>
+                    <WalletCopyButton label="Copy audtx1…" value={txKey} sensitive style={{ fontSize: 12, padding: "6px 10px" }} />
+                    <WalletCopyButton label="Copy Auditor Link" value={verifyUrl} sensitive style={{ fontSize: 12, padding: "6px 10px" }} />
                     <button
                       type="button"
                       className="btn-secondary"
@@ -851,14 +787,9 @@ export function ShareTxAuditPanel(props: {
                 Sees incoming payments and invoice references only. Cannot see your deposits, change, balance, or when funds are spent.
               </div>
               {wallet && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }}
-                  onClick={() => void copyText("ivk-drawer", wallet.exportIvk().toBech32(), "audivk1… key")}
-                >
-                  {copiedKey === "ivk-drawer" ? <Check size={12} /> : <KeyRound size={12} />} Copy audivk1…
-                </button>
+                <WalletCopyButton label="Copy audivk1…" scope={bytesToHex(digestToBytes(wallet.ownerPk))}
+                  read={() => wallet.exportIvk().toBech32()} sensitive
+                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }} />
               )}
             </div>
             <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
@@ -867,14 +798,9 @@ export function ShareTxAuditPanel(props: {
                 Sees your deposits, change, incoming payments, and live spent status. Swap outputs and refunds appear as hints and are not counted in the balance. Cannot spend funds or access Spending Cards.
               </div>
               {wallet && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }}
-                  onClick={() => void copyText("fvk-drawer", wallet.exportFvk().toBech32(), "audfvk1… key")}
-                >
-                  {copiedKey === "fvk-drawer" ? <Check size={12} /> : <KeyRound size={12} />} Copy audfvk1…
-                </button>
+                <WalletCopyButton label="Copy audfvk1…" scope={bytesToHex(digestToBytes(wallet.ownerPk))}
+                  read={() => wallet.exportFvk().toBech32()} sensitive
+                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }} />
               )}
             </div>
           </div>

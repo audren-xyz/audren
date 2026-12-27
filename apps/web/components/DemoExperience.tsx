@@ -264,6 +264,7 @@ import {
   assetsForWallet,
   type AssetSnapshot,
   discoverDynamicAssets,
+  selectedAsset,
   tokenLabel,
   type DiscoveredAsset,
 } from "@/lib/asset-discovery";
@@ -994,6 +995,10 @@ export function DemoExperience() {
   const discoveredAssets = useMemo(() => assetsForWallet(assetSnapshot, connectedPubkey), [assetSnapshot, connectedPubkey]);
   const [customMints, setCustomMints] = useState<string[]>([]);
   const mintLookupSeq = useRef(0);
+  // Adding a mint already requests a refresh. Keep subsequent syncs aware of
+  // it without launching a second sync that would supersede that request.
+  const customMintsRef = useRef(customMints);
+  useLayoutEffect(() => { customMintsRef.current = customMints; }, [customMints]);
   const [showEmptyAssets, setShowEmptyAssets] = useState(false);
   const [assetFilterQuery, setAssetFilterQuery] = useState("");
   const [stealthDirStatus, setStealthDirStatus] = useState<"none" | "matched" | "mismatch">("none");
@@ -1677,17 +1682,21 @@ export function DemoExperience() {
   }, [assetsWithShielded, recoveredNotes]);
 
   const activeAsset = useMemo(() => {
-    return assetsWithShielded.find((a) => a.assetKey === selectedAssetKey) ?? assetsWithShielded[0] ?? null;
+    return selectedAsset(assetsWithShielded, selectedAssetKey);
   }, [assetsWithShielded, selectedAssetKey]);
 
   const activeCardAsset = useMemo(() => {
-    return assetsWithShielded.find((a) => a.assetKey === cardAssetKey) ?? assetsWithShielded[0] ?? null;
+    return selectedAsset(assetsWithShielded, cardAssetKey);
   }, [assetsWithShielded, cardAssetKey]);
 
   const [draftSession, setDraftSession] = useState({ address: connectedPubkey, revision: 0 });
   const session = nextWalletSession(draftSession, connectedPubkey);
   if (session !== draftSession) setDraftSession(session);
   const walletScope = `${cluster}:${walletId}:${session.revision}`;
+  // A lookup started on a previous Card or tab must never take over a later selection.
+  useLayoutEffect(() => {
+    mintLookupSeq.current++;
+  }, [walletScope, mode, walletTab, selectedAssetKey, cardAssetKey, cardNonce, selectedDiscoveredCard?.address, opBusy]);
   const assetScope = `${walletScope}:${activeAsset?.assetKey ?? ""}`;
   const cardScope = `${walletScope}:${activeCardAsset?.assetKey ?? ""}:${cardNonce}:${selectedDiscoveredCard?.address ?? ""}`;
   const [depositAmount, setDepositAmount] = useScopedDraft<string>(assetScope, "");
@@ -1810,7 +1819,11 @@ export function DemoExperience() {
   const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<unknown>) | null>(null);
 
   const syncAll = useCallback(
-    async (opts?: { extraMints?: readonly string[]; force?: boolean }) => {
+    async (opts?: {
+      extraMints?: readonly string[];
+      onAssets?: (assets: readonly DiscoveredAsset[]) => void;
+      force?: boolean;
+    }) => {
       if (!modeResolved || mode === "sandbox" || balancePreview) return null;
       if (!opts?.force && mode === "permissions" && permissionsSubView === "verify") return null;
       const reqCluster = cluster;
@@ -1842,7 +1855,7 @@ export function DemoExperience() {
             rpc,
             cluster: reqCluster,
             walletAddress: effectivePubkey,
-            extraMints: opts?.extraMints ?? customMints,
+            extraMints: opts?.extraMints ?? customMintsRef.current,
             programId: AUDREN.programId,
             epoch: 0,
           }),
@@ -1871,6 +1884,7 @@ export function DemoExperience() {
         if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return null;
         const finalAssets = assets;
         setAssetSnapshot({ owner: effectivePubkey, assets: finalAssets });
+        if (effectivePubkey === connectedPubkey) opts?.onAssets?.(finalAssets);
         let recoveredAllNotes: RecoveredNote[] = [];
         if (syncedLedger) {
           staleRetryRef.current.attempts = 0;
@@ -2136,7 +2150,7 @@ export function DemoExperience() {
         if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) setSyncing(false);
       }
     },
-    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, customMints, wallet, walletId, walletStore, updateRecoveredNotesIfChanged, syncLedger, dropResolvedGuardMessage, slotClock],
+    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, wallet, walletId, walletStore, updateRecoveredNotesIfChanged, syncLedger, dropResolvedGuardMessage, slotClock],
   );
 
   // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read, and refreshes
@@ -2241,7 +2255,7 @@ export function DemoExperience() {
   const refreshCardInfo = useCallback(async () => {
     const seq = ++cardRefreshSeqRef.current;
     const reqCluster = cluster;
-    if (!wallet || !activeCardAsset || !connectedPubkey) {
+    if (!wallet || !activeCardAsset || activeCardAsset.assetKey !== cardAssetKey || !connectedPubkey) {
       setCardLiveInfo(null);
       setCardLookupError(null);
       return;
@@ -2369,7 +2383,7 @@ export function DemoExperience() {
       setCardLiveInfo(null);
       setCardLookupError(explainOperationError(e));
     }
-  }, [wallet, walletId, activeCardAsset, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, readCardRent, walletStore]);
+  }, [wallet, walletId, activeCardAsset, cardAssetKey, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, readCardRent, walletStore]);
 
   useEffect(() => {
     if (mode !== "wallet" || walletTab !== "card") return;
@@ -2874,7 +2888,7 @@ export function DemoExperience() {
    * before proving, because the proof names this signer as the only account allowed to submit it.
    */
   async function openDirectBurner(resumable: boolean): Promise<DirectBurnerSession> {
-    if (!connectedPubkey) throw new Error("Connect your Solana wallet first for Direct Self-Pay.");
+    if (!connectedPubkey) throw new WalletDraftError("Connect your Solana wallet first for Direct Self-Pay.");
     const existing = loadNormalizedDirectBurner(getVaultStorage(), AUDREN.programId);
     if (existing && existing.cluster === cluster) {
       throw new Error("A previous Direct Self-Pay session still has SOL or an open ProofBuf — recover it from the banner above first.");
@@ -3019,7 +3033,7 @@ export function DemoExperience() {
       computeUnitLimit?: number;
     },
   ): Promise<string> {
-    if (!connectedPubkey) throw new Error("Connect your Solana wallet first.");
+    if (!connectedPubkey) throw new WalletDraftError("Connect your Solana wallet first.");
     const inj = getInjectedWallet();
     if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
       throw new Error("Connected wallet does not expose signTransaction.");
@@ -3182,7 +3196,7 @@ export function DemoExperience() {
      */
     onSettlementBroadcast?: (tx: { lastValidBlockHeight: bigint }) => Promise<void> | void;
   }): Promise<string[]> {
-    if (!connectedPubkey) throw new Error("Connect your Solana wallet first for Direct Self-Pay.");
+    if (!connectedPubkey) throw new WalletDraftError("Connect your Solana wallet first for Direct Self-Pay.");
     // Chunk payload strictly <= 3,600 B with 0 B inline tail so every 0x09 V1 tx stays <= ~3,890 B (< 4,096 B)
     // and ProofBuf.total_len equals the exact buffered proof length expected by `program/src/helpers.rs`!
     const plan = params.proofBytes.length > 0
@@ -3866,6 +3880,7 @@ export function DemoExperience() {
   // =========================================================================
 
   function selectWalletAsset(assetKey: string) {
+    mintLookupSeq.current++;
     if (walletTab === "card" && assetKey === cardAssetKey) return;
     if (assetKey !== selectedAssetKey) {
       invalidateSwapQuote();
@@ -3904,11 +3919,21 @@ export function DemoExperience() {
     }
     const next = customMints.includes(m) ? customMints : [...customMints, m];
     setCustomMints(next);
-    if (!keepWalletSelection) {
-      setAssetFilterQuery("");
-      selectWalletAsset(m);
+    let loaded = false;
+    await syncAll({
+      extraMints: next,
+      onAssets: (assets) => {
+        if (seq !== mintLookupSeq.current || !selectedAsset(assets, m)) return;
+        loaded = true;
+        if (!keepWalletSelection) {
+          setAssetFilterQuery("");
+          selectWalletAsset(m);
+        }
+      },
+    });
+    if (!loaded && seq === mintLookupSeq.current) {
+      throw new Error(`Could not load ${shortMintLabel(m)} on ${network}. Check your connection and try again.`);
     }
-    await syncAll({ extraMints: next });
   }
 
   async function handleRegisterStealthDir() {
@@ -3938,6 +3963,9 @@ export function DemoExperience() {
   }
 
   function assertSubmissionRouteReady() {
+    if (submissionMode === "direct" && !connectedPubkey) {
+      throw new WalletDraftError("Connect your Solana wallet first for Direct Self-Pay.");
+    }
     if (!routeReady) {
       throw new Error(
         customGatewayDraft.trim() && !customGatewayDraftCheck.ok
@@ -5380,7 +5408,7 @@ export function DemoExperience() {
   // =========================================================================
 
   async function resolveActiveCardContext() {
-    if (!wallet || !activeCardAsset || !connectedPubkey) throw new Error("Connect wallet first.");
+    if (!wallet || !activeCardAsset || !connectedPubkey) throw new WalletDraftError("Connect your Solana wallet first.");
     const isSol = Boolean(activeCardAsset.isNativeSol);
     const assetKind = isSol
       ? ASSET_KIND.NATIVE_SOL
@@ -7792,6 +7820,7 @@ export function DemoExperience() {
     if (quote.requested) return <span className="direct-cost" role="status">Checking the gateway fee…</span>;
     return null;
   }
+  const needsDirectPayer = submissionMode === "direct" && !connectedPubkey;
   const mergeFee = merge.preview?.feeLam ?? 0n;
   const combining = activeAsset && (
     <div className="merge-notes">
@@ -7821,7 +7850,7 @@ export function DemoExperience() {
               type="button"
               className="btn-secondary"
               style={{ padding: "8px 13px", fontSize: 12.5 }}
-              disabled={Boolean(opBusy) || !ledger || Boolean(syncError) || merge.total <= mergeFee ||
+              disabled={needsDirectPayer || Boolean(opBusy) || !ledger || Boolean(syncError) || merge.total <= mergeFee ||
                 (submissionMode !== "direct" && !merge.preview)}
               onClick={() => void handlePrivateSend({ selfConsolidate: true, amountOverride: "" })}
             >
@@ -7861,7 +7890,8 @@ export function DemoExperience() {
     claimFeePreview.gatewayUrl === activeGatewayUrl && claimFeePreview.notesKey === formatWithdrawalNotesKey([claimNote])
     ? claimFeePreview : null;
   const claimConsumed = Boolean(activeClaimFeePreview && claimNote && activeClaimFeePreview.feeLam >= claimNote.amount);
-  const canSubmit = (preview: SendFeePreviewRecord | null) => submissionMode === "direct" || (routeReady && Boolean(preview));
+  const canSubmit = (preview: SendFeePreviewRecord | null) =>
+    submissionMode === "direct" ? !needsDirectPayer : routeReady && Boolean(preview);
   const clusterPendingDefiTickets = useMemo(
     () => pendingDefiTickets.filter((t) => t.cluster === cluster),
     [pendingDefiTickets, cluster],
@@ -8317,7 +8347,7 @@ export function DemoExperience() {
                   cluster={cluster}
                   rpc={rpc}
                   wallet={wallet}
-                  ledger={syncError ? null : ledger}
+                  ledger={ledger}
                   publicBalanceReady={Boolean(connectedPubkey) && !balancesPending}
                   vaultStatus={vaultBalanceReady ? "ready" : syncError ? "unavailable"
                     : vaultStorageStatus === "passphrase_required" || vaultStorageStatus === "locked" ? "locked" : "syncing"}
@@ -9300,6 +9330,19 @@ export function DemoExperience() {
 
                 </div>
                 <fieldset disabled={Boolean(opBusy) || !wallet} aria-label="Vault actions" style={{ padding: 0, margin: 0, minWidth: 0, border: 0 }}>
+                {needsDirectPayer && ["send", "links", "exit"].includes(walletTab) && (
+                  <div className="fee-quote-issue" role="status">
+                    Direct Self-Pay needs a public wallet to cover Solana fees. Connecting won’t submit a payment.
+                    <div>
+                      <button type="button" className="wallet-text-action" onClick={() => void handleConnectWallet()}>
+                        Connect Solana wallet for Direct Self-Pay
+                      </button>
+                      <button type="button" className="wallet-text-action" onClick={() => setSubmissionMode("gateway")}>
+                        Use Audren Gateway
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {!routeReady && ["send", "links", "card", "exit"].includes(walletTab) && (
                   <div className="fee-quote-issue" role="status">
                     Choose a route to see the fee and continue.
@@ -9325,6 +9368,13 @@ export function DemoExperience() {
                           <button type="button" onClick={() => document.getElementById("wallet-sync-error")?.focus()}>
                             Review the sync error
                           </button>
+                        </>
+                      ) : !syncing && assetsWithShielded.length ? (
+                        <>
+                          The selected token is unavailable. Choose another token above or{" "}
+                          <button type="button" onClick={() => void syncAll()} disabled={Boolean(opBusy)}>
+                            retry sync
+                          </button>.
                         </>
                       ) : "Loading wallet assets…"}
                     </div>
@@ -11035,7 +11085,7 @@ export function DemoExperience() {
                       <button
                         type="button"
                         className="btn-primary"
-                        disabled={Boolean(opBusy) || !ledger || Boolean(syncError) || activeAsset.shieldedBalance <= 0n || !exitReady || !exitAmounts || !exitRecipient.trim() || Boolean(exitRecipientError) || ledger?.config.paused === PAUSE_STATE.HARD}
+                        disabled={needsDirectPayer || Boolean(opBusy) || !ledger || Boolean(syncError) || activeAsset.shieldedBalance <= 0n || !exitReady || !exitAmounts || !exitRecipient.trim() || Boolean(exitRecipientError) || ledger?.config.paused === PAUSE_STATE.HARD}
                         onClick={handleWithdrawOrExit}
                         style={{ padding: "11px 18px", fontSize: 14 }}
                       >

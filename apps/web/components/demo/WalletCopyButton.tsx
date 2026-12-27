@@ -34,6 +34,7 @@ function ManualCopy({ label, read, sensitive, dismiss }: {
   label: string; read: () => string; sensitive: boolean; dismiss: () => void;
 }) {
   const [shown, setShown] = useState(() => sensitive ? "" : read());
+  const box = useRef<HTMLSpanElement>(null);
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (!shown) return;
@@ -42,12 +43,18 @@ function ManualCopy({ label, read, sensitive, dismiss }: {
   }, [shown]);
   useEffect(() => {
     if (!sensitive) return;
-    const hide = () => { if (document.hidden) dismiss(); };
+    const section = box.current?.closest("details");
+    const hide = () => { if (document.hidden || section?.open === false) dismiss(); };
+    hide();
+    section?.addEventListener("toggle", hide);
     document.addEventListener("visibilitychange", hide);
-    return () => document.removeEventListener("visibilitychange", hide);
+    return () => {
+      section?.removeEventListener("toggle", hide);
+      document.removeEventListener("visibilitychange", hide);
+    };
   }, [dismiss, sensitive]);
   return (
-    <span className="manual-copy" onKeyDown={(event) => { if (event.key === "Escape") dismiss(); }}>
+    <span ref={box} className="manual-copy" onKeyDown={(event) => { if (event.key === "Escape") dismiss(); }}>
       <span role="status">Clipboard blocked. {shown ? "Select the full value below and copy it." : "Check who can see your screen before revealing this value."}</span>
       {shown ? (
         <input ref={field} readOnly autoComplete="off" spellCheck={false} aria-label={label + " manually"} value={shown}

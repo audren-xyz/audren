@@ -59,6 +59,7 @@ import {
   yieldToPaint,
   type ClusterId,
   type SavedOutgoingReceiptRecord,
+  type VaultReadStatus,
 } from "./demo-types";
 import { AuditorVerifierPanel, ShareTxAuditPanel, useShareDraft } from "./DemoDisclosureViews";
 
@@ -97,7 +98,7 @@ export function DemoPermissionsView(props: {
   wallet: AudrenWallet | null;
   ledger: AudrenLedgerState | null;
   publicBalanceReady: boolean;
-  vaultStatus: "syncing" | "locked" | "unavailable" | "ready";
+  vaultStatus: VaultReadStatus;
   onVaultRead: (state: AudrenLedgerState, recovered: ReturnType<AudrenWallet["recoverFromLedger"]>) => void;
   shieldedNotes: readonly RecoveredNote[];
   allVaultNotes: readonly RecoveredNote[];
@@ -121,7 +122,7 @@ export function DemoPermissionsView(props: {
     cluster,
     rpc,
     wallet,
-    ledger,
+    ledger: lastLedger,
     publicBalanceReady,
     vaultStatus,
     onVaultRead,
@@ -143,6 +144,9 @@ export function DemoPermissionsView(props: {
     onSwitchCluster,
     initialSample,
   } = props;
+  // A failed refresh shouldn't discard receipt history or present an old
+  // balance as live. Only the Share panel may use the last available snapshot.
+  const ledger = vaultStatus === "ready" ? lastLedger : null;
   const shareDraft = useShareDraft();
   const preset = initialSample && Object.hasOwn(SAMPLE_PRESETS, initialSample) ? SAMPLE_PRESETS[initialSample] : null;
 
@@ -754,7 +758,8 @@ export function DemoPermissionsView(props: {
           cluster={cluster}
           rpc={rpc}
           wallet={wallet}
-          ledger={ledger}
+          ledger={lastLedger}
+          vaultStatus={vaultStatus}
           allVaultNotes={allVaultNotes}
           outgoingReceipts={outgoingReceipts}
           contactBook={contactBook}
