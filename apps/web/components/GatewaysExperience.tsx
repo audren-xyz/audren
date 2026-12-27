@@ -19,7 +19,6 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  base58Decode,
   formatTokenAmount,
   generateEd25519Signer,
   getWellKnownTokens,
@@ -33,6 +32,8 @@ import {
 } from "@audren-xyz/sdk";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { useCopyText } from "./useCopyText";
+import { gatewaySettings, isValidBase58Pubkey } from "@/lib/gateway-settings";
 import { WalletGateway } from "@/lib/gateway-fee";
 import { checkGatewayUrl, explainOperationError, gatewayReported } from "@/lib/gateway-url";
 import { AUDREN } from "@/lib/protocol";
@@ -110,7 +111,7 @@ export function GatewaysExperience() {
   const [corsOrigins, setCorsOrigins] = useState("*");
   const [customRates, setCustomRates] = useState<CustomRateRow[]>([]);
   const [rateMintInput, setRateMintInput] = useState("");
-  const [rateUsdInput, setRateUsdInput] = useState("1.00");
+  const [rateUsdInput, setRateUsdInput] = useState("");
   const [rateError, setRateError] = useState<string | null>(null);
 
   // Output tabs & copy state
@@ -126,19 +127,17 @@ export function GatewaysExperience() {
   const [probeError, setProbeError] = useState<{ kind: "validation" | "network"; message: string } | null>(null);
   const [copyFallbackNotice, setCopyFallbackNotice] = useState<string | null>(null);
 
-  function isValidBase58Pubkey(raw: string): boolean {
-    try {
-      return base58Decode(raw.trim()).length === 32;
-    } catch {
-      return false;
-    }
-  }
-
   const clusterTokens = getWellKnownTokens(cluster);
-  const marginBps = Math.max(0, Math.min(5000, Math.round((Number(marginPct) || 0) * 100)));
-  const effectiveMarginPct = marginBps / 100;
-  const parsedMarginRaw = Number(marginPct.trim());
-  const marginClamped = marginPct.trim().length > 0 && (!Number.isFinite(parsedMarginRaw) || parsedMarginRaw < 0 || parsedMarginRaw > 50);
+  const settings = gatewaySettings({ cluster, pricingMode, priceOracle, feeOwner, dailyCapSol, marginPct, staticSolUsd });
+  const { errors, firstInvalid, marginPct: effectiveMarginPct } = settings;
+  function focusInvalidSetting() {
+    if (!firstInvalid) return;
+    const input = document.querySelector<HTMLInputElement>(`[name="${firstInvalid}"]`);
+    const section = input?.closest("details");
+    if (section) section.open = true;
+    input?.focus({ preventScroll: true });
+    input?.scrollIntoView({ block: "center" });
+  }
   // Working SOL balance: ~0.10 SOL covers 1 active relay + next ledger page, plus ~0.06 SOL per extra concurrent relay (matches docs/DEPLOY_YOUR_OWN_RELAY.md).
   const suggestedStartSol = (0.1 + Math.max(0, maxConcurrentProofs - 1) * 0.06).toFixed(2);
   const balSeqRef = useRef(0);
@@ -160,6 +159,8 @@ export function GatewaysExperience() {
     balSeqRef.current += 1;
     setCheckingBal(false);
     const { signer, secretKey64 } = generateEd25519Signer();
+    setCopyFallbackNotice(null);
+    setCopiedId(null);
     setGeneratedKey({
       publicKey: signer.publicKey,
       secretJson: JSON.stringify(Array.from(secretKey64)),
@@ -242,13 +243,8 @@ export function GatewaysExperience() {
     setRateError(null);
     setCustomRates((prev) => [...prev.filter((r) => r.mint !== mint), { mint, usdPrice: String(usd) }]);
     setRateMintInput("");
+    setRateUsdInput("");
   }
-
-  const invalidFeeOwner = Boolean(feeOwner.trim()) && !isValidBase58Pubkey(feeOwner);
-  const parsedDailyCapSol = Number(dailyCapSol.trim());
-  const invalidDailyCap =
-    Boolean(dailyCapSol.trim()) &&
-    (!Number.isFinite(parsedDailyCapSol) || parsedDailyCapSol < 0 || parsedDailyCapSol > 1000);
 
   const probeSeqRef = useRef(0);
   const vars: Record<string, string> = {
@@ -260,27 +256,7 @@ export function GatewaysExperience() {
   if (mintPolicy === "allowlist") {
     vars.SUPPORTED_MINTS = (selectedMints.length > 0 ? selectedMints : [WSOL_MINT]).join(",");
   }
-  if (isValidBase58Pubkey(feeOwner)) vars.FEE_OWNER = feeOwner.trim();
-  if (pricingMode === "cost-recovery" && marginBps !== 500) vars.MARGIN_BPS = String(marginBps);
-  if (pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle !== "jupiter") {
-    vars.PRICE_ORACLE = priceOracle;
-  }
-  const parsedStaticSolUsd = Number(staticSolUsd.trim());
-  const missingMainnetStaticRate =
-    pricingMode === "cost-recovery" &&
-    cluster === "mainnet-beta" &&
-    priceOracle === "static" &&
-    !(Number.isFinite(parsedStaticSolUsd) && parsedStaticSolUsd > 0);
-  if (pricingMode === "cost-recovery" && priceOracle === "static") {
-    if (Number.isFinite(parsedStaticSolUsd) && parsedStaticSolUsd > 0) {
-      vars.SOL_PRICE_USD = String(parsedStaticSolUsd);
-    } else if (cluster === "mainnet-beta") {
-      vars.SOL_PRICE_USD = "<set-current-SOL-USD-price>";
-    }
-  }
-  if (!invalidDailyCap && dailyCapSol.trim() !== "" && Number(dailyCapSol.trim()) !== 0.25) {
-    vars.MAX_DAILY_SPONSORED_SOL = dailyCapSol.trim();
-  }
+  Object.assign(vars, settings.vars);
   const customRateMints = new Set(customRates.map((r) => r.mint));
   if (pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle === "jupiter") {
     const effectiveLivePriceMints = (
@@ -345,7 +321,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
     "# pnpm install && pnpm -r build && node --env-file=.env node/dist/server.js",
   ].join("\n");
 
-  const activeSnippet = outputTab === "wrangler" ? wranglerConfig : outputTab === "cli" ? cliCommands : nodeEnv;
+  const activeSnippet = firstInvalid ? "" : outputTab === "wrangler" ? wranglerConfig : outputTab === "cli" ? cliCommands : nodeEnv;
+  const snippetCopy = useCopyText(activeSnippet);
+  const cliCopy = useCopyText("solana-keygen new -o operator-keypair.json");
 
   async function runLiveProbe(targetUrl?: string) {
     const seq = ++probeSeqRef.current;
@@ -559,10 +537,15 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                       <button
                         type="button"
                         className="btn-secondary"
-                        onClick={() => copyText("cli-keygen", "solana-keygen new -o operator-keypair.json")}
+                        onClick={cliCopy.copy}
                       >
-                        {copiedId === "cli-keygen" ? <Check size={13} /> : <Copy size={13} />} Or use Solana CLI
+                        {cliCopy.status === "copied" ? <Check size={13} /> : <Copy size={13} />} {cliCopy.status === "copied" ? "Command copied" : "Copy Solana CLI command"}
                       </button>
+                      {cliCopy.status === "manual" && (
+                        <span role="status" style={{ overflowWrap: "anywhere" }}>
+                          Clipboard blocked. Copy <code>solana-keygen new -o operator-keypair.json</code> manually.
+                        </span>
+                      )}
                     </div>
 
                     {generatedKey && (
@@ -628,7 +611,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                                 type="button"
                                 className="btn-secondary"
                                 style={{ padding: "4px 8px", fontSize: 12 }}
-                                onClick={() => copyText("op-pub", generatedKey.publicKey)}
+                                onClick={async () => {
+                                    if (!await copyText("op-pub", generatedKey.publicKey)) setCopyFallbackNotice("Select and copy the operator address manually.");
+                                  }}
                               >
                                 {copiedId === "op-pub" ? "Copied" : "Copy address"}
                               </button>
@@ -707,7 +692,11 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                                 setCustomRates([]);
                                 setRateError(null);
                                 setPriceOracle(c === "devnet" ? "static" : "jupiter");
-                                if (c === "mainnet-beta") setStaticSolUsd("");
+                                setStaticSolUsd("");
+                                setRateMintInput("");
+                                setRateUsdInput("");
+                                setCustomMintInput("");
+                                setCustomMintError(null);
                               }}
                             >
                               {c === "mainnet-beta" ? "Mainnet" : "Devnet"}
@@ -733,7 +722,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             }}
                           >
                             <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "cost-recovery" ? "var(--vault)" : "var(--ink)" }}>
-                              Recover costs{effectiveMarginPct > 0 ? ` + ${effectiveMarginPct}%` : ""}
+                              Recover costs{effectiveMarginPct !== null && effectiveMarginPct > 0 ? ` + ${effectiveMarginPct}%` : ""}
                             </div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
                               Recommended. Prices SOL, verified USD stablecoins, and opted-in liquid tokens (<code>LIVE_PRICE_MINTS</code>) or fixed rates; rejects underpaid proofs before upload.
@@ -754,7 +743,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           >
                             <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "subsidized" ? "var(--vault)" : "var(--ink)" }}>Free / Subsidized ($0 user fee)</div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
-                              Relays compatible SPL or Token-2022 mints at $0 fee (heavy 2-step swaps still cover their refundable escrow/ticket rent). You spend at most {invalidDailyCap || dailyCapSol.trim() === "" ? "0.25" : dailyCapSol.trim()} SOL a day: two fifths each for relays and new ledger pages, one fifth for free Card payments. A relay that needs a used-up part is refused until 00:00 UTC.
+                              Relays compatible SPL or Token-2022 mints at $0 fee (heavy 2-step swaps still cover their refundable escrow/ticket rent). {errors.dailyCapSol ? "Correct the daily spending cap below." : `The daily cap is ${dailyCapSol.trim()} SOL.`} Two fifths each cover relays and new ledger pages, and one fifth covers free Card payments. A relay that needs a used-up part is refused until 00:00 UTC.
                             </div>
                           </button>
                         </div>
@@ -826,6 +815,12 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             <div style={{ display: "flex", gap: 6, alignItems: "stretch" }}>
                               <input
                                 name="customAllowlistMint"
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    addCustomAllowlistMint();
+                                  }
+                                }}
                                 aria-label="Custom SPL or Token-2022 allowlist mint address"
                                 type="text"
                                 value={customMintInput}
@@ -874,15 +869,17 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                         <span className={s.compareLabel}>Cold Fee Wallet (<code>FEE_OWNER</code> — defaults to relayer key)</span>
                         <input
                           name="feeOwner"
+                          aria-invalid={Boolean(errors.feeOwner)}
+                          aria-describedby={errors.feeOwner ? "feeOwner-error" : undefined}
                           type="text"
                           value={feeOwner}
                           onChange={(e) => setFeeOwner(e.target.value)}
                           placeholder="Auto-derived from RELAYER_SECRET_KEY (ATAs still derive automatically)"
                           style={INPUT_STYLE}
                         />
-                        {invalidFeeOwner && (
-                          <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
-                            Enter a valid 32-byte Base58 Solana public key (ignored in config until valid).
+                        {errors.feeOwner && (
+                          <span id="feeOwner-error" role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                            {errors.feeOwner}
                           </span>
                         )}
                       </label>
@@ -893,36 +890,39 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             <span className={s.compareLabel}>Operator Margin (%)</span>
                             <input
                               name="marginPct"
-                              type="number"
-                              min={0}
-                              max={50}
-                              step={0.5}
+                              aria-invalid={Boolean(errors.marginPct)}
+                              aria-describedby={errors.marginPct ? "marginPct-error" : undefined}
+                              type="text"
+                              inputMode="decimal"
                               value={marginPct}
                               onChange={(e) => setMarginPct(e.target.value)}
                               style={INPUT_STYLE}
                             />
-                            {marginClamped && (
-                              <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
-                                Clamped to {effectiveMarginPct}% (supported range: 0–50%).
+                            {errors.marginPct && (
+                              <span id="marginPct-error" role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                                {errors.marginPct}
                               </span>
                             )}
                           </label>
                         ) : null}
                         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                          <span className={s.compareLabel}>Daily Out-of-Pocket Cap (SOL/day)</span>
+                          <span className={s.compareLabel}>Daily out-of-pocket cap (SOL per UTC day)</span>
                           <input
                             name="dailyCapSol"
-                            type="number"
-                            min={0}
-                            max={1000}
-                            step={0.05}
+                            aria-invalid={Boolean(errors.dailyCapSol)}
+                            aria-describedby={errors.dailyCapSol ? "dailyCapSol-error" : undefined}
+                            type="text"
+                            inputMode="decimal"
                             value={dailyCapSol}
                             onChange={(e) => setDailyCapSol(e.target.value)}
                             style={INPUT_STYLE}
                           />
-                          {invalidDailyCap && (
-                            <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
-                              Daily cap must be between 0 and 1000 SOL (0 pauses all relays).
+                          {!errors.dailyCapSol && Number(dailyCapSol) === 0 && (
+                            <span role="status" style={{ color: "var(--muted)" }}>Zero leaves no daily budget for sponsored transactions.</span>
+                          )}
+                          {errors.dailyCapSol && (
+                            <span id="dailyCapSol-error" role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                              {errors.dailyCapSol}
                             </span>
                           )}
                         </label>
@@ -963,13 +963,15 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
                             <span className={s.compareLabel}>
                               {priceOracle === "static"
-                                ? "Static SOL/USD Rate (required for USD pricing)"
+                                ? cluster === "devnet" ? "Static SOL/USD rate (optional)" : "Static SOL/USD rate (required)"
                                 : "SOL/USD Rate (live Jupiter v3)"}
                             </span>
                             <input
                               name="staticSolUsd"
-                              type="number"
-                              min={1}
+                              aria-invalid={Boolean(errors.staticSolUsd)}
+                              aria-describedby={errors.staticSolUsd ? "staticSolUsd-error" : undefined}
+                              type="text"
+                              inputMode="decimal"
                               disabled={priceOracle !== "static"}
                               value={priceOracle === "static" ? staticSolUsd : ""}
                               onChange={(e) => setStaticSolUsd(e.target.value)}
@@ -985,9 +987,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                                 opacity: priceOracle === "static" ? 1 : 0.6,
                               }}
                             />
-                            {missingMainnetStaticRate && (
-                              <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
-                                Enter a positive SOL/USD price before deploying Mainnet static mode.
+                            {errors.staticSolUsd && (
+                              <span id="staticSolUsd-error" role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                                {errors.staticSolUsd}
                               </span>
                             )}
                           </label>
@@ -1034,6 +1036,12 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "stretch" }}>
                             <input
                               name="customRateMint"
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                  event.preventDefault();
+                                  addCustomRate();
+                                }
+                              }}
                               aria-label="Custom token rate mint address"
                               type="text"
                               value={rateMintInput}
@@ -1046,6 +1054,12 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             />
                             <input
                               name="customRateUsd"
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                  event.preventDefault();
+                                  addCustomRate();
+                                }
+                              }}
                               aria-label="Custom token USD price"
                               type="number"
                               step="0.01"
@@ -1132,18 +1146,31 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   ))}
                 </div>
 
-                <div className={s.codePanel}>
-                  <div className={s.codeBar}>
-                    <span>{outputTab === "wrangler" ? "cloudflare/wrangler.prod.jsonc" : outputTab === "cli" ? "Terminal" : ".env (Node 22+)"}</span>
-                    <button type="button" className={s.copyBtn} onClick={() => copyText("snippet", activeSnippet)}>
-                      {copiedId === "snippet" ? <Check size={13} /> : <Copy size={13} />}{" "}
-                      {copiedId === "snippet" ? "Copied" : "Copy"}
-                    </button>
+                {firstInvalid ? (
+                  <div role="status" className="gateway-correction">
+                    <strong>Correct the settings before deploying</strong>
+                    <span>{errors[firstInvalid]}</span>
+                    <button type="button" className="btn-secondary" onClick={focusInvalidSetting}>Review field</button>
                   </div>
-                  <pre className={s.codePre}>
-                    <code>{activeSnippet}</code>
-                  </pre>
-                </div>
+                ) : (
+                  <div className={s.codePanel}>
+                    <div className={s.codeBar}>
+                      <span>{outputTab === "wrangler" ? "cloudflare/wrangler.prod.jsonc" : outputTab === "cli" ? "Terminal" : ".env (Node 22+)"}</span>
+                      <button type="button" className={s.copyBtn} onClick={snippetCopy.copy}>
+                        {snippetCopy.status === "copied" ? <Check size={13} /> : <Copy size={13} />}{" "}
+                        {snippetCopy.status === "copied" ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                    {snippetCopy.status === "manual" && (
+                      <span role="status" style={{ display: "block", padding: "12px 20px 0", color: "var(--paper)", fontSize: 14 }}>
+                        Clipboard blocked. Select the text below and copy it manually.
+                      </span>
+                    )}
+                    <pre className={s.codePre} tabIndex={0}>
+                      <code>{activeSnippet}</code>
+                    </pre>
+                  </div>
+                )}
 
                 <div style={{ marginTop: 18, display: "flex", flexDirection: "column", gap: 8 }}>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
@@ -1175,9 +1202,19 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
             </div>
 
             <div className={s.ledgerCell} style={{ maxWidth: 820 }}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <form
+                noValidate
+                aria-busy={probing}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!probing && testUrl.trim()) void runLiveProbe();
+                }}
+                style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+              >
                 <input
                   name="gatewayProbeUrl"
+                  aria-invalid={probeError?.kind === "validation"}
+                  aria-describedby={probeError ? "gateway-probe-error" : undefined}
                   aria-label="Gateway URL to test"
                   type="url"
                   value={testUrl}
@@ -1193,10 +1230,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   placeholder="https://my-audren-gateway.workers.dev"
                   style={{ ...INPUT_STYLE, flex: "1 1 320px" }}
                 />
-                <button type="button" className="btn-ink" onClick={() => runLiveProbe()} disabled={probing}>
+                <button type="submit" className="btn-ink" disabled={probing || !testUrl.trim()}>
                   <ShieldCheck size={14} /> {probing ? "Checking…" : "Run readiness check"}
                 </button>
-              </div>
+              </form>
               <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
                 <button
                   type="button"
@@ -1223,14 +1260,14 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
 
               {probeError && (
-                <div role="alert" style={{ marginTop: 14, padding: 12, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", borderRadius: 6, fontSize: 13, color: "var(--vermilion)" }}>
+                <div id="gateway-probe-error" role="alert" style={{ marginTop: 14, padding: 12, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", borderRadius: 6, fontSize: 13, color: "var(--vermilion)" }}>
                   <strong>{probeError.kind === "validation" ? "Invalid gateway URL:" : "Could not reach gateway:"}</strong>{" "}
                   {probeError.message}
                 </div>
               )}
 
               {probeChecks && (
-                <div style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div role="status" style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 10 }}>
                   {probeChecks.map((c) => (
                     <div
                       key={c.label}
@@ -1269,7 +1306,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                         </span>
                       ) : (
                         <Link
-                          href={`/demo/?gateway=${encodeURIComponent(probedUrl)}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
+                          href={probedUrl === (probeInfo.cluster === "devnet" ? AUDREN.devnetGatewayUrl : AUDREN.mainnetGatewayUrl)
+                            ? `/demo/?cluster=${probeInfo.cluster}`
+                            : `/demo/?gateway=${encodeURIComponent(probedUrl)}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
                           className="btn-ink"
                         >
                           Open in Web Vault <ArrowUpRight size={14} />

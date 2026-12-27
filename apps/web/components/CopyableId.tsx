@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCopyText } from "./useCopyText";
 import { ArrowUpRight, Check, Copy } from "lucide-react";
 
 interface CopyableIdProps {
@@ -31,18 +31,8 @@ export function CopyableId({
   breakAll = false,
   className = "",
 }: CopyableIdProps) {
-  const [copied, setCopied] = useState(false);
-
-  async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard unavailable in restricted browser context
-    }
-  }
-
+  const { status, copy, dismiss } = useCopyText(value);
+  const copied = status === "copied";
   const shown = display ?? value;
 
   return (
@@ -67,12 +57,25 @@ export function CopyableId({
       <button
         type="button"
         className={`copyable-id-btn ${copied ? "is-copied" : ""}`.trim()}
-        onClick={handleCopy}
+        onClick={copy}
         aria-label={copied ? "Copied to clipboard" : (copyLabel ?? `Copy ${value}`)}
         title={copied ? "Copied!" : `Copy ${value}`}
       >
         {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
       </button>
+      {status === "manual" && (
+        <span className="manual-copy" role="status">
+          Clipboard blocked. Copy the full value here.
+          <input
+            aria-label="Full value for manual copy"
+            readOnly
+            autoFocus
+            value={value}
+            onFocus={(event) => event.currentTarget.select()}
+            onBlur={dismiss}
+          />
+        </span>
+      )}
     </span>
   );
 }

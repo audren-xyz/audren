@@ -106,3 +106,86 @@ test("Balance previews verify both named examples and return only their check ou
   }
   assert.throws(() => checkBalanceExample({ id: "unknown", cluster: "mainnet-beta" }, prover));
 });
+
+test("Devnet stays selected in the wallet, receipt and sandbox links without changing their actions", async () => {
+  const { appHref, sampleHref, exampleRoute } = await loadLib("payment-example");
+  const { balanceHref } = await loadLib("balance-example");
+  for (const path of [balanceHref("vip-sol", true), balanceHref("otc-usdc"), "/demo/", "/demo/?tab=links#actions", "/demo/?mode=permissions", sampleHref(), sampleHref(exampleRoute("direct"), "receipt")]) {
+    assert.equal(appHref(path, "mainnet-beta"), path);
+    assert.equal(appHref(path, null), path);
+    const devnet = appHref(path, "devnet");
+    const linked = new URL(devnet, "https://audren.xyz");
+    assert.equal(linked.searchParams.get("cluster"), "devnet");
+    assert.equal(appHref(devnet, "devnet"), devnet);
+    linked.searchParams.delete("cluster");
+    assert.equal(linked.pathname + linked.search + linked.hash, path);
+  }
+});
+
+test("Custom sample permissions expose a display report and only the current grant can be revoked", async () => {
+  const { createPermissionSample } = await loadLib("permission-checks");
+  const { WSOL_MINT } = await import("@audren-xyz/sdk");
+  const wasm = await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url));
+  const prover = await AudrenWasmProver.fromBytes(wasm);
+  const sample = createPermissionSample();
+  const options = {
+    targetAsset: { isNativeSol: true, mint: WSOL_MINT, symbol: "SOL", decimals: 9 },
+    cluster: "devnet", minAmount: 20_000_000_000n, rec: "Example recipient", purp: "Membership",
+    nowSec: 1_800_000_000, durationPreset: "7d", effectiveCadencePreset: "daily",
+    ttlPreset: "5m", snapshotKind: "live",
+  };
+  const run = (id) => structuredClone(sample({ kind: "prove", id, options }, prover));
+  const first = run(1);
+  assert.equal(first.verifiedOk, true);
+  assert.equal(first.sourceLabel, "synthetic_fixture");
+  assert.equal(first.grant.minAmount, options.minAmount);
+  assert.deepEqual(Object.keys(first.grant).sort(), ["minAmount", "mint", "purpose", "recipient"]);
+  for (const key of ["in1", "in2", "imt", "presentation", "controller", "verifier", "forestRoots"]) {
+    assert.equal(key in first, false, key);
+  }
+  options.minAmount = 10_000_000_000n;
+  const second = run(2);
+  assert.equal(second.grant.minAmount, options.minAmount);
+  assert.throws(() => sample({ kind: "revoke", id: 1 }, prover), /Run the sample again/);
+  const revoked = sample({ kind: "revoke", id: 2 }, prover);
+  assert.equal(revoked.revoked, true);
+  assert.match(revoked.revokeCheckDetail, /rejected.*revoked/);
+  assert.throws(() => sample({ kind: "revoke", id: 2 }, prover), /Run the sample again/);
+});
+
+test("The local live worker accepts cloned snapshot data and releases its grant when cleared", async () => {
+  const { createLivePermission, sampleSource } = await loadLib("permission-checks");
+  const { WSOL_MINT, deriveAssetId } = await import("@audren-xyz/sdk");
+  const prover = await AudrenWasmProver.fromBytes(await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url)));
+  const session = createLivePermission();
+  const targetAsset = { isNativeSol: true, mint: WSOL_MINT, symbol: "SOL", decimals: 9 };
+  const options = {
+    targetAsset, cluster: "devnet", minAmount: 10_000_000n, rec: "Recipient", purp: "Membership",
+    nowSec: 1_800_000_000, durationPreset: "7d", effectiveCadencePreset: "daily",
+    ttlPreset: "5m", snapshotKind: "live",
+  };
+  // Exercise the real worker boundary with synthetic notes only.
+  const { imt, sourceLabel, ...snapshot } = sampleSource(targetAsset, options.minAmount, deriveAssetId(new Uint8Array(32)));
+  assert.equal(sourceLabel, "synthetic_fixture");
+  const request = structuredClone({ kind: "prove", id: 42, options, source: { ...snapshot, spentNullifiers: [] } });
+  const report = structuredClone(session.evaluate(request, prover));
+  assert.equal(report.requestId, 42);
+  assert.equal(report.verifiedOk, true);
+  assert.ok(report.checks.every((check) => check.passed));
+  assert.equal(report.sourceLabel, "live_vault");
+  for (const key of ["in1", "in2", "imt", "presentation", "controller", "verifier", "forestRoots", "spentNullifiers"]) {
+    assert.equal(key in report, false, key);
+  }
+  assert.throws(() => session.evaluate({ kind: "revoke", id: 43 }, prover), /again/);
+  session.clear();
+  assert.throws(() => session.evaluate({ kind: "revoke", id: 42 }, prover), /again/);
+});
+
+test("The dual-asset demo returns only a local SOL and USDC summary", async () => {
+  const { createPermissionSample } = await loadLib("permission-checks");
+  const prover = await AudrenWasmProver.fromBytes(await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url)));
+  const result = createPermissionSample()({ kind: "portfolio", cluster: "devnet", recipient: "", purpose: "" }, prover);
+  assert.deepEqual(Object.keys(result).sort(), ["detail", "ok"]);
+  assert.equal(result.ok, true, result.detail);
+  assert.match(result.detail, /20 SOL.*10,000 USDC/);
+});

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ChevronDown } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
@@ -12,6 +12,20 @@ export function FaqExperience() {
   const [openId, setOpenId] = useState<string>("what-is-audren");
 
   const anchor = useRef("");
+  const clicked = useRef<HTMLButtonElement | null>(null);
+
+  // Collapsing a long answer above the next question can move the selected
+  // heading behind the sticky navigation. Leave it alone when it is in view.
+  useLayoutEffect(() => {
+    const question = clicked.current;
+    clicked.current = null;
+    if (!openId || !question || question.closest("article")?.id !== openId) return;
+    const { top, bottom } = question.getBoundingClientRect();
+    const header = document.querySelector(".site-header")?.getBoundingClientRect().bottom ?? 0;
+    if (top < header || bottom > window.innerHeight - 80) {
+      question.scrollIntoView({ block: "start" });
+    }
+  }, [openId]);
 
   useEffect(() => {
     const validIds = new Set(FAQ_ENTRIES.map((f) => f.id));
@@ -68,7 +82,14 @@ export function FaqExperience() {
                       className={s.faqQ}
                       aria-expanded={isOpen}
                       aria-controls={`faq-panel-${item.id}`}
-                      onClick={() => setOpenId(isOpen ? "" : item.id)}
+                      onClick={(event) => {
+                        clicked.current = event.currentTarget;
+                        const next = isOpen ? "" : item.id;
+                        setOpenId(next);
+                        const url = new URL(window.location.href);
+                        url.hash = next;
+                        window.history.replaceState(window.history.state, "", url);
+                      }}
                     >
                       <span>
                         <span className={s.faqCatTag}>{item.category}</span> {item.q}

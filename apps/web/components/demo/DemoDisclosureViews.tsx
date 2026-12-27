@@ -1,7 +1,10 @@
 "use client";
 
+import { formatBalance } from "@/lib/wallet-input";
+
 import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { appHref } from "@/lib/payment-example";
 import { BALANCE_EXAMPLES, balanceHref } from "@/lib/balance-example";
 import { SamplePaymentLinks } from "./SandboxPayment";
 import {
@@ -70,7 +73,6 @@ import { SAMPLES } from "@/lib/sandbox-examples";
 import {
   assetIdForToken,
   buildAuditorVerifyUrl,
-  formatCompactBalance,
   randomBytes,
   type ClusterId,
   type SavedOutgoingReceiptRecord,
@@ -132,7 +134,17 @@ interface ShareableTxItem {
   receipt: PaymentReceiptEnvelope;
 }
 
+// Keep only the selection and options when the user checks their bundle and
+// comes back. Receipt details and copy fallbacks unmount with the share panel.
+export function useShareDraft() {
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bundleLabel, setBundleLabel] = useState("Audren Payment Audit");
+  const [includeTxSig, setIncludeTxSig] = useState(false);
+  return { selectedIds, setSelectedIds, bundleLabel, setBundleLabel, includeTxSig, setIncludeTxSig };
+}
+
 export function ShareTxAuditPanel(props: {
+  draft: ReturnType<typeof useShareDraft>;
   cluster: ClusterId;
   rpc: SolanaRpcClient;
   wallet: AudrenWallet | null;
@@ -157,10 +169,8 @@ export function ShareTxAuditPanel(props: {
     onInspectInVerifier,
   } = props;
 
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [bundleLabel, setBundleLabel] = useState("Audren Payment Audit");
+  const { selectedIds, setSelectedIds, bundleLabel, setBundleLabel, includeTxSig, setIncludeTxSig } = props.draft;
   const [bundleError, setBundleError] = useState<string | null>(null);
-  const [includeTxSig, setIncludeTxSig] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [manualCopyFallback, setManualCopyFallback] = useState<{ label: string; value: string } | null>(null);
   const [recoveringOut, setRecoveringOut] = useState(false);
@@ -705,8 +715,8 @@ export function ShareTxAuditPanel(props: {
               style={{ fontSize: 12, padding: "6px 10px" }}
               onClick={() => {
                 setBundleError(null);
-                setSelectedIds((prev) =>
-                  prev.length > 0
+                setSelectedIds(
+                  validSelectedSet.size > 0
                     ? []
                     : shareableItems.slice(0, MAX_DISCLOSURE_BUNDLE_RECEIPTS).map((i) => i.id),
                 );
@@ -759,7 +769,7 @@ export function ShareTxAuditPanel(props: {
                     <div>
                       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                         <strong style={{ fontSize: 14.5, fontFamily: "var(--font-mono)" }}>
-                          {formatCompactBalance(item.amountAtomic, item.decimals, 6)} {item.symbol}
+                          {formatBalance(item.amountAtomic, item.decimals)} {item.symbol}
                         </strong>
                         <span style={{ fontSize: 12, color: "var(--ink-secondary)", fontWeight: 500 }}>
                           {item.label}
@@ -1027,14 +1037,18 @@ export function AuditorVerifierPanel(props: {
 
   // Trigger auto-verify ONCE per autoVerifyNonce bump (e.g. clicking "Verify" from Share TX or opening a #verify= link)
   useEffect(() => {
-    if (!autoVerifyNonce || autoVerifyNonce === lastAutoNonceRef.current) return;
+    if (!autoVerifyNonce || window.location.hash === "#sample-receipt") {
+      lastAutoNonceRef.current = 0;
+      return;
+    }
+    if (autoVerifyNonce === lastAutoNonceRef.current) return;
     const trimmed = draftInput.trim();
     if (!trimmed) return;
-    lastAutoNonceRef.current = autoVerifyNonce;
     const txKey = extractTxViewKeyFromUrl(trimmed);
     const dec = txKey ? decodeTxViewKey(txKey) : null;
     if (dec && dec.cluster !== cluster) return;
     const timer = window.setTimeout(() => {
+      lastAutoNonceRef.current = autoVerifyNonce;
       void runVerifyOnChain(trimmed, draftRecipient.trim());
     }, 0);
     return () => window.clearTimeout(timer);
@@ -1192,18 +1206,17 @@ export function AuditorVerifierPanel(props: {
   // fresh sample here without importing any data or verdict from the URL.
   const openSampleReceipt = useEffectEvent(() => {
     const button = paymentButton.current;
-    if (!button || draftInput || draftRecipient || verifying || report || autoVerifyNonce) return;
+    if (!button || verifying || report) return;
     runOfflineSingleTxSample(button, "USDC", true);
   });
 
   useEffect(() => {
     // The verification form mounts after the initial fragment navigation.
-    if (document.querySelector('main [role="alert"]')) return;
     if (window.location.hash === "#sample-receipt") {
       const frame = requestAnimationFrame(() => openSampleReceipt());
       return () => cancelAnimationFrame(frame);
     }
-    if (window.location.hash !== "#receipt-check") return;
+    if (window.location.hash !== "#receipt-check" || document.querySelector('main [role="alert"]')) return;
     const form = document.getElementById("receipt-check");
     form?.focus({ preventScroll: true });
     form?.scrollIntoView({ block: "start" });
@@ -1211,7 +1224,11 @@ export function AuditorVerifierPanel(props: {
 
   useEffect(() => {
     const panel = reportPanel.current;
-    if (!panel || !activeReport?.offlineSample) return;
+    if (!panel || !activeReport) return;
+    // An automatic check can finish while the user is editing a different field.
+    // Announce it, but leave their keyboard and reading position alone.
+    const focused = document.activeElement;
+    if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement || focused instanceof HTMLSelectElement) return;
     const { top, bottom } = panel.getBoundingClientRect();
     if (fromSandbox || top < 68 || bottom > window.innerHeight) panel.scrollIntoView({ block: "start" });
     panel.focus({ preventScroll: true });
@@ -1256,7 +1273,7 @@ export function AuditorVerifierPanel(props: {
       </button>
       {fromSandbox && (
         <Link
-          href={balanceHref("vip-sol", true)}
+          href={appHref(balanceHref("vip-sol", true), cluster)}
           prefetch={false}
           style={{ display: "inline-block", padding: "10px 12px", color: "var(--vault)", textDecoration: "underline", textUnderlineOffset: 3 }}
         >
@@ -1439,6 +1456,8 @@ export function AuditorVerifierPanel(props: {
         tabIndex={-1}
         role="region"
         aria-labelledby="verification-report-title"
+        aria-live="polite"
+        aria-busy={verifying}
         style={{
           background: "var(--sheet)",
           border: "1px solid var(--rule)",

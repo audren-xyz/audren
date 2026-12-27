@@ -15,3 +15,20 @@ CI=1 npx --yes pnpm@10 dev
 CI=1 npx --yes pnpm@10 check
 CI=1 npx --yes pnpm@10 deploy:dry-run
 ```
+
+## Wallet release checks
+
+Use the browser sandbox for offline examples. For transactions, use Devnet and a dedicated test wallet. Record the starting public and private balances, the fees, any new account rent and the final balances. Never put a recovery seed, passphrase, claim URL or viewing key in a report.
+
+- Check a narrow phone and a desktop. Navigate with the keyboard, deny clipboard access and test the manual copy fallback. Keep sensitive text hidden until the user chooses to reveal it.
+- Connect after entering a Shield amount. Wait for that wallet’s balance before enabling submission. With multiple token accounts, Max uses the default account. A first token deposit may pay rent for two shared accounts. Withdrawals do not refund that rent.
+- Check a valid quote, an unavailable gateway and a token the gateway cannot price. Changing the route must preserve the intended payment. A blank custom URL cannot authorize a payment. Check the fee and total again if the quoted terms change.
+- For Direct Self-Pay, the public wallet advances at least 0.07 SOL for a one-note proof or 0.105 SOL for two notes. The public wallet also needs a 0.0009 SOL reserve. The approval shows the actual advance. Compare the confirmed SOL return with the receipt. Fees and rent for new shared accounts can reduce the return.
+- Create and redeem a Claim Link, try it again, then load, pay from and close a Spending Card. Check both the public wallet and the Card after each step. Confirm that closed Cards stay closed.
+- Check partial withdrawal, whole-note exit and a balance split across more than two notes. Verify the recipient credit, fees and remaining private balance. Leave an amount empty to confirm that only an explicit Max chooses the largest withdrawal.
+- Start an offline balance proof during sync. Check a live one-note and two-note proof, edit the request and revoke a permission. A refresh must preserve a proof for unchanged terms. A changed request must clear the previous result.
+- Paste a recipient, let the quote settle and type a trailing space. The fee should remain visible. Tap the withdrawal destination label to focus the field and confirm the destination changes only when you choose Use my wallet. Select the same Card asset from its menu and the asset list.
+- Compare a slow Vault read, a failed read and a successfully synced empty Vault. Only the last should report an empty balance. A failed read should offer Retry sync and leave offline proofs available.
+- On a narrow phone, use Actions to jump to the selected tab and check that the URL, network and draft are intact. Confirm that Unlock focuses the passphrase field on a locked Vault.
+- After a swap quote failure, retry without retyping. Edit the amount, change the aggregator, then disconnect. Check that the old quote and any quote error disappear.
+- Verify the production routes and WASM checksum after deploying. Public site checks do not establish that real payments settled. Check transaction outcomes and resulting balances on the selected network separately.

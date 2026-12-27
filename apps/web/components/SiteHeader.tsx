@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowRight, ArrowUpRight, Menu, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUpRight, Menu, X } from "lucide-react";
 import { AUDREN } from "@/lib/protocol";
-import { sampleHref } from "@/lib/payment-example";
+import { appHref, sampleHref } from "@/lib/payment-example";
 
 export type NavSection =
   | "home"
@@ -22,6 +22,7 @@ export type NavSection =
 export interface SiteNavProps {
   current?: NavSection;
   sandboxHref?: string;
+  cluster?: "mainnet-beta" | "devnet";
 }
 
 const NAV_LINKS = [
@@ -66,7 +67,7 @@ export function SiteBrand({ home }: { home: boolean }) {
   );
 }
 
-function NavigationLinks({ current }: { current: NavSection }) {
+function NavigationLinks({ current, cluster }: SiteNavProps) {
   return (
     <>
       {NAV_LINKS.map(([route, label]) => (
@@ -82,7 +83,7 @@ function NavigationLinks({ current }: { current: NavSection }) {
       ))}
       <Link
         prefetch={false}
-        href="/demo/?mode=permissions"
+        href={appHref("/demo/?mode=permissions", cluster)}
         onNavigate={closeMenu}
         aria-current={current === "permissions" ? "page" : undefined}
       >
@@ -92,7 +93,19 @@ function NavigationLinks({ current }: { current: NavSection }) {
   );
 }
 
-export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: SiteNavProps) {
+type WalletTarget = "actions" | "vault-unlock" | "seed-backup-toggle";
+
+function jumpToWallet(id: WalletTarget) {
+  const target = document.getElementById(id);
+  if (!target) return;
+  const selected = target.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]:enabled');
+  (selected ?? target).focus({ preventScroll: true });
+  target.scrollIntoView({ block: id === "actions" ? "start" : "center" });
+}
+
+export function SiteHeader({ current = "home", sandboxHref = sampleHref(), cluster, walletTarget }: SiteNavProps & {
+  walletTarget?: WalletTarget;
+}) {
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -124,7 +137,7 @@ export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: Sit
         <SiteBrand home={current === "home"} />
 
         <nav className="header-nav" aria-label="Primary navigation">
-          <NavigationLinks current={current} />
+          <NavigationLinks current={current} cluster={cluster} />
         </nav>
 
         <div className="header-actions">
@@ -134,14 +147,21 @@ export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: Sit
           <a className="header-ghost-link" href={AUDREN.githubCore} target="_blank" rel="noreferrer">
             GitHub <ArrowUpRight size={13} />
           </a>
-          <Link
-            className={`header-demo-btn ${current === "demo" ? "is-active" : ""}`}
-            prefetch={false}
-            href="/demo/"
-            aria-current={current === "demo" ? "page" : undefined}
-          >
-            Open App <ArrowRight size={14} />
-          </Link>
+          {walletTarget ? (
+            <button
+              type="button"
+              className="header-demo-btn is-active"
+              aria-controls={walletTarget}
+              onClick={() => jumpToWallet(walletTarget)}
+            >
+              {walletTarget === "actions" ? "Actions" : walletTarget === "vault-unlock" ? "Unlock" : "Backup"}
+              <ArrowDown size={14} aria-hidden="true" />
+            </button>
+          ) : (
+            <Link className="header-demo-btn" prefetch={false} href={appHref("/demo/", cluster)}>
+              {current === "demo" || current === "permissions" ? "Wallet" : "Open App"} <ArrowRight size={14} />
+            </Link>
+          )}
         </div>
       </div>
 
@@ -169,8 +189,8 @@ export function SiteHeader({ current = "home", sandboxHref = sampleHref() }: Sit
         <button className="nav-close" type="button" popoverTarget="site-menu" popoverTargetAction="hide" onClick={returnToMenuButton}>
           <X size={16} aria-hidden="true" /> Close
         </button>
-        <NavigationLinks current={current} />
-        <Link href={sandboxHref} onNavigate={closeMenu}>
+        <NavigationLinks current={current} cluster={cluster} />
+        <Link href={appHref(sandboxHref, cluster)} onNavigate={closeMenu}>
           Browser sandbox
         </Link>
       </nav>

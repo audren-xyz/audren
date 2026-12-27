@@ -26,6 +26,8 @@ export interface DiscoveredAsset extends TokenDescriptor {
   publicBalance: bigint;
   /** Balance held specifically in the wallet's canonical Associated Token Account (used by Shield Max). */
   canonicalPublicBalance: bigint;
+  /** Undefined for native SOL or if the pool account listing failed. */
+  registeredTokenVault?: boolean;
   /** True when the RPC read for this asset's public balance failed (distinguishes RPC failure from genuine 0). */
   balanceUnavailable?: boolean;
   isNativeSol?: boolean;
@@ -34,6 +36,16 @@ export interface DiscoveredAsset extends TokenDescriptor {
   transferFeeMax?: bigint;
   transferFeeEpochUnknown?: boolean;
   unsupportedReason?: string;
+}
+
+export type AssetSnapshot = { owner: string | null; assets: DiscoveredAsset[] };
+
+/** Discovery can outlive an account change. Keep the asset list while withholding another wallet’s numbers. */
+export function assetsForWallet(snapshot: AssetSnapshot, connected: string | null): DiscoveredAsset[] {
+  if (snapshot.owner === connected) return snapshot.assets;
+  return snapshot.assets.map((asset) => ({
+    ...asset, publicBalance: 0n, canonicalPublicBalance: 0n, balanceUnavailable: Boolean(connected),
+  }));
 }
 
 type AssetDiscoveryRpc = Pick<
@@ -232,6 +244,12 @@ export async function discoverDynamicAssets(params: {
     }
   }
 
+  if (poolMints) {
+    const registered = new Set(poolMints.poolAccounts.map((account) => account.mint));
+    for (const asset of byKey.values()) {
+      if (!asset.isNativeSol) asset.registeredTokenVault = registered.has(asset.mint);
+    }
+  }
   // Wallet-held positive balances first (Native SOL leading), then the rest alphabetically.
   return Array.from(byKey.values()).sort((a, b) => {
     const aHas = a.publicBalance > 0n ? 1 : 0;

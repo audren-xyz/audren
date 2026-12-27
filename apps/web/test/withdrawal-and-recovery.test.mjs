@@ -98,7 +98,9 @@ const {
   removePendingDefiTicket,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
+  resolveMergeFeeQuote,
   resolveSpendFeeQuote,
+  withdrawalAmounts,
   resolveWithdrawalPlan,
   restoreCardTapFloorsLocked,
   selectAtomicOrSplitReclaimPlan,
@@ -340,6 +342,7 @@ test("Direct Self-Pay: a node that lags behind the funding never makes the walle
     const a = sessionChain({ funding: "landed", held: { lamports: 70_000_000n }, behind: true });
     const got = await recover(lagging, a.rpc);
     assert.deepEqual([got.sweptLamports, got.cleared.status, lagging.kept()], [69_995_000n, "cleared", null]);
+    assert.equal(got.sweepSignature, "sweep", "the receipt links the confirmed SOL return separately from settlement");
     assert.equal(a.chain.reads[0].minContextSlot, 4_000);
     assert.equal(a.chain.reads.at(-1).minContextSlot, a.chain.slot, "and it is forgotten only as of the transfer that emptied it");
 
@@ -2151,6 +2154,7 @@ test("Direct Self-Pay: Recover SOL returns everything a session holds and keeps 
   const open = start({ fundedSlot: 4_000, bufferNonce: "7", proofStateAddress: generateEd25519Signer().signer.publicKey }, { held: { lamports: 1_000_000n, buffer: 60_000_000n, proofState: 30_000_000n } });
   const all = await open.recover();
   assert.deepEqual([all.sweptLamports, open.chain.sent, all.cleared.status], [91_000_000n - 12_000n - 5_000n, 3, "cleared"]);
+  assert.equal(all.sweepSignature, "sweep", "a proof account close is not the SOL return");
   assert.deepEqual(open.chain.reads.map((read) => read.minContextSlot), [4_000, 5_001, 5_002, 5_003], "every read is at or after the transaction before it");
 
   // SOL from someone else does not show that the funding arrived, and SOL sent to a proof account's address opens none.
@@ -2558,4 +2562,56 @@ test("verifyDiscoveredCardOwnership accepts canonical Native SOL card while reje
     programId: PROGRAM_ID,
   });
   assert.equal(rejected.ok, false, "spoofed wotsRoot on canonical native SOL card must still fail ownership verification");
+});
+
+test("A failed swap discards only its own preparation, preserving a newer or confirmed ticket", async () => {
+  const { memoryStorage } = await import("./helpers/load-lib.mjs");
+  const storage = memoryStorage();
+  const ticket = {
+    cluster: "devnet", ticketAddress: "ticket-A", status: "prepared",
+    srcMint: "source", dstMint: "destination", expirySlot: "600", createdAtMs: 1,
+  };
+  const discard = () => removePendingDefiTicket(storage, "devnet", "ticket-A", ticket);
+  upsertPendingDefiTicket(storage, ticket);
+  assert.deepEqual(discard(), []);
+  const later = { ...ticket, createdAtMs: 2 };
+  upsertPendingDefiTicket(storage, later);
+  assert.deepEqual(discard(), [later]);
+  const live = { ...ticket, status: "open" };
+  upsertPendingDefiTicket(storage, live);
+  assert.deepEqual(discard(), [live]);
+  assert.deepEqual(loadPendingDefiTickets(storage), [live]);
+});
+
+test("A merge quotes only two notes and one output, separately from the unfinished payment", async () => {
+  const topTwo = [makeNote(USDC_MINT, 20_000_000n, 3), makeNote(USDC_MINT, 3_000_000n, 7)];
+  const calls = [];
+  const request = (...args) => {
+    calls.push(args);
+    return Promise.resolve({ totalFeeAtomic: "2400" });
+  };
+  await assert.rejects(() => resolveMergeFeeQuote(topTwo.slice(0, 1), () => 0, request), /two notes/);
+  const merge = await resolveMergeFeeQuote(topTwo, (notes) => { assert.equal(notes, topTwo); return 2; }, request);
+  assert.deepEqual(calls, [[SUITE_2IN_UNION, 2, 1]]);
+  assert.equal(merge.nOut, 1);
+  assert.equal(merge.quote.totalFeeAtomic, "2400");
+});
+
+test("Withdrawal totals include untouched notes, change, issuer fees and gateway fees exactly once", () => {
+  const plan = {
+    route: "full_exit", selectedTotal: 33_348_662n, privateChange: 0n, feeAmt: 0n,
+    pubOut: 33_348_662n, recipientNet: 33_348_662n,
+  };
+  assert.deepEqual(withdrawalAmounts(plan, 35_577_267n), { debit: 33_348_662n, remaining: 2_228_605n, issuerFee: 0n });
+  assert.deepEqual(withdrawalAmounts({
+    ...plan, route: "partial_spend_payout", selectedTotal: 20_000n, privateChange: 800n, feeAmt: 200n,
+    pubOut: 19_000n, recipientNet: 18_500n,
+  }, 25_000n), { debit: 19_200n, remaining: 5_800n, issuerFee: 500n });
+  for (const route of ["insufficient_balance", "blocked", "consolidate_first"]) {
+    assert.equal(withdrawalAmounts({ ...plan, route }, 35_577_267n), null);
+  }
+  assert.equal(withdrawalAmounts(null, 20n), null);
+  assert.equal(withdrawalAmounts(plan, 10n), null);
+  assert.equal(withdrawalAmounts({ ...plan, recipientNet: 0n }, plan.pubOut), null);
+  assert.equal(withdrawalAmounts({ ...plan, feeAmt: 1n }, plan.pubOut), null);
 });

@@ -696,18 +696,18 @@ export async function recoverDirectBurner(params: {
   programId: string;
   sinceSlot?: number;
   nowMs?: number;
-}): Promise<{ sweptLamports: bigint; cleared: ClearEmptyOutcome }> {
+}): Promise<{ sweptLamports: bigint; sweepSignature?: string; cleared: ClearEmptyOutcome }> {
   const { rpc, entry, burnerSigner, storage, programId, nowMs } = params;
   const decided = await fundingDecidedAt(rpc, entry, nowMs ?? Date.now());
   const minSlot = "slot" in decided ? Math.max(decided.slot, params.sinceSlot ?? 0) : params.sinceSlot;
-  const { sweptLamports, lastSlot } = await reclaimDirectBurnerOnChain({
+  const { sweptLamports, sweepSignature, lastSlot } = await reclaimDirectBurnerOnChain({
     rpc,
     burnerSigner,
     session: entry,
     programId,
     minSlot,
   });
-  return { sweptLamports, cleared: await safelyClearEmptyDirectBurner({ rpc, entry, storage, programId, nowMs, sinceSlot: lastSlot }) };
+  return { sweptLamports, sweepSignature, cleared: await safelyClearEmptyDirectBurner({ rpc, entry, storage, programId, nowMs, sinceSlot: lastSlot }) };
 }
 
 /** What closing one temporary account costs the session key: one signature plus the priority fee set below. */
@@ -725,7 +725,7 @@ export async function reclaimDirectBurnerOnChain(params: {
   session: Pick<PersistedDirectBurner, "pubkey" | "owner" | "bufferAddress" | "bufferNonce" | "proofStateAddress">;
   programId: string;
   minSlot?: number;
-}): Promise<{ sweptLamports: bigint; lastSlot?: number }> {
+}): Promise<{ sweptLamports: bigint; sweepSignature?: string; lastSlot?: number }> {
   const { rpc, burnerSigner, session, programId } = params;
   const payer = burnerSigner.publicKey;
   let lastSlot = params.minSlot;
@@ -753,9 +753,9 @@ export async function reclaimDirectBurnerOnChain(params: {
   }
   if (held.lamports <= 5_000n) return { sweptLamports: 0n, lastSlot };
   const sweptLamports = held.lamports - 5_000n;
-  ({ slot: lastSlot } = await rpc.sendAndConfirmLegacy({
+  const transfer = await rpc.sendAndConfirmLegacy({
     feePayer: burnerSigner,
     instructions: [buildSystemTransferIx({ from: payer, to: session.owner, lamports: sweptLamports })],
-  }));
-  return { sweptLamports, lastSlot };
+  });
+  return { sweptLamports, sweepSignature: transfer.signature, lastSlot: transfer.slot };
 }

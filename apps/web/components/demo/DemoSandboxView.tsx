@@ -22,6 +22,7 @@ export function DemoSandboxView(props: {
   async function handleCardClick() {
     if (cardBusy) return;
     setCardBusy(true);
+    setCardRes(null);
     setCardErr(null);
     try {
       setCardRes(await onRunCardTap());
@@ -35,6 +36,7 @@ export function DemoSandboxView(props: {
   async function handleChannelClick() {
     if (chanBusy) return;
     setChanBusy(true);
+    setChanRes(null);
     setChanErr(null);
     try {
       setChanRes(await onRunContactChannel());

@@ -64,7 +64,7 @@ export function resolveActiveGateway(params: {
   if (params.route === "gateway") return { url: params.defaultUrl, thirdPartyHost: null };
   const draft = checkGatewayUrl(params.customDraft);
   if (!draft.ok || draft.baseUrl !== params.customApplied) return { url: null, thirdPartyHost: null };
-  return { url: draft.baseUrl, thirdPartyHost: draft.host };
+  return { url: draft.baseUrl, thirdPartyHost: draft.baseUrl === params.defaultUrl ? null : draft.host };
 }
 
 /**
@@ -74,9 +74,12 @@ export function resolveActiveGateway(params: {
 export function linkedGatewayPrompt(
   param: string | null,
   dismissedParam: string | null,
+  defaultUrl?: string,
 ): { kind: "none" } | { kind: "confirm"; baseUrl: string; host: string } | { kind: "rejected"; reason: string } {
   if (!param || param === dismissedParam) return { kind: "none" };
   const check = checkGatewayUrl(param);
+  // Opening the network's own gateway never changes a route or grants consent.
+  if (check.ok && check.baseUrl === defaultUrl) return { kind: "none" };
   return check.ok ? { kind: "confirm", baseUrl: check.baseUrl, host: check.host } : { kind: "rejected", reason: check.reason };
 }
 
@@ -117,6 +120,9 @@ function explainGatewayAnswer(err: GatewayClientError): string {
   if (err.code === "GATEWAY_MALFORMED_RESPONSE") {
     return "The gateway's answer was not in the expected format, so the wallet ignored it.";
   }
+  if (err.status === 422 && err.code === "UNPRICED_MINT") {
+    return "This gateway says it cannot accept fees in this token. Choose another gateway or pay in SOL with Direct Self-Pay.";
+  }
   const ownWords = err.gatewayMessage ?? "";
   const base = `The gateway answered with an error (HTTP ${err.status}).`;
   return sanitizeRemoteText(ownWords, 240) ? `${base} ${gatewayReported(ownWords)}` : base;
@@ -142,9 +148,9 @@ function explainUnusableAnswer(err: HttpBoundsError): string {
 function explainRpcHttpError(err: SolanaRpcHttpError): string {
   if (err.status === 429) {
     const pause = err.retryAfterMs !== undefined ? ` It asked for a pause of ${Math.ceil(err.retryAfterMs / 1000)} s.` : "";
-    return `Solana RPC is limiting requests (HTTP 429) and still was after the wallet waited and asked again.${pause} Try again shortly, or use your own RPC endpoint.`;
+    return `Solana RPC is limiting requests (HTTP 429) after retries.${pause} Refresh your Vault shortly.`;
   }
-  return `Solana RPC answered with an error (HTTP ${err.status}).`;
+  return `Solana RPC could not complete the request (HTTP ${err.status}).`;
 }
 
 /**

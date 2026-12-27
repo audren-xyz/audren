@@ -5,12 +5,12 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { ArrowLeft, ArrowRight, CheckCircle2, Loader2, LockKeyhole, ShieldCheck } from "lucide-react";
 import { SUITE_2IN_UNION } from "@audren-xyz/sdk";
-import { BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, paymentGuideHref, sampleHref } from "@/lib/payment-example";
+import { appHref, BASE_FEE_SOL, exampleRoute, GATEWAY_EXAMPLE, paymentGuideHref, sampleHref } from "@/lib/payment-example";
 import { sampleIndexFor, SAMPLES } from "@/lib/sandbox-examples";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash } from "@/lib/protocol";
-import { useSampleWorker } from "./useSampleWorker";
+import { useProofWorker } from "./useProofWorker";
 import type { SandboxReply, SandboxRun } from "./sandbox.worker";
 import s from "./SandboxPayment.module.css";
 
@@ -38,7 +38,8 @@ function returningReceipt() {
 
 // A shared receipt URL can open in a new tab with no payment to return to.
 export function SamplePaymentLinks() {
-  const route = exampleRoute(useSearchParams().get("sampleFee"));
+  const params = useSearchParams();
+  const route = exampleRoute(params.get("sampleFee"));
   const [canReturn] = useState(() => lastReceipt?.openedReceipt === true);
   return (
     <div className={s.receiptLinks}>
@@ -47,7 +48,7 @@ export function SamplePaymentLinks() {
           <ArrowLeft size={15} aria-hidden="true" /> Back to payment
         </button>
       ) : (
-        <Link href={sampleHref(route)} prefetch={false}>Try a payment</Link>
+        <Link href={appHref(sampleHref(route), params.get("cluster"))} prefetch={false}>Try a payment</Link>
       )}
       <Link href={paymentGuideHref(route, "getting-started")} prefetch={false}>Setup &amp; fees</Link>
     </div>
@@ -113,7 +114,7 @@ export function SandboxPayment() {
   const [reply, setReply] = useState<Pick<SampleReceipt, "sampleIndex" | "result"> | null>(previous ?? null);
   const result = reply?.sampleIndex === sampleIndex ? reply.result : null;
   const [runs, setRuns] = useState(previous?.runs ?? 0);
-  const checkSample = useSampleWorker<SandboxRun, SandboxReply>(
+  const { run: checkSample } = useProofWorker<SandboxRun, SandboxReply>(
     createPaymentWorker,
     (input, prover) => prover.runSandboxSuite(input.suite, input.hasBob),
     (error) => ({ error: error instanceof Error ? error.message : "Could not run the sample proof." }),
@@ -261,12 +262,12 @@ export function SandboxPayment() {
             {sample.hasBob && (
               <>
                 <p className={s.receiptHint}>An accountant can check one receipt without seeing Alice’s balance.</p>
-                <Link className="btn-primary" prefetch={false} href={sampleHref(route, "receipt")} onNavigate={() => rememberReceipt(true)}>
+                <Link className="btn-primary" prefetch={false} href={appHref(sampleHref(route, "receipt"), params.get("cluster"))} onNavigate={() => rememberReceipt(true)}>
                   Check a sample receipt <ArrowRight size={15} aria-hidden="true" />
                 </Link>
               </>
             )}
-            <Link href="/demo/" className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={() => rememberReceipt()}>
+            <Link href={appHref("/demo/", params.get("cluster"))} className={sample.hasBob ? "btn-secondary" : "btn-primary"} onNavigate={() => rememberReceipt()}>
               Open live wallet
             </Link>
             <div className={s.guides}>

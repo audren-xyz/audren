@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy } from "lucide-react";
+import { useCopyText } from "./useCopyText";
 import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
@@ -236,7 +237,6 @@ initLeafData[9] = bump;           // PDA bump
 
 export function DevelopersExperience() {
   const [lang, setLang] = useState<LangId>("typescript");
-  const [copied, setCopied] = useState(false);
   const current = SNIPPETS[lang];
 
   useEffect(() => {
@@ -267,15 +267,8 @@ export function DevelopersExperience() {
     };
   }, []);
 
-  async function copyCode() {
-    try {
-      await navigator.clipboard.writeText(current.code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // clipboard unavailable
-    }
-  }
+  const { status: copyStatus, copy: copyCode } = useCopyText(current.code);
+  const copied = copyStatus === "copied";
 
   return (
     <div className={`page-shell ${s.page}`}>
@@ -360,7 +353,12 @@ export function DevelopersExperience() {
                   {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
                 </button>
               </div>
-              <pre className={s.codePre}>
+              {copyStatus === "manual" && (
+                <p role="status" style={{ padding: "12px 20px 0", color: "var(--paper)", fontSize: 14 }}>
+                  Clipboard blocked. Select the example below and copy it manually.
+                </p>
+              )}
+              <pre className={s.codePre} tabIndex={0}>
                 <code>{current.code}</code>
               </pre>
             </div>

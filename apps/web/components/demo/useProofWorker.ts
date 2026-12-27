@@ -4,11 +4,11 @@ import { useCallback, useEffect, useRef } from "react";
 import type { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import { loadVerifiedProver, yieldToPaint } from "./demo-types";
 
-// One worker per mounted sample, reused for reruns. Browsers without workers or where
+// One worker per mounted tool, reused for reruns. Browsers without workers or where
 // worker startup/dispatch fails BEFORE postMessage fall back to the main-thread prover.
 // Once a request has been dispatched via postMessage, errors retire the worker and settle
 // through `failure(error)` without replaying the dispatched request.
-export function useSampleWorker<Input, Output>(
+export function useProofWorker<Input, Output>(
   create: () => Worker,
   evaluate: (input: Input, prover: AudrenWasmProver) => Output,
   failure: (error: unknown) => Output,
@@ -33,17 +33,23 @@ export function useSampleWorker<Input, Output>(
     return worker.current;
   }, [create]);
 
+  const retire = useCallback(() => {
+    worker.current?.terminate();
+    worker.current = undefined;
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
     if (prewarm) getWorker();
     return () => {
       mounted.current = false;
-      worker.current?.terminate();
-      worker.current = undefined;
+      retire();
     };
-  }, [getWorker, prewarm]);
+  }, [getWorker, prewarm, retire]);
 
-  return (input: Input, finish: (data: Output) => void) => {
+  const run = (input: Input, finish: (data: Output) => void) => {
+    // A Vault refresh may finish after the user left the proof view.
+    if (!mounted.current) return;
     const task = getWorker();
     const fallback = async () => {
       task?.terminate();
@@ -73,12 +79,15 @@ export function useSampleWorker<Input, Output>(
     task.onmessage = ({ data }: MessageEvent<Output>) => {
       if (settled) return;
       settled = true;
+      task.onmessage = null;
+      task.onerror = null;
+      task.onmessageerror = null;
       if (mounted.current) finish(data);
     };
     task.onerror = (ev: ErrorEvent) =>
-      settleDispatchedFailure(new Error(ev?.message || "Sample worker failed after dispatch"));
+      settleDispatchedFailure(new Error(ev?.message || "Proof worker failed after dispatch"));
     task.onmessageerror = () =>
-      settleDispatchedFailure(new Error("Sample worker message deserialization failed after dispatch"));
+      settleDispatchedFailure(new Error("Proof worker message deserialization failed after dispatch"));
 
     try {
       task.postMessage(input);
@@ -91,4 +100,5 @@ export function useSampleWorker<Input, Output>(
       void fallback();
     }
   };
+  return { run, retire };
 }

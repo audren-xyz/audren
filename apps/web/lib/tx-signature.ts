@@ -64,3 +64,40 @@ export async function confirmSentTransaction(
     );
   }
 }
+
+/**
+ * A lost RPC reply can follow a successful send. The caller still checks the
+ * locally signed transaction with confirmSentTransaction, without sending a
+ * second payment or rebroadcasting bytes the endpoint did not acknowledge.
+ */
+export async function sendSignedWalletTransaction(
+  rpc: Pick<SolanaRpcClient, "sendRawTransaction">,
+  wire: Uint8Array,
+  signature: string,
+): Promise<{ acknowledged: boolean }> {
+  try {
+    await rpc.sendRawTransaction(wire, { expectedSignature: signature });
+    return { acknowledged: true };
+  } catch (error) {
+    // The SDK rejects invalid input locally. Simulation and bad-parameter
+    // refusals come before forwarding the transaction.
+    if (error instanceof RangeError || (
+      error instanceof Error && /^Solana RPC sendTransaction error \(-32(?:002|602)\):/.test(error.message)
+    )) throw error;
+    return { acknowledged: false };
+  }
+}
+
+/** A confirmed reclaim remains final even if the separate replacement step is interrupted. */
+export async function replaceCardInTwoSteps(
+  reclaim: () => Promise<string>,
+  replace: () => Promise<string>,
+): Promise<{ complete: true; signatures: string[] } | { complete: false; signatures: string[]; cause: unknown }> {
+  const reclaimed = await reclaim();
+  try {
+    const replacement = await replace();
+    return { complete: true, signatures: [reclaimed, replacement] };
+  } catch (cause) {
+    return { complete: false, signatures: [reclaimed], cause };
+  }
+}

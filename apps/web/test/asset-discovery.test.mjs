@@ -84,12 +84,14 @@ test("A mint that names itself USDC is shown by its address, never as USDC", asy
   const fake = assets.find((a) => a.mint === FAKE_USDC);
   assert.equal(fake.symbol, shortMintLabel(FAKE_USDC));
   assert.equal(fake.verified, false);
+  assert.equal(fake.registeredTokenVault, true);
   assert.equal(/usd/i.test(fake.name), false);
   assert.equal(tokenLabel(fake), `${shortMintLabel(FAKE_USDC)} (unverified)`);
 
   const real = assets.find((a) => a.mint === USDC_MINT);
   assert.equal(real.symbol, "USDC");
   assert.equal(real.verified, true);
+  assert.equal(real.registeredTokenVault, false, "registry membership does not imply the pool has opened a vault");
   assert.equal(tokenLabel(real), "USDC");
   assert.equal(assets.filter((a) => a.symbol === "USDC").length, 1);
 
@@ -123,5 +125,17 @@ test("Pool discovery failing leaves wallet and registry assets intact", async ()
   };
   const assets = await discoverDynamicAssets({ rpc, cluster: "mainnet-beta", walletAddress: null, programId: PID });
   assert.ok(assets.some((a) => a.mint === USDC_MINT));
+  assert.equal(assets.find((a) => a.mint === USDC_MINT).registeredTokenVault, undefined, "a failed listing is not evidence of a missing vault");
   assert.equal(assets.some((a) => a.mint === FAKE_USDC), false);
+});
+
+test("Public balances apply only to the connected wallet that requested the snapshot", async () => {
+  const { assetsForWallet } = await loadLib("asset-discovery");
+  const snapshot = { owner: "first", assets: [{ symbol: "SOL", publicBalance: 202n, canonicalPublicBalance: 101n }] };
+  assert.equal(assetsForWallet(snapshot, "first"), snapshot.assets);
+  const [pending] = assetsForWallet(snapshot, "next");
+  assert.deepEqual([pending.publicBalance, pending.canonicalPublicBalance, pending.balanceUnavailable], [0n, 0n, true]);
+  assert.equal(assetsForWallet({ ...snapshot, owner: null }, "first")[0].balanceUnavailable, true);
+  assert.equal(assetsForWallet(snapshot, null)[0].canonicalPublicBalance, 0n);
+  assert.equal(snapshot.assets[0].publicBalance, 202n);
 });

@@ -3,9 +3,9 @@ import { ArrowUpRight } from "lucide-react";
 import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
 import { SiteBrand, type SiteNavProps } from "@/components/SiteHeader";
-import { sampleHref } from "@/lib/payment-example";
+import { appHref, sampleHref } from "@/lib/payment-example";
 
-export function SiteFooter({ current, sandboxHref = sampleHref() }: SiteNavProps) {
+export function SiteFooter({ current, sandboxHref = sampleHref(), cluster }: SiteNavProps) {
   return (
     <footer className="site-footer">
       <div className="container footer-grid">
@@ -27,14 +27,14 @@ export function SiteFooter({ current, sandboxHref = sampleHref() }: SiteNavProps
 
         <div className="footer-links-group">
           <h2>Product</h2>
-          <Link href="/demo/" aria-current={current === "demo" ? "page" : undefined}>
-            Open App
+          <Link href={appHref("/demo/", cluster)}>
+            {current === "demo" || current === "permissions" ? "Wallet overview" : "Open App"}
           </Link>
-          <Link href={sandboxHref}>Try a payment</Link>
-          <Link href="/demo/?tab=links#actions">Claim Links</Link>
-          <Link href="/demo/?tab=card#actions">Everyday Spending Card</Link>
-          <Link href="/demo/?tab=defi#actions">Private DeFi</Link>
-          <Link href="/demo/?mode=permissions" aria-current={current === "permissions" ? "page" : undefined}>
+          <Link href={appHref(sandboxHref, cluster)}>Try a payment</Link>
+          <Link href={appHref("/demo/?tab=links#actions", cluster)}>Claim Links</Link>
+          <Link href={appHref("/demo/?tab=card#actions", cluster)}>Everyday Spending Card</Link>
+          <Link href={appHref("/demo/?tab=defi#actions", cluster)}>Private DeFi</Link>
+          <Link href={appHref("/demo/?mode=permissions", cluster)} aria-current={current === "permissions" ? "page" : undefined}>
             Proof Permissions
           </Link>
           <Link href="/how-it-works/" aria-current={current === "how-it-works" ? "page" : undefined}>

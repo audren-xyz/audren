@@ -152,16 +152,6 @@ export function parseSeedHex(hex: string): Uint8Array {
   return hexToBytes(clean);
 }
 
-export function formatCompactBalance(atomic: bigint, decimals: number, maxFrac = 4): string {
-  const formatted = formatTokenAmount(atomic, decimals, maxFrac);
-  if (atomic > 0n && formatted === "0") {
-    return maxFrac > 1 ? `<0.${"0".repeat(maxFrac - 1)}1` : "<1";
-  }
-  const [intPart, fracPart] = formatted.split(".");
-  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  return fracPart !== undefined ? `${groupedInt}.${fracPart}` : groupedInt;
-}
-
 /** True when `atomic` renders as a visible non-zero balance at 6-decimal display precision (preserves small 8-decimal holdings). */
 export function isDisplayableBalance(atomic: bigint, decimals: number): boolean {
   return atomic > 0n && formatTokenAmount(atomic, decimals, 6) !== "0";

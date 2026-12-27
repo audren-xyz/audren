@@ -57,3 +57,11 @@ export function sampleHref(route: FeeRoute = FEE_ROUTES[0], view: "payment" | "r
 export function paymentGuideHref(route: FeeRoute, section: "getting-started" | "security") {
   return route.id === "token" ? `/#${section}` : `/?fee=${route.id}#${section}`;
 }
+
+/** Carry only the selected network between app views, never wallet fragments or custom endpoints. */
+export function appHref(href: string, cluster?: string | null): string {
+  if (cluster !== "devnet") return href;
+  const url = new URL(href, "https://audren.xyz");
+  url.searchParams.set("cluster", "devnet");
+  return url.pathname + url.search + url.hash;
+}

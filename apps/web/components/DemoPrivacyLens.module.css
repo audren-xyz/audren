@@ -331,3 +331,9 @@
   color: #8ee0be;
 }
 
+
+@media (max-width: 520px) {
+  .lensBarRight, .lensTabs { width: 100%; }
+  .lensTabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lensBtn { min-height: 44px; }
+}

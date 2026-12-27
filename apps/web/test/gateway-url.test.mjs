@@ -144,15 +144,39 @@ test("An answer the wallet gave up on is described without the request path or t
 
 test("An HTTP error from the RPC endpoint is said as that, with the pause it asked for and without its method or body", () => {
   const limited = explainOperationError(new SolanaRpcHttpError(429, "Solana RPC getProgramAccounts HTTP 429: <html>Too Many Requests</html>", 12_000));
-  assert.equal(limited, "Solana RPC is limiting requests (HTTP 429) and still was after the wallet waited and asked again. It asked for a pause of 12 s. Try again shortly, or use your own RPC endpoint.");
-  assert.match(explainOperationError(new SolanaRpcHttpError(429, "Solana RPC getSlot HTTP 429: slow down")), /^Solana RPC is limiting requests \(HTTP 429\)[^0-9]*Try again shortly/);
+  assert.equal(limited, "Solana RPC is limiting requests (HTTP 429) after retries. It asked for a pause of 12 s. Refresh your Vault shortly.");
+  assert.match(explainOperationError(new SolanaRpcHttpError(429, "Solana RPC getSlot HTTP 429: slow down")), /^Solana RPC is limiting requests \(HTTP 429\)[^0-9]*Refresh your Vault shortly/);
   const down = explainOperationError(new SolanaRpcHttpError(503, "Solana RPC getSlot HTTP 503: error 7109 Custom(7109)"));
-  assert.equal(down, "Solana RPC answered with an error (HTTP 503).", "an error page is never read as a program error");
+  assert.equal(down, "Solana RPC could not complete the request (HTTP 503).", "an error page is never read as a program error");
   for (const text of [limited, down]) assert.equal(/getProgramAccounts|getSlot|html|7109/.test(text), false);
+  assert.equal(
+    explainOperationError(new SolanaRpcHttpError(502, "upstream error")),
+    "Solana RPC could not complete the request (HTTP 502).",
+  );
   const expiredBh = explainOperationError(new Error("Solana RPC sendTransaction error (-32002): Transaction blockhash expired before broadcast"));
   assert.match(expiredBh, /blockhash expired before broadcast/i);
   assert.doesNotMatch(expiredBh, /no funds moved|retry/i);
   // Compound multi-step errors mentioning blockhash expiry must NOT be overwritten with a generic retry string.
   const compoundErr = explainOperationError(new Error("Funds moved to escrow, then Solana RPC sendTransaction error (-32002): blockhash expired"));
   assert.match(compoundErr, /Funds moved to escrow/);
+});
+
+test("A gateway link matching the selected network's exact default needs no custom route or third-party label", () => {
+  for (const url of ["https://gateway.audren.xyz", "https://devnet-gateway.audren.xyz"]) {
+    assert.equal(linkedGatewayPrompt(url + "/", null, url).kind, "none");
+    assert.equal(linkedGatewayPrompt(url + "/relay", null, url).kind, "confirm");
+    assert.equal(linkedGatewayPrompt("https://operator.example", null, url).kind, "confirm");
+    const custom = { route: "custom", customDraft: url, customApplied: url, defaultUrl: url };
+    assert.deepEqual(resolveActiveGateway(custom), { url, thirdPartyHost: null });
+    assert.equal(resolveActiveGateway({ ...custom, customDraft: "" }).url, null);
+  }
+});
+
+test("An unsupported fee token points to another route without repeating operator configuration", () => {
+  const unpriced = new GatewayClientError(422, "UNPRICED_MINT", "not priced", undefined, "MINT_RATES_JSON");
+  const message = explainOperationError(unpriced);
+  assert.match(message, /another gateway/);
+  assert.match(message, /SOL with Direct Self-Pay/);
+  assert.doesNotMatch(message, /422|MINT_RATES_JSON/);
+  assert.match(explainOperationError(new GatewayClientError(422, "OTHER", "other")), /HTTP 422/);
 });

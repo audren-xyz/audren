@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { appHref } from "@/lib/payment-example";
 import { BALANCE_EXAMPLES, balanceHref } from "@/lib/balance-example";
 import { checkBalanceExample, type PreviewReport, type PreviewRequest } from "@/lib/permission-checks";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
-import { useSampleWorker } from "./useSampleWorker";
+import { useProofWorker } from "./useProofWorker";
 import styles from "./BalancePreview.module.css";
 
 function createBalanceWorker() {
@@ -14,7 +15,7 @@ function createBalanceWorker() {
 
 export function BalancePreview({ id, cluster }: PreviewRequest) {
   const example = BALANCE_EXAMPLES[id];
-  const checkSample = useSampleWorker<PreviewRequest, PreviewReport | null>(
+  const { run: checkSample } = useProofWorker<PreviewRequest, PreviewReport | null>(
     createBalanceWorker, checkBalanceExample, () => null,
   );
   const warning = useRef<HTMLParagraphElement>(null);
@@ -111,7 +112,7 @@ export function BalancePreview({ id, cluster }: PreviewRequest) {
             )}
           </details>
         )}
-        <Link href={balanceHref(id)} prefetch={false}>Set up a proof with my vault</Link>
+        <Link href={appHref(balanceHref(id), cluster)} prefetch={false}>Set up a proof with my vault</Link>
       </div>
     </section>
   );

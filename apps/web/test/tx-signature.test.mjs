@@ -87,3 +87,36 @@ test("A transaction that is not confirmed in time is looked up again, and sendin
     await assert.rejects(wait(timedOut, outcome), (e) => /signature sig-1/.test(e.message) && /may still have gone through/.test(e.message) && !/submit again/i.test(e.message));
   }
 });
+
+test("Lost send acknowledgement still tracks the signed payment. A rejected preflight remains an error", async () => {
+  const { sendSignedWalletTransaction } = await loadLib("tx-signature");
+  const bytes = new Uint8Array([9]);
+  const sent = [];
+  const transport = { sendRawTransaction: async (wire, options) => {
+    sent.push([wire, options.expectedSignature]);
+    throw new Error("connection closed after submission");
+  } };
+  assert.deepEqual(await sendSignedWalletTransaction(transport, bytes, "known-payment"), { acknowledged: false });
+  assert.deepEqual(sent, [[bytes, "known-payment"]]);
+  for (const error of [new RangeError("bad input"), new Error("Solana RPC sendTransaction error (-32002): Simulation failed"),
+    new Error("Solana RPC sendTransaction error (-32602): invalid parameters")]) {
+    await assert.rejects(sendSignedWalletTransaction({ sendRawTransaction: async () => { throw error; } }, bytes, "known-payment"), error);
+  }
+  const ok = { sendRawTransaction: async () => "known-payment" };
+  assert.deepEqual(await sendSignedWalletTransaction(ok, bytes, "known-payment"), { acknowledged: true });
+});
+
+test("Card replacement keeps the confirmed reclaim separate from a cancelled or uncertain second approval", async () => {
+  const { replaceCardInTwoSteps } = await loadLib("tx-signature");
+  let replaceCalls = 0;
+  const reclaim = async () => "closed";
+  const replace = async () => { replaceCalls++; return "opened"; };
+  const fail = async () => { throw new Error("reclaim unavailable"); };
+  await assert.rejects(replaceCardInTwoSteps(fail, replace), /reclaim unavailable/);
+  assert.equal(replaceCalls, 0);
+  for (const cause of [new Error("User declined"), new Error("Confirmation not available")]) {
+    const partial = await replaceCardInTwoSteps(reclaim, async () => { throw cause; });
+    assert.deepEqual(partial, { complete: false, signatures: ["closed"], cause });
+  }
+  assert.deepEqual(await replaceCardInTwoSteps(reclaim, replace), { complete: true, signatures: ["closed", "opened"] });
+});

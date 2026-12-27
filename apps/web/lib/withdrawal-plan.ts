@@ -110,7 +110,7 @@ function softPausedPlan(selection: NoteSelectionResult): PaymentPlan {
   return {
     route: "blocked",
     selection,
-    summary: "Soft Pause is active: only withdrawals of one or two whole notes are open, within the token’s withdrawal cap. Enter the exact value of your notes, or leave the amount blank.",
+    summary: "Soft Pause is active: only withdrawals of one or two whole notes are open, within the token’s withdrawal cap. Enter the exact value of your notes or choose Max available now.",
   };
 }
 
@@ -258,6 +258,18 @@ export interface ResolvedWithdrawalPlan {
   transferFeeMax?: bigint;
   transferFeeKey: string;
   summary: string;
+}
+
+/** Unselected notes and any private change both stay in the Vault. */
+export function withdrawalAmounts(
+  preview: Pick<ResolvedWithdrawalPlan, "route" | "selectedTotal" | "privateChange" | "recipientNet" | "pubOut" | "feeAmt"> | null,
+  balance: bigint,
+) {
+  if (!preview || (preview.route !== "full_exit" && preview.route !== "partial_spend_payout")) return null;
+  const debit = preview.selectedTotal - preview.privateChange;
+  const issuerFee = preview.pubOut - preview.recipientNet;
+  if (preview.recipientNet <= 0n || issuerFee < 0n || debit > balance || debit !== preview.pubOut + preview.feeAmt) return null;
+  return { debit, issuerFee, remaining: balance - debit };
 }
 
 function finalizeResolved(params: {
@@ -786,6 +798,17 @@ export function newImtShardsOf(ledger: Pick<AudrenLedgerState, "imt"> | null, no
   if (!ledger) return undefined;
   const nullifiers = notes.flatMap((n) => (n.nullifierBytes ? [n.nullifierBytes] : []));
   return nullifiers.length === 0 || nullifiers.length !== notes.length ? undefined : ledger.imt.countNewShards(nullifiers);
+}
+
+/** Combining always spends exactly the two chosen notes into one private output. */
+export async function resolveMergeFeeQuote<TQuote>(
+  topTwo: readonly RecoveredNote[], countNewShards: CountNewShards, fetchQuote: FetchSpendQuote<TQuote>,
+) {
+  if (topTwo.length !== 2) throw new Error("Combining needs two notes of the same asset.");
+  const newImtShards = countNewShards(topTwo);
+  const nOut = NOTES_CREATED.merge;
+  const quote = await fetchQuote(SUITE_2IN_UNION, newImtShards, nOut);
+  return { suiteId: SUITE_2IN_UNION as ProofSuiteId, quote, selection: null, newImtShards, nOut };
 }
 
 /** Asks for the price of a payment that spends notes of this kind and creates `nOut` notes. */
@@ -1907,8 +1930,16 @@ export function removePendingDefiTicket(
   storage: Storage | null,
   cluster: "mainnet-beta" | "devnet",
   ticketAddress: string,
+  preparedBy?: PendingDefiTicketRecord,
 ): PendingDefiTicketRecord[] {
   const existing = loadPendingDefiTickets(storage);
+  if (preparedBy) {
+    // Another tab or a sync may already have established that the escrow is
+    // open. A failed preparation must never erase that recovery record.
+    const current = existing.find((r) => r.cluster === cluster && r.ticketAddress === ticketAddress);
+    if (current?.status !== "prepared" || current.createdAtMs !== preparedBy.createdAtMs ||
+        current.expirySlot !== preparedBy.expirySlot || current.dstMint !== preparedBy.dstMint) return existing;
+  }
   const next = existing.filter((r) => !(r.cluster === cluster && r.ticketAddress === ticketAddress));
   try {
     savePendingDefiTicketsStrict(storage, next);
@@ -1929,8 +1960,9 @@ export async function removePendingDefiTicketLocked(
   storage: Storage | null,
   cluster: "mainnet-beta" | "devnet",
   ticketAddress: string,
+  preparedBy?: PendingDefiTicketRecord,
 ): Promise<PendingDefiTicketRecord[]> {
   return await runExclusive(DEFI_TICKETS_LOCK, () =>
-    removePendingDefiTicket(storage, cluster, ticketAddress),
+    removePendingDefiTicket(storage, cluster, ticketAddress, preparedBy),
   );
 }
