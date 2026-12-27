@@ -47,6 +47,7 @@ import {
   DEFAULT_PROGRAM_ID,
   MAGIC,
   PermissionProofVerifier,
+  PERMISSION_MAX_SLOTS_PER_SEC,
   SPEND_FLAGS,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
@@ -1277,7 +1278,9 @@ const permAns = permCtrl.answerRequest({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   imt: ledgerAfterDep.imt,
   in1: fProof1,
-  expiresAtSlot: liveSlotNow + BigInt(grant.proofTtlSec) * 3n,
+  // The request uses the deposit snapshot. Later transactions, especially direct
+  // proof uploads, must not extend its lifetime relative to that snapshot.
+  expiresAtSlot: snapBefore.slot + BigInt(grant.proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC,
   scopeId: 1,
   nowSec,
 });
@@ -1313,7 +1316,8 @@ assert.equal(
 // (keeping ledgerAfterDep's forest roots so verification passes the forest-root check and fails specifically on spent IMT!)
 const snapPostSpendImtOnly = {
   ...snapBefore,
-  slot: liveSlotNow,
+  // Hold time and the forest fixed, changing only the spent-note snapshot.
+  // The separate livePostSpendCheck above uses the actual current slot.
   imtShards: snapAfter.imtShards,
 };
 const directPostSpendCrypto = verifyMode3ThresholdProof({
@@ -1322,7 +1326,7 @@ const directPostSpendCrypto = verifyMode3ThresholdProof({
   forestRoots: ledgerAfterDep.forest.forestRoots(),
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   snapshot: snapPostSpendImtOnly,
-  currentSlot: liveSlotNow,
+  currentSlot: snapPostSpendImtOnly.slot,
   expected: {
     programId,
     mint: grant.mint,
