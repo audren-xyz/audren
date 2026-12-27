@@ -1696,7 +1696,7 @@ export function DemoExperience() {
   // A lookup started on a previous Card or tab must never take over a later selection.
   useLayoutEffect(() => {
     mintLookupSeq.current++;
-  }, [walletScope, mode, walletTab, selectedAssetKey, cardAssetKey, cardNonce, selectedDiscoveredCard?.address, opBusy]);
+  }, [walletScope, mode, walletTab, permissionsSubView, selectedAssetKey, cardAssetKey, cardNonce, selectedDiscoveredCard?.address, opBusy]);
   const assetScope = `${walletScope}:${activeAsset?.assetKey ?? ""}`;
   const cardScope = `${walletScope}:${activeCardAsset?.assetKey ?? ""}:${cardNonce}:${selectedDiscoveredCard?.address ?? ""}`;
   const [depositAmount, setDepositAmount] = useScopedDraft<string>(assetScope, "");
@@ -1724,7 +1724,9 @@ export function DemoExperience() {
   const [exitAmount, setExitAmount] = useScopedDraft<string | null>(assetScope, "");
   // A quote override belongs to one operation in one form. Changing tabs,
   // payer, recipient, amount or gateway retires that request, including Back.
-  useEffect(() => {
+  const walletDraftRevision = useRef(0);
+  useLayoutEffect(() => {
+    walletDraftRevision.current++;
     feeApprovals.current.clear();
     const previous = draftNotice.current;
     draftNotice.current = null;
@@ -3897,13 +3899,14 @@ export function DemoExperience() {
     }
   }
 
-  async function handleAddCustomMint(m: string, keepWalletSelection = false): Promise<void> {
+  async function handleAddCustomMint(m: string, onReady?: (mint: string) => void): Promise<void> {
     const seq = ++mintLookupSeq.current;
     const network = cluster === "devnet" ? "Devnet" : "Mainnet";
     let info;
     try {
       info = await rpc.getAccountInfo(m, "confirmed");
     } catch (error) {
+      if (seq !== mintLookupSeq.current || activeClusterRef.current !== cluster) return;
       throw new Error(`Could not verify mint ${shortMintLabel(m)} on ${network}. ${explainOperationError(error)}`);
     }
     if (seq !== mintLookupSeq.current || activeClusterRef.current !== cluster) return;
@@ -3919,21 +3922,31 @@ export function DemoExperience() {
     }
     const next = customMints.includes(m) ? customMints : [...customMints, m];
     setCustomMints(next);
-    let loaded = false;
+    // Superseded syncs never call onAssets. Only a completed discovery
+    // that actually omitted this mint should produce a lookup error.
+    let missing = false;
     await syncAll({
       extraMints: next,
       onAssets: (assets) => {
-        if (seq !== mintLookupSeq.current || !selectedAsset(assets, m)) return;
-        loaded = true;
-        if (!keepWalletSelection) {
-          setAssetFilterQuery("");
-          selectWalletAsset(m);
-        }
+        if (seq !== mintLookupSeq.current) return;
+        missing = !selectedAsset(assets, m);
+        if (!missing) onReady?.(m);
       },
     });
-    if (!loaded && seq === mintLookupSeq.current) {
+    if (missing && seq === mintLookupSeq.current) {
       throw new Error(`Could not load ${shortMintLabel(m)} on ${network}. Check your connection and try again.`);
     }
+  }
+
+  function addWalletMint(mint: string) {
+    const revision = walletDraftRevision.current;
+    return handleAddCustomMint(mint, (key) => {
+      // A late addition belongs in the list, but must not reset a newer
+      // amount, recipient or payment draft by changing its currency.
+      if (revision !== walletDraftRevision.current) return;
+      setAssetFilterQuery("");
+      selectWalletAsset(key);
+    });
   }
 
   async function handleRegisterStealthDir() {
@@ -8349,8 +8362,8 @@ export function DemoExperience() {
                   wallet={wallet}
                   ledger={ledger}
                   publicBalanceReady={Boolean(connectedPubkey) && !balancesPending}
-                  vaultStatus={vaultBalanceReady ? "ready" : syncError ? "unavailable"
-                    : vaultStorageStatus === "passphrase_required" || vaultStorageStatus === "locked" ? "locked" : "syncing"}
+                  vaultStatus={vaultStorageStatus === "passphrase_required" || (vaultStorageStatus === "locked" && !wallet)
+                    ? "locked" : vaultBalanceReady ? "ready" : syncError ? "unavailable" : "syncing"}
                   onVaultRead={publishVaultRead}
                   shieldedNotes={recoveredNotes}
                   allVaultNotes={allVaultNotes}
@@ -8388,7 +8401,7 @@ export function DemoExperience() {
                     router.replace(`/demo/?${params.toString()}`, { scroll: false });
                   }}
                   initialSample={searchParams.get("sample")}
-                  onAddCustomMint={(mint) => handleAddCustomMint(mint, true)}
+                  onAddCustomMint={handleAddCustomMint}
                   onSaveRecoveredOutgoing={(recs) => {
                     const merged = [...loadOutgoingReceipts(walletStore(), cluster), ...recs];
                     const res = saveOutgoingReceipts(walletStore(), cluster, merged);
@@ -8844,7 +8857,7 @@ export function DemoExperience() {
                     })}
                   </div>
                   <div style={{ marginTop: 10 }}>
-                    <MintField key={cluster} name="customAssetMint" disabled={Boolean(opBusy)} add={handleAddCustomMint} />
+                    <MintField key={cluster} name="customAssetMint" disabled={Boolean(opBusy)} add={addWalletMint} />
                   </div>
                 </div>
 
@@ -10135,7 +10148,7 @@ export function DemoExperience() {
                                   <CopyableId value={c.mint} display={sym} prefix="Token mint" copyLabel="Copy token mint" />
                                   <span>To manage this Card, check the mint on Solana and add it to Your assets.</span>
                                   <MintField name={`cardMint-${c.address}`} knownMint={c.mint} disabled={Boolean(opBusy)}
-                                    add={(mint) => handleAddCustomMint(mint, true)} />
+                                    add={handleAddCustomMint} />
                                 </div>
                               );
                             }

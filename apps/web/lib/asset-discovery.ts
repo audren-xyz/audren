@@ -43,6 +43,14 @@ export function selectedAsset<T extends Pick<DiscoveredAsset, "assetKey">>(asset
   return assets.find((asset) => asset.assetKey === key) ?? null;
 }
 
+/** Sort order is a suggestion only until the user sets proof terms. */
+export function proofAssetChoice<T extends Pick<DiscoveredAsset, "assetKey">>(
+  assets: readonly T[], chosen: string | null, preset: string | null,
+) {
+  const key = chosen ?? preset ?? assets[0]?.assetKey ?? NATIVE_SOL_ASSET_KEY;
+  return { key, asset: selectedAsset(assets, key) };
+}
+
 export type AssetSnapshot = { owner: string | null; assets: DiscoveredAsset[] };
 
 /** Discovery can outlive an account change. Keep the asset list while withholding another wallet’s numbers. */

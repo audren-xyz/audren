@@ -151,3 +151,18 @@ test("A partial refresh cannot substitute native SOL for a pending token or Card
   assert.equal(selectedAsset([sol, usdc, token], HONEST), token);
   assert.equal(selectedAsset([sol, usdc, token], NATIVE_SOL_ASSET_KEY), sol);
 });
+
+test("A typed minimum keeps its currency as proof options load, reorder or disappear", async () => {
+  const { proofAssetChoice, NATIVE_SOL_ASSET_KEY } = await loadLib("asset-discovery");
+  const sol = { assetKey: NATIVE_SOL_ASSET_KEY };
+  const usdc = { assetKey: USDC_MINT };
+  const custom = { assetKey: HONEST };
+  const draft = proofAssetChoice([sol, usdc], null, null);
+  assert.equal(draft.asset, sol);
+  assert.equal(proofAssetChoice([usdc, sol], null, null).asset, usdc);
+  assert.equal(proofAssetChoice([usdc, sol], draft.key, null).asset, sol);
+  assert.deepEqual(proofAssetChoice([usdc, sol], HONEST, USDC_MINT), { key: HONEST, asset: null });
+  assert.equal(proofAssetChoice([usdc, sol, custom], HONEST, USDC_MINT).asset, custom);
+  assert.deepEqual(proofAssetChoice([], null, USDC_MINT), { key: USDC_MINT, asset: null });
+  assert.deepEqual(proofAssetChoice([], null, null), { key: NATIVE_SOL_ASSET_KEY, asset: null });
+});

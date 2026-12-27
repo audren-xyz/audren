@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   SAMPLE_PRESETS, U64_MAX, formatThresholdDisplay, createPermissionSample, createLivePermission,
   type PermissionSampleRequest, type LivePermissionRequest, type PermissionReport, type PortfolioRequest, type PortfolioReport,
@@ -43,14 +43,14 @@ import {
   type DigestKb,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
-import { NATIVE_SOL_ASSET_KEY, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { NATIVE_SOL_ASSET_KEY, proofAssetChoice, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
 import { syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { AUDREN } from "@/lib/protocol";
 import { getVaultStorage } from "@/lib/vault-storage";
 import { largestTwoTotal } from "@/lib/note-quotes";
 import { parseStrictWebAmount } from "@/lib/withdrawal-plan";
 import { checkAmount, formatBalance } from "@/lib/wallet-input";
-import { fieldFeedback, FieldError, MintField } from "./WalletField";
+import { fieldFeedback, FieldError, MintField, useScopedDraft } from "./WalletField";
 import {
   assetIdForToken,
   isDisplayableBalance,
@@ -113,7 +113,7 @@ export function DemoPermissionsView(props: {
   onAuditorDraftRecipientChange: (next: string) => void;
   auditorAutoVerifyNonce: number;
   onInspectInVerifier: (payload: string) => void;
-  onAddCustomMint: (mint: string) => Promise<void>;
+  onAddCustomMint: (mint: string, onReady: (key: string) => void) => Promise<void>;
   onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
@@ -166,39 +166,29 @@ export function DemoPermissionsView(props: {
     return sortAssetsForDisplay(out);
   }, [discoveredAssets, shieldedNotes]);
 
-  const [selectedAssetKey, setSelectedAssetKey] = useState<string>("");
-
+  const [selectedAssetKey, setSelectedAssetKey] = useState<string | null>(null);
   const usdcMint = cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
-  const activeAsset = useMemo(() => {
-    const found = assetOptions.find((a) => a.assetKey === selectedAssetKey);
-    if (found) return found;
-    if (preset?.preferAsset === "usdc") {
-      // Matched by mint address: a symbol is text a token's creator chose.
-      return assetOptions.find((a) => !a.isNativeSol && a.mint === usdcMint) ?? null;
-    } else if (preset?.preferAsset === "sol") {
-      const sol = assetOptions.find((a) => a.assetKey === NATIVE_SOL_ASSET_KEY);
-      if (sol) return sol;
-    }
-    return assetOptions[0] ?? null;
-  }, [assetOptions, selectedAssetKey, preset, usdcMint]);
+  const presetKey = !preset ? null : preset.preferAsset === "usdc" ? usdcMint : NATIVE_SOL_ASSET_KEY;
+  const { key: proofAssetKey, asset: activeAsset } = proofAssetChoice(assetOptions, selectedAssetKey, presetKey);
 
-  // Before RPC discovery finishes, keep the offline example in its named
-  // currency. Never add a sample token or balance to the live asset list.
-  const offlineToken = !activeAsset && preset?.preferAsset === "usdc"
-    ? lookupWellKnownToken(usdcMint, cluster)
-    : undefined;
-  const sampleSymbol = offlineToken?.symbol ?? (preset?.preferAsset === "sol" ? "SOL" : undefined);
-  const vaultNotice = vaultStatus === "unavailable"
-    ? "Your live balance is unavailable. Retry sync or try an offline sample."
-    : vaultStatus === "locked"
-      ? "Open your Vault in Wallet to prove a live balance, or try an offline sample."
-      : vaultStatus === "syncing"
-        ? "Checking your Vault balance… You can try an offline sample while you wait."
-        : !activeAsset && !sampleSymbol
-          ? "Choose an available asset to prove a live balance, or try an offline sample."
-          : null;
+  // Only the currency the user picked can back a sample. A missing custom
+  // token must never turn a typed minimum into the same number of SOL.
+  const offlineToken = !activeAsset && proofAssetKey === usdcMint ? lookupWellKnownToken(usdcMint, cluster) : undefined;
+  const sampleAsset = activeAsset ?? (offlineToken
+    ? { ...offlineToken, isNativeSol: false }
+    : proofAssetKey === NATIVE_SOL_ASSET_KEY ? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true } : null);
+  const sampleSymbol = sampleAsset?.symbol;
+  const missingAsset = !sampleAsset;
+  const vaultNotice = missingAsset
+    ? `${shortMintLabel(proofAssetKey)} is unavailable. Add the mint again or choose another token to continue.`
+    : {
+        unavailable: "Your live balance is unavailable. Retry sync or try an offline sample.",
+        locked: "Open your Vault to prove a live balance, or try an offline sample.",
+        syncing: "Checking your Vault balance… You can try an offline sample while you wait.",
+        ready: null,
+      }[vaultStatus];
   function trySample() {
-    void runApproveAndVerify({ ...offlineToken, forceSynthetic: true });
+    void runApproveAndVerify({ forceSynthetic: true });
   }
 
   // Choosing a token for a sample says nothing about who owns it.
@@ -215,8 +205,7 @@ export function DemoPermissionsView(props: {
 
   const [recipient, setRecipient] = useState(() => preset?.recipient ?? "Institutional Desk");
   const [purpose, setPurpose] = useState(() => preset?.purpose ?? "Trading eligibility");
-  const [minThresholdInput, setMinThresholdInput] = useState(() => preset?.threshold ?? "100");
-  const [thresholdDirty, setThresholdDirty] = useState(() => Boolean(preset));
+  const [typedMinimum, setTypedMinimum] = useScopedDraft<string | null>(proofAssetKey, null);
   const [snapshotKind, setSnapshotKind] = useState<"live" | "historical">("live");
   const [durationPreset, setDurationPreset] = useState<DurationPreset>(() => preset?.duration ?? "30d");
   const [cadencePreset, setCadencePreset] = useState<CadencePreset>(() => preset?.cadence ?? "daily");
@@ -239,6 +228,24 @@ export function DemoPermissionsView(props: {
   const [portfolioBusy, setPortfolioBusy] = useState(false);
   const [portfolioResult, setPortfolioResult] = useState<(PortfolioReport & { terms: string }) | null>(null);
   const [revoking, setRevoking] = useState(false);
+
+  // A previous Add request may finish after the user edits the terms or
+  // completes a proof. Discovery can update the list, never the newer draft.
+  const mintChoiceSeq = useRef(0);
+  useLayoutEffect(() => {
+    mintChoiceSeq.current++;
+  }, [subView, selectedAssetKey, typedMinimum, recipient, purpose, snapshotKind, durationPreset, cadencePreset, ttlPreset, busy, revoking]);
+
+  function chooseProofAsset(key: string) {
+    mintChoiceSeq.current++;
+    setSelectedAssetKey(key);
+    setError(null);
+  }
+
+  function pinMinimum(value: string) {
+    chooseProofAsset(proofAssetKey);
+    setTypedMinimum(value);
+  }
 
   // Only the open live result can be revoked. Release its witnesses as soon
   // as it is replaced, dismissed or revoked. Unmount also terminates the worker.
@@ -304,15 +311,12 @@ export function DemoPermissionsView(props: {
     return formatTokenAmount(rounded > 0n ? rounded : half, activeAsset.decimals, activeAsset.decimals);
   }, [activeAsset, maxProvableLive]);
 
-  const effectiveThresholdInput =
-    !thresholdDirty && activeAsset && maxProvableLive > 0n
-      ? defaultRoundedThreshold
-      : minThresholdInput;
-
-  const thresholdDecimals = activeAsset?.decimals ?? offlineToken?.decimals ?? 9;
+  const effectiveThresholdInput = typedMinimum ?? (preset && proofAssetKey === presetKey
+    ? preset.threshold : maxProvableLive > 0n ? defaultRoundedThreshold : "100");
+  const thresholdDecimals = sampleAsset?.decimals ?? 9;
   const threshold = useMemo(
-    () => checkAmount(effectiveThresholdInput, thresholdDecimals),
-    [effectiveThresholdInput, thresholdDecimals],
+    () => checkAmount(missingAsset ? "" : effectiveThresholdInput, thresholdDecimals),
+    [missingAsset, effectiveThresholdInput, thresholdDecimals],
   );
   const parsedThreshold = activeAsset ? threshold.amount : 0n;
 
@@ -337,7 +341,7 @@ export function DemoPermissionsView(props: {
   // Never present a completed proof as the answer to another request. This
   // also covers changes during a run and automatic asset or balance refreshes.
   const terms = JSON.stringify([
-    cluster, activeAsset?.assetKey ?? offlineToken?.mint ?? NATIVE_SOL_ASSET_KEY, effectiveThresholdInput, recipient, purpose,
+    cluster, proofAssetKey, effectiveThresholdInput, recipient, purpose,
     snapshotKind, durationPreset, effectiveCadencePreset, ttlPreset,
   ]);
   if (activeResult && activeResult.terms !== terms) setActiveResult(null);
@@ -355,12 +359,10 @@ export function DemoPermissionsView(props: {
     forceSynthetic?: boolean;
     trigger?: "lower";
   }) {
-    if (busy || revoking) return;
+    if (busy || revoking || !sampleAsset) return;
     // Discovery can finish while the worker is proving. From this click onward,
     // these are the user's chosen terms, even if the suggested minimum changes.
-    setSelectedAssetKey(activeAsset?.assetKey ?? offlineToken?.mint ?? NATIVE_SOL_ASSET_KEY);
-    setMinThresholdInput(effectiveThresholdInput);
-    setThresholdDirty(true);
+    pinMinimum(effectiveThresholdInput);
     setBusy(true);
     setSampleBusy(Boolean(overrideOpts?.forceSynthetic));
     setError(null);
@@ -378,14 +380,10 @@ export function DemoPermissionsView(props: {
             decimals: overrideOpts.decimals ?? 6,
             isNativeSol: overrideOpts.isNativeSol ?? false,
           }
-        : activeAsset
-          ? { mint: activeAsset.mint, symbol: tokenLabel(activeAsset), decimals: activeAsset.decimals, isNativeSol: Boolean(activeAsset.isNativeSol) }
-          : {
-              mint: WSOL_MINT,
-              symbol: "SOL",
-              decimals: 9,
-              isNativeSol: true,
-            };
+        : {
+            mint: sampleAsset.mint, symbol: activeAsset ? tokenLabel(activeAsset) : sampleAsset.symbol,
+            decimals: sampleAsset.decimals, isNativeSol: Boolean(sampleAsset.isNativeSol),
+          };
 
       const minAmount =
         overrideOpts?.thresholdAtomic ??
@@ -482,7 +480,8 @@ export function DemoPermissionsView(props: {
   function runMode1ReceiptDemo() {
     setError(null);
     const demoW = AudrenWallet.fromSeed(randomBytes(32));
-    const asset = activeAsset ?? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true };
+    if (!sampleAsset) return;
+    const asset = sampleAsset;
     const aid = assetIdForToken(asset.mint, asset.isNativeSol);
     const amt = safeSampleAtomic(420n, asset.decimals);
     const amtDisplay = formatTokenAmount(amt, asset.decimals, Math.min(asset.decimals, 6));
@@ -578,7 +577,8 @@ export function DemoPermissionsView(props: {
 
     // Offline synthetic 3-invoice vendor audit sample (safe even for 17–18 decimal tokens: stays strictly <= u64::MAX)
     const demoW = AudrenWallet.fromSeed(randomBytes(32));
-    const asset = activeAsset ?? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true };
+    if (!sampleAsset) return;
+    const asset = sampleAsset;
     const aid = assetIdForToken(asset.mint, asset.isNativeSol);
     const mintStr = asset.isNativeSol ? "11111111111111111111111111111111" : asset.mint;
     const safeUnit = 10n ** BigInt(Math.min(asset.decimals, 12));
@@ -729,7 +729,7 @@ export function DemoPermissionsView(props: {
             <span style={{ color: "var(--ink)" }}>
               <strong>Single-payment receipt sample:</strong> Verify a single payment&apos;s exact amount without exposing the rest of your Vault.
             </span>
-            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy} onClick={() => void runMode1ReceiptDemo()}>
+            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy || missingAsset} onClick={() => void runMode1ReceiptDemo()}>
               Verify receipt sample
             </button>
           </div>
@@ -872,7 +872,7 @@ export function DemoPermissionsView(props: {
             <span style={{ color: "var(--ink)" }}>
               <strong>Single-payment receipt sample:</strong> Prove a single payment&apos;s exact amount without exposing the rest of your Vault.
             </span>
-            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy} onClick={() => void runMode1ReceiptDemo()}>
+            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy || missingAsset} onClick={() => void runMode1ReceiptDemo()}>
               Verify receipt sample
             </button>
           </div>
@@ -922,14 +922,11 @@ export function DemoPermissionsView(props: {
               aria-label="Select asset for Proof Permission"
               value={activeAsset?.assetKey ?? ""}
               disabled={assetOptions.length === 0}
-              onChange={(e) => {
-                setSelectedAssetKey(e.target.value);
-                setThresholdDirty(false);
-              }}
+              onChange={(e) => chooseProofAsset(e.target.value)}
               style={{ ...INPUT_STYLE, flex: "1 1 200px", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
             >
               {!activeAsset && (
-                <option value="">{sampleSymbol ? `${sampleSymbol} · sample only` : "Loading wallet & cluster assets…"}</option>
+                <option value="" disabled>{sampleSymbol ? `${sampleSymbol} · sample only` : `${shortMintLabel(proofAssetKey)} · unavailable`}</option>
               )}
               {ownedAssets.length > 0 && (
                 <optgroup label="Your Wallet & Shielded Vault">
@@ -958,21 +955,17 @@ export function DemoPermissionsView(props: {
                 type="button"
                 className="btn-secondary"
                 style={{ whiteSpace: "nowrap", fontSize: 12, padding: "8px 11px" }}
-                onClick={() => {
-                  setError(null);
-                  setMinThresholdInput(formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals));
-                  setThresholdDirty(true);
-                }}
+                onClick={() => pinMinimum(formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals))}
               >
                 Use live max ({formatBalance(maxProvableLive, activeAsset.decimals)} {tokenLabel(activeAsset)})
               </button>
             )}
           </div>
-          <MintField name="permissionCustomMint" add={async (mint) => {
-            await onAddCustomMint(mint);
-            setError(null);
-            setSelectedAssetKey(mint);
-            setThresholdDirty(false);
+          <MintField name="permissionCustomMint" add={(mint) => {
+            const seq = ++mintChoiceSeq.current;
+            return onAddCustomMint(mint, (key) => {
+              if (seq === mintChoiceSeq.current) chooseProofAsset(key);
+            });
           }} />
         </div>
 
@@ -987,11 +980,10 @@ export function DemoPermissionsView(props: {
               type="text"
               inputMode="decimal"
               value={effectiveThresholdInput}
+              disabled={missingAsset}
               onChange={(e) => {
-                setMinThresholdInput(e.target.value);
-                setThresholdDirty(true);
+                pinMinimum(e.target.value);
                 setActiveResult(null);
-                setError(null);
               }}
               style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
             />
@@ -1106,7 +1098,7 @@ export function DemoPermissionsView(props: {
                 type="button"
                 className="btn-primary"
                 ref={liveAction}
-                disabled={busy || !threshold.amount}
+                disabled={busy || missingAsset || !threshold.amount}
                 onClick={() => void runApproveAndVerify()}
                 style={{ flex: "1 1 200px", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
               >
@@ -1123,7 +1115,7 @@ export function DemoPermissionsView(props: {
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={busy || !threshold.amount}
+                disabled={busy || missingAsset || !threshold.amount}
                 ref={sampleAction}
                 onClick={trySample}
                 style={{ padding: "12px 14px", fontSize: 13 }}
@@ -1135,7 +1127,7 @@ export function DemoPermissionsView(props: {
             <button
               type="button"
               className="btn-primary"
-              disabled={busy || !threshold.amount}
+              disabled={busy || missingAsset || !threshold.amount}
               ref={sampleAction}
               onClick={trySample}
               style={{ width: "100%", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
@@ -1360,8 +1352,9 @@ export function DemoPermissionsView(props: {
           </summary>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
             {(() => {
-              const sampleDec = activeAsset?.decimals ?? 9;
-              const sampleSym = activeAsset ? tokenLabel(activeAsset) : "SOL";
+              if (!sampleAsset) return null;
+              const sampleDec = sampleAsset.decimals;
+              const sampleSym = activeAsset ? tokenLabel(activeAsset) : sampleAsset.symbol;
               const sampleAtomic = safeSampleAtomic(20n, sampleDec);
               const sampleLabel = formatTokenAmount(sampleAtomic, sampleDec, Math.min(sampleDec, 6));
               return (
@@ -1372,10 +1365,10 @@ export function DemoPermissionsView(props: {
                   style={{ fontSize: 12.5, padding: "8px 12px" }}
                   onClick={() =>
                     runApproveAndVerify({
-                      mint: activeAsset?.mint ?? WSOL_MINT,
+                      mint: sampleAsset.mint,
                       symbol: sampleSym,
                       decimals: sampleDec,
-                      isNativeSol: activeAsset?.isNativeSol ?? true,
+                      isNativeSol: Boolean(sampleAsset.isNativeSol),
                       thresholdAtomic: sampleAtomic,
                       recipientLabel: "Venue Eligibility Desk",
                       purposeLabel: "Minimum reserve check (sample fixture)",
@@ -1391,7 +1384,7 @@ export function DemoPermissionsView(props: {
             <button
               type="button"
               className="btn-secondary"
-              disabled={busy}
+              disabled={busy || missingAsset}
               style={{ fontSize: 12.5, padding: "8px 12px" }}
               onClick={runMode1ReceiptDemo}
             >
@@ -1400,7 +1393,7 @@ export function DemoPermissionsView(props: {
             <button
               type="button"
               className="btn-secondary"
-              disabled={busy}
+              disabled={busy || (missingAsset && !(wallet && ledger && shieldedNotes.length))}
               style={{ fontSize: 12.5, padding: "8px 12px" }}
               onClick={runMultiTxBundleDemo}
             >
