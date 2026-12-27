@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  SAMPLE_PRESETS, U64_MAX, formatThresholdDisplay, createPermissionSample, createLivePermission,
+  SAMPLE_PRESETS, U64_MAX, formatThresholdDisplay, sampleMinimumInput, suggestedProofMinimum, createPermissionSample, createLivePermission,
   type PermissionSampleRequest, type LivePermissionRequest, type PermissionReport, type PortfolioRequest, type PortfolioReport,
   type CadencePreset, type DurationPreset, type ProofTtlPreset,
 } from "@/lib/permission-checks";
@@ -113,7 +113,7 @@ export function DemoPermissionsView(props: {
   onAuditorDraftRecipientChange: (next: string) => void;
   auditorAutoVerifyNonce: number;
   onInspectInVerifier: (payload: string) => void;
-  onAddCustomMint: (mint: string, onReady: (key: string) => void) => Promise<void>;
+  onAddCustomMint: (mint: string, onReady: (key: string) => void) => Promise<boolean>;
   onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
@@ -179,8 +179,11 @@ export function DemoPermissionsView(props: {
     : proofAssetKey === NATIVE_SOL_ASSET_KEY ? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true } : null);
   const sampleSymbol = sampleAsset?.symbol;
   const missingAsset = !sampleAsset;
+  const proofLedger = activeAsset?.detailsUnavailable ? null : ledger;
   const vaultNotice = missingAsset
     ? `${shortMintLabel(proofAssetKey)} is unavailable. Add the mint again or choose another token to continue.`
+    : activeAsset?.detailsUnavailable && vaultStatus === "ready"
+      ? "Retry token sync before proving your live balance. Offline samples are still available."
     : {
         unavailable: "Your live balance is unavailable. Retry sync or try an offline sample.",
         locked: "Open your Vault to prove a live balance, or try an offline sample.",
@@ -242,11 +245,6 @@ export function DemoPermissionsView(props: {
     setError(null);
   }
 
-  function pinMinimum(value: string) {
-    chooseProofAsset(proofAssetKey);
-    setTypedMinimum(value);
-  }
-
   // Only the open live result can be revoked. Release its witnesses as soon
   // as it is replaced, dismissed or revoked. Unmount also terminates the worker.
   useEffect(() => {
@@ -292,39 +290,46 @@ export function DemoPermissionsView(props: {
     return keepVisibleOnRotation([report]);
   }, [activeResult]);
 
-  // Default to a clean, rounded threshold strictly below the 2-note provable balance so the
-  // default lower bound never exposes the user's exact Vault balance.
-  const maxProvableLive = useMemo(() => {
-    if (!activeAsset || vaultStatus !== "ready") return 0n;
+  // A failed refresh leaves the suggested minimum intact. Only a current
+  // read can enable Use live max or a proof from the Vault.
+  const hasVaultRead = !!lastLedger && (vaultStatus === "ready" || vaultStatus === "unavailable");
+  const lastProvable = useMemo(() => {
+    if (!activeAsset || !hasVaultRead) return 0n;
     const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
     const matching = shieldedNotes.filter((n) => n.assetId[0] === aid[0] && n.assetId[1] === aid[1]);
     return matching.length > 0 ? largestTwoTotal(matching) : 0n;
-  }, [activeAsset, shieldedNotes, vaultStatus]);
+  }, [activeAsset, shieldedNotes, hasVaultRead]);
+  const maxProvableLive = proofLedger ? lastProvable : 0n;
 
-  const defaultRoundedThreshold = useMemo(() => {
-    if (!activeAsset || maxProvableLive <= 0n) return "";
-    const half = maxProvableLive / 2n;
-    if (half <= 0n) return formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals);
-    const digits = half.toString();
-    const magnitude = 10n ** BigInt(digits.length - 1);
-    const rounded = BigInt(digits[0]) * magnitude;
-    return formatTokenAmount(rounded > 0n ? rounded : half, activeAsset.decimals, activeAsset.decimals);
-  }, [activeAsset, maxProvableLive]);
-
-  const effectiveThresholdInput = typedMinimum ?? (preset && proofAssetKey === presetKey
-    ? preset.threshold : maxProvableLive > 0n ? defaultRoundedThreshold : "100");
   const thresholdDecimals = sampleAsset?.decimals ?? 9;
+  const { suggestedMinimum, defaultMinimumInput } = useMemo(() => {
+    const amount = suggestedProofMinimum(lastProvable);
+    return {
+      suggestedMinimum: amount,
+      defaultMinimumInput: amount > 0n ? formatTokenAmount(amount, thresholdDecimals) : sampleMinimumInput(thresholdDecimals),
+    };
+  }, [lastProvable, thresholdDecimals]);
+  const effectiveThresholdInput = typedMinimum ?? (preset && proofAssetKey === presetKey
+    ? preset.threshold : defaultMinimumInput);
   const threshold = useMemo(
     () => checkAmount(missingAsset ? "" : effectiveThresholdInput, thresholdDecimals),
     [missingAsset, effectiveThresholdInput, thresholdDecimals],
   );
   const parsedThreshold = activeAsset ? threshold.amount : 0n;
 
+  function pinMinimum(value?: string) {
+    // Editing the recipient or duration before the first Vault read does
+    // not choose the sample's currency or amount. Explicit inputs always win.
+    if (value === undefined && !hasVaultRead) return;
+    chooseProofAsset(proofAssetKey);
+    setTypedMinimum(value ?? effectiveThresholdInput);
+  }
+
   const liveSelectionResult = useMemo(() => {
-    if (!activeAsset || !wallet || !ledger || parsedThreshold <= 0n) return null;
+    if (!activeAsset || !wallet || !proofLedger || parsedThreshold <= 0n) return null;
     const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
     return selectSpendableNotes(shieldedNotes, aid, parsedThreshold);
-  }, [activeAsset, wallet, ledger, parsedThreshold, shieldedNotes]);
+  }, [activeAsset, wallet, proofLedger, parsedThreshold, shieldedNotes]);
 
   const liveEligibleSelection = liveSelectionResult?.ok ? liveSelectionResult : null;
   const needsNoteConsolidation = Boolean(
@@ -336,6 +341,7 @@ export function DemoPermissionsView(props: {
       liveSelectionResult.needsConsolidation,
   );
   const isLiveBacked = Boolean(liveEligibleSelection);
+  const fullBalanceMinimum = isLiveBacked && parsedThreshold === activeAsset?.shieldedBalance;
   const effectiveCadencePreset: CadencePreset = durationPreset === "once" ? "once" : cadencePreset;
 
   // Never present a completed proof as the answer to another request. This
@@ -405,7 +411,7 @@ export function DemoPermissionsView(props: {
         return;
       }
 
-      if (!wallet || !ledger) throw new Error("Refresh your Vault before proving a live balance.");
+      if (!wallet || !proofLedger) throw new Error("Refresh your Vault before proving a live balance.");
       // When proving live holdings, refresh ledger state and chain slot together so roots,
       // IMT shards, and slot come from one consistent live snapshot.
       const aid = assetIdForToken(targetAsset.mint, targetAsset.isNativeSol);
@@ -424,7 +430,7 @@ export function DemoPermissionsView(props: {
         );
       }
       const slot = BigInt(liveSlot);
-      const sourceDetail = `Verified against your Vault at Solana slot #${slot.toString()}. This proof shows that you meet the minimum and keeps the exact balance private.`;
+      const sourceDetail = `Verified against your Vault at Solana slot #${slot.toString()}. The verifier sees the minimum you set. Any amount above it stays private.`;
       const forestRoots = freshLedger.forest.forestRoots();
       const forestBasePos = freshLedger.forest.forestBasePos();
       const forestSeq = freshLedger.forest.nextSeq;
@@ -484,7 +490,7 @@ export function DemoPermissionsView(props: {
     const asset = sampleAsset;
     const aid = assetIdForToken(asset.mint, asset.isNativeSol);
     const amt = safeSampleAtomic(420n, asset.decimals);
-    const amtDisplay = formatTokenAmount(amt, asset.decimals, Math.min(asset.decimals, 6));
+    const amtDisplay = formatTokenAmount(amt, asset.decimals);
     const rho = digestFromSeed("AUDR-DEMO-RECEIPT|", randomBytes(32));
     const cm = hashNoteU64(demoW.ownerPk, rho, amt, aid);
     const f = new RedundantForestClient();
@@ -853,7 +859,7 @@ export function DemoPermissionsView(props: {
                   : "Sample mode:"}
           </strong>}{" "}
           {isLiveBacked
-            ? `Backed by ${formatBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals)} ${tokenLabel(activeAsset!)} across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"}${activeAsset!.shieldedBalance > liveEligibleSelection!.totalSelected ? ` (of ${formatBalance(activeAsset!.shieldedBalance, activeAsset!.decimals)} total in your Vault; up to 2 largest notes = ${formatBalance(maxProvableLive, activeAsset!.decimals)} provable in one proof)` : ""} — proves ≥ your chosen minimum while keeping your exact balance hidden.`
+            ? `Backed by ${formatBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals)} ${tokenLabel(activeAsset!)} across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"}${activeAsset!.shieldedBalance > liveEligibleSelection!.totalSelected ? ` (of ${formatBalance(activeAsset!.shieldedBalance, activeAsset!.decimals)} total in your Vault; up to 2 largest notes = ${formatBalance(maxProvableLive, activeAsset!.decimals)} provable in one proof)` : ""}. The verifier sees the minimum you set. Any amount above it stays private.`
             : vaultNotice
               ? vaultNotice
             : !activeAsset && sampleSymbol
@@ -903,11 +909,11 @@ export function DemoPermissionsView(props: {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
             <span style={{ color: "var(--muted)" }}>Recipient</span>
-            <input name="permissionRecipient" type="text" value={recipient} onChange={(e) => setRecipient(e.target.value)} style={INPUT_STYLE} />
+            <input name="permissionRecipient" type="text" value={recipient} onChange={(e) => { pinMinimum(); setRecipient(e.target.value); }} style={INPUT_STYLE} />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
             <span style={{ color: "var(--muted)" }}>Purpose</span>
-            <input name="permissionPurpose" type="text" value={purpose} onChange={(e) => setPurpose(e.target.value)} style={INPUT_STYLE} />
+            <input name="permissionPurpose" type="text" value={purpose} onChange={(e) => { pinMinimum(); setPurpose(e.target.value); }} style={INPUT_STYLE} />
           </label>
         </div>
 
@@ -954,7 +960,7 @@ export function DemoPermissionsView(props: {
               <button
                 type="button"
                 className="btn-secondary"
-                style={{ whiteSpace: "nowrap", fontSize: 12, padding: "8px 11px" }}
+                style={{ maxWidth: "100%", overflowWrap: "anywhere", minHeight: 44, fontSize: 12, padding: "8px 11px" }}
                 onClick={() => pinMinimum(formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals))}
               >
                 Use live max ({formatBalance(maxProvableLive, activeAsset.decimals)} {tokenLabel(activeAsset)})
@@ -977,6 +983,7 @@ export function DemoPermissionsView(props: {
             <input
               name="permissionMinThreshold"
               {...fieldFeedback("permissionMinThreshold", threshold.error)}
+              {...(fullBalanceMinimum ? { "aria-describedby": "permission-minimum-notice" } : {})}
               type="text"
               inputMode="decimal"
               value={effectiveThresholdInput}
@@ -999,7 +1006,7 @@ export function DemoPermissionsView(props: {
                   aria-pressed={snapshotKind === k}
                   className={snapshotKind === k ? "btn-primary" : "btn-secondary"}
                   style={{ padding: "8px 11px", fontSize: 12.5 }}
-                  onClick={() => setSnapshotKind(k)}
+                  onClick={() => { pinMinimum(); setSnapshotKind(k); }}
                 >
                   {k === "live" ? "Live" : "Historical"}
                 </button>
@@ -1010,7 +1017,7 @@ export function DemoPermissionsView(props: {
 
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <span style={{ fontSize: 12.5, color: "var(--muted)" }}>Permission duration</span>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+          <div className="proof-duration-options">
             {(
               [
                 ["once", "Once"],
@@ -1027,7 +1034,7 @@ export function DemoPermissionsView(props: {
                 aria-pressed={durationPreset === id}
                 className={durationPreset === id ? "btn-primary" : "btn-secondary"}
                 style={{ padding: "8px 8px", fontSize: 12.5 }}
-                onClick={() => setDurationPreset(id)}
+                onClick={() => { pinMinimum(); setDurationPreset(id); }}
               >
                 {label}
               </button>
@@ -1058,7 +1065,7 @@ export function DemoPermissionsView(props: {
                     aria-pressed={effectiveCadencePreset === id}
                     className={effectiveCadencePreset === id ? "btn-primary" : "btn-secondary"}
                     style={{ padding: "8px 8px", fontSize: 12.5, opacity: disabled ? 0.45 : 1 }}
-                    onClick={() => setCadencePreset(id)}
+                    onClick={() => { pinMinimum(); setCadencePreset(id); }}
                   >
                     {label}
                   </button>
@@ -1082,7 +1089,7 @@ export function DemoPermissionsView(props: {
                   aria-pressed={ttlPreset === id}
                   className={ttlPreset === id ? "btn-primary" : "btn-secondary"}
                   style={{ padding: "8px 8px", fontSize: 12.5 }}
-                  onClick={() => setTtlPreset(id)}
+                  onClick={() => { pinMinimum(); setTtlPreset(id); }}
                 >
                   {label}
                 </button>
@@ -1091,6 +1098,25 @@ export function DemoPermissionsView(props: {
           </div>
         </div>
 
+        {fullBalanceMinimum && activeAsset && (
+          <div id="permission-full-minimum" className="proof-minimum-note">
+            <span role="status" id="permission-minimum-notice">
+              The verifier sees this minimum. It equals your full {tokenLabel(activeAsset)} balance in this Vault.
+            </span>
+            {suggestedMinimum > 0n && suggestedMinimum < parsedThreshold && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  pinMinimum(defaultMinimumInput);
+                  liveAction.current?.focus({ preventScroll: true });
+                }}
+              >
+                Use {formatThresholdDisplay(suggestedMinimum, activeAsset.decimals, tokenLabel(activeAsset))} instead
+              </button>
+            )}
+          </div>
+        )}
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           {isLiveBacked ? (
             <>
@@ -1098,6 +1124,7 @@ export function DemoPermissionsView(props: {
                 type="button"
                 className="btn-primary"
                 ref={liveAction}
+                aria-describedby={fullBalanceMinimum ? "permission-minimum-notice" : undefined}
                 disabled={busy || missingAsset || !threshold.amount}
                 onClick={() => void runApproveAndVerify()}
                 style={{ flex: "1 1 200px", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
@@ -1108,7 +1135,15 @@ export function DemoPermissionsView(props: {
                   </>
                 ) : (
                   <>
-                    <ShieldCheck size={15} /> Prove my live balance
+                    <ShieldCheck size={15} />
+                    <span style={{ overflowWrap: "anywhere" }}>
+                      Prove my live balance{" "}
+                      {activeAsset && (
+                        <span style={{ display: "inline-block", maxWidth: "100%" }}>
+                          ≥&nbsp;{formatThresholdDisplay(parsedThreshold, activeAsset.decimals, tokenLabel(activeAsset))}
+                        </span>
+                      )}
+                    </span>
                   </>
                 )}
               </button>
@@ -1356,7 +1391,7 @@ export function DemoPermissionsView(props: {
               const sampleDec = sampleAsset.decimals;
               const sampleSym = activeAsset ? tokenLabel(activeAsset) : sampleAsset.symbol;
               const sampleAtomic = safeSampleAtomic(20n, sampleDec);
-              const sampleLabel = formatTokenAmount(sampleAtomic, sampleDec, Math.min(sampleDec, 6));
+              const sampleLabel = formatTokenAmount(sampleAtomic, sampleDec);
               return (
                 <button ref={lowerSampleAction}
                   type="button"

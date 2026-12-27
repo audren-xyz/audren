@@ -122,6 +122,33 @@ test("Devnet stays selected in the wallet, receipt and sandbox links without cha
   }
 });
 
+test("The offline proof starts with a valid amount at every supported precision", async () => {
+  const { sampleMinimumInput, U64_MAX } = await loadLib("permission-checks");
+  const { checkAmount } = await loadLib("wallet-input");
+  for (let decimals = 0; decimals <= 18; decimals++) {
+    const input = sampleMinimumInput(decimals);
+    assert.equal(input, decimals === 18 ? "1" : "100");
+    const checked = checkAmount(input, decimals);
+    assert.equal(checked.error, null);
+    assert.ok(checked.amount > 0n && checked.amount <= U64_MAX);
+  }
+});
+
+test("Proof minimum suggestions share less when a smaller positive amount exists", async () => {
+  const { suggestedProofMinimum, formatThresholdDisplay, U64_MAX } = await loadLib("permission-checks");
+  for (const [balance, expected] of [
+    [0n, 0n], [1n, 1n], [2n, 1n], [9n, 4n], [29n, 10n], [5_613_000n, 2_000_000n],
+    [U64_MAX, 9_000_000_000_000_000_000n],
+  ]) {
+    const minimum = suggestedProofMinimum(balance);
+    assert.equal(minimum, expected);
+    if (balance > 1n) assert.ok(minimum > 0n && minimum < balance);
+  }
+  assert.equal(formatThresholdDisplay(1n, 9, "SOL"), "1 lamport");
+  assert.equal(formatThresholdDisplay(5_613_000n, 6, "USDC"), "5.613 USDC");
+  assert.equal(formatThresholdDisplay(U64_MAX, 9, "SOL"), "18446744073.709551615 SOL");
+});
+
 test("Custom sample permissions expose a display report and only the current grant can be revoked", async () => {
   const { createPermissionSample } = await loadLib("permission-checks");
   const { WSOL_MINT } = await import("@audren-xyz/sdk");

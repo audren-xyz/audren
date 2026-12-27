@@ -31,7 +31,7 @@ export function MintField({ name, knownMint, disabled, add }: {
   name: "customAssetMint" | "permissionCustomMint" | `cardMint-${string}`;
   knownMint?: string;
   disabled?: boolean;
-  add: (mint: string) => Promise<void>;
+  add: (mint: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -55,8 +55,7 @@ export function MintField({ name, knownMint, disabled, add }: {
     setBusy(true);
     setError(null);
     try {
-      await add(mint);
-      setDraft("");
+      if (await add(mint)) setDraft("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not verify this token mint. Try again.");
     } finally {

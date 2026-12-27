@@ -28,8 +28,12 @@ export interface DiscoveredAsset extends TokenDescriptor {
   canonicalPublicBalance: bigint;
   /** Undefined for native SOL or if the pool account listing failed. */
   registeredTokenVault?: boolean;
+  /** Last successful pool listing, used only to retain a public label during an outage. */
+  previousPoolListing?: boolean;
   /** True when the RPC read for this asset's public balance failed (distinguishes RPC failure from genuine 0). */
   balanceUnavailable?: boolean;
+  /** Kept only to identify a draft or a receipt during an incomplete listing. */
+  detailsUnavailable?: boolean;
   isNativeSol?: boolean;
   hasTransferFee?: boolean;
   transferFeeBps?: number;
@@ -51,7 +55,57 @@ export function proofAssetChoice<T extends Pick<DiscoveredAsset, "assetKey">>(
   return { key, asset: selectedAsset(assets, key) };
 }
 
-export type AssetSnapshot = { owner: string | null; assets: DiscoveredAsset[] };
+type MintResult = "added" | "missing" | "cancelled";
+
+/** A wallet connection or a manual refresh can supersede a discovery.
+ * Complete Add against the first accepted list that checked this mint.
+ * The caller separately decides whether to switch the current form. */
+export class MintAdditions {
+  private pending = new Set<{ mint: string; finish: (result: MintResult) => void }>();
+  private revision = 0;
+
+  get generation() { return this.revision; }
+
+  waitFor(mint: string): Promise<MintResult> {
+    return new Promise((finish) => this.pending.add({ mint, finish }));
+  }
+
+  accept(checked: readonly string[], assets: readonly Pick<DiscoveredAsset, "assetKey" | "detailsUnavailable">[]) {
+    for (const request of this.pending) {
+      if (!checked.includes(request.mint)) continue;
+      this.pending.delete(request);
+      const asset = selectedAsset(assets, request.mint);
+      request.finish(asset && !asset.detailsUnavailable ? "added" : "missing");
+    }
+  }
+
+  reset() {
+    this.revision++;
+    for (const request of this.pending) request.finish("cancelled");
+    this.pending.clear();
+  }
+}
+
+export type AssetSnapshot = { cluster: AssetCluster; owner: string | null; assets: DiscoveredAsset[] };
+
+/** A single user-selected transfer can still be priced if a bulk listing failed.
+ * Return fee fields only. Nothing here refreshes the public balance. */
+export async function readIssuerFee(
+  rpc: Pick<SolanaRpcClient, "getAccountInfo" | "getEpochInfo">,
+  asset: DiscoveredAsset,
+) {
+  const [mint, epoch] = await Promise.all([
+    rpc.getAccountInfo(asset.mint, "confirmed").catch(() => null),
+    rpc.getEpochInfo("confirmed").catch(() => null),
+  ]);
+  if (!mint || !epoch) throw new Error("Couldn’t verify the current issuer fee. Try again in a moment.");
+  const parsed = parseMintAccountData(asset.mint, mint.owner, mint.data, epoch.epoch);
+  if (!parsed.isToken2022 || !parsed.initialized || parsed.decimals !== asset.decimals || parsed.transferFeeEpochUnknown) {
+    throw new Error("Couldn’t confirm this token’s transfer settings. Refresh the wallet and try again.");
+  }
+  const { hasTransferFee, transferFeeBps, transferFeeMax, transferFeeEpochUnknown } = parsed;
+  return { hasTransferFee, transferFeeBps, transferFeeMax, transferFeeEpochUnknown };
+}
 
 /** Discovery can outlive an account change. Keep the asset list while withholding another wallet’s numbers. */
 export function assetsForWallet(snapshot: AssetSnapshot, connected: string | null): DiscoveredAsset[] {
@@ -87,6 +141,7 @@ export async function discoverDynamicAssets(params: {
   cluster: AssetCluster;
   walletAddress: string | null;
   extraMints?: readonly string[];
+  previous?: AssetSnapshot;
   programId: string;
   epoch?: number;
 }): Promise<DiscoveredAsset[]> {
@@ -170,6 +225,8 @@ export async function discoverDynamicAssets(params: {
   }
 
   const mintList = Array.from(mintsToInspect);
+  let mintReadFailed = false;
+  const confirmedMissing = new Set<string>();
   if (mintList.length > 0) {
     try {
       const [mintInfos, metaInfos, epochInfo] = await Promise.all([
@@ -188,6 +245,7 @@ export async function discoverDynamicAssets(params: {
         const balRec = discoveredMintBalances.get(mint);
         const isWsolSpl = mint === WSOL_MINT;
         if (!info) {
+          confirmedMissing.add(mint);
           if (wk) {
             const tokProg = wk.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
             byKey.set(mint, {
@@ -238,6 +296,7 @@ export async function discoverDynamicAssets(params: {
         });
       }
     } catch {
+      mintReadFailed = true;
       for (const wk of wellKnown) {
         const isWsolSpl = wk.mint === WSOL_MINT;
         if (!byKey.has(wk.mint)) {
@@ -257,6 +316,39 @@ export async function discoverDynamicAssets(params: {
     }
   }
 
+  // A failed listing can omit a token without the mint having disappeared.
+  // Only use earlier public metadata locally. Never add old mints to an RPC
+  // request, carry a balance forward or undo a successful negative lookup.
+  const previous = params.previous;
+  if (previous?.cluster === cluster && (mintReadFailed || !poolMints || failedTokenPrograms.size)) {
+    for (const asset of previous.assets) {
+      if (asset.isNativeSol || confirmedMissing.has(asset.mint)) continue;
+      const wasListed = asset.registeredTokenVault ?? asset.previousPoolListing;
+      const current = byKey.get(asset.assetKey);
+      if (current) {
+        // A current public account or Add can supply the mint even when the pool list fails.
+        if (!poolMints) current.previousPoolListing = wasListed;
+        continue;
+      }
+      if (previous.owner !== walletAddress && !wasListed && !extraMints.includes(asset.mint)) continue;
+      const incomplete = mintsToInspect.has(asset.mint)
+        ? mintReadFailed
+        : (!poolMints && wasListed !== false) || failedTokenPrograms.has(asset.tokenProgram);
+      if (!incomplete) continue;
+      byKey.set(asset.assetKey, {
+        ...asset,
+        registeredTokenVault: undefined,
+        previousPoolListing: poolMints ? undefined : wasListed,
+        detailsUnavailable: true,
+        balanceUnavailable: Boolean(walletAddress),
+        publicBalance: 0n,
+        canonicalPublicBalance: 0n,
+        isCardSupported: false,
+        unsupportedReason: "Retry token sync to check the current token settings.",
+        transferFeeEpochUnknown: Boolean(asset.hasTransferFee),
+      });
+    }
+  }
   if (poolMints) {
     const registered = new Set(poolMints.poolAccounts.map((account) => account.mint));
     for (const asset of byKey.values()) {

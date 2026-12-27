@@ -1,4 +1,5 @@
 import { ASSET_VAULT_SIZE, type SolanaRpcClient, computeToken2022TransferFee, formatTokenAmount, INV_REF_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT, type ParsedAssetVault } from "@audren-xyz/sdk";
+import type { DiscoveredAsset } from "./asset-discovery";
 import { parseStrictWebAmount, type SendFeePreviewRecord } from "./withdrawal-plan";
 
 /** Amounts, fees and receipts are exact. Only compact overview rows opt in to truncation. */
@@ -80,6 +81,35 @@ export function maxShieldDebit(
   return net > 0n && net >= (vault?.minDeposit ?? 0n) ? high : 0n;
 }
 
+/** A restored or exhausted Card can be closed but cannot spend new funds
+ * here. A replacement starts with its own local state. */
+export function cardActions(
+  asset: DiscoveredAsset | null,
+  card: { exists: boolean; tapEligibility: { exclusive: boolean } } | null,
+  storageReady: boolean,
+  webLocks: boolean,
+) {
+  const needsRefresh = Boolean(asset?.detailsUnavailable || asset?.transferFeeEpochUnknown);
+  const localReady = storageReady && webLocks;
+  const canOpen = localReady && Boolean(asset?.isCardSupported) && !needsRefresh;
+  const canSpend = canOpen && Boolean(card?.exists && card.tapEligibility.exclusive);
+  return { needsRefresh, localReady, canOpen, canSpend };
+}
+
+/** Card loads and taps each make one transfer. The issuer withholds its
+ * fee from the entered amount, unlike a gateway fee paid on top. */
+export function cardIssuerEstimate(asset: DiscoveredAsset | null, gross: bigint) {
+  if (!asset?.isToken2022 || asset.detailsUnavailable || asset.transferFeeEpochUnknown || gross <= 0n) return null;
+  const bps = asset.transferFeeBps ?? 0;
+  const fee = computeToken2022TransferFee(gross, bps, asset.transferFeeMax);
+  if (!fee) return null;
+  const net = gross - fee;
+  return {
+    bps, fee, net,
+    error: net <= 0n ? "The issuer fee would take the entire amount. Enter a larger amount or choose a different token." : null,
+  };
+}
+
 /** Send, create-link, load and tap add the fee to the amount. Claim and
  * withdrawal have different rules and show their own net-credit estimates. */
 export function quotedDebit(
@@ -121,13 +151,6 @@ export function checkAmount(raw: string, decimals: number, limit?: AmountLimit) 
     amount = parseStrictWebAmount(raw, decimals);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "";
-    const fraction = raw.trim().split(".")[1];
-    if (/^(?:\d+\.?\d*|\.\d+)$/.test(raw.trim()) && fraction && fraction.length > decimals) {
-      return { ...empty, error: decimals === 0 ? "Enter a whole number for this token." : `Use at most ${decimals} decimal places for this token.` };
-    }
-    if (reason.includes("u64")) {
-      return { ...empty, error: `Enter at most ${formatTokenAmount((1n << 64n) - 1n, decimals)} for this token.` };
-    }
     return { ...empty, error: reason || "Enter an amount using digits and a decimal point." };
   }
   if (amount <= 0n) return { ...empty, error: "Enter an amount greater than 0." };

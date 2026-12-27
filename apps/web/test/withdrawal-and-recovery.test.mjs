@@ -1608,6 +1608,24 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     transferFeeEpochUnknown: true,
   });
   assert.ok(unknownKey.endsWith(":epoch-unknown"));
+  const unconfirmed = { ...preview5, transferFeeKey: unknownKey };
+  const confirmed = verifyWithdrawalExecutionPlan({
+    previewPlan: unconfirmed, freshPlan: preview5, isDirect: false, format: { decimals: 6, symbol: "T22" },
+  });
+  assert.equal(confirmed.status, "reconfirm");
+  assert.match(confirmed.reason, /issuer fee confirmed at 5\.00% \(cap 1 T22\)/);
+  assert.doesNotMatch(confirmed.reason, /changed|→/);
+  assert.equal(verifyWithdrawalExecutionPlan({
+    previewPlan: preview5, freshPlan: unconfirmed, isDirect: true,
+  }).status, "blocked");
+  const capOnly = {
+    ...preview5,
+    transferFeeMax: 1_100_000n,
+    transferFeeKey: formatTransferFeeKey({ hasTransferFee: true, transferFeeBps: 500, transferFeeMax: 1_100_000n }),
+  };
+  const capChange = checkWithdrawalQuoteDrift(preview5, capOnly, { decimals: 6, symbol: "T22" });
+  assert.equal(capChange.ok, false);
+  assert.match(capChange.reason, /cap 1 T22.*→.*cap 1\.1 T22/);
   assert.equal(
     canReuseWithdrawalPreview({
       preview: { ...ctx5, transferFeeKey: unknownKey, plan: preview5 },

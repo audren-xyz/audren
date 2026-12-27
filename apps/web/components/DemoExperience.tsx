@@ -3,12 +3,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { cardRentReader } from "@/lib/card-rent";
+import { CardReclaim } from "./demo/CardReclaim";
 import { useMergeQuote } from "./demo/useMergeQuote";
 import { previewSpend, usePaymentQuote } from "./demo/usePaymentQuote";
-import { DirectAdvance, FeeQuoteIssue, ShieldSetupRent } from "./demo/WalletFees";
+import { CardIssuerFee, DirectAdvance, FeeQuoteIssue, ShieldSetupRent } from "./demo/WalletFees";
 import { WalletCopyButton } from "./demo/WalletCopyButton";
 import {
-  checkAmount, checkReference, directProofAdvance, DIRECT_TOKEN_TAP, directFundingShortfall, formatBalance,
+  cardActions, cardIssuerEstimate, checkAmount, checkReference, directProofAdvance, DIRECT_TOKEN_TAP, directFundingShortfall, formatBalance,
   maxShieldDebit, netShieldCredit, nextWalletSession, parseStrictSlippageBps, quotedDebit, shieldLimit, SHIELD_SOL_RESERVE,
   type TransferFee,
 } from "@/lib/wallet-input";
@@ -261,9 +262,11 @@ import { selectTabWithKey } from "@/components/tabKeys";
 import { AUDREN, shortHash } from "@/lib/protocol";
 import {
   NATIVE_SOL_ASSET_KEY,
+  MintAdditions,
   assetsForWallet,
   type AssetSnapshot,
   discoverDynamicAssets,
+  readIssuerFee,
   selectedAsset,
   tokenLabel,
   type DiscoveredAsset,
@@ -291,6 +294,7 @@ import {
   type FeeAsset,
   type RejectedGatewayFee,
 } from "@/lib/gateway-fee";
+import { currentVaultRead, nextVaultRead, type VaultRead } from "@/lib/vault-read";
 import { STALE_LEDGER_EXPLANATION, StaleLedgerError, resetLedgerFloor, syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { MIN_VAULT_PASSPHRASE_LENGTH, VAULT_PASSPHRASE_KDF } from "@/lib/sealed-storage";
 import { walletEntryName, walletScopedStorage, type WalletStorage } from "@/lib/wallet-scope";
@@ -973,12 +977,9 @@ export function DemoExperience() {
 
   // Synced On-Chain State
   const syncSeqRef = useRef(0);
-  const [ledger, setLedger] = useState<AudrenLedgerState | null>(null);
+  const [vaultRead, setVaultRead] = useState<VaultRead | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
-  const [recoveredNotes, setRecoveredNotes] = useState<RecoveredNote[]>([]);
-  const [allVaultNotes, setAllVaultNotes] = useState<RecoveredNote[]>([]);
   const [outgoingReceipts, setOutgoingReceipts] = useState<SavedOutgoingReceiptRecord[]>([]);
   const [permissionsSubViewOverride, setPermissionsSubViewOverride] = useState<PermissionsSubView | null>(null);
   const [auditorDraftInput, setAuditorDraftInput] = useState<string>("");
@@ -990,15 +991,19 @@ export function DemoExperience() {
   // Set by a backup restore that could only place a wallet's records in memory (no vault to store them in).
   const memoryRestoreRef = useRef("");
   const loadedWalletRef = useRef("");
-  const [assetSnapshot, setAssetSnapshot] = useState<AssetSnapshot>({ owner: null, assets: [] });
+  const [assetSnapshot, setAssetSnapshot] = useState<AssetSnapshot>({ cluster, owner: null, assets: [] });
   const balancesPending = assetSnapshot.owner !== connectedPubkey;
   const discoveredAssets = useMemo(() => assetsForWallet(assetSnapshot, connectedPubkey), [assetSnapshot, connectedPubkey]);
   const [customMints, setCustomMints] = useState<string[]>([]);
-  const mintLookupSeq = useRef(0);
-  // Adding a mint already requests a refresh. Keep subsequent syncs aware of
-  // it without launching a second sync that would supersede that request.
-  const customMintsRef = useRef(customMints);
-  useLayoutEffect(() => { customMintsRef.current = customMints; }, [customMints]);
+  // A payment may finish through a callback created before a token was added.
+  // Read the current list when its refresh starts, then keep that list for the whole read.
+  const discoveryRef = useRef({ customMints, assetSnapshot });
+  useLayoutEffect(() => {
+    discoveryRef.current = { customMints, assetSnapshot };
+  }, [customMints, assetSnapshot]);
+  const mintSelectionSeq = useRef(0);
+  const [mintAdditions] = useState(() => new MintAdditions());
+  useEffect(() => () => mintAdditions.reset(), [mintAdditions]);
   const [showEmptyAssets, setShowEmptyAssets] = useState(false);
   const [assetFilterQuery, setAssetFilterQuery] = useState("");
   const [stealthDirStatus, setStealthDirStatus] = useState<"none" | "matched" | "mismatch">("none");
@@ -1033,7 +1038,6 @@ export function DemoExperience() {
   const [cardAssetKey, setCardAssetKey] = useState<string>(NATIVE_SOL_ASSET_KEY);
   const [cardFundFeePreview, setCardFundFeePreview] = useState<SendFeePreviewRecord | null>(null);
   const [cardPayFeePreview, setCardPayFeePreview] = useState<SendFeePreviewRecord | null>(null);
-  const [confirmCloseCard, setConfirmCloseCard] = useState(false);
   const [cardLookupError, setCardLookupError] = useState<string | null>(null);
   const [cardLiveInfo, setCardLiveInfo] = useState<{
     address: string;
@@ -1149,8 +1153,9 @@ export function DemoExperience() {
     router.replace(qs ? `/demo/?${qs}` : "/demo/", { scroll: false });
   }
 
-  function resetWalletScopedState(opts?: { clearDiscoveredAssets?: boolean }) {
-    mintLookupSeq.current++;
+  const resetWalletScopedState = useCallback((opts?: { clearDiscoveredAssets?: boolean }) => {
+    mintSelectionSeq.current++;
+    mintAdditions.reset();
     syncSeqRef.current++;
     swapQuoteSeqRef.current++;
     cardRefreshSeqRef.current++;
@@ -1159,11 +1164,8 @@ export function DemoExperience() {
     setQuotingSwap(false);
     setSwapQuoteError(null);
     setSwapQuote(null);
-    setLedger(null);
-    setLastSyncedAt(null);
-    setRecoveredNotes([]);
-    setAllVaultNotes([]);
-    if (opts?.clearDiscoveredAssets) setAssetSnapshot({ owner: null, assets: [] });
+    setVaultRead(null);
+    if (opts?.clearDiscoveredAssets) setAssetSnapshot({ cluster: activeClusterRef.current, owner: null, assets: [] });
     setPendingBurner(null);
     setPendingDefiTickets([]);
     setStealthDirStatus("none");
@@ -1175,7 +1177,6 @@ export function DemoExperience() {
     setSelectedDiscoveredCard(null);
     setCardDiscoveryWarnings([]);
     setCardLookupError(null);
-    setConfirmCloseCard(false);
     setSendFeePreview(null);
     setLinkCreateFeePreview(null);
     setClaimFeePreview(null);
@@ -1192,7 +1193,7 @@ export function DemoExperience() {
     feeApprovals.current = new FeeApprovalSlot();
     setSettlementNotice(null);
     setUnjudgeable([]);
-  }
+  }, [mintAdditions]);
 
   function setCluster(next: ClusterId) {
     if (next === cluster || opBusy) return;
@@ -1226,7 +1227,7 @@ export function DemoExperience() {
       setCustomGatewayUrl("");
     });
     return () => { cancelled = true; };
-  }, [cluster, requestedCluster, opBusy, connectedPubkey]);
+  }, [cluster, requestedCluster, opBusy, connectedPubkey, resetWalletScopedState]);
   // Strictly Isolated Sandbox Card Demo State (NEVER touches production Card keys or localStorage!)
   const demoCardSeedRef = useRef<Uint8Array | null>(null);
   const demoCardNextTapRef = useRef<number>(0);
@@ -1242,7 +1243,6 @@ export function DemoExperience() {
     setCardLookupError(null);
     setCardFundFeePreview(null);
     setCardPayFeePreview(null);
-    setConfirmCloseCard(false);
   }
   function setCardNonceForActive(next: number) {
     // A card beyond the numbers a seed-only scan covers would be missing after a restore from the seed.
@@ -1263,11 +1263,6 @@ export function DemoExperience() {
       return updated;
     });
   }
-
-  const updateRecoveredNotesIfChanged = useCallback((nextNotes: RecoveredNote[]) => {
-    const nextKey = formatWithdrawalNotesKey(nextNotes);
-    setRecoveredNotes((prev) => (formatWithdrawalNotesKey(prev) === nextKey ? prev : nextNotes));
-  }, []);
 
   const urlViewParam = searchParams.get("view");
   const urlSampleParam = searchParams.get("sample");
@@ -1556,6 +1551,9 @@ export function DemoExperience() {
   );
   const activeGatewayUrl = activeGateway.url;
   const walletId = useMemo(() => (wallet ? bytesToHex(digestToBytes(wallet.ownerPk)) : ""), [wallet]);
+  const { ledger, allVaultNotes, recoveredNotes, lastSyncedAt } = useMemo(
+    () => currentVaultRead(vaultRead, cluster, walletId), [vaultRead, cluster, walletId],
+  );
   const walletStore = useCallback((): WalletStorage | null => walletStorageFor(walletId), [walletId]);
 
   // Records that belong to one wallet (contact channels, Card counters, claim links, receipts, pending swaps)
@@ -1695,7 +1693,7 @@ export function DemoExperience() {
   const walletScope = `${cluster}:${walletId}:${session.revision}`;
   // A lookup started on a previous Card or tab must never take over a later selection.
   useLayoutEffect(() => {
-    mintLookupSeq.current++;
+    mintSelectionSeq.current++;
   }, [walletScope, mode, walletTab, permissionsSubView, selectedAssetKey, cardAssetKey, cardNonce, selectedDiscoveredCard?.address, opBusy]);
   const assetScope = `${walletScope}:${activeAsset?.assetKey ?? ""}`;
   const cardScope = `${walletScope}:${activeCardAsset?.assetKey ?? ""}:${cardNonce}:${selectedDiscoveredCard?.address ?? ""}`;
@@ -1760,6 +1758,9 @@ export function DemoExperience() {
   const payInput = checkAmount(cardPayAmount, activeCardAsset?.decimals ?? 0, activeCardAsset && cardLiveInfo ? {
     available: cardLiveInfo.balance, symbol: tokenLabel(activeCardAsset), source: "on this Card",
   } : undefined);
+  const cardAccess = cardActions(activeCardAsset, cardLiveInfo, vaultStorageStatus === "ready", hasOriginWebLocks());
+  const loadCredit = cardIssuerEstimate(activeCardAsset, fundInput.amount);
+  const tapCredit = cardIssuerEstimate(activeCardAsset, payInput.amount);
   const exitInput = vaultInput(exitAmount ?? "", activeAsset);
   const exitReady = exitAmount === null || exitInput.amount > 0n;
   const sendAddress = sendRecipient.trim();
@@ -1794,12 +1795,14 @@ export function DemoExperience() {
   );
 
   // A fresh payment or proof check can find insufficient funds. Show the balances that led to that decision.
-  function publishVaultRead(state: AudrenLedgerState, recovered: ReturnType<AudrenWallet["recoverFromLedger"]>) {
+  const publishVaultRead = useCallback((state: AudrenLedgerState, recovered: ReturnType<AudrenWallet["recoverFromLedger"]>) => {
     if (activeClusterRef.current !== cluster || loadedWalletRef.current !== walletId) return;
-    setLedger(state);
-    setAllVaultNotes(recovered.notes);
-    updateRecoveredNotesIfChanged(recovered.unspent);
-  }
+    const next = {
+      cluster, walletId, ledger: state, lastSyncedAt: Date.now(),
+      allVaultNotes: recovered.notes, recoveredNotes: recovered.unspent,
+    };
+    setVaultRead((previous) => nextVaultRead(previous, next));
+  }, [cluster, walletId]);
 
   // Every ledger read goes through the stale-state floor: a pool state older than one this wallet already
   // verified is refused, and each verified state raises the floor.
@@ -1821,14 +1824,12 @@ export function DemoExperience() {
   const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<unknown>) | null>(null);
 
   const syncAll = useCallback(
-    async (opts?: {
-      extraMints?: readonly string[];
-      onAssets?: (assets: readonly DiscoveredAsset[]) => void;
-      force?: boolean;
-    }) => {
+    async (opts?: { force?: boolean }) => {
       if (!modeResolved || mode === "sandbox" || balancePreview) return null;
       if (!opts?.force && mode === "permissions" && permissionsSubView === "verify") return null;
       const reqCluster = cluster;
+      if (reqCluster !== activeClusterRef.current) return null;
+      const { customMints: checkedMints, assetSnapshot: previous } = discoveryRef.current;
       const seq = ++syncSeqRef.current;
       const closedBefore = new Set(closedSwapsRef.current);
       // Reconcile live extension account on every refresh so silent wallet switches or disconnects update immediately
@@ -1843,7 +1844,7 @@ export function DemoExperience() {
         }
       }
       setSyncing(true);
-      setSyncError(null);
+      // A retry has not refreshed a stale balance until its read succeeds.
       // Each sync also notes the current slot, so that a slot read later for an expiry can be checked against it.
       void rpc.getSlot("confirmed").then(
         (slot) => slotClock.observe(slot),
@@ -1857,9 +1858,16 @@ export function DemoExperience() {
             rpc,
             cluster: reqCluster,
             walletAddress: effectivePubkey,
-            extraMints: opts?.extraMints ?? customMintsRef.current,
+            extraMints: checkedMints,
+            previous,
             programId: AUDREN.programId,
             epoch: 0,
+          }).catch((error: unknown) => {
+            if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) {
+              mintAdditions.accept(checkedMints, []);
+              setSyncError(explainOperationError(error));
+            }
+            return null;
           }),
           syncLedger().catch((err: unknown) => {
             if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) {
@@ -1883,14 +1891,18 @@ export function DemoExperience() {
             return null;
           }),
         ]);
-        if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return null;
+        if (!assets || seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return null;
         const finalAssets = assets;
-        setAssetSnapshot({ owner: effectivePubkey, assets: finalAssets });
-        if (effectivePubkey === connectedPubkey) opts?.onAssets?.(finalAssets);
+        setAssetSnapshot({ cluster: reqCluster, owner: effectivePubkey, assets: finalAssets });
+        mintAdditions.accept(checkedMints, finalAssets);
         let recoveredAllNotes: RecoveredNote[] = [];
         if (syncedLedger) {
           staleRetryRef.current.attempts = 0;
-          setLedger(syncedLedger);
+          if (!wallet) {
+            setSyncError(null);
+            setVaultRead({ cluster: reqCluster, walletId: "", ledger: syncedLedger,
+              allVaultNotes: [], recoveredNotes: [], lastSyncedAt: Date.now() });
+          }
           setStaleLedgerSeen(false);
           // Settle recorded proofs this full ledger already answers (which proof spent a note), and say so when
           // one landed after it was reported as not completed. Expiry is judged only by the tail read's own slot.
@@ -1917,10 +1929,16 @@ export function DemoExperience() {
             dropResolvedGuardMessage(false);
           }
           if (wallet) {
-            const rec = wallet.recoverFromLedger(syncedLedger);
+            let rec: ReturnType<AudrenWallet["recoverFromLedger"]>;
+            try {
+              rec = wallet.recoverFromLedger(syncedLedger);
+            } catch {
+              setSyncError("Couldn’t read this Vault’s notes. Retry sync before making a payment.");
+              return null;
+            }
             recoveredAllNotes = rec.notes;
-            setAllVaultNotes(rec.notes);
-            updateRecoveredNotesIfChanged(rec.unspent);
+            publishVaultRead(syncedLedger, rec);
+            setSyncError(null);
             // Silent seed-only Claim Link auto-discovery (fast view-tag prefilter; zero ML-KEM keygen on empty slots!)
             try {
               const scannedLinks = scanSenderBearerLinks(wallet.masterSeed, syncedLedger, {
@@ -1974,8 +1992,6 @@ export function DemoExperience() {
               // Non-blocking auto-discovery; manual scan button remains available.
             }
           }
-          if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
-          setLastSyncedAt(Date.now());
         }
         if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
 
@@ -2152,7 +2168,7 @@ export function DemoExperience() {
         if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) setSyncing(false);
       }
     },
-    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, wallet, walletId, walletStore, updateRecoveredNotesIfChanged, syncLedger, dropResolvedGuardMessage, slotClock],
+    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, mintAdditions, wallet, walletId, walletStore, publishVaultRead, syncLedger, dropResolvedGuardMessage, slotClock],
   );
 
   // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read, and refreshes
@@ -2230,7 +2246,7 @@ export function DemoExperience() {
       void syncAll();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [syncAll]);
+  }, [syncAll, customMints]);
 
   // Force a single fresh sync when the user restores the identical recovery seed (wallet identity did not change).
   useEffect(() => {
@@ -2333,7 +2349,7 @@ export function DemoExperience() {
       }
       const exists = status === "active";
       const tapEligibility = evaluateCardTapEligibility({
-        storage: walletStore(),
+        storage: walletStorageFor(walletId),
         cardAddress: cPda,
         chainNextTap: chainTap,
       });
@@ -2370,7 +2386,7 @@ export function DemoExperience() {
               setCardNonceMap((prev) => {
                 const updated = { ...prev, [cardNonceKey]: nextSlot.displayCardNonce };
                 try {
-                  walletStore()?.setItem(CARD_NONCE_MAP_KEY, JSON.stringify(updated));
+                  walletStorageFor(walletId)?.setItem(CARD_NONCE_MAP_KEY, JSON.stringify(updated));
                 } catch {
                   // ignore storage quota errors
                 }
@@ -2385,7 +2401,7 @@ export function DemoExperience() {
       setCardLiveInfo(null);
       setCardLookupError(explainOperationError(e));
     }
-  }, [wallet, walletId, activeCardAsset, cardAssetKey, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, readCardRent, walletStore]);
+  }, [wallet, walletId, activeCardAsset, cardAssetKey, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc, readCardRent]);
 
   useEffect(() => {
     if (mode !== "wallet" || walletTab !== "card") return;
@@ -2416,19 +2432,19 @@ export function DemoExperience() {
     });
   }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeAsset, linkInput.amount, linkReference.error, recoveredNotes, ledger]));
 
-  const quotingCard = mode === "wallet" && walletTab === "card" && cardLiveInfo?.exists;
+  const quotingCard = mode === "wallet" && walletTab === "card" && cardAccess.canSpend;
   const loadQuote = usePaymentQuote(setCardFundFeePreview, useMemo(() => {
-    if (!quotingCard || !gatewayClient || !activeCardAsset || !activeGatewayUrl ||
+    if (!quotingCard || loadCredit?.error || !gatewayClient || !activeCardAsset || !activeGatewayUrl ||
       !isCompletePayment({ amountAtomic: fundInput.amount })) return null;
     return () => previewSpend({
       client: gatewayClient, gatewayUrl: activeGatewayUrl, mint: quoteMintForAsset(activeCardAsset), assetId: activeCardAsset.assetId,
       notes: recoveredNotes, ledger, targetAmount: fundInput.amount, nOut: NOTES_CREATED.publicPayout, kemCount: 0,
     });
-  }, [quotingCard, gatewayClient, activeGatewayUrl, activeCardAsset, fundInput.amount, recoveredNotes, ledger]));
+  }, [quotingCard, loadCredit?.error, gatewayClient, activeGatewayUrl, activeCardAsset, fundInput.amount, recoveredNotes, ledger]));
 
   const tapQuote = usePaymentQuote(setCardPayFeePreview, useMemo(() => {
     const recipient = cardAddress;
-    if (!quotingCard || !gatewayClient || !activeCardAsset || !activeGatewayUrl ||
+    if (!quotingCard || tapCredit?.error || !gatewayClient || !activeCardAsset || !activeGatewayUrl ||
       !isCompletePayment({ amountAtomic: payInput.amount, recipientValid: isValidSolanaPubkey(recipient) })) return null;
     return async () => {
       let needsAta = false;
@@ -2443,7 +2459,7 @@ export function DemoExperience() {
         feeLam: gatewayAmount(q.totalFeeAtomic), feeMint: q.feeMint, expiresAtMs: q.expiresAtMs, quotedAtMs: Date.now(),
       };
     };
-  }, [quotingCard, gatewayClient, activeGatewayUrl, activeCardAsset, cardAddress, payInput.amount, rpc]));
+  }, [quotingCard, tapCredit?.error, gatewayClient, activeGatewayUrl, activeCardAsset, cardAddress, payInput.amount, rpc]));
 
   // Inspect incoming or pasted audb1… claim link whenever ledger or claimLinkInput updates
   useEffect(() => {
@@ -2542,6 +2558,19 @@ export function DemoExperience() {
     };
   }, [mode, walletTab, gatewayClient, activeGatewayUrl, claimInspection, assetsWithShielded, ledger, claimQuoteAttempt]);
 
+  // Keep a freshly checked fee for the next review. Do not replace a newer
+  // discovery or mark an unavailable public balance as current.
+  const rememberIssuerFee = useCallback((asset: DiscoveredAsset, live: Awaited<ReturnType<typeof readIssuerFee>>) => {
+    if (formatTransferFeeKey(asset) === formatTransferFeeKey(live)) return;
+    setAssetSnapshot((previous) => {
+      if (previous !== assetSnapshot) return previous;
+      return {
+        ...previous,
+        assets: previous.assets.map((item) => item.assetKey === asset.assetKey ? { ...item, ...live } : item),
+      };
+    });
+  }, [assetSnapshot]);
+
   // Live Withdrawal Preview on Withdraw tab (checks ACTUAL recipient ATA existence!)
   useEffect(() => {
     let cancelled = false;
@@ -2608,6 +2637,12 @@ export function DemoExperience() {
       },
       ask: () => {
         void (async () => {
+          if (activeAsset.transferFeeEpochUnknown) {
+            // Recalculate after this mint's actual fee is known. Never promise a payout based on a cached rate.
+            const live = await readIssuerFee(rpc, activeAsset);
+            if (!cancelled) rememberIssuerFee(activeAsset, live);
+            return;
+          }
           let needsRecipientAta = false;
           if (!activeAsset.isNativeSol && isValidSolanaPubkey(dstOwner)) {
             const ata = associatedTokenAddress(dstOwner, activeAsset.mint, activeAsset.tokenProgram).address;
@@ -2670,7 +2705,7 @@ export function DemoExperience() {
       cancelled = true;
       cancelPreview();
     };
-  }, [mode, walletTab, activeAsset, ledger, recoveredNotes, exitAmount, exitReady, exitRecipient, submissionMode, routeReady, gatewayClient, activeGatewayUrl, rpc, exitQuoteAttempt]);
+  }, [mode, walletTab, activeAsset, ledger, recoveredNotes, exitAmount, exitReady, exitRecipient, submissionMode, routeReady, gatewayClient, activeGatewayUrl, rpc, exitQuoteAttempt, rememberIssuerFee]);
 
   // =========================================================================
   // Isolated Sandbox Callbacks (NEVER touch production Card keys or localStorage!)
@@ -3882,7 +3917,7 @@ export function DemoExperience() {
   // =========================================================================
 
   function selectWalletAsset(assetKey: string) {
-    mintLookupSeq.current++;
+    mintSelectionSeq.current++;
     if (walletTab === "card" && assetKey === cardAssetKey) return;
     if (assetKey !== selectedAssetKey) {
       invalidateSwapQuote();
@@ -3899,17 +3934,18 @@ export function DemoExperience() {
     }
   }
 
-  async function handleAddCustomMint(m: string, onReady?: (mint: string) => void): Promise<void> {
-    const seq = ++mintLookupSeq.current;
+  async function handleAddCustomMint(m: string, onReady?: (mint: string) => void): Promise<boolean> {
+    const seq = ++mintSelectionSeq.current;
+    const generation = mintAdditions.generation;
     const network = cluster === "devnet" ? "Devnet" : "Mainnet";
     let info;
     try {
       info = await rpc.getAccountInfo(m, "confirmed");
     } catch (error) {
-      if (seq !== mintLookupSeq.current || activeClusterRef.current !== cluster) return;
+      if (generation !== mintAdditions.generation || activeClusterRef.current !== cluster) return false;
       throw new Error(`Could not verify mint ${shortMintLabel(m)} on ${network}. ${explainOperationError(error)}`);
     }
-    if (seq !== mintLookupSeq.current || activeClusterRef.current !== cluster) return;
+    if (generation !== mintAdditions.generation || activeClusterRef.current !== cluster) return false;
     const validSplMintShape = info?.owner === SPL_TOKEN_PROGRAM_ID && info.data.length === 82;
     const validT22MintShape =
       info?.owner === TOKEN_2022_PROGRAM_ID &&
@@ -3920,22 +3956,17 @@ export function DemoExperience() {
     if (!parseMintAccountData(m, info.owner, info.data).initialized) {
       throw new Error(`${shortMintLabel(m)} is not an initialized token mint on ${network}.`);
     }
-    const next = customMints.includes(m) ? customMints : [...customMints, m];
-    setCustomMints(next);
-    // Superseded syncs never call onAssets. Only a completed discovery
-    // that actually omitted this mint should produce a lookup error.
-    let missing = false;
-    await syncAll({
-      extraMints: next,
-      onAssets: (assets) => {
-        if (seq !== mintLookupSeq.current) return;
-        missing = !selectedAsset(assets, m);
-        if (!missing) onReady?.(m);
-      },
-    });
-    if (missing && seq === mintLookupSeq.current) {
+    // Do not tie successful discovery to a single RPC request. If the wallet
+    // changes tabs, keep adding the token but leave the new tab's draft alone.
+    const listing = mintAdditions.waitFor(m);
+    setCustomMints((previous) => [...new Set([...previous, m])]);
+    const result = await listing;
+    if (result === "cancelled" || generation !== mintAdditions.generation || activeClusterRef.current !== cluster) return false;
+    if (result === "missing") {
       throw new Error(`Could not load ${shortMintLabel(m)} on ${network}. Check your connection and try again.`);
     }
+    if (seq === mintSelectionSeq.current) onReady?.(m);
+    return true;
   }
 
   function addWalletMint(mint: string) {
@@ -5177,7 +5208,7 @@ export function DemoExperience() {
     try {
       assertSubmissionRouteReady();
       const freshLedger = await syncLedger();
-      setLedger(freshLedger);
+      publishVaultRead(freshLedger, wallet.recoverFromLedger(freshLedger));
       const freshInsp = inspectBearerClaimLink(claimInspection.link, freshLedger);
       if (freshInsp.status !== "claimable" || freshInsp.unspentNotes.length === 0) {
         setClaimInspection(freshInsp);
@@ -5497,11 +5528,7 @@ export function DemoExperience() {
   }
 
   async function handleInitSpendingCard() {
-    if (!connectedPubkey || !activeCardAsset || cardLiveInfo?.status !== "uninitialized") return;
-    if (activeCardAsset.unsupportedReason) {
-      setOpError(`Token cannot be used with a Spending Card: ${activeCardAsset.unsupportedReason}`);
-      return;
-    }
+    if (!connectedPubkey || !activeCardAsset || !cardAccess.canOpen || cardLiveInfo?.status !== "uninitialized") return;
     setOpBusy("Creating Spending Card on-chain…");
     setOpError(null);
     setOpSuccess(null);
@@ -5552,8 +5579,19 @@ export function DemoExperience() {
     }
   }
 
+  async function verifyCardCredit(asset: DiscoveredAsset, amount: bigint, action: "Load privately" | "Pay from Card") {
+    if (!asset.isToken2022 || !(asset.hasTransferFee || asset.transferFeeBps)) return;
+    const live = await readIssuerFee(rpc, asset).catch((err: Error) => { throw new WalletDraftError(err.message); });
+    if (formatTransferFeeKey(asset) !== formatTransferFeeKey(live)) {
+      rememberIssuerFee(asset, live);
+      throw new WalletDraftError(`The issuer fee changed. Review the new amount below before choosing ${action} again.`);
+    }
+    const estimate = cardIssuerEstimate(asset, amount);
+    if (estimate?.error) throw new WalletDraftError(estimate.error);
+  }
+
   async function handleFundCardPrivately() {
-    if (!wallet || !activeCardAsset || !ledger) return;
+    if (!wallet || !activeCardAsset || !ledger || !cardAccess.canSpend || loadCredit?.error) return;
     setOpError(null);
     setOpSuccess(null);
     setFeeBlock(null);
@@ -5586,16 +5624,18 @@ export function DemoExperience() {
       ) {
         throw new Error("On-chain Spending Card signing key does not match this wallet — refused to fund.");
       }
+      const eligibility = evaluateCardTapEligibility({
+        storage: walletStore(), cardAddress: ctx.cPda, chainNextTap: liveParsedCard.nextTap,
+      });
+      if (!eligibility.exclusive) {
+        await refreshCardInfo();
+        throw new WalletDraftError("This Card can only be reclaimed here. Choose a fresh Card before loading funds.");
+      }
       let preCardAtaBal: bigint | null = null;
-      let t22CardBps = activeCardAsset.transferFeeBps ?? 0;
-      let t22CardMax = activeCardAsset.transferFeeMax ?? 0n;
-      let t22CardEpochUnknown = Boolean(activeCardAsset.transferFeeEpochUnknown);
       if (!ctx.isSol && activeCardAsset.isToken2022) {
-        const shouldRefreshT22 = Boolean(activeCardAsset.hasTransferFee) || t22CardEpochUnknown || t22CardBps > 0;
-        const [preAtaInfo, liveMintInfo, liveEpochInfo] = await Promise.all([
+        const [preAtaInfo] = await Promise.all([
           rpc.getAccountInfo(ctx.cAta, "confirmed").catch(() => null),
-          shouldRefreshT22 ? rpc.getAccountInfo(activeCardAsset.mint, "confirmed").catch(() => null) : Promise.resolve(null),
-          shouldRefreshT22 ? rpc.getEpochInfo("confirmed").catch(() => null) : Promise.resolve(null),
+          verifyCardCredit(activeCardAsset, amt, "Load privately"),
         ]);
         if (preAtaInfo && preAtaInfo.data.length >= 72) {
           preCardAtaBal = new DataView(
@@ -5603,39 +5643,6 @@ export function DemoExperience() {
             preAtaInfo.data.byteOffset,
             preAtaInfo.data.byteLength,
           ).getBigUint64(64, true);
-        }
-        if (shouldRefreshT22) {
-          if (!liveMintInfo || !liveEpochInfo) {
-            setOpError(
-              "Could not verify the live Token-2022 issuer transfer fee from Solana RPC — refused to fund Spending Card until fee terms can be confirmed. Please retry shortly.",
-            );
-            return;
-          }
-          const parsedLive = parseMintAccountData(
-            activeCardAsset.mint,
-            liveMintInfo.owner,
-            liveMintInfo.data,
-            BigInt(liveEpochInfo.epoch),
-          );
-          if (parsedLive.transferFeeEpochUnknown) {
-            setOpError(
-              "Could not determine the active Token-2022 issuer transfer-fee epoch — refused to fund Spending Card until fee terms can be verified. Please retry shortly.",
-            );
-            return;
-          }
-          const liveBps = parsedLive.transferFeeBps ?? 0;
-          const liveMax = parsedLive.transferFeeMax ?? 0n;
-          const feeChanged = liveBps !== t22CardBps || liveMax !== t22CardMax || (t22CardEpochUnknown && liveBps > 0);
-          t22CardBps = liveBps;
-          t22CardMax = liveMax;
-          t22CardEpochUnknown = false;
-          if (feeChanged) {
-            await syncAll();
-            showDraftError(
-              `Token-2022 issuer transfer fee updated on-chain to ${(liveBps / 100).toFixed(2)}%. Review the updated Card credit estimate below and click Load privately again to confirm.`,
-            );
-            return;
-          }
         }
       }
       const freshLedger = await syncLedger();
@@ -5841,10 +5848,7 @@ export function DemoExperience() {
           }
         }
       }
-      const t22IssuerFee =
-        activeCardAsset.isToken2022 && t22CardBps > 0
-          ? computeToken2022TransferFee(amt, t22CardBps, t22CardMax)
-          : 0n;
+      const t22IssuerFee = cardIssuerEstimate(activeCardAsset, amt)?.fee ?? 0n;
       const expectedCardCredit = amt > t22IssuerFee ? amt - t22IssuerFee : 0n;
       const actualT22Fee =
         verifiedCardCredit !== null && amt >= verifiedCardCredit ? amt - verifiedCardCredit : t22IssuerFee;
@@ -5854,11 +5858,9 @@ export function DemoExperience() {
         title: txConfirmed
           ? verifiedCardCredit !== null
             ? `Loaded ${formatBalance(verifiedCardCredit, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} onto Spending Card`
-            : t22CardEpochUnknown
-              ? `Loaded ${tokenLabel(activeCardAsset)} onto Spending Card (check net Card credit below)`
-              : activeCardAsset.isToken2022 && activeCardAsset.hasTransferFee
-                ? `Loaded est. ${formatBalance(expectedCardCredit, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} onto Spending Card`
-                : `Loaded ${formatBalance(expectedCardCredit, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} onto Spending Card`
+            : activeCardAsset.isToken2022 && activeCardAsset.hasTransferFee
+              ? `Loaded est. ${formatBalance(expectedCardCredit, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} onto Spending Card`
+              : `Loaded ${formatBalance(expectedCardCredit, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} onto Spending Card`
           : caveat !== null
             ? `${formatBalance(sel.totalSelected, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} left your Vault`
             : `Card funding submitted — awaiting on-chain confirmation`,
@@ -5871,11 +5873,9 @@ export function DemoExperience() {
             ? actualT22Fee > 0n
               ? `Verified on-chain Card ATA delta: Vault debited ${formatBalance(amt, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} (${formatBalance(actualT22Fee, activeCardAsset.decimals)} Token-2022 issuer transfer fee deducted).`
               : "Funded from your Shielded Vault (verified on-chain). Solana shows the Card and the amount, not which notes paid for it."
-            : t22CardEpochUnknown
-              ? `Vault debited ${formatBalance(amt, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}; Token-2022 transfer-fee epoch could not be queried, so verify exact net Card credit below.`
-              : t22IssuerFee > 0n
-                ? `Vault debited ${formatBalance(amt, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} (est. ${formatBalance(t22IssuerFee, activeCardAsset.decimals)} issuer transfer fee deducted by Token-2022 mint).`
-                : "Funded from your Shielded Vault. Solana shows the Card and the amount, not which notes paid for it."
+            : t22IssuerFee > 0n
+              ? `Vault debited ${formatBalance(amt, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} (est. ${formatBalance(t22IssuerFee, activeCardAsset.decimals)} issuer transfer fee deducted by Token-2022 mint).`
+              : "Funded from your Shielded Vault. Solana shows the Card and the amount, not which notes paid for it."
           : awaitingChainDetail(viaGateway, "Card load"),
       });
       setOpBusy("Refreshing balances…");
@@ -5889,7 +5889,7 @@ export function DemoExperience() {
   }
 
   async function handleCardPay1Tx() {
-    if (!activeCardAsset || !wallet) return;
+    if (!activeCardAsset || !wallet || !cardAccess.canSpend || tapCredit?.error) return;
     setOpError(null);
     setOpSuccess(null);
     setFeeBlock(null);
@@ -5916,6 +5916,7 @@ export function DemoExperience() {
         ctx.isSol ? rpc.getMinimumBalanceForRentExemption(CARD_ACCOUNT_SIZE) : Promise.resolve(0n),
         rpc.getAccountInfo(recipientDest, "confirmed"),
         ctx.isSol ? rpc.getMinimumBalanceForRentExemption(0) : Promise.resolve(0n),
+        verifyCardCredit(activeCardAsset, amt, "Pay from Card"),
       ]);
       if (!liveCardAcc || liveCardAcc.owner !== AUDREN.programId || liveCardAcc.data.length !== CARD_ACCOUNT_SIZE) {
         await refreshCardInfo();
@@ -6217,7 +6218,9 @@ export function DemoExperience() {
           settled.outcome !== "landed"
             ? awaitingChainDetail(viaGateway, "Card payment")
             : settled.confirmedBy === "own_transaction"
-              ? "Settled in a single Solana transaction with zero pool ledger growth."
+              ? tapCredit
+                ? `Estimated recipient credit after the issuer fee is ${formatBalance(tapCredit.net, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}.`
+                : "Settled in a single Solana transaction with zero pool ledger growth."
               : TAP_COUNTER_ONLY_CAVEAT,
       });
       setOpBusy("Refreshing balances…");
@@ -6234,6 +6237,7 @@ export function DemoExperience() {
   async function handleCardReclaim(opts?: { replaceWithFreshCard?: boolean }) {
     if (!connectedPubkey || !activeCardAsset || !wallet) return;
     const replaceWithFresh = Boolean(opts?.replaceWithFreshCard);
+    if (replaceWithFresh && !cardAccess.canOpen) return;
     setOpBusy(
       replaceWithFresh
         ? "Reclaiming Card & preparing fresh replacement Card…"
@@ -6317,8 +6321,7 @@ export function DemoExperience() {
 
       const retireClosedCard = () => {
         setDiscoveredActiveCards((prior) => prior.filter((card) => card.address !== ctx.cPda));
-        setConfirmCloseCard(false);
-      };
+        };
       const rentSummary = ctx.isSol
         ? `Remaining SOL and refundable rent returned to ${shortMintLabel(ctx.reclaimDest)}.`
         : `Remaining tokens went to ${shortMintLabel(ctx.reclaimDest)} after any transfer fee. Refundable rent went to your connected wallet.`;
@@ -7295,39 +7298,11 @@ export function DemoExperience() {
       }
 
       const isSol = Boolean(activeAsset.isNativeSol);
-      // Refresh live Token-2022 transfer-fee parameters on-chain right before withdrawal (same as Deposit)!
-      let liveHasTransferFee = activeAsset.hasTransferFee;
-      let liveTransferFeeBps = activeAsset.transferFeeBps;
-      let liveTransferFeeMax = activeAsset.transferFeeMax;
-      let liveTransferFeeEpochUnknown = activeAsset.transferFeeEpochUnknown;
-      if (!isSol && activeAsset.isToken2022) {
-        const [liveMintInfo, liveEpochInfo] = await Promise.all([
-          rpc.getAccountInfo(activeAsset.mint, "confirmed"),
-          rpc.getEpochInfo("confirmed"),
-        ]);
-        if (!liveMintInfo) {
-          throw new WalletDraftError("Could not read live Token-2022 mint state on-chain — aborted before withdrawal.");
-        }
-        const liveParsed = parseMintAccountData(
-          activeAsset.mint,
-          liveMintInfo.owner,
-          liveMintInfo.data,
-          BigInt(liveEpochInfo.epoch),
-        );
-        liveHasTransferFee = liveParsed.hasTransferFee;
-        liveTransferFeeBps = liveParsed.transferFeeBps;
-        liveTransferFeeMax = liveParsed.transferFeeMax;
-        liveTransferFeeEpochUnknown = liveParsed.transferFeeEpochUnknown;
-        if (formatTransferFeeKey(activeAsset) !== formatTransferFeeKey(liveParsed)) {
-          setAssetSnapshot((previous) => ({
-            ...previous,
-            assets: previous.assets.map((asset) => asset.assetKey === activeAsset.assetKey ? {
-              ...asset, hasTransferFee: liveHasTransferFee, transferFeeBps: liveTransferFeeBps,
-              transferFeeMax: liveTransferFeeMax, transferFeeEpochUnknown: liveTransferFeeEpochUnknown,
-            } : asset),
-          }));
-        }
-      }
+      const liveFee = !isSol && activeAsset.isToken2022
+        ? await readIssuerFee(rpc, activeAsset).catch((err: Error) => { throw new WalletDraftError(err.message); })
+        : null;
+      if (liveFee) rememberIssuerFee(activeAsset, liveFee);
+      const feeTerms = liveFee ?? activeAsset;
 
       // Guard against pasting a token account (ATA) as the SPL/Token-2022 withdrawal owner — deriving ATA(tokenAccount) permanently locks funds!
       if (!isSol) {
@@ -7362,12 +7337,7 @@ export function DemoExperience() {
         dstAtaMissing: needsRecipientAta,
         notesKey: formatWithdrawalNotesKey(notesForAsset),
         poolPauseState: freshLedger.config.paused,
-        transferFeeKey: formatTransferFeeKey({
-          hasTransferFee: liveHasTransferFee,
-          transferFeeBps: liveTransferFeeBps,
-          transferFeeMax: liveTransferFeeMax,
-          transferFeeEpochUnknown: liveTransferFeeEpochUnknown,
-        }),
+        transferFeeKey: formatTransferFeeKey(feeTerms),
         decimals: activeAsset.decimals,
         tokenProgram: activeAsset.tokenProgram,
       };
@@ -7389,10 +7359,10 @@ export function DemoExperience() {
               notes: notesForAsset,
               poolPauseState: freshLedger.config.paused,
               isDirect: submissionMode === "direct",
-              hasTransferFee: liveHasTransferFee,
-              transferFeeBps: liveTransferFeeBps,
-              transferFeeMax: liveTransferFeeMax,
-              transferFeeEpochUnknown: liveTransferFeeEpochUnknown,
+              hasTransferFee: feeTerms.hasTransferFee,
+              transferFeeBps: feeTerms.transferFeeBps,
+              transferFeeMax: feeTerms.transferFeeMax,
+              transferFeeEpochUnknown: feeTerms.transferFeeEpochUnknown,
               countNewShards: (spends) => newImtShardsOf(freshLedger, spends),
               fetchQuote: gatewayClient
                 ? async (op, suiteId, newImtShards): Promise<WithdrawalQuoteInfo> => {
@@ -7634,7 +7604,7 @@ export function DemoExperience() {
    * network, asset, amount and fee). The approval is gone when that action ends, whatever its result.
    */
   function approveBlockedFeeAndRetry() {
-    if (!feeBlock) return;
+    if (!feeBlock || feeRetryIssue) return;
     const { error, action } = feeBlock;
     const approval = error.approval();
     if (!approval) return;
@@ -7721,22 +7691,28 @@ export function DemoExperience() {
   const canChooseFundedAsset = assetsWithShielded.some((asset) =>
     asset.shieldedBalance > 0n && (walletTab !== "defi" || !asset.isNativeSol),
   );
+  const retryEmptyToken = activeAsset?.detailsUnavailable && !canChooseFundedAsset;
   const emptyVaultNotice = wallet && ledger && !syncError && activeAsset && activeAsset.shieldedBalance === 0n && (
     <div className="empty-vault-notice">
       <span>
         You have no shielded <strong>{tokenLabel(activeAsset)}</strong>.{" "}
         {canChooseFundedAsset
           ? "Choose an asset with a private balance."
-          : activeAsset.unsupportedReason
-            ? "Choose a supported asset to add funds."
-            : "Shield funds from your public wallet first."}
+          : retryEmptyToken
+            ? "Refresh token details before adding funds."
+            : activeAsset.unsupportedReason
+              ? "Choose a supported asset to add funds."
+              : "Shield funds from your public wallet first."}
         {walletTab === "links" && " You can still redeem a link below."}
       </span>
       <button
         type="button"
         className="btn-secondary"
+        disabled={retryEmptyToken && (syncing || Boolean(opBusy))}
         onClick={() => {
-          if (canChooseFundedAsset || activeAsset.unsupportedReason) {
+          if (retryEmptyToken) {
+            void syncAll({ force: true });
+          } else if (canChooseFundedAsset || activeAsset.unsupportedReason) {
             setAssetFilterQuery("");
             const assets = document.getElementById("wallet-assets");
             assets?.scrollIntoView({ block: "start" });
@@ -7746,7 +7722,8 @@ export function DemoExperience() {
           }
         }}
       >
-        {canChooseFundedAsset || activeAsset.unsupportedReason ? "Choose asset" : `Shield ${tokenLabel(activeAsset)}`}
+        {retryEmptyToken ? syncing ? "Retrying…" : "Retry token sync"
+          : canChooseFundedAsset || activeAsset.unsupportedReason ? "Choose asset" : `Shield ${tokenLabel(activeAsset)}`}
       </button>
     </div>
   );
@@ -7769,21 +7746,21 @@ export function DemoExperience() {
       ? sendFeePreview
       : null;
   const activeCardFundFeePreview =
-    activeCardAsset &&
+    cardAccess.canSpend && activeCardAsset &&
     cardFundFeePreview &&
     cardFundFeePreview.mint === quoteMintForAsset(activeCardAsset) &&
     cardFundFeePreview.gatewayUrl === activeGatewayUrl
       ? cardFundFeePreview
       : null;
   const activeCardPayFeePreview =
-    activeCardAsset &&
+    cardAccess.canSpend && activeCardAsset &&
     cardPayFeePreview &&
     cardPayFeePreview.mint === quoteMintForAsset(activeCardAsset) &&
     cardPayFeePreview.gatewayUrl === activeGatewayUrl
       ? cardPayFeePreview
       : null;
   const activeExitPreview =
-    routeReady && activeAsset && exitReady && exitPreview && exitPreviewCtx?.assetKey === activeAsset.assetKey &&
+    routeReady && activeAsset && !activeAsset.transferFeeEpochUnknown && exitReady && exitPreview && exitPreviewCtx?.assetKey === activeAsset.assetKey &&
     exitPreviewCtx.transferFeeKey === formatTransferFeeKey(activeAsset) &&
     exitPreviewCtx.dstOwner === exitRecipient.trim() && exitPreviewCtx.gatewayUrl === (activeGatewayUrl ?? "") &&
     exitPreviewCtx.targetAmt === (exitAmount === null ? null : exitInput.amount) &&
@@ -7898,6 +7875,14 @@ export function DemoExperience() {
   const linkDebit = debit(linkInput.amount, activeLinkCreateFeePreview, activeAsset);
   const fundDebit = debit(fundInput.amount, activeCardFundFeePreview, activeCardAsset);
   const payDebit = debit(payInput.amount, activeCardPayFeePreview, activeCardAsset, cardLiveInfo?.balance ?? 0n);
+  const loadError = fundInput.error ?? loadCredit?.error ?? fundDebit.error;
+  const tapError = payInput.error ?? tapCredit?.error ?? payDebit.error;
+  const cardRetry = feeBlock?.action.kind === "cardFund" || feeBlock?.action.kind === "cardPay";
+  const feeRetryIssue = !cardRetry ? null
+    : cardAccess.needsRefresh ? "Refresh token details before approving a fee for this Card."
+    : !cardAccess.canSpend ? "Check the Card status before approving this fee."
+    : feeBlock.action.kind === "cardPay" ? tapError
+    : !vaultBalanceReady ? "Refresh the Vault balance before approving this fee." : loadError;
   const claimNote = claimInspection?.status === "claimable" ? claimInspection.unspentNotes[0] : null;
   const activeClaimFeePreview = claimFeePreviewStatus === "ready" && claimNote && claimFeePreview &&
     claimFeePreview.gatewayUrl === activeGatewayUrl && claimFeePreview.notesKey === formatWithdrawalNotesKey([claimNote])
@@ -7917,6 +7902,8 @@ export function DemoExperience() {
     () => savedBearerLinks.filter((item) => item.cluster === cluster && Boolean(item.archived)),
     [savedBearerLinks, cluster],
   );
+
+  const showLiveWallet = modeResolved && mode !== "sandbox" && !balancePreview;
 
   return (
     <div className="page-shell demo-page">
@@ -7996,7 +7983,7 @@ export function DemoExperience() {
           </div>
 
           {/* Shared Cluster, Sync & Wallet Bar for Wallet + Permissions */}
-          {modeResolved && mode !== "sandbox" && !balancePreview && (
+          {showLiveWallet && (
             <div
               style={{
                 display: "flex",
@@ -8106,7 +8093,10 @@ export function DemoExperience() {
                           ? wallet
                             ? `Synced · ${ledger.pool.nextSeq.toLocaleString("en-US")} pool notes · ${recoveredNotes.length} unspent in your vault`
                             : vaultStorageStatus === "passphrase_required" ? "Vault locked · Balance hidden" : "Pool synced · Vault not open"
-                          : "Ready"}
+                          : !wallet ? "Ready"
+                            : mode === "permissions" && permissionsSubView === "verify"
+                              ? "Vault open · Sync on demand"
+                              : "Checking your Vault…"}
                     {lastSyncedAt && !syncing && !syncError ? ` · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
                   </span>
                   <button
@@ -8139,14 +8129,26 @@ export function DemoExperience() {
             </div>
           )}
 
-          {modeResolved && mode !== "sandbox" && !connectedPubkey && connectError && (
+          {showLiveWallet && !connectedPubkey && connectError && (
             <div className="wallet-connect-error" role="alert">
               <span>{connectError}</span>
               <Link href={appHref(sandboxHref, cluster)}>Try a payment without a wallet</Link>
             </div>
           )}
 
-          {modeResolved && mode !== "sandbox" && syncError && (
+          {showLiveWallet && !syncError && discoveredAssets.some((asset) => asset.detailsUnavailable) && (
+            <div id="wallet-token-error" role="status" className="empty-vault-notice" style={{ marginBottom: 16 }}>
+              <span>
+                Some token details could not be refreshed.
+                {connectedPubkey && " Their public balances are hidden until you retry."}
+              </span>
+              <button type="button" className="btn-secondary" onClick={() => void syncAll({ force: true })} disabled={syncing || Boolean(opBusy)}>
+                {syncing ? "Retrying…" : "Retry token sync"}
+              </button>
+            </div>
+          )}
+
+          {showLiveWallet && syncError && (
             <div
               id="wallet-sync-error"
               tabIndex={-1}
@@ -8171,12 +8173,12 @@ export function DemoExperience() {
                 {lastSyncedAt ? "Balances may be out of date." : "Balances are unavailable."} Check wallet activity before repeating a payment.
               </span>
               <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => void syncAll({ force: true })} disabled={syncing}>
-                Retry sync
+                {syncing ? "Retrying…" : "Retry sync"}
               </button>
             </div>
           )}
 
-          {modeResolved && mode !== "sandbox" && staleLedgerSeen && (
+          {showLiveWallet && staleLedgerSeen && (
             <div
               role="alert"
               style={{
@@ -8216,7 +8218,7 @@ export function DemoExperience() {
             </div>
           )}
 
-          {modeResolved && mode !== "sandbox" && unjudgeable.length > 0 && (
+          {showLiveWallet && unjudgeable.length > 0 && (
             <div
               role="alert"
               style={{
@@ -8266,7 +8268,7 @@ export function DemoExperience() {
             </div>
           )}
 
-          {modeResolved && mode !== "sandbox" && vaultStorageStatus === "passphrase_required" && (
+          {showLiveWallet && vaultStorageStatus === "passphrase_required" && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -8314,7 +8316,7 @@ export function DemoExperience() {
             </form>
           )}
 
-          {modeResolved && mode === "permissions" && opError && (
+          {showLiveWallet && mode === "permissions" && opError && (
             <div
               role="alert"
               style={{
@@ -8834,7 +8836,7 @@ export function DemoExperience() {
                                 <span style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--muted)", fontWeight: 400 }}>
                                   {a.symbol !== shortMintLabel(a.mint) ? shortMintLabel(a.mint) : ""}
                                   {a.isToken2022
-                                    ? `${a.symbol !== shortMintLabel(a.mint) ? " · " : ""}T22${a.transferFeeBps ? ` ${(a.transferFeeBps / 100).toFixed(2)}%` : ""}`
+                                    ? `${a.symbol !== shortMintLabel(a.mint) ? " · " : ""}T22${a.transferFeeBps && !a.transferFeeEpochUnknown && !a.detailsUnavailable ? ` ${(a.transferFeeBps / 100).toFixed(2)}%` : ""}`
                                     : ""}
                                 </span>
                               )}
@@ -9282,6 +9284,7 @@ export function DemoExperience() {
                     <div style={{ marginTop: 3, color: "var(--ink-secondary)" }}>
                       Gateway: <code style={{ wordBreak: "break-all" }}>{feeBlock.error.gatewayUrl}</code>
                     </div>
+                    {feeRetryIssue && <div role="status">{feeRetryIssue}</div>}
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 9 }}>
                       <button
                         type="button"
@@ -9300,7 +9303,7 @@ export function DemoExperience() {
                           type="button"
                           className="btn-secondary"
                           style={{ fontSize: 12.5, padding: "7px 12px" }}
-                          disabled={Boolean(opBusy)}
+                          disabled={Boolean(opBusy) || Boolean(feeRetryIssue)}
                           onClick={approveBlockedFeeAndRetry}
                         >
                           Pay this fee anyway
@@ -9414,7 +9417,7 @@ export function DemoExperience() {
                         </>
                       )}
                     </div>
-                    {activeAsset.unsupportedReason && (
+                    {activeAsset.unsupportedReason && !activeAsset.detailsUnavailable && (
                       <div role="alert" style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5 }}>
                         Cannot shield this mint: {activeAsset.unsupportedReason}
                       </div>
@@ -9863,7 +9866,7 @@ export function DemoExperience() {
                                     setOpBusy("Syncing Solana state & scanning recovery seed for unclaimed Claim Links…");
                                     setOpError(null);
                                     const liveLedger = await syncLedger();
-                                    setLedger(liveLedger);
+                                    publishVaultRead(liveLedger, wallet.recoverFromLedger(liveLedger));
                                     const masterBytes = hexToBytes(seedHex);
                                     const discoveredLinks = [];
                                     let scanStart = 0n;
@@ -10303,7 +10306,7 @@ export function DemoExperience() {
                           : !cardLiveInfo
                             ? "Checking Card status…"
                             : cardLiveInfo?.status === "active"
-                              ? cardLiveInfo.tapEligibility.exclusive
+                              ? cardAccess.localReady && cardLiveInfo.tapEligibility.exclusive
                                 ? `Active · ${formatBalance(cardLiveInfo.balance, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} · ${cardLiveInfo.tapEligibility.remainingTaps.toLocaleString("en-US")} / 1,024 taps left`
                                 : `Active · ${formatBalance(cardLiveInfo.balance, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} · Reclaim-only`
                               : cardLiveInfo?.status === "closed"
@@ -10349,7 +10352,14 @@ export function DemoExperience() {
                       </div>
                     )}
 
-                    {activeCardAsset.unsupportedReason && (
+                    {cardAccess.needsRefresh ? (
+                      <div className="empty-vault-notice" role="status">
+                        <span>Refresh token details to check current Card settings and issuer fees.</span>
+                        <button type="button" className="btn-secondary" disabled={syncing || Boolean(opBusy)} onClick={() => void syncAll({ force: true })}>
+                          {syncing ? "Refreshing…" : "Refresh token details"}
+                        </button>
+                      </div>
+                    ) : activeCardAsset.unsupportedReason && (
                       <div role="alert" style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5 }}>
                         Cannot use this mint on a Spending Card: {activeCardAsset.unsupportedReason}
                       </div>
@@ -10414,6 +10424,9 @@ export function DemoExperience() {
                       </div>
                     ) : !cardLiveInfo ? null : !cardLiveInfo.exists ? (
                       <div>
+                        {!cardAccess.localReady && (
+                          <p role="status" className="wallet-field-error">To open and pay from a Card, use a browser with persistent storage and Web Locks.</p>
+                        )}
                         <p style={{ fontSize: 13, margin: "0 0 10px", lineHeight: 1.5 }}>
                           Your public wallet pays {cardLiveInfo.rent === null ? "Card rent" : `${formatBalance(cardLiveInfo.rent, 9)} SOL in Card rent`}
                           {activeCardAsset.isNativeSol ? "" : ", plus rent for any new token accounts"} and transaction fees.
@@ -10422,12 +10435,20 @@ export function DemoExperience() {
                         <button
                           type="button"
                           className="btn-primary"
-                          disabled={Boolean(opBusy) || Boolean(activeCardAsset.unsupportedReason)}
+                          disabled={Boolean(opBusy) || !cardAccess.canOpen}
                           onClick={() => void handleInitSpendingCard()}
                           style={{ padding: "10px 16px", fontSize: 13.5 }}
                         >
                           <CreditCard size={14} /> Create Card #{cardNonce} ({tokenLabel(activeCardAsset)})
                         </button>
+                      </div>
+                    ) : !cardAccess.localReady || !cardLiveInfo.tapEligibility.exclusive ? (
+                      <div role="status" className="empty-vault-notice">
+                        {!cardAccess.localReady
+                          ? "This browser can only reclaim funds. Paying requires persistent storage and Web Locks."
+                          : cardLiveInfo.tapEligibility.status === "exhausted"
+                            ? "All 1,024 payments on this Card have been used. Reclaim the balance to continue with a new Card."
+                            : "This Card is reclaim-only here. You can return the balance to its destination and open a new Card for payments."}
                       </div>
                     ) : (
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 230px), 1fr))", gap: 14 }}>
@@ -10437,7 +10458,7 @@ export function DemoExperience() {
                             {vaultBalanceReady && activeCardAsset.shieldedBalance > 0n && (
                               <button
                                 type="button"
-                                disabled={!routeReady || checkingSpendMax}
+                                disabled={!cardAccess.canSpend || !routeReady || checkingSpendMax}
                                 onClick={() => {
                                   void resolveAndSetMaxSpendable({
                                     asset: activeCardAsset,
@@ -10459,7 +10480,7 @@ export function DemoExperience() {
                           </span>
                           <input
                             name="cardFundAmount"
-                            {...fieldFeedback("cardFundAmount", fundInput.error ?? fundDebit.error)}
+                            {...fieldFeedback("cardFundAmount", loadError)}
                             aria-label="Amount to load onto Spending Card"
                             type="text"
                             inputMode="decimal"
@@ -10473,7 +10494,7 @@ export function DemoExperience() {
                             placeholder={`Amount (${tokenLabel(activeCardAsset)})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
-                          <FieldError name="cardFundAmount" error={fundInput.error ?? fundDebit.error} />
+                          <FieldError name="cardFundAmount" error={loadError} />
                           {!loadQuote.error && maxProblem}
                           {submissionMode === "direct" && <DirectAdvance notes={directInputs} publicSol={publicSol} />}
                           {!activeCardFundFeePreview && quoteStatus(loadQuote)}
@@ -10486,28 +10507,11 @@ export function DemoExperience() {
                               <GatewayFeeWarning payment={{ amount: fundInput.amount, fee: activeCardFundFeePreview.feeLam }} verdict={previewVerdict(activeCardFundFeePreview, activeCardAsset, cardFundAmount)} asset={feeAssetOf(activeCardAsset)} />
                             </span>
                           )}
-                          {activeCardAsset.isToken2022 && (activeCardAsset.transferFeeBps ?? 0) > 0 && cardFundAmount.trim() && (() => {
-                            try {
-                              const gross = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
-                              if (gross <= 0n) return null;
-                              const bps = activeCardAsset.transferFeeBps ?? 0;
-                              const t22Fee = computeToken2022TransferFee(gross, bps, activeCardAsset.transferFeeMax ?? 0n);
-                              const netCredit = gross > t22Fee ? gross - t22Fee : 0n;
-                              return (
-                                <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
-                                  Token-2022 issuer fee ({(bps / 100).toFixed(2)}%):{" "}
-                                  {formatBalance(t22Fee, activeCardAsset.decimals)} {tokenLabel(activeCardAsset)} · Est. Card credit:{" "}
-                                  <strong>{formatBalance(netCredit, activeCardAsset.decimals)} {tokenLabel(activeCardAsset)}</strong>
-                                </span>
-                              );
-                            } catch {
-                              return null;
-                            }
-                          })()}
+                          <CardIssuerFee estimate={loadCredit} decimals={activeCardAsset.decimals} symbol={tokenLabel(activeCardAsset)} destination="Card" />
                           <button
                             type="button"
                             className="btn-secondary"
-                            disabled={Boolean(opBusy) || !ledger || Boolean(syncError) || !fundInput.amount || checkingSpendMax || !canSubmit(activeCardFundFeePreview) || Boolean(fundDebit.error) || activeCardAsset.shieldedBalance <= 0n}
+                            disabled={Boolean(opBusy) || !ledger || Boolean(syncError) || !cardAccess.canSpend || !fundInput.amount || checkingSpendMax || !canSubmit(activeCardFundFeePreview) || Boolean(loadError) || activeCardAsset.shieldedBalance <= 0n}
                             onClick={handleFundCardPrivately}
                             style={{ padding: "9px 14px", fontSize: 13 }}
                           >
@@ -10539,7 +10543,7 @@ export function DemoExperience() {
                           <FieldError name="cardPayRecipient" error={cardRecipientError} />
                           <input
                             name="cardPayAmount"
-                            {...fieldFeedback("cardPayAmount", payInput.error ?? payDebit.error)}
+                            {...fieldFeedback("cardPayAmount", tapError)}
                             aria-label="Spending Card payment amount"
                             type="text"
                             inputMode="decimal"
@@ -10551,7 +10555,7 @@ export function DemoExperience() {
                             placeholder={`Amount (${tokenLabel(activeCardAsset)})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
-                          <FieldError name="cardPayAmount" error={payInput.error ?? payDebit.error} />
+                          <FieldError name="cardPayAmount" error={tapError} />
                           {submissionMode === "direct" && <DirectAdvance tap={activeCardAsset.isNativeSol ? "sol" : "token"} publicSol={publicSol} />}
                           {!activeCardPayFeePreview && quoteStatus(tapQuote)}
                           {activeCardPayFeePreview && (
@@ -10562,94 +10566,37 @@ export function DemoExperience() {
                               <GatewayFeeWarning payment={{ amount: payInput.amount, fee: activeCardPayFeePreview.feeLam }} verdict={previewVerdict(activeCardPayFeePreview, activeCardAsset, cardPayAmount)} asset={feeAssetOf(activeCardAsset)} />
                             </span>
                           )}
+                          <CardIssuerFee estimate={tapCredit} decimals={activeCardAsset.decimals} symbol={tokenLabel(activeCardAsset)} destination="Recipient" />
                           <button
                             type="button"
                             className="btn-primary"
                             disabled={
-                              Boolean(opBusy) ||
-                              !payInput.amount || !canSubmit(activeCardPayFeePreview) || Boolean(payDebit.error) ||
+                              Boolean(opBusy) || !cardAccess.canSpend ||
+                              !payInput.amount || !canSubmit(activeCardPayFeePreview) || Boolean(tapError) ||
                               !cardPayRecipient.trim() || Boolean(cardRecipientError) ||
-                              cardLiveInfo.balance <= 0n ||
-                              vaultStorageStatus !== "ready" ||
-                              !cardLiveInfo.tapEligibility.exclusive
+                              cardLiveInfo.balance <= 0n
                             }
                             onClick={handleCardPay1Tx}
                             style={{ padding: "9px 14px", fontSize: 13 }}
                           >
                             Pay from Card
                           </button>
-                          {!cardLiveInfo.tapEligibility.exclusive && vaultStorageStatus !== "opening" && (
-                            <span role="note" style={{ fontSize: 11.5, color: "#9a5b0c" }}>
-                              {cardLiveInfo.tapEligibility.reason ??
-                                "Reclaim this Card and open a fresh one in a browser with durable storage and Web Locks."}
-                            </span>
-                          )}
                           <ThirdPartyGatewayMarker host={thirdPartyGatewayHost} />
                         </div>
                       </div>
                     )}
 
                     {cardLiveInfo?.exists && !cardLookupError && (
-                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
-                        {!confirmCloseCard ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn-secondary"
-                              style={{ fontSize: 12.5, padding: "8px 13px" }}
-                              disabled={Boolean(opBusy) || !connectedPubkey}
-                              onClick={() => setConfirmCloseCard(true)}
-                            >
-                              Close Card &amp; reclaim funds
-                            </button>
-                            {!cardLiveInfo.tapEligibility.exclusive && vaultStorageStatus === "ready" && hasOriginWebLocks() && (
-                              <button
-                                type="button"
-                                className="btn-primary"
-                                style={{ fontSize: 12.5, padding: "8px 13px" }}
-                                disabled={Boolean(opBusy) || !connectedPubkey}
-                                onClick={() => void handleCardReclaim({ replaceWithFreshCard: true })}
-                              >
-                                Reclaim &amp; open fresh Card
-                              </button>
-                            )}
-                          </>
-                        ) : (
-                          <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                            <span>
-                              <strong>Close Card #{cardNonce} permanently?</strong>{" "}
-                              Your remaining {formatBalance(cardLiveInfo.balance, activeCardAsset.decimals)} {tokenLabel(activeCardAsset)}
-                              {activeCardAsset.isToken2022 ? " less any transfer fee" : ""} goes to{" "}
-                              <CopyableId
-                                value={cardLiveInfo.reclaimDest}
-                                display={shortMintLabel(cardLiveInfo.reclaimDest)}
-                                href={solscanAccountUrl(cardLiveInfo.reclaimDest, cluster) ?? undefined}
-                                copyLabel="Copy reclaim destination address"
-                              />{" "}
-                              {activeCardAsset.isNativeSol ? "along with refundable rent" : "and refundable rent goes to your connected wallet"}.
-                              {cardLiveInfo.retainedRent !== null && ` ${formatBalance(cardLiveInfo.retainedRent, 9)} SOL stays reserved for the closed Card.`}
-                              {" "}Opening a fresh Card costs new rent. Transaction fees apply.
-                            </span>
-                            <button type="button" className="btn-primary" style={{ fontSize: 12, padding: "6px 11px" }} disabled={Boolean(opBusy)} onClick={() => void handleCardReclaim()}>
-                              Confirm close
-                            </button>
-                            {vaultStorageStatus === "ready" && hasOriginWebLocks() && (
-                              <button
-                                type="button"
-                                className="btn-secondary"
-                                style={{ fontSize: 12, padding: "6px 11px" }}
-                                disabled={Boolean(opBusy)}
-                                onClick={() => void handleCardReclaim({ replaceWithFreshCard: true })}
-                              >
-                                Reclaim &amp; open fresh
-                              </button>
-                            )}
-                            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => setConfirmCloseCard(false)}>
-                              Cancel
-                            </button>
-                          </div>
-                        )}
-                      </div>
+                      <CardReclaim
+                        key={`${cardScope}:${connectedPubkey}:${cardLiveInfo.address}:${cardLiveInfo.balance}:${formatTransferFeeKey(activeCardAsset)}:${cardAccess.canOpen}`}
+                        card={cardLiveInfo}
+                        asset={activeCardAsset}
+                        cluster={cluster}
+                        nonce={cardNonce}
+                        canReplace={cardAccess.canOpen}
+                        disabled={Boolean(opBusy) || !connectedPubkey}
+                        onConfirm={(replaceWithFreshCard) => void handleCardReclaim({ replaceWithFreshCard })}
+                      />
                     )}
                   </div>
                 )}
@@ -11054,7 +11001,8 @@ export function DemoExperience() {
                     )}
                     {routeReady && exitReady && exitRecipient.trim() && !exitRecipientError && !activeExitPreview && ledger && !syncError && activeAssetNotes.length > 0 && (
                       exitPreviewError
-                        ? feeIssue({ error: exitPreviewError, retry: () => setExitQuoteAttempt((n) => n + 1) }, "Retry preview")
+                        ? <FeeQuoteIssue error={exitPreviewError} retry={() => setExitQuoteAttempt((n) => n + 1)} retryLabel="Retry preview"
+                            disabled={Boolean(opBusy)} onDirect={submissionMode === "direct" || activeAsset.transferFeeEpochUnknown ? undefined : () => setSubmissionMode("direct")} />
                         : <div role="status" style={{ fontSize: 13 }}>Checking the amount and fees…</div>
                     )}
                     {activeExitPreview && (

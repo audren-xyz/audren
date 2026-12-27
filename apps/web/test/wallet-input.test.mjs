@@ -4,6 +4,56 @@ import { loadLib } from "./helpers/load-lib.mjs";
 
 const { directFundingShortfall, directProofAdvance, DIRECT_TOKEN_TAP, checkAmount, quotedDebit, formatBalance, shieldLimit, checkReference, parseStrictSlippageBps } = await loadLib("wallet-input");
 
+test("An imported or exhausted Card permits replacement, never loading or paying", async () => {
+  const { cardActions } = await loadLib("wallet-input");
+  const asset = { isCardSupported: true };
+  const active = { exists: true, tapEligibility: { exclusive: true } };
+  assert.equal(cardActions(asset, active, true, true).canSpend, true);
+  assert.equal(cardActions(asset, null, true, true).canSpend, false);
+  for (const status of ["imported", "exhausted", "stale_generation", "legacy_unknown"]) {
+    const access = cardActions(asset, { exists: true, tapEligibility: { exclusive: false, status } }, true, true);
+    assert.equal(access.canSpend, false);
+    assert.equal(access.canOpen, true);
+  }
+  for (const [token, storage, locks] of [
+    [asset, true, false], [asset, false, true], [{ isCardSupported: false }, true, true],
+    [{ ...asset, detailsUnavailable: true }, true, true], [{ ...asset, transferFeeEpochUnknown: true }, true, true],
+  ]) {
+    const actions = cardActions(token, active, storage, locks);
+    assert.equal(actions.canOpen, false);
+    assert.equal(actions.canSpend, false);
+  }
+});
+
+test("Card credits use one capped issuer fee and reject zero net loads and payments", async () => {
+  const { cardIssuerEstimate } = await loadLib("wallet-input");
+  const token = { isToken2022: true, hasTransferFee: true, transferFeeBps: 100, transferFeeMax: 10_000_000n };
+  assert.deepEqual(cardIssuerEstimate(token, 350_000_000n), { bps: 100, fee: 3_500_000n, net: 346_500_000n, error: null });
+  assert.equal(cardIssuerEstimate(token, 2_000_000_000n).net, 1_990_000_000n);
+  assert.equal(cardIssuerEstimate(token, 101n).fee, 2n);
+  assert.match(cardIssuerEstimate(token, 1n).error, /entire amount/);
+  assert.equal(cardIssuerEstimate(token, 0n), null);
+  for (const change of [{ transferFeeEpochUnknown: true }, { detailsUnavailable: true }, { transferFeeMax: 0n }, { isToken2022: false }]) {
+    assert.equal(cardIssuerEstimate({ ...token, ...change }, 100n), null);
+  }
+});
+
+test("Card debits and rounded credits agree with the Token-2022 LiteSVM payment and reclaim", async () => {
+  // Same six-decimal inputs as litesvm_token2022_card_credits_match_the_wallet_estimates.
+  const { cardIssuerEstimate } = await loadLib("wallet-input");
+  const token = { isToken2022: true, hasTransferFee: true, transferFeeBps: 250, transferFeeMax: (2n ** 64n - 1n) / 4n };
+  const loaded = cardIssuerEstimate(token, 4_000_000n).net;
+  const payment = 350_001n;
+  const gateway = 1_001n;
+  assert.equal(loaded, 3_900_000n);
+  assert.deepEqual(quotedDebit(payment, { feeLam: gateway, mint: "T22" }, loaded, 6, "T22", "Card"), {
+    total: "0.351002 T22", error: null,
+  });
+  assert.equal(cardIssuerEstimate(token, payment).net, 341_250n);
+  assert.equal(cardIssuerEstimate(token, gateway).net, 975n);
+  assert.equal(cardIssuerEstimate(token, loaded - payment - gateway).net, 3_460_273n);
+});
+
 test("Shield keeps SOL for fees and page rent, without deducting SOL from token units", () => {
   assert.equal(shieldLimit(9_999_999n, true), 0n);
   assert.equal(shieldLimit(10_000_000n, true), 0n);
@@ -27,6 +77,22 @@ test("Invalid and blank drafts never enable a payment. Precision stays exact thr
   assert.match(checkAmount("1.1", 0).error, /whole number/);
   assert.match(checkAmount("0.123456789", 6).error, /6 decimal/);
   assert.equal(checkAmount("0.000000001", 9).amount, 1n);
+});
+
+test("Amount fields and withdrawals explain unsupported token precision and exact limits alike", async () => {
+  const { parseStrictWebAmount } = await loadLib("withdrawal-plan");
+  assert.equal(checkAmount("1", 18).amount, 10n ** 18n);
+  for (const [raw, decimals, explanation] of [
+    ["1", 19, /19 decimal places.*supports up to 18.*another token/],
+    ["0.0000001", 6, /at most 6 decimal places/],
+    ["1.2", 0, /whole number/],
+    ["18446744073709.551616", 6, /at most 18446744073709\.551615/],
+  ]) {
+    const result = checkAmount(raw, decimals);
+    assert.match(result.error, explanation);
+    assert.equal(result.amount, 0n);
+    assert.throws(() => parseStrictWebAmount(raw, decimals), { message: result.error });
+  }
 });
 
 test("A one-unit overrun shows the exact usable limit, even below displayed precision", () => {

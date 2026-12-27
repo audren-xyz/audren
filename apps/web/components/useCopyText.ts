@@ -22,14 +22,21 @@ export function useCopyText(text: string, readValue?: () => string) {
       // A builder may have rejected the draft and already shown a specific error.
       if (!value) {
         setResult(null);
-        return;
+        return false;
       }
       await navigator.clipboard.writeText(value);
-      if (attempt.current === id) setResult({ value: text, status: "copied" });
+      if (attempt.current !== id) return false;
+      setResult({ value: text, status: "copied" });
+      return true;
     } catch {
       if (attempt.current === id) setResult({ value: text, status: "manual" });
+      return false;
     }
   }
 
-  return { copy, status: result?.value === text ? result.status : null, dismiss: () => setResult(null) };
+  function dismiss() {
+    attempt.current++;
+    setResult(null);
+  }
+  return { copy, status: result?.value === text ? result.status : null, dismiss };
 }

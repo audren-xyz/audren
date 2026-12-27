@@ -3432,7 +3432,7 @@ impl SweepEnv {
 
     /// Token-2022 amount that arrives after one transfer of `x` (2.5% fee withheld).
     fn t22_fee(x: u64) -> u64 {
-        x - x * 250 / 10_000
+        x - x.div_ceil(40) // The issuer rounds its 2.5% fee up on each transfer.
     }
 
     /// The invariant every step keeps: what a vault accounts for is what its token account holds.
@@ -3622,6 +3622,56 @@ impl SweepEnv {
         }
         res
     }
+}
+
+/// Card balance, recipient credit and gateway credit are three different
+/// quantities. The gateway fee is added to the debit. Each token transfer
+/// has its own issuer fee, rounded up independently.
+#[test]
+fn litesvm_token2022_card_credits_match_the_wallet_estimates() {
+    let mut env = SweepEnv::new(UsdcVaultPolicy::default());
+    let (pid, payer, mint, program) = (env.pid, env.me(), env.t22_mint, env.t22_id);
+    let recipient = Keypair::new().pubkey();
+    let gateway = Keypair::new().pubkey();
+    let reclaim = Keypair::new().pubkey();
+    for account in [recipient, gateway, reclaim] {
+        create_token_account(&mut env.svm, account, program, mint, payer, 0, true);
+    }
+    let mut card = env.holder.derive_spending_card(0, ASSET_TOKEN_2022, mint.as_array(), reclaim.as_array(), 200, 0);
+    let (init, pda, ata) = ix_init_spending_card(
+        &pid, &payer, ASSET_TOKEN_2022, true, Some(&mint), Some(&program),
+        &card.card_id, &card.root, &card.recovery_root, &reclaim, 200,
+    );
+    env.send(vec![init]).expect("open token Card");
+    let load = token_transfer_checked(program, env.donor_t22, mint, ata, payer, 4_000_000, 6);
+    env.send(vec![load]).expect("transfer funds to Card");
+    assert_eq!(read_token_amount(&env.svm, &ata), 3_900_000);
+
+    let amount = 350_001;
+    let fee = 1_001;
+    let expiry = env.cur_slot + 50;
+    let tap = card.sign_tap_persisted(
+        HostSha256, pda.as_array(), 0, recipient.as_array(), gateway.as_array(),
+        amount, fee, 0, expiry, [0x43; 16], |_| Ok::<_, ()>(()),
+    ).unwrap();
+    let pay = ix_card_pay(
+        &pid, &payer, &pda, ASSET_TOKEN_2022, Some(&ata), Some(&mint), false,
+        Some(&program), &recipient, Some(&gateway), 0, 0, amount, fee, expiry, &tap,
+    );
+    env.send(vec![pay]).expect("pay recipient and gateway");
+    let remaining = 3_900_000 - amount - fee;
+    assert_eq!(read_token_amount(&env.svm, &ata), remaining);
+    assert_eq!(read_token_amount(&env.svm, &recipient), 341_250);
+    assert_eq!(read_token_amount(&env.svm, &gateway), 975);
+
+    let signature = card.sign_reclaim(HostSha256, pda.as_array(), reclaim.as_array());
+    let close = ix_card_reclaim(
+        &pid, &payer, &pda, ASSET_TOKEN_2022, Some(&ata), Some(&mint), true,
+        Some(&program), &reclaim, Some(&signature),
+    );
+    env.send(vec![close]).expect("reclaim Card after fee-bearing transfers");
+    assert_eq!(read_token_amount(&env.svm, &reclaim), SweepEnv::t22_fee(remaining));
+    assert_eq!(&env.svm.get_account(&pda).unwrap().data[..8], &MAGIC_CARD_CLOSED);
 }
 
 /// T15: tokens that reach a vault from an escrow account without a note are counted in

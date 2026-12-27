@@ -68,7 +68,7 @@ export const SAMPLE_PRESETS: Record<
   },
   "asset-only": {
     recipient: "Solana App",
-    purpose: "Prove positive SOL holding (exact balance hidden)",
+    purpose: "Prove a positive SOL balance",
     threshold: "0.000000001",
     preferAsset: "sol",
     duration: "once",
@@ -92,6 +92,16 @@ export const SAMPLE_PRESETS: Record<
   },
 };
 
+/** Round down to one significant digit near half the provable amount.
+ * A single atomic unit has no smaller positive minimum. */
+export function suggestedProofMinimum(available: bigint): bigint {
+  if (available <= 0n) return 0n;
+  if (available === 1n) return 1n;
+  const half = available / 2n;
+  const unit = 10n ** BigInt(half.toString().length - 1);
+  return (half / unit) * unit;
+}
+
 export function formatThresholdDisplay(amount: bigint, decimals: number, symbol: string): string {
   if (symbol === "SOL" && amount > 0n && amount < 10_000n) {
     return `${amount.toString()} lamport${amount === 1n ? "" : "s"}`;
@@ -100,6 +110,11 @@ export function formatThresholdDisplay(amount: bigint, decimals: number, symbol:
 }
 
 export const U64_MAX = (1n << 64n) - 1n;
+
+/** Pick a representable sample amount even for tokens with 18 decimal places. */
+export function sampleMinimumInput(decimals: number): string {
+  return 100n * 10n ** BigInt(decimals) <= U64_MAX ? "100" : "1";
+}
 
 type ProofAsset = { mint: string; symbol: string; decimals: number; isNativeSol: boolean };
 export type PermissionSource = Pick<ActivePermissionDemo,

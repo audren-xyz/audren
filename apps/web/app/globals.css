@@ -911,6 +911,40 @@ pre,
   font: 14px var(--font-mono), monospace;
 }
 
+.proof-minimum-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--vault);
+  background: var(--bone);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.proof-minimum-note span { flex: 1 1 220px; }
+.proof-minimum-note button {
+  max-width: 100%;
+  min-height: 44px;
+  padding: 8px 11px;
+  font-size: 13px;
+  background: var(--sheet);
+  color: var(--vault);
+  border: 1px solid var(--vault-rule);
+}
+
+.proof-duration-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 390px) {
+  .proof-duration-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 @media (pointer: coarse), (max-width: 600px) {
   .proof-settings button[aria-pressed],
   .demo-page .wallet-text-action {
@@ -923,6 +957,28 @@ pre,
     line-height: 1.35;
   }
 }
+
+.card-reclaim section {
+  margin-top: 10px;
+  padding: 14px;
+  border: 1px solid var(--vermilion);
+  background: var(--paper);
+  border-radius: 4px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  scroll-margin-block: 76px 18px;
+}
+.card-reclaim section > strong { color: var(--vermilion); font-size: 14px; }
+.card-reclaim-amount {
+  padding: 9px 0;
+  border-block: 1px solid var(--rule);
+  color: var(--ink-secondary);
+}
+.card-reclaim-amount strong { display: block; font-size: 16px; color: var(--ink); }
+.card-reclaim section p { margin: 7px 0; }
+.card-reclaim section > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.card-reclaim :is(.btn-primary, .btn-secondary) { font-size: 13px; padding: 8px 12px; }
 
 .empty-vault-notice {
   display: flex;
@@ -943,7 +999,7 @@ pre,
 .empty-vault-notice button { padding: 8px 12px; font-size: 13px; }
 
 @media (pointer: coarse), (max-width: 600px) {
-  .demo-page :is(button[data-network], #actions button, .empty-vault-notice button) {
+  .demo-page :is(button[data-network], #actions button, .card-reclaim button, .empty-vault-notice button) {
     min-height: 44px;
   }
 }

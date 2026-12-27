@@ -1,6 +1,21 @@
 import { useEffect, useState } from "react";
 import type { SolanaRpcClient } from "@audren-xyz/sdk";
-import { tokenSetupRent, DIRECT_TOKEN_TAP, directFundingShortfall, directProofAdvance, formatBalance } from "@/lib/wallet-input";
+import { type cardIssuerEstimate, tokenSetupRent, DIRECT_TOKEN_TAP, directFundingShortfall, directProofAdvance, formatBalance } from "@/lib/wallet-input";
+
+export function CardIssuerFee({ estimate, decimals, symbol, destination }: {
+  estimate: ReturnType<typeof cardIssuerEstimate>;
+  decimals: number;
+  symbol: string;
+  destination: "Card" | "Recipient";
+}) {
+  if (!estimate || estimate.error) return null;
+  return (
+    <span className="direct-cost" role="status">
+      Issuer fee ({(estimate.bps / 100).toFixed(2)}%) {formatBalance(estimate.fee, decimals)} {symbol}.{" "}
+      <strong>Estimated {destination === "Card" ? "Card" : "recipient"} credit {formatBalance(estimate.net, decimals)} {symbol}</strong>
+    </span>
+  );
+}
 
 export function DirectAdvance({
   notes, publicSol, tap,

@@ -116,7 +116,10 @@ export function GatewaysExperience() {
 
   // Output tabs & copy state
   const [outputTab, setOutputTab] = useState<"wrangler" | "cli" | "node">("wrangler");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmReplacement, setConfirmReplacement] = useState(false);
+  // Keep copy status tied to the public identifier, including across delayed browser prompts.
+  const secretCopy = useCopyText(generatedKey?.publicKey ?? "", () => generatedKey?.secretJson ?? "");
+  const addressCopy = useCopyText(generatedKey?.confirmedSaved ? generatedKey.publicKey : "");
 
   // Live Gateway Readiness Tester
   const [testUrl, setTestUrl] = useState<string>(AUDREN.mainnetGatewayUrl);
@@ -125,7 +128,6 @@ export function GatewaysExperience() {
   const [probeChecks, setProbeChecks] = useState<ProbeCheck[] | null>(null);
   const [probeInfo, setProbeInfo] = useState<GatewayInfo | null>(null);
   const [probeError, setProbeError] = useState<{ kind: "validation" | "network"; message: string } | null>(null);
-  const [copyFallbackNotice, setCopyFallbackNotice] = useState<string | null>(null);
 
   const clusterTokens = getWellKnownTokens(cluster);
   const settings = gatewaySettings({ cluster, pricingMode, priceOracle, feeOwner, dailyCapSol, marginPct, staticSolUsd });
@@ -142,25 +144,17 @@ export function GatewaysExperience() {
   const suggestedStartSol = (0.1 + Math.max(0, maxConcurrentProofs - 1) * 0.06).toFixed(2);
   const balSeqRef = useRef(0);
 
-  async function copyText(id: string, text: string): Promise<boolean> {
-    try {
-      if (!navigator?.clipboard?.writeText) return false;
-      await navigator.clipboard.writeText(text);
-      setCopiedId(id);
-      setCopyFallbackNotice(null);
-      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   function handleGenerateKeypair() {
+    if (generatedKey && !confirmReplacement) {
+      setConfirmReplacement(true);
+      return;
+    }
     balSeqRef.current += 1;
     setCheckingBal(false);
     const { signer, secretKey64 } = generateEd25519Signer();
-    setCopyFallbackNotice(null);
-    setCopiedId(null);
+    setConfirmReplacement(false);
+    secretCopy.dismiss();
+    addressCopy.dismiss();
     setGeneratedKey({
       publicKey: signer.publicKey,
       secretJson: JSON.stringify(Array.from(secretKey64)),
@@ -181,6 +175,7 @@ export function GatewaysExperience() {
     a.download = `audren-gateway-operator-${targetPubkey.slice(0, 6)}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    secretCopy.dismiss();
     setGeneratedKey((prev) => (prev && prev.publicKey === targetPubkey ? { ...prev, exported: true } : prev));
   }
 
@@ -527,11 +522,11 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                     <span className={s.cellIndex}>Step 1 · Operator key &amp; funding</span>
                     <h3 style={{ marginTop: 4 }}>Generate or reuse a Solana operator keypair</h3>
                     <p style={{ fontSize: 13.5, color: "var(--ink-muted)", marginTop: 6, lineHeight: 1.55 }}>
-                      Keys generated here stay strictly in browser memory—never written into the config preview, URL, or
-                      localStorage.
+                      This tab keeps your keypair in memory. Save a copy before leaving or refreshing the page.
+                      The configuration and URL never include your secret.
                     </p>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
-                      <button type="button" className="btn-ink" onClick={handleGenerateKeypair}>
+                      <button type="button" className="btn-ink" onClick={handleGenerateKeypair} disabled={confirmReplacement}>
                         <KeyRound size={14} /> {generatedKey ? "Generate another keypair" : "Generate operator keypair"}
                       </button>
                       <button
@@ -547,6 +542,17 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                         </span>
                       )}
                     </div>
+
+                    {generatedKey && confirmReplacement && (
+                      <div className="empty-vault-notice" style={{ marginTop: 12 }} role="group" aria-label="Replace operator keypair">
+                        <span role="alert">
+                          <strong>Replace this keypair?</strong> The current key will be removed from this tab.
+                          Keep a saved copy to access its funds. Replacing it here won’t move funds or update a running gateway.
+                        </span>
+                        <button type="button" className="btn-secondary" onClick={() => setConfirmReplacement(false)}>Keep current keypair</button>
+                        <button type="button" className="btn-ink" onClick={handleGenerateKeypair}>Replace keypair</button>
+                      </div>
+                    )}
 
                     {generatedKey && (
                       <div
@@ -567,22 +573,22 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             className="btn-secondary"
                             onClick={async () => {
                               const targetPubkey = generatedKey.publicKey;
-                              const ok = await copyText("secret-json", generatedKey.secretJson);
-                              if (ok) {
+                              if (await secretCopy.copy()) {
                                 setGeneratedKey((p) => (p && p.publicKey === targetPubkey ? { ...p, exported: true } : p));
-                              } else {
-                                setCopyFallbackNotice("Clipboard access was blocked by the browser — click Download keypair .json to save your key safely.");
                               }
                             }}
                           >
-                            {copiedId === "secret-json" ? <Check size={13} /> : <Copy size={13} />} Copy secret JSON (for wrangler secret)
+                            {secretCopy.status === "copied" ? <Check size={13} /> : <Copy size={13} />}
+                            <span aria-live="polite">{secretCopy.status === "copied" ? "Secret JSON copied" : "Copy secret JSON"}</span>
                           </button>
                           <button type="button" className="btn-secondary" onClick={handleDownloadKeypair}>
                             <Download size={13} /> Download keypair .json
                           </button>
                         </div>
-                        {copyFallbackNotice && (
-                          <span style={{ fontSize: 12.5, color: "var(--vermilion)" }}>{copyFallbackNotice}</span>
+                        {secretCopy.status === "manual" && (
+                          <span role="status" style={{ fontSize: 13, color: "var(--vermilion)" }}>
+                            Clipboard blocked. Choose Download keypair .json to save the current key.
+                          </span>
                         )}
 
                         {generatedKey.exported && (
@@ -611,11 +617,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                                 type="button"
                                 className="btn-secondary"
                                 style={{ padding: "4px 8px", fontSize: 12 }}
-                                onClick={async () => {
-                                    if (!await copyText("op-pub", generatedKey.publicKey)) setCopyFallbackNotice("Select and copy the operator address manually.");
-                                  }}
+                                onClick={addressCopy.copy}
                               >
-                                {copiedId === "op-pub" ? "Copied" : "Copy address"}
+                                {addressCopy.status === "copied" ? "Copied" : "Copy address"}
                               </button>
                               <button
                                 type="button"
@@ -627,6 +631,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                                 <RefreshCw size={12} /> {checkingBal ? "Checking…" : operatorBalanceSol ? `${operatorBalanceSol} SOL` : "Check balance"}
                               </button>
                             </div>
+                            {addressCopy.status === "manual" && (
+                              <span role="status">Clipboard blocked. Select and copy the operator address above.</span>
+                            )}
                             {operatorBalanceError && (
                               <span role="alert" style={{ fontSize: 12.5, color: "var(--vermilion)" }}>{operatorBalanceError}</span>
                             )}

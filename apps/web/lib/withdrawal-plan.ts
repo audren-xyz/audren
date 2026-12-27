@@ -162,7 +162,21 @@ export function parseStrictWebAmount(raw: string, decimals: number): bigint {
   if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
     throw new Error("Enter a valid decimal number using digits and an optional period (.).");
   }
-  return parseTokenAmount(trimmed, decimals);
+  if (decimals > 18) {
+    throw new Error(`This token uses ${decimals} decimal places. The web wallet supports up to 18. Choose another token.`);
+  }
+  const fraction = trimmed.split(".")[1];
+  if (fraction && fraction.length > decimals) {
+    throw new Error(decimals === 0 ? "Enter a whole number for this token." : `Use at most ${decimals} decimal places for this token.`);
+  }
+  try {
+    return parseTokenAmount(trimmed, decimals);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("u64")) {
+      throw new Error(`Enter at most ${formatTokenAmount((1n << 64n) - 1n, decimals)} for this token.`);
+    }
+    throw error;
+  }
 }
 
 export function formatTransferFeeKey(params: {
@@ -561,7 +575,15 @@ export function checkWithdrawalQuoteDrift(
           : ` (cap ${cap})`;
     const prevRate = `${(preview.transferFeeBps / 100).toFixed(2)}%${fmtCap(preview.transferFeeMax)}`;
     const freshRate = `${(fresh.transferFeeBps / 100).toFixed(2)}%${fmtCap(fresh.transferFeeMax)}`;
-    changes.push(`Token-2022 transfer fee config changed (${prevRate} → ${freshRate})`);
+    if (fresh.transferFeeKey.endsWith(":epoch-unknown")) {
+      changes.push("Token-2022 issuer fee unconfirmed");
+    } else if (preview.transferFeeKey.endsWith(":epoch-unknown")) {
+      changes.push(`Token-2022 issuer fee confirmed at ${freshRate}`);
+    } else if (prevRate === freshRate) {
+      changes.push(`Token-2022 issuer fee settings updated (${freshRate})`);
+    } else {
+      changes.push(`Token-2022 transfer fee config changed (${prevRate} → ${freshRate})`);
+    }
   }
   const prevSel = preview.plan.selection.ok ? formatWithdrawalNotesKey(preview.plan.selection.selected) : "";
   const freshSel = fresh.plan.selection.ok ? formatWithdrawalNotesKey(fresh.plan.selection.selected) : "";
@@ -624,6 +646,9 @@ export function verifyWithdrawalExecutionPlan(params: {
   contextChanged?: boolean;
 }): WithdrawalExecutionCheck {
   const { previewPlan, freshPlan, isDirect, expectedTargetAmt, format, nowMs, actionLabel = "Withdraw", contextChanged = false } = params;
+  if (freshPlan.transferFeeKey.endsWith(":epoch-unknown")) {
+    return { status: "blocked", plan: freshPlan, reason: "Check the current issuer fee before withdrawing. Try again in a moment." };
+  }
   if (
     freshPlan.route === "blocked" ||
     freshPlan.route === "insufficient_balance" ||
@@ -702,7 +727,7 @@ export function verifyWithdrawalExecutionPlan(params: {
       status: "reconfirm",
       freshPlan,
       changes: drift.changes,
-      reason: `Live withdrawal quote changed before submission (${drift.reason}). Review the updated withdrawal preview below and click ${actionLabel} again to confirm.`,
+      reason: `Review the live withdrawal preview below (${drift.reason}). Click ${actionLabel} again to confirm.`,
     };
   }
   return { status: "proceed", plan: freshPlan };
