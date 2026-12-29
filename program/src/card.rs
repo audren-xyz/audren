@@ -19,8 +19,11 @@
 //!   - `mode = 1`: Permissionless Inactivity Timeout Reclaim after `reclaim_after_slot`
 //!     -> sweeps remaining balance to `reclaim_dest` under the same fee, tombstone-rent, and SPL/Token-2022 excess-rent rules
 //!     and permanently tombstones the card!
+//!   - `mode = 2`: Permissionless sweep of SOL that reached a card AFTER it was closed, from the tombstone to the same
+//!     immutable `reclaim_dest`. The tombstone stores nothing but its magic; the caller supplies the card's public
+//!     parameters and the program checks them against the card's own address.
 
-use audren_core::{CARD_FLAG_RE_SHIELD, CARD_RESHIELD_TAIL_LEN, MAX_ROUTER_ACCOUNTS};
+use audren_core::{CARD_FLAG_RE_SHIELD, CARD_RESHIELD_TAIL_LEN, CARD_SWEEP_CLOSED_LEN, MAX_ROUTER_ACCOUNTS};
 use audren_stark_core::{
     field::{amount_to_limbs, digest_from_bytes, Digest},
     poseidon2::hash_note,
@@ -227,7 +230,9 @@ pub(crate) fn ix_init_spending_card(
 ///
 /// Data (`924 B` exact!):
 /// - `[0]`       `disc = 0x0F`
-/// - `[1]`       `flags`: `bit 0 = close_card`, `bit 1 = bind_payer` (only allowed when `fee == 0`)
+/// - `[1]`       `flags`: `bit 0 = close_card` (closes the card if this tap empties it; anything left, for example tokens
+///   a stranger sent to block the close, keeps the card open and the payment still lands), `bit 1 = bind_payer` (only
+///   allowed when `fee == 0`)
 /// - `[2..4]`    `leaf_idx: u16` (**monotonic skip-forward**: `card.next_tap <= leaf_idx < 1024`!)
 /// - `[4..12]`   `amount: u64`
 /// - `[12..20]`  `fee: u64`
@@ -380,6 +385,7 @@ pub(crate) fn ix_card_pay(
             if accounts[recip_idx].address() == accounts[1].address() {
                 return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
             }
+            check_native_payout_recipient(program_id, &accounts[recip_idx])?;
             let (left, right) = accounts.split_at_mut(recip_idx);
             transfer_native_from_vault(&mut left[1], &mut right[0], amount, min_rent)?;
         }
@@ -387,17 +393,16 @@ pub(crate) fn ix_card_pay(
             if accounts[fi].address() == accounts[1].address() {
                 return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
             }
+            check_native_payout_recipient(program_id, &accounts[fi])?;
             let (left, right) = accounts.split_at_mut(fi);
             transfer_native_from_vault(&mut left[1], &mut right[0], fee, min_rent)?;
         }
-        if close_card {
-            // Require exact SOL balance sweep (no unintended excess SOL swept to merchant!)
-            // and return excess PDA rent above `Rent(16)` to `payer` (`accounts[0]`), symmetric with SPL close!
-            if accounts[1].lamports() != min_rent {
-                return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
-            }
+        // Close only an empty card. Anyone can send 1 lamport here, so a remainder must neither fail the payment nor go to
+        // whoever pays the transaction: the card stays open and `reclaim_dest` can still collect it. The same holds for a card
+        // below today's rent (the rent rose after it was opened), whose SOL is not all rent.
+        if close_card && accounts[1].lamports() == min_rent {
             let (a0, a1) = accounts.split_at_mut(1);
-            tombstone_card_account(&mut a1[0], &mut a0[0])?;
+            tombstone_card_account(&mut a1[0], &mut a0[0], u64::MAX)?;
         }
     } else {
         let _bal = read_verified_token_balance(
@@ -453,13 +458,12 @@ pub(crate) fn ix_card_pay(
                 Some(&card_pda_key),
                 true,
             )?;
-            if rem != 0 {
-                return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
+            // Same rule as above: only an empty card closes. SOL that nobody synced on a wrapped-SOL account is not part of
+            // the balance; like any other stray SOL it waits on the closed card for `reclaim_dest` (`0x11` mode 2).
+            if rem == 0 {
+                let (mut card, mut payer) = (accounts[1], accounts[0]);
+                close_token_card(&accounts[4], &accounts[3], &accounts[2], &mut card, &mut payer, &signer)?;
             }
-            t22_harvest_if_withheld(&accounts[4], &accounts[3], &accounts[2])?;
-            spl_close_account(&accounts[4], &accounts[2], &accounts[0], &accounts[1], &signer)?;
-            let (a0, a1) = accounts.split_at_mut(1);
-            tombstone_card_account(&mut a1[0], &mut a0[0])?;
         }
     }
     Ok(())
@@ -476,6 +480,12 @@ pub(crate) fn ix_card_pay(
 ///   - Data (`2 B`): `[0x11, 1]`
 ///   - Requires `inactivity_slots > 0 && Clock::slot >= reclaim_after_slot && dest == card.reclaim_dest`!
 ///   - Sweeps remaining balance to `card.reclaim_dest` under the same fee/tombstone/excess-rent rules and tombstones card!
+/// - `mode == 2` (**Permissionless Sweep of a Closed Card**, see [`sweep_closed_card`]):
+///   - Data (`140 B`): `[0x11, 2, card_bump(1), asset_kind(1), card_id(32), mint(32), wots_root(32), recovery_root(32),
+///     inactivity_slots(8)]`; accounts `[payer (signer, wr), card_pda (wr), reclaim_dest (wr)]` for every asset kind
+///
+/// The submitter gets back rent only. Any other SOL on an SPL/Token-2022 card or its `card_ata` (for wrapped SOL, also
+/// lamports nobody synced) goes to `card.reclaim_dest`.
 ///
 /// Accounts:
 /// - SOL:     `[payer (signer, wr), card_pda (wr), dest (wr)]` (3)
@@ -500,6 +510,9 @@ pub(crate) fn ix_card_reclaim(
     }
 
     let mode = data[1];
+    if mode == 2 {
+        return sweep_closed_card(program_id, accounts, data);
+    }
     let sig_opt: Option<&[u8]> = match mode {
         0 => {
             if data.len() != 2 + CARD_RECLAIM_SIG_LEN {
@@ -592,8 +605,9 @@ pub(crate) fn ix_card_reclaim(
             return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
         }
         let (left, right) = accounts.split_at_mut(dest_idx);
-        tombstone_card_account(&mut left[1], &mut right[0])?;
+        tombstone_card_account(&mut left[1], &mut right[0], u64::MAX)?;
     } else {
+        sync_native_if_wrapped(&accounts[4], &accounts[2])?;
         let bal = read_verified_token_balance(
             &accounts[2],
             &tok_prog_key,
@@ -624,10 +638,51 @@ pub(crate) fn ix_card_reclaim(
                 &signer,
             )?;
         }
-        t22_harvest_if_withheld(&accounts[4], &accounts[3], &accounts[2])?;
-        spl_close_account(&accounts[4], &accounts[2], &accounts[0], &accounts[1], &signer)?;
-        let (a0, a1) = accounts.split_at_mut(1);
-        tombstone_card_account(&mut a1[0], &mut a0[0])?;
+        let (mut card, mut payer, mut dest) = (accounts[1], accounts[0], accounts[dest_idx]);
+        let surplus = close_token_card(&accounts[4], &accounts[3], &accounts[2], &mut card, &mut payer, &signer)?;
+        // An empty card can be reclaimed after `reclaim_dest` was closed. The runtime refuses to leave that address with less
+        // than its rent, so a small surplus then waits on the closed card (mode 2) instead of blocking the reclaim.
+        let dest_rent = Rent::get()?.try_minimum_balance(dest.data_len())?;
+        if surplus > 0 && dest.lamports().saturating_add(surplus) >= dest_rent {
+            move_lamports_above_tombstone_rent(&mut card, &mut dest, surplus)?;
+        }
+    }
+    Ok(())
+}
+
+/// `0x11 CardReclaim` `mode == 2`: sends SOL that reached a card after it was closed to that card's `reclaim_dest`.
+///
+/// The `16 B` tombstone holds no parameters, but the card's address commits to all of them through `config_hash`. The
+/// caller supplies them, and only the true `reclaim_dest` reproduces the address, so anyone may submit this and the SOL
+/// can go nowhere else. The tombstone keeps its rent and stays closed forever.
+#[inline(never)]
+fn sweep_closed_card(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() != CARD_SWEEP_CLOSED_LEN || !accounts[2].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    {
+        let d = accounts[1].try_borrow()?;
+        if d.len() != CARD_TOMBSTONE_SIZE || d[0..8] != MAGIC_CARD_CLOSED {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+    }
+    let reclaim_dest: [u8; 32] = accounts[2].address().as_ref().try_into().unwrap();
+    let config_hash = compute_card_config_hash(
+        SolSha256,
+        data[3],
+        data[36..68].try_into().unwrap(),
+        data[68..100].try_into().unwrap(),
+        data[100..132].try_into().unwrap(),
+        &reclaim_dest,
+        read_u64_le(data, 132),
+    );
+    check_pda(program_id, &accounts[1], &[b"audren_crd", &data[4..36], &config_hash, &[data[2]]])?;
+
+    let (mut card, mut dest) = (accounts[1], accounts[2]);
+    let before = card.lamports();
+    move_lamports_above_tombstone_rent(&mut card, &mut dest, u64::MAX)?;
+    if card.lamports() == before {
+        return Err(ProgramError::Custom(ERR_BAD_AMOUNT)); // nothing to sweep
     }
     Ok(())
 }
@@ -711,14 +766,8 @@ fn validate_card_swap_reshield(
     }
 
     // Optional per-vault deposit attester gate (`[0; 32]` = 100% permissionless, exact account count!).
-    if !is_all_zero(&vm.deposit_attester) {
-        if accounts.len() != t + 7
-            || !accounts[t + 6].is_signer()
-            || accounts[t + 6].address().as_ref() != vm.deposit_attester
-        {
-            return Err(ProgramError::Custom(ERR_ATTESTER_REQUIRED));
-        }
-    } else if accounts.len() != t + 6 {
+    require_deposit_attester(accounts, t + 6, &vm.deposit_attester)?;
+    if accounts.len() != t + 6 + usize::from(!is_all_zero(&vm.deposit_attester)) {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
@@ -795,7 +844,8 @@ fn finish_card_swap_reshield(
 /// - `[0]` `payer` (signer, writable)
 /// - `[1]` `card_pda` (writable)
 /// - `[2]` `card_ata` (writable, canonical `card.card_ata_key`)
-/// - `[3]` `dst_ata` (writable, output token account for `(dst_tok_prog, dst_mint)`; MUST equal `dst_vault_ata` when `re_shield`!)
+/// - `[3]` `dst_ata` (writable, output token account for `(dst_tok_prog, dst_mint)`; MUST equal `dst_vault_ata` when `re_shield`,
+///   and must never belong to the card itself: the router runs with the card's signature and could take such an account)
 /// - `[4]` `src_mint` (readonly, or writable if T22 close harvest)
 /// - `[5]` `src_tok_prog` (readonly)
 /// - `[6]` `dst_mint` (readonly)
@@ -806,7 +856,8 @@ fn finish_card_swap_reshield(
 ///
 /// Data (`30 + 896 + router_ix_len [+ 100 if re_shield]`):
 /// - `[0]`       `disc = 0x12`
-/// - `[1]`       `flags` (`bit 0 = close_card`, `bit 1 = bind_payer`, `bit 2 = re_shield`)
+/// - `[1]`       `flags` (`bit 0 = close_card`, closes the card if the swap empties it, else leaves it open;
+///   `bit 1 = bind_payer`; `bit 2 = re_shield`)
 /// - `[2..4]`    `leaf_idx: u16` (`card.next_tap <= leaf_idx < 1024`)
 /// - `[4..12]`   `max_in: u64` (`> 0`)
 /// - `[12..20]`  `min_out: u64` (`> 0`)
@@ -929,12 +980,19 @@ pub(crate) fn ix_card_swap(
         }
         (nr, dst_ata_key, None)
     };
-    let in_pre = read_verified_token_balance(&accounts[2], &tok_prog_key, &mint_key, Some(&card_pda_key), true)?;
-    let dst_owned_by_card = {
+    {
         let d = accounts[3].try_borrow()?;
-        d.len() >= 64 && d[32..64] == card_pda_key
-    };
-    let out_pre = read_verified_token_balance(&accounts[3], &dst_tp_key, &dst_mint_key, None, dst_owned_by_card)?;
+        if d.len() >= 64 && d[32..64] == card_pda_key {
+            return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
+        }
+    }
+    // Count SOL that is already on a wrapped-SOL account BEFORE the router runs. `SyncNative` needs no signature, so the
+    // router could otherwise spend it beyond `max_in`, or present it as swap output to meet `min_out`.
+    sync_native_if_wrapped(&accounts[5], &accounts[2])?;
+    sync_native_if_wrapped(&accounts[7], &accounts[3])?;
+    let in_pre = read_verified_token_balance(&accounts[2], &tok_prog_key, &mint_key, Some(&card_pda_key), true)?;
+    let (in_len, in_lamports) = (accounts[2].data_len(), accounts[2].lamports());
+    let out_pre = read_verified_token_balance(&accounts[3], &dst_tp_key, &dst_mint_key, None, false)?;
 
     // Firewall & router account digest (supports up to 64 accounts in heap RouterArena!)
     let mut r_arena = RouterArena::acquire(arena_token);
@@ -1022,7 +1080,13 @@ pub(crate) fn ix_card_swap(
     if in_pre.saturating_sub(in_post) > max_in {
         return Err(ProgramError::Custom(ERR_SLIPPAGE));
     }
-    let out_post = read_verified_token_balance(&accounts[3], &dst_tp_key, &dst_mint_key, None, dst_owned_by_card)?;
+    // The router holds the card's signature, and Token-2022 accepts it for more than transfers: `Reallocate` can add
+    // extensions that make the account refuse later loads, and `WithdrawExcessLamports` takes SOL above the rent. (On a
+    // wrapped-SOL account the lamports ARE the balance checked above.)
+    if accounts[2].data_len() != in_len || (accounts[2].lamports() < in_lamports && !wraps_sol(&accounts[2])?) {
+        return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
+    }
+    let out_post = read_verified_token_balance(&accounts[3], &dst_tp_key, &dst_mint_key, None, false)?;
     let got = out_post.checked_sub(out_pre).ok_or(ProgramError::Custom(ERR_SLIPPAGE))?;
     if got < min_out {
         return Err(ProgramError::Custom(ERR_SLIPPAGE));
@@ -1033,15 +1097,11 @@ pub(crate) fn ix_card_swap(
         finish_card_swap_reshield(program_id, accounts, spec, got)?;
     }
 
-    // 5. Optional card closure + permanent tombstone when emptied
-    if close_card {
-        if in_post != 0 {
-            return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
-        }
-        t22_harvest_if_withheld(&accounts[5], &accounts[4], &accounts[2])?;
-        spl_close_account(&accounts[5], &accounts[2], &accounts[0], &accounts[1], &signer)?;
-        let (a0, a1) = accounts.split_at_mut(1);
-        tombstone_card_account(&mut a1[0], &mut a0[0])?;
+    // 5. Optional card closure + permanent tombstone when emptied. A remainder (which anyone can cause by sending one unit
+    // to `card_ata`) leaves the card open instead of undoing a swap that met everything the holder signed.
+    if close_card && in_post == 0 {
+        let (mut card, mut payer) = (accounts[1], accounts[0]);
+        close_token_card(&accounts[5], &accounts[4], &accounts[2], &mut card, &mut payer, &signer)?;
     }
     Ok(())
 }

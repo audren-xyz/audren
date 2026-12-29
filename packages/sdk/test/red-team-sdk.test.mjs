@@ -737,10 +737,13 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
 
   // Round 4 LOW #1: invalid card tap/swap operations must reject BEFORE consuming a persisted tap index!
   let badPersists = 0;
+  const resumedPda = resumedCanon.bindToCard({
+    assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: owner, inactivitySlots: 432_000n,
+  });
   await assert.rejects(
     () =>
       resumedCanon.signTapPersisted({
-        cardPda: fakeKey(1), recipient: fakeKey(2), relayer: SYSTEM_PROGRAM_ID,
+        cardPda: resumedPda, recipient: fakeKey(2), relayer: SYSTEM_PROGRAM_ID,
         amount: 0n, fee: 0n, flags: 0, expirySlot: 10_000n, persistNextTap: () => { badPersists++; },
       }),
     RangeError,
@@ -748,7 +751,7 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
   await assert.rejects(
     () =>
       resumedCanon.signTapPersisted({
-        cardPda: fakeKey(1), recipient: fakeKey(2), relayer: fakeKey(3),
+        cardPda: resumedPda, recipient: fakeKey(2), relayer: fakeKey(3),
         amount: 100n, fee: 10n, flags: 2, expirySlot: 10_000n, persistNextTap: () => { badPersists++; },
       }),
     RangeError,
@@ -756,7 +759,7 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, l
   await assert.rejects(
     () =>
       resumedCanon.signSwapPersisted({
-        cardPda: fakeKey(1), dstAta: fakeKey(2), routerProg: fakeKey(3), boundPayer: SYSTEM_PROGRAM_ID,
+        cardPda: resumedPda, dstAta: fakeKey(2), routerProg: fakeKey(3), boundPayer: SYSTEM_PROGRAM_ID,
         maxIn: 100n, minOut: 0n, flags: 0, expirySlot: 10_000n,
         routerIxHash: new Uint8Array(32).fill(1), routerAccsHash: new Uint8Array(32).fill(2),
         persistNextTap: () => { badPersists++; },

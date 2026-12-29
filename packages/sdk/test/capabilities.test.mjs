@@ -101,6 +101,7 @@ import {
   verifyV2Transaction,
 } from "../dist/index.js";
 import { AudrenWasmProver } from "../dist/prover-entry.js";
+import { mockAssetVault, mockAssetVaults } from "./mock-ledger.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmBytes = fs.readFileSync(path.join(__dirname, "../wasm/audren_prover.wasm"));
@@ -128,14 +129,15 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
     ownerPk: alice.ownerPk,
     rho: n1.rho,
   });
-  assert.equal(verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(n1.cm) }).ok, true);
+  const assetVaults = mockAssetVaults(USDC_MINT, WSOL_MINT);
+  assert.equal(verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(n1.cm), assetVaults }).ok, true);
   // No on-chain anchor: a self-consistent receipt proves nothing.
   assert.match(verifyPaymentReceipt(receipt, {}).reason, /No on-chain anchor/);
   // Extra fields a reader could mistake for verified content are refused.
-  assert.match(verifyPaymentReceipt({ ...receipt, paidTo: "ACME" }, { onChainLeafCm: digestToBytes(n1.cm) }).reason, /unknown field/);
-  assert.equal(verifyPaymentReceipt({ ...receipt, amountAtomic: "0x10" }, { onChainLeafCm: digestToBytes(n1.cm) }).ok, false);
-  assert.equal(verifyPaymentReceipt({ ...receipt, mint: "1".repeat(100_000) }, { onChainLeafCm: digestToBytes(n1.cm) }).ok, false);
-  assert.equal(verifyPaymentReceipt({ ...receipt, amountAtomic: "68000000001" }, { onChainLeafCm: digestToBytes(n1.cm) }).ok, false);
+  assert.match(verifyPaymentReceipt({ ...receipt, paidTo: "ACME" }, { onChainLeafCm: digestToBytes(n1.cm), assetVaults }).reason, /unknown field/);
+  assert.equal(verifyPaymentReceipt({ ...receipt, amountAtomic: "0x10" }, { onChainLeafCm: digestToBytes(n1.cm), assetVaults }).ok, false);
+  assert.equal(verifyPaymentReceipt({ ...receipt, mint: "1".repeat(100_000) }, { onChainLeafCm: digestToBytes(n1.cm), assetVaults }).ok, false);
+  assert.equal(verifyPaymentReceipt({ ...receipt, amountAtomic: "68000000001" }, { onChainLeafCm: digestToBytes(n1.cm), assetVaults }).ok, false);
 
   const mkSnap = (slot) => {
     const roots = forest.forestRoots();
@@ -257,27 +259,27 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   assert.equal(ans1.ok, true);
 
   assert.equal(
-    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "other.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "other.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
     "recipient_mismatch",
   );
   assert.equal(
-    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Loan", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Loan", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
     "purpose_mismatch",
   );
   assert.equal(
-    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 300, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 300, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
     "proof_expired",
   );
   // A verifier that never issued this request refuses it, even with the grant registered.
   const strangerVerifier = new PermissionProofVerifier();
   strangerVerifier.registerGrant(gOnce, goldmanTerms);
   assert.equal(
-    strangerVerifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+    strangerVerifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
     "unissued_request",
   );
   // A request with the same nonce but different times is not the request that was issued.
   assert.equal(
-    verifier.verifyPresentation({ presentation: { ...ans1.presentation, request: { ...req1, issuedAtSec: req1.issuedAtSec - 1 } }, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+    verifier.verifyPresentation({ presentation: { ...ans1.presentation, request: { ...req1, issuedAtSec: req1.issuedAtSec - 1 } }, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
     "unissued_request",
   );
   // A proof whose slot expiry outlives the grant's proof lifetime (300 s at 5 slots per second = 1,500 slots) is refused.
@@ -298,26 +300,26 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
     currentSnapshot: s0.snap,
   });
   assert.equal(overlong.ok, true);
-  const overlongVerdict = verifier.verifyPresentation({ presentation: overlong.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot });
+  const overlongVerdict = verifier.verifyPresentation({ presentation: overlong.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot });
   assert.equal(overlongVerdict.code, "terms_mismatch");
   assert.match(overlongVerdict.reason, /proof lifetime/);
   // The chain slot the verifier read is past the proof's expiry slot: rejected, whatever slot the request names.
   // The verifier must bring its own clock: without a real time the grant and request windows cannot be judged.
   for (const badNow of [NaN, undefined, -1]) {
     assert.equal(
-      verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: badNow, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+      verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: badNow, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
       "terms_mismatch",
     );
   }
   // The verifier must bring the current slot itself; without it nothing can be said about proof expiry.
   assert.equal(
-    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: undefined }).code,
+    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: undefined }).code,
     "terms_mismatch",
   );
-  const expiredBySlot = verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot + 901n });
+  const expiredBySlot = verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot + 901n });
   assert.equal(expiredBySlot.code, "crypto_failed");
   assert.match(expiredBySlot.reason, /expired/);
-  const okVerdict = verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot });
+  const okVerdict = verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot });
   assert.equal(okVerdict.ok, true);
   assert.deepEqual(
     { mint: okVerdict.verified.mint, minAmount: okVerdict.verified.minAmount, programId: okVerdict.verified.programId, recipient: okVerdict.verified.recipient },
@@ -325,7 +327,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   );
   // Single-use replay rejected!
   assert.equal(
-    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 6, trustedSnapshot: s0.snap, latestSlot: s0.snap.slot }).code,
+    verifier.verifyPresentation({ presentation: ans1.presentation, prover, forestRoots: s0.roots, forestBasePos: s0.bp, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 6, trustedSnapshot: s0.snap, assetVaults, latestSlot: s0.snap.slot }).code,
     "already_used",
   );
 
@@ -347,6 +349,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
       forestBasePos: snap.bp,
       snapshot: snap.snap,
       currentSlot: snap.snap.slot,
+      assetVaults,
       expected,
     });
   // The raw verifier checks the proof against the VERIFIER's terms, never the proof's own.
@@ -538,16 +541,12 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
 
   // Concurrent signTapPersisted calls strictly serialize and never reuse a WOTS+ one-time leaf
   const raceWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x33));
-  const raceCard = raceWallet.deriveSpendingCard({
-    cardNonce: 0,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    reclaimDest: edSigner.publicKey,
-    inactivitySlots: 1000n,
-  });
+  const raceTerms = { assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: edSigner.publicKey, inactivitySlots: 1000n };
+  const raceCard = raceWallet.deriveSpendingCard({ cardNonce: 0, ...raceTerms });
+  const raceCardPda = raceCard.bindToCard(raceTerms);
   const [tapA, tapB] = await Promise.all([
     raceCard.signTapPersisted({
-      cardPda: edSigner.publicKey,
+      cardPda: raceCardPda,
       recipient: edSigner.publicKey,
       relayer: edSigner.publicKey,
       amount: 10n,
@@ -557,7 +556,7 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
       persistNextTap: async () => { await new Promise((r) => setTimeout(r, 15)); },
     }),
     raceCard.signTapPersisted({
-      cardPda: edSigner.publicKey,
+      cardPda: raceCardPda,
       recipient: edSigner.publicKey,
       relayer: edSigner.publicKey,
       amount: 20n,
@@ -1206,50 +1205,51 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   const r0 = createPaymentReceipt({ globalPos: 0, mint: SYSTEM_PROGRAM_ID, amount: 200_000_000n, ownerPk: l0.wallet.ownerPk, rho: m0.rho });
   const r1 = createPaymentReceipt({ globalPos: 1, mint: USDC_MINT, amount: 50_000_000n, ownerPk: l1.wallet.ownerPk, rho: m1.rho });
   const bundle = createSelectiveDisclosureBundle({ label: "Q4 Audit", receipts: [r0, r1] });
-  const vOk = verifySelectiveDisclosureBundle(bundle, { ledger });
+  const assetVaults = mockAssetVaults(SYSTEM_PROGRAM_ID, USDC_MINT);
+  const vOk = verifySelectiveDisclosureBundle(bundle, { ledger, assetVaults });
   assert.equal(vOk.ok, true);
   assert.equal(vOk.verifiedCount, 2);
   assert.equal(vOk.totalsByMint[SYSTEM_PROGRAM_ID], 200_000_000n);
   assert.equal(vOk.totalsByMint[USDC_MINT], 50_000_000n);
 
   // Duplicate rejection + cross-epoch same-commitment offline inflation rejection
-  const vDup = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Dup", receipts: [r0, r0] }), { ledger });
+  const vDup = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Dup", receipts: [r0, r0] }), { ledger, assetVaults });
   assert.equal(vDup.ok, false);
   assert.equal(vDup.failedIndex, 1);
   const vCrossEpochClone = verifySelectiveDisclosureBundle(
     createSelectiveDisclosureBundle({ label: "Clone", receipts: [r0, { ...r0, epoch: 1 }] }),
-    { ledger },
+    { ledger, assetVaults },
   );
   // Without a verified ledger there is no on-chain anchor, so nothing is reported as verified.
   const vNoAnchor = verifySelectiveDisclosureBundle(bundle, {});
   assert.deepEqual([vNoAnchor.ok, vNoAnchor.verifiedCount], [false, 0]);
   assert.match(vNoAnchor.reason, /No verified ledger/);
-  assert.match(verifySelectiveDisclosureBundle({ ...bundle, note: "settled in full" }, { ledger }).reason, /unknown field/);
+  assert.match(verifySelectiveDisclosureBundle({ ...bundle, note: "settled in full" }, { ledger, assetVaults }).reason, /unknown field/);
   assert.equal(vCrossEpochClone.ok, false);
   assert.equal(vCrossEpochClone.failedIndex, 1);
 
   // Malformed / out-of-u64-range untrusted receipts MUST return { ok: false } without throwing
   const vOverflow = verifySelectiveDisclosureBundle(
     createSelectiveDisclosureBundle({ label: "U64Overflow", receipts: [{ ...r0, amountAtomic: "18446744073709551616" }] }),
-    { ledger },
+    { ledger, assetVaults },
   );
   assert.equal(vOverflow.ok, false);
   assert.equal(vOverflow.failedIndex, 0);
   const vBadHex = verifySelectiveDisclosureBundle(
     createSelectiveDisclosureBundle({ label: "BadHex", receipts: [{ ...r0, ownerPkHex: "not-hex!" }] }),
-    { ledger },
+    { ledger, assetVaults },
   );
   assert.equal(vBadHex.ok, false);
   assert.equal(vBadHex.failedIndex, 0);
 
   // Mixed-cluster spoofing rejection
   const rDev = { ...r1, cluster: "devnet" };
-  const vMix = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Mix", receipts: [r0, rDev] }), { ledger });
+  const vMix = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Mix", receipts: [r0, rDev] }), { ledger, assetVaults });
   assert.equal(vMix.ok, false);
   assert.equal(vMix.failedIndex, 1);
 
   // Tampered amount rejection
-  const vBad = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Bad", receipts: [{ ...r1, amountAtomic: "50000001" }] }), { ledger });
+  const vBad = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Bad", receipts: [{ ...r1, amountAtomic: "50000001" }] }), { ledger, assetVaults });
   assert.equal(vBad.ok, false);
   assert.equal(vBad.failedIndex, 0);
 
@@ -1571,6 +1571,7 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
     b.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 64);
     return b;
   };
+  const rawSolVault = makeVaultRaw(deriveAssetId(SYSTEM_PROGRAM_ID), ASSET_KIND.NATIVE_SOL, 9, SYSTEM_PROGRAM_ID);
   const rawSrcVault = makeVaultRaw(jupAsset, ASSET_KIND.SPL_TOKEN, 6, jupMint);
   const rawDstVault = makeVaultRaw(usdcAsset, ASSET_KIND.SPL_TOKEN, 6, USDC_MINT);
 
@@ -1594,6 +1595,7 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
     [nfPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: nfp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
     [memoPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: mp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
     [ctPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: ctp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
+    [assetVaultPda(DEFAULT_PROGRAM_ID, 0, deriveAssetId(SYSTEM_PROGRAM_ID)).address, { data: rawSolVault, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
     [cardAddr, { data: rawCard, owner: DEFAULT_PROGRAM_ID, lamports: 2_895_360n }],
     [cardAta, { data: rawCardAta, owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280n }],
     [solCard0Addr, { data: rawTombstone, owner: DEFAULT_PROGRAM_ID, lamports: 1_000_000n }],
@@ -2278,14 +2280,13 @@ test("Disclosure verification and recovery: custom-program forgery, fake Token-2
   new DataView(fakePage.buffer).setUint16(16, 1, true);
   fakePage.set(digestToBytes(forgedNote.cm), LEAF_PAGE_HDR);
   const fakePageAddr = leafPagePda(attackerPid, 0, 0).address;
+  const attackerAccounts = new Map([
+    [fakePageAddr, { data: fakePage, owner: attackerPid, lamports: 1n }],
+    mockAssetVault(USDC_MINT, { programId: attackerPid }),
+  ]);
   const attackerRpc = {
-    async getAccountInfo(addr) {
-      if (addr === fakePageAddr) return { data: fakePage, owner: attackerPid, lamports: 1n };
-      return null;
-    },
-    async getMultipleAccountsRich(addrs) {
-      return addrs.map((a) => (a === fakePageAddr ? { data: fakePage, owner: attackerPid, lamports: 1n } : null));
-    },
+    getAccountInfo: async (addr) => attackerAccounts.get(addr) ?? null,
+    getMultipleAccountsRich: async (addrs) => addrs.map((a) => attackerAccounts.get(a) ?? null),
   };
   const c1Single = await verifyAudrenDisclosure(forgedKey, attackerRpc, {
     expectedRecipientAddress: bob.fullAddress(),
@@ -2329,16 +2330,17 @@ test("Disclosure verification and recovery: custom-program forgery, fake Token-2
   dec12MintAcc[44] = 12;
   dec12MintAcc[45] = 1; // is_initialized
 
+  const realAccounts = new Map([
+    [realPageAddr, { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n }],
+    ...[customMint, dec12Mint, SYSTEM_PROGRAM_ID, WSOL_MINT].map((mint) => mockAssetVault(mint)),
+  ]);
   const metaRpc = {
     async getAccountInfo(addr) {
-      if (addr === realPageAddr) return { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n };
       if (addr === dec12Mint) return { data: dec12MintAcc, owner: SPL_TOKEN_PROGRAM_ID, lamports: 1n };
       if (addr === customMint) throw new Error("RPC timeout");
-      return null;
+      return realAccounts.get(addr) ?? null;
     },
-    async getMultipleAccountsRich(addrs) {
-      return addrs.map((a) => (a === realPageAddr ? { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n } : null));
-    },
+    getMultipleAccountsRich: async (addrs) => addrs.map((a) => realAccounts.get(a) ?? null),
   };
 
   const rMissing = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 0, ownerPk: alice.ownerPk, rho: nMissingMeta.rho, amount: 1_000_000_000n, mint: customMint });
@@ -2599,12 +2601,8 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
   const cm0Bytes = Uint8Array.from(r0.commitmentHex.match(/../g).map((h) => parseInt(h, 16)));
   leafPage0.set(cm0Bytes, LEAF_PAGE_HDR);
   const lpAddr = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
-  const mockRpc = {
-    async getAccountInfo(addr) {
-      if (addr === lpAddr) return { data: leafPage0, owner: DEFAULT_PROGRAM_ID, lamports: 1n };
-      return null;
-    },
-  };
+  const mockAccounts = new Map([[lpAddr, { data: leafPage0, owner: DEFAULT_PROGRAM_ID, lamports: 1n }], mockAssetVault(SYSTEM_PROGRAM_ID)]);
+  const mockRpc = { getAccountInfo: async (addr) => mockAccounts.get(addr) ?? null };
   const bundle = createSelectiveDisclosureBundle({ label: "Recipient check", receipts: [r0] });
   const okRecip = await verifySelectiveDisclosureBundleOnChain(bundle, mockRpc, {
     expectedRecipientAddress: alice.fullAddress(),
@@ -2788,7 +2786,7 @@ test("Annotations and acknowledgements from outside are not trusted: receipt fie
   // Receipt annotations are typed before anything reads them.
   const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(3));
   const receipt = createPaymentReceipt({ cluster: "devnet", epoch: 0, globalPos: 0, ownerPk: wallet.ownerPk, rho: wallet.ownerPk, amount: 5n, mint: SYSTEM_PROGRAM_ID });
-  const anchored = (r) => verifyPaymentReceipt(r, { onChainLeafCm: Uint8Array.from(Buffer.from(receipt.commitmentHex, "hex")) });
+  const anchored = (r) => verifyPaymentReceipt(r, { onChainLeafCm: Uint8Array.from(Buffer.from(receipt.commitmentHex, "hex")), assetVaults: mockAssetVaults(SYSTEM_PROGRAM_ID) });
   assert.equal(anchored(receipt).ok, true);
   for (const patch of [{ txSignature: 12345 }, { txSignature: "https://evil.example" }, { invRefHex: 7 }, { invRefHex: "zz" }, { createdAtMs: "now" }, { globalPos: -1 }, { globalPos: 1.5 }, { globalPos: 2 ** 32 }, { epoch: "0" }, { epoch: 2 ** 32 }]) {
     assert.deepEqual([anchored({ ...receipt, ...patch }).ok, anchored({ ...receipt, ...patch }).reason], [false, "Malformed receipt fields"], JSON.stringify(patch));
@@ -3136,10 +3134,11 @@ test("Disclosure checks apply the minimum to every receipt of a bundle and name 
   page.set(hexToBytes(second.commitmentHex), LEAF_PAGE_HDR + 32);
   const leafPage = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
   const directory = stealthDirPda(DEFAULT_PROGRAM_ID, USDC_MINT).address;
+  const accounts = new Map([[leafPage, { data: page, owner: DEFAULT_PROGRAM_ID }], mockAssetVault(WSOL_MINT)]);
   const rpc = {
     async getAccountInfo(key) {
       if (key === directory) throw new Error("503 from the node");
-      return key === leafPage ? { data: page, owner: DEFAULT_PROGRAM_ID } : null;
+      return accounts.get(key) ?? null;
     },
   };
   const bundle = createSelectiveDisclosureBundle({ label: "invoices", receipts: [receipt] });

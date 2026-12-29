@@ -16,9 +16,10 @@ type GatewaySettings = {
   dailyCapSol: string;
   marginPct: string;
   staticSolUsd: string;
+  corsOrigins: string;
 };
 
-type Field = "feeOwner" | "dailyCapSol" | "marginPct" | "staticSolUsd";
+type Field = "feeOwner" | "dailyCapSol" | "marginPct" | "staticSolUsd" | "corsOrigins";
 const numeric = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
 
 function unitsInRange(raw: string, decimals: number, max: bigint) {
@@ -26,6 +27,19 @@ function unitsInRange(raw: string, decimals: number, max: bigint) {
   try {
     const units = parseTokenAmount(raw.trim(), decimals);
     return units <= max ? units : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One origin exactly as a browser sends it, since the gateway compares whole strings; `null` when it is not one. */
+function browserOrigin(raw: string): string | null {
+  if (raw.includes("*")) return null;
+  // Wallet extensions and app shells use schemes of their own, which `URL` gives no origin for.
+  if (!/^https?:/i.test(raw)) return /^[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+$/i.test(raw) ? raw : null;
+  try {
+    const url = new URL(raw);
+    return url.href === `${url.origin}/` ? url.origin : null;
   } catch {
     return null;
   }
@@ -58,6 +72,41 @@ export function gatewaySettings(input: GatewaySettings) {
       } else vars.SOL_PRICE_USD = String(Number(rate));
     }
   }
+  const origins = input.corsOrigins.split(",").map((o) => o.trim()).filter(Boolean);
+  if (!origins.includes("*")) {
+    const exact = origins.map(browserOrigin);
+    if (exact.length === 0 || exact.includes(null)) {
+      errors.corsOrigins = "Enter * to allow every website, or full origins separated by commas, such as https://app.example.com.";
+    } else vars.CORS_ORIGINS = [...new Set(exact)].join(",");
+  }
   const firstInvalid = Object.keys(errors)[0] as Field | undefined;
   return { errors, firstInvalid, vars: firstInvalid ? null : vars, marginPct: margin === null ? null : Number(margin) / 100 };
+}
+
+/**
+ * The Worker configuration the page hands to an operator.
+ *
+ * It does not pin `workers_dev`: wrangler then serves the workers.dev address only while the config names no
+ * `routes`. Once the operator adds a domain, that address is off, so a rate-limiting rule on the domain's zone
+ * covers every request. Preview addresses, which such a rule would not cover either, are off.
+ */
+export function gatewayWranglerConfig(cluster: GatewaySettings["cluster"], vars: Record<string, string>): string {
+  return JSON.stringify(
+    {
+      $schema: "node_modules/wrangler/config-schema.json",
+      name: cluster === "devnet" ? "my-audren-gateway-devnet" : "my-audren-gateway",
+      main: "src/index.ts",
+      compatibility_date: "2026-11-01",
+      minify: true,
+      preview_urls: false,
+      observability: { logs: { enabled: true, invocation_logs: false } },
+      // Budgets, relay locks and operation records for every isolate; `wrangler deploy` creates it.
+      durable_objects: { bindings: [{ name: "GATEWAY_STATE", class_name: "GatewayState" }] },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["GatewayState"] }],
+      triggers: { crons: ["*/2 * * * *"] },
+      vars,
+    },
+    null,
+    2,
+  );
 }

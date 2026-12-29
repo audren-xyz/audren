@@ -1,4 +1,5 @@
 import { BASE_FEE_SOL, GATEWAY_EXAMPLE } from "./payment-example";
+import { RECEIPT_LINK_NOTE } from "./receipt-scope";
 
 interface FaqEntry {
   id: string;
@@ -42,7 +43,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "tx-view-keys",
     category: "Permissions",
     q: "How do I show one payment to an auditor or accountant without exposing my whole wallet?",
-    a: "In Permissions, choose Share receipts. Select one payment and share its view key (audtx1…) or verification link privately. For several payments, export an Audit Bundle. Your accountant can open the link or paste the key or bundle into Check a receipt without connecting a wallet.\n\nThe check matches the amount and token against Solana, even after the funds are spent. To check the recipient, enter the expected address too. An invoice reference is a label supplied by the sender. Solana does not verify it.\n\nThe receipt keeps your balance and other payments private. The RPC provider can see your IP address, the time and the requested page and token. Continuous view keys (audivk1… for incoming payments or audfvk1… for vault history) reveal more over time. Neither kind of key grants spending access.",
+    a: `In Permissions, choose Share receipts. Select one payment and share its view key (audtx1…) or verification link privately. For several payments, export an Audit Bundle. Your accountant can open the link or paste the key or bundle into Check a receipt without connecting a wallet.\n\nThe check matches the amount and token against Solana, even after the funds are spent. To check the recipient, enter the expected address too. An invoice reference is a label supplied by the sender. Solana does not verify it.\n\nThe receipt does not show your balance or your private payments. ${RECEIPT_LINK_NOTE} It does not prove who paid. The RPC provider can see your IP address, the time and the requested page and token. Continuous view keys (audivk1… for incoming payments or audfvk1… for vault history) reveal more over time. Neither kind of key grants spending access.`,
   },
   {
     id: "permissions",

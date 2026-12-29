@@ -73,6 +73,17 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+/** Reads the internal type of a typed array, which unlike `constructor` cannot be set and is the same across realms. */
+const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)!.get!;
+
+/**
+ * True when `value` really is a `Uint8Array` of exactly `length` bytes. Proofs and receipts often arrive as parsed
+ * JSON, where an array, a hex string or a plain object can carry any `length` and still index like bytes.
+ */
+export function isByteArray(value: unknown, length: number): value is Uint8Array {
+  return typedArrayTag.call(value) === "Uint8Array" && (value as Uint8Array).length === length;
+}
+
 export function bytesCompare(a: Uint8Array, b: Uint8Array): number {
   const len = Math.min(a.length, b.length);
   for (let i = 0; i < len; i++) {

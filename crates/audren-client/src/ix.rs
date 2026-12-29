@@ -2,8 +2,8 @@
 //! and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
 
 use audren_core::{
-    is_valid_mlkem768_pk, ASSET_NATIVE_SOL, CARD_FLAG_RE_SHIELD, CARD_PROOF_LEN,
-    CARD_RECLAIM_SIG_LEN, CARD_RESHIELD_TAIL_LEN, DEFI_REC_LEN, DEP_DEFI_DST_MEMO_LEN,
+    is_valid_mlkem768_pk, ASSET_NATIVE_SOL, CARD_FLAG_CLOSE_CARD, CARD_FLAG_RE_SHIELD, CARD_PROOF_LEN,
+    CARD_RECLAIM_SIG_LEN, CARD_RESHIELD_TAIL_LEN, CARD_SWEEP_CLOSED_LEN, DEFI_REC_LEN, DEP_DEFI_DST_MEMO_LEN,
     DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, EXEC_EXT_HAS_VALID_UNTIL,
     EXEC_EXT_USE_CHECKPOINT,
     EXEC_FLAG_AUTO_CLOSE_PROOF, EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG, EXEC_FLAG_HAS_SB55,
@@ -17,7 +17,7 @@ use audren_core::{
     SPEND_FLAG_HAS_BOB_CH55, SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55,
     SPEND_FLAG_PROOF_IN_ACC, STEALTH_XWING_MAIL_LEN, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
     TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG, TKT_FLAG_HAS_SB55,
-    TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT, VIEW_TAG_LEN,
+    TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT, TOKEN_2022_PROGRAM_ID, VIEW_TAG_LEN,
     XWING_PK_LEN,
 };
 use audren_prover::{
@@ -993,6 +993,36 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
     Instruction::new_with_bytes(*p.pid, &data, accounts)
 }
 
+/// Adds the co-signature that an attested destination vault asks for (`AssetVault.deposit_attester != 0`) to
+/// `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`, or `0x0E SettleDefiEscrow` in execute mode. Without it the program
+/// answers `7148`. The timeout refund (`0x0E` mode 1) never needs it.
+///
+/// Pass `deposit_attester` as read from the destination `AssetVault`: the all-zero key means the vault has none, and then
+/// the instruction is returned as it is. Call it last, because the attester comes after all other accounts; only
+/// `with_src_deposit_attester` may follow.
+pub fn with_dst_deposit_attester(mut ix: Instruction, dst_deposit_attester: &Address) -> Instruction {
+    let is_timeout_refund = ix.data.first() == Some(&0x0E) && ix.data.get(1) == Some(&1);
+    if *dst_deposit_attester.as_array() != SYSTEM_PROGRAM_ID && !is_timeout_refund {
+        ix.accounts.push(AccountMeta::new_readonly(*dst_deposit_attester, true));
+    }
+    ix
+}
+
+/// Adds the co-signature that an attested source vault asks for when `0x05 ExecViaEscrowMasp` or `0x0E SettleDefiEscrow`
+/// in execute mode leaves input over, which becomes a new note. Without it such a swap answers `7148`; one that uses its
+/// whole input does not need it, and neither do `0x0D` and the timeout refund.
+///
+/// Pass `deposit_attester` as read from the source `AssetVault`, and call it after `with_dst_deposit_attester`. Nothing is
+/// added when the vault has none, or when the same key already signs for the destination vault.
+pub fn with_src_deposit_attester(mut ix: Instruction, src_deposit_attester: &Address) -> Instruction {
+    let can_leave_input = matches!(ix.data[..], [0x05, ..] | [0x0E, 0, ..]);
+    let signs_already = ix.accounts.last().is_some_and(|a| a.is_signer && a.pubkey == *src_deposit_attester);
+    if *src_deposit_attester.as_array() != SYSTEM_PROGRAM_ID && can_leave_input && !signs_already {
+        ix.accounts.push(AccountMeta::new_readonly(*src_deposit_attester, true));
+    }
+    ix
+}
+
 /// `0x06 RegisterStealthDir` (`1,251 B`)
 pub fn ix_register_stealth_dir(
     pid: &Address,
@@ -1487,7 +1517,9 @@ pub fn ix_card_pay(
     let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(*card_pda, false)];
     if asset_kind != ASSET_NATIVE_SOL {
         accounts.push(AccountMeta::new(*card_ata.expect("card_ata"), false));
-        accounts.push(if mint_writable {
+        // Closing a Token-2022 Card may harvest a withheld fee to the mint, which a stranger can cause at any time.
+        let harvests = flags & CARD_FLAG_CLOSE_CARD != 0 && token_prog.is_some_and(|p| p.as_array() == &TOKEN_2022_PROGRAM_ID);
+        accounts.push(if mint_writable || harvests {
             AccountMeta::new(*mint.expect("mint"), false)
         } else {
             AccountMeta::new_readonly(*mint.expect("mint"), false)
@@ -1548,7 +1580,9 @@ pub fn ix_card_reclaim(
     let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(*card_pda, false)];
     if asset_kind != ASSET_NATIVE_SOL {
         accounts.push(AccountMeta::new(*card_ata.expect("card_ata"), false));
-        accounts.push(if mint_writable {
+        // Closing a Token-2022 Card may harvest a withheld fee to the mint, which a stranger can cause at any time.
+        let harvests = token_prog.is_some_and(|p| p.as_array() == &TOKEN_2022_PROGRAM_ID);
+        accounts.push(if mint_writable || harvests {
             AccountMeta::new(*mint.expect("mint"), false)
         } else {
             AccountMeta::new_readonly(*mint.expect("mint"), false)
@@ -1556,6 +1590,45 @@ pub fn ix_card_reclaim(
         accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
     }
     accounts.push(AccountMeta::new(*reclaim_dest, false));
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x11 CardReclaim` `mode=2` (`140 B`): sends SOL that reached a Card after it was closed to the Card's `reclaim_dest`.
+///
+/// Anyone may submit it. The Card's address commits to every parameter below, so the program accepts only the Card's own
+/// `reclaim_dest`. `mint` is `None` for a native SOL Card. Programs up to `v1.2.0` answer `7101`.
+#[allow(clippy::too_many_arguments)]
+pub fn ix_card_sweep_closed(
+    pid: &Address,
+    payer: &Address,
+    asset_kind: u8,
+    mint: Option<&Address>,
+    card_id: &[u8; 32],
+    wots_root: &[u8; 32],
+    recovery_root: &[u8; 32],
+    reclaim_dest: &Address,
+    inactivity_slots: u64,
+) -> Instruction {
+    let mint_key = match mint {
+        Some(m) if asset_kind != ASSET_NATIVE_SOL => *m.as_array(),
+        _ => [0u8; 32],
+    };
+    let config_hash = audren_prover::compute_card_config_hash(
+        audren_prover::HostSha256, asset_kind, &mint_key, wots_root, recovery_root, reclaim_dest.as_array(), inactivity_slots,
+    );
+    let (card_pda, card_bump) = pda::card_pda(pid, card_id, &config_hash);
+    let mut data = Vec::with_capacity(CARD_SWEEP_CLOSED_LEN);
+    data.extend_from_slice(&[0x11, 2, card_bump, asset_kind]);
+    data.extend_from_slice(card_id);
+    data.extend_from_slice(&mint_key);
+    data.extend_from_slice(wots_root);
+    data.extend_from_slice(recovery_root);
+    data.extend_from_slice(&inactivity_slots.to_le_bytes());
+    let accounts = vec![
+        AccountMeta::new(*payer, true),
+        AccountMeta::new(card_pda, false),
+        AccountMeta::new(*reclaim_dest, false),
+    ];
     Instruction::new_with_bytes(*pid, &data, accounts)
 }
 
@@ -2175,5 +2248,58 @@ mod tests {
         assert_eq!(plan_proof_chunks(&proof, 0, 10_000).unwrap(), (Vec::new(), proof.clone()));
         // Does not fit inline and chunks cannot make progress: an error, not an endless loop.
         assert!(plan_proof_chunks(&proof, 0, 3_200).is_err());
+    }
+
+    /// SHA-256 over `flags || pubkey` of every account, then the data. `packages/sdk/test/instructions.test.mjs` pins the
+    /// TypeScript builder to the same digests.
+    fn digest(ix: &Instruction) -> String {
+        let mut bytes = Vec::new();
+        for meta in &ix.accounts {
+            bytes.push(u8::from(meta.is_signer) | (u8::from(meta.is_writable) << 1));
+            bytes.extend_from_slice(meta.pubkey.as_ref());
+        }
+        bytes.extend_from_slice(&ix.data);
+        sha256_slices(&[&bytes]).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sweep_of_a_closed_card_matches_the_typescript_builder() {
+        let pid = Address::new_from_array(audren_core::DEFAULT_PROGRAM_ID);
+        let build = |kind, mint: Option<&Address>| {
+            ix_card_sweep_closed(&pid, &key(1), kind, mint, &[2; 32], &[3; 32], &[4; 32], &key(5), 77)
+        };
+        // A native SOL Card has no mint, as in `ix_init_spending_card`.
+        assert_eq!(build(ASSET_NATIVE_SOL, Some(&key(6))), build(ASSET_NATIVE_SOL, None));
+        assert_eq!(digest(&build(ASSET_NATIVE_SOL, None)), "34d4ce20467cad6afbe7f320e1af904ec7af688bc752d4e0adabd5edbdbf03c1");
+        assert_eq!(digest(&build(audren_core::ASSET_SPL_TOKEN, Some(&key(6)))), "c6d4be9833ec44263211bf96afab65a3398909ec41e8a3b553b782cad856d84d");
+    }
+
+    #[test]
+    fn the_destination_attester_signs_last_and_only_when_the_program_asks() {
+        let ix = |data: &[u8]| {
+            Instruction::new_with_bytes(key(9), data, vec![AccountMeta::new(key(1), true), AccountMeta::new(key(2), false)])
+        };
+        for data in [&[0x05u8, 3][..], &[0x0D, 3], &[0x0E, 0, 0]] {
+            let signed = with_dst_deposit_attester(ix(data), &key(7));
+            assert_eq!(signed.accounts.last(), Some(&AccountMeta::new_readonly(key(7), true)));
+            assert_eq!(signed.accounts[..2], ix(data).accounts[..]);
+            assert_eq!(with_dst_deposit_attester(ix(data), &Address::default()), ix(data), "a vault without an attester");
+        }
+        assert_eq!(with_dst_deposit_attester(ix(&[0x0E, 1]), &key(7)), ix(&[0x0E, 1]), "the timeout refund");
+    }
+
+    #[test]
+    fn the_source_attester_signs_after_the_destination_attester_and_never_twice() {
+        let ix = |data: &[u8]| Instruction::new_with_bytes(key(9), data, vec![AccountMeta::new(key(1), true)]);
+        for data in [&[0x05u8, 3][..], &[0x0E, 0, 0]] {
+            let dst = with_dst_deposit_attester(ix(data), &key(7));
+            let both = with_src_deposit_attester(dst.clone(), &key(8));
+            assert_eq!(both.accounts[1..], [AccountMeta::new_readonly(key(7), true), AccountMeta::new_readonly(key(8), true)]);
+            assert_eq!(with_src_deposit_attester(dst.clone(), &key(7)), dst, "one signature serves both vaults");
+            assert_eq!(with_src_deposit_attester(dst.clone(), &Address::default()), dst, "a vault without an attester");
+        }
+        for data in [&[0x0Du8, 3][..], &[0x0E, 1]] {
+            assert_eq!(with_src_deposit_attester(ix(data), &key(8)), ix(data));
+        }
     }
 }

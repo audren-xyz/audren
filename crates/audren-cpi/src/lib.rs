@@ -1,7 +1,7 @@
 //! `audren-cpi` — Zero-Allocation `#![no_std]` Solana Program CPI Crate for **Audren** (`PROTOCOL_VERSION = 1`).
 //!
 //! Works both:
-//! - With default `pinocchio` feature: direct zero-alloc CPI helpers (`cpi_deposit_sol`, `cpi_deposit_token`, `cpi_deposit_sol_defi_dst`, `cpi_deposit_token_defi_dst`, `cpi_init_leaf_page`, `cpi_init_memo_or_ct_page`, `cpi_register_stealth_dir`, `cpi_pin_checkpoint`) alongside stack encoders (`encode_register_asset_vault`, `encode_deposit_bare`, `encode_deposit_with_sb55`, `encode_deposit_with_defi_dst`, `encode_deposit_defi_dst_into`, etc.)
+//! - With default `pinocchio` feature: direct zero-alloc CPI helpers (`cpi_deposit_sol`, `cpi_deposit_token`, their `_attested` forms, `cpi_deposit_sol_defi_dst`, `cpi_deposit_token_defi_dst`, `cpi_init_leaf_page`, `cpi_init_memo_or_ct_page`, `cpi_register_stealth_dir`, `cpi_pin_checkpoint`) alongside stack encoders (`encode_register_asset_vault`, `encode_deposit_bare`, `encode_deposit_with_sb55`, `encode_deposit_with_defi_dst`, `encode_deposit_defi_dst_into`, etc.)
 //! - With `--no-default-features`: pure `#![no_std]` zero-dependency stack wire encoders for Anchor / native Solana programs.
 
 #![no_std]
@@ -249,10 +249,17 @@ pub fn encode_pin_checkpoint() -> [u8; 1] {
     [IxTag::PinCheckpoint as u8]
 }
 
+/// CPI helpers.
+///
+/// Every helper calls the official Audren program ([`audren_core::DEFAULT_PROGRAM_ID`]) and nothing else. Any other
+/// `audren_program` returns `IncorrectProgramId` before anything is called: your PDA signs these calls as a writable
+/// account, so a program that a caller chose could empty it. For a deployment of your own under another address, build the
+/// CPI yourself with the wire encoders of this crate and check the address in your program.
 #[cfg(feature = "pinocchio")]
 pub mod cpi {
     use pinocchio::{
-        cpi::{invoke_signed, Signer},
+        cpi::{invoke_signed_with_bounds, Signer},
+        error::ProgramError,
         instruction::{InstructionAccount, InstructionView},
         AccountView, Address, ProgramResult,
     };
@@ -260,8 +267,111 @@ pub mod cpi {
     use crate::{
         encode_deposit_bare, encode_deposit_with_defi_dst, encode_deposit_with_sb55,
         encode_init_page, encode_pin_checkpoint, encode_register_stealth_dir,
+        validate_optional_memo_pair,
     };
-    use audren_core::{IxTag, SELF_BACKUP_LEN, VIEW_TAG_LEN, XWING_PK_LEN};
+    use audren_core::{IxTag, DEFAULT_PROGRAM_ID, SELF_BACKUP_LEN, VIEW_TAG_LEN, XWING_PK_LEN};
+
+    /// Most accounts one helper passes: a token deposit with a memo page and an attester.
+    const MAX_ACCOUNTS: usize = 14;
+
+    /// The accounts of one CPI, in order.
+    struct Accounts<'a> {
+        metas: [InstructionAccount<'a>; MAX_ACCOUNTS],
+        views: [&'a AccountView; MAX_ACCOUNTS],
+        len: usize,
+    }
+
+    impl<'a> Accounts<'a> {
+        /// Starts the list with its first account, given as `(account, writable, signer)` like all the others.
+        fn new(first: (&'a AccountView, bool, bool)) -> Self {
+            let (view, writable, signer) = first;
+            Self {
+                metas: core::array::from_fn(|_| InstructionAccount::new(view.address(), writable, signer)),
+                views: [view; MAX_ACCOUNTS],
+                len: 1,
+            }
+        }
+
+        fn push(&mut self, (view, writable, signer): (&'a AccountView, bool, bool)) {
+            self.metas[self.len] = InstructionAccount::new(view.address(), writable, signer);
+            self.views[self.len] = view;
+            self.len += 1;
+        }
+
+        fn invoke(&self, audren_program: &Address, data: &[u8], signers: &[Signer]) -> ProgramResult {
+            if audren_program.as_ref() != DEFAULT_PROGRAM_ID.as_slice() {
+                return Err(ProgramError::IncorrectProgramId);
+            }
+            let ix = InstructionView { program_id: audren_program, accounts: &self.metas[..self.len], data };
+            invoke_signed_with_bounds::<MAX_ACCOUNTS, _>(&ix, &self.views[..self.len], signers)
+        }
+    }
+
+    fn w(view: &AccountView) -> (&AccountView, bool, bool) {
+        (view, true, false)
+    }
+    fn r(view: &AccountView) -> (&AccountView, bool, bool) {
+        (view, false, false)
+    }
+
+    /// The `0x03 DepositMasp` CPI: `token` is `[user_ata, vault_ata, mint, token_prog]`, or `None` for native SOL.
+    #[allow(clippy::too_many_arguments)]
+    fn deposit(
+        audren_program: &Address,
+        [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog]: [&AccountView; 7],
+        token: Option<[&AccountView; 4]>,
+        leaf_page: &AccountView,
+        memo_page: Option<&AccountView>,
+        deposit_attester: Option<&AccountView>,
+        data: &[u8],
+        signers: &[Signer],
+    ) -> ProgramResult {
+        let mut accounts = Accounts::new((depositor, true, true));
+        accounts.push(w(masp_pool));
+        accounts.push(w(root_hist));
+        accounts.push((pool_config, memo_page.is_some(), false));
+        accounts.push(w(asset_vault));
+        accounts.push((vault_auth, token.is_none(), false));
+        accounts.push(r(sys_prog));
+        if let Some([user_ata, vault_ata, mint, token_prog]) = token {
+            accounts.push(w(user_ata));
+            accounts.push(w(vault_ata));
+            accounts.push(r(mint));
+            accounts.push(r(token_prog));
+        }
+        accounts.push(w(leaf_page));
+        if let Some(memo_page) = memo_page {
+            accounts.push(w(memo_page));
+        }
+        if let Some(attester) = deposit_attester {
+            accounts.push((attester, false, true));
+        }
+        accounts.invoke(audren_program, data, signers)
+    }
+
+    /// A deposit with an optional `55 B` encrypted self-backup.
+    #[allow(clippy::too_many_arguments)]
+    fn deposit_with_backup(
+        audren_program: &Address,
+        pool: [&AccountView; 7],
+        token: Option<[&AccountView; 4]>,
+        leaf_page: &AccountView,
+        memo_page: Option<&AccountView>,
+        deposit_attester: Option<&AccountView>,
+        gross_amount: u64,
+        owner_pk: &[u8; 32],
+        rho: &[u8; 32],
+        sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+        signers: &[Signer],
+    ) -> ProgramResult {
+        let send = |memo_page: Option<&AccountView>, data: &[u8]| {
+            deposit(audren_program, pool, token, leaf_page, memo_page, deposit_attester, data, signers)
+        };
+        match validate_optional_memo_pair(memo_page, sb55).map_err(|_| ProgramError::InvalidArgument)? {
+            Some((mp, (vt, sb))) => send(Some(mp), &encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb)),
+            None => send(None, &encode_deposit_bare(gross_amount, owner_pk, rho)),
+        }
+    }
 
     /// Zero-alloc CPI into Audren `0x0B InitLeafPage` (idempotent).
     #[allow(clippy::too_many_arguments)]
@@ -275,14 +385,10 @@ pub mod cpi {
         bump: u8,
         signers: &[Signer],
     ) -> ProgramResult {
-        let data = encode_init_page(IxTag::InitLeafPage, epoch, page_id, bump);
-        let metas = [
-            InstructionAccount::writable_signer(payer.address()),
-            InstructionAccount::writable(leaf_page.address()),
-            InstructionAccount::readonly(sys_prog.address()),
-        ];
-        let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-        invoke_signed(&ix, &[payer, leaf_page, sys_prog], signers)
+        let mut accounts = Accounts::new((payer, true, true));
+        accounts.push(w(leaf_page));
+        accounts.push(r(sys_prog));
+        accounts.invoke(audren_program, &encode_init_page(IxTag::InitLeafPage, epoch, page_id, bump), signers)
     }
 
     /// Zero-alloc CPI into Audren `0x08 InitCompactMemoPage` or `0x07 InitCiphertextPage` (idempotent).
@@ -299,18 +405,15 @@ pub mod cpi {
         bump: u8,
         signers: &[Signer],
     ) -> ProgramResult {
-        let data = encode_init_page(tag, epoch, page_id, bump);
-        let metas = [
-            InstructionAccount::writable_signer(payer.address()),
-            InstructionAccount::readonly(pool_config.address()),
-            InstructionAccount::writable(page.address()),
-            InstructionAccount::readonly(sys_prog.address()),
-        ];
-        let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-        invoke_signed(&ix, &[payer, pool_config, page, sys_prog], signers)
+        let mut accounts = Accounts::new((payer, true, true));
+        accounts.push(r(pool_config));
+        accounts.push(w(page));
+        accounts.push(r(sys_prog));
+        accounts.invoke(audren_program, &encode_init_page(tag, epoch, page_id, bump), signers)
     }
 
     /// Zero-alloc CPI into Audren `0x03 DepositMasp` for Native SOL (optional `55 B` encrypted self-backup).
+    /// For a vault with a deposit attester use [`cpi_deposit_sol_attested`].
     #[allow(clippy::too_many_arguments)]
     pub fn cpi_deposit_sol(
         audren_program: &Address,
@@ -329,52 +432,42 @@ pub mod cpi {
         sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
         signers: &[Signer],
     ) -> ProgramResult {
-        match crate::validate_optional_memo_pair(memo_page, sb55)
-            .map_err(|_| pinocchio::error::ProgramError::InvalidArgument)?
-        {
-            Some((mp, (vt, sb))) => {
-                let data = encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb);
-                let metas = [
-                    InstructionAccount::writable_signer(depositor.address()),
-                    InstructionAccount::writable(masp_pool.address()),
-                    InstructionAccount::writable(root_hist.address()),
-                    InstructionAccount::writable(pool_config.address()),
-                    InstructionAccount::writable(asset_vault.address()),
-                    InstructionAccount::writable(vault_auth.address()),
-                    InstructionAccount::readonly(sys_prog.address()),
-                    InstructionAccount::writable(leaf_page.address()),
-                    InstructionAccount::writable(mp.address()),
-                ];
-                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-                invoke_signed(
-                    &ix,
-                    &[depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog, leaf_page, mp],
-                    signers,
-                )
-            }
-            None => {
-                let data = encode_deposit_bare(gross_amount, owner_pk, rho);
-                let metas = [
-                    InstructionAccount::writable_signer(depositor.address()),
-                    InstructionAccount::writable(masp_pool.address()),
-                    InstructionAccount::writable(root_hist.address()),
-                    InstructionAccount::readonly(pool_config.address()),
-                    InstructionAccount::writable(asset_vault.address()),
-                    InstructionAccount::writable(vault_auth.address()),
-                    InstructionAccount::readonly(sys_prog.address()),
-                    InstructionAccount::writable(leaf_page.address()),
-                ];
-                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-                invoke_signed(
-                    &ix,
-                    &[depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog, leaf_page],
-                    signers,
-                )
-            }
-        }
+        deposit_with_backup(
+            audren_program,
+            [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog],
+            None, leaf_page, memo_page, None, gross_amount, owner_pk, rho, sb55, signers,
+        )
+    }
+
+    /// [`cpi_deposit_sol`] into a vault whose `deposit_attester` has to co-sign.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cpi_deposit_sol_attested(
+        audren_program: &Address,
+        depositor: &AccountView,
+        masp_pool: &AccountView,
+        root_hist: &AccountView,
+        pool_config: &AccountView,
+        asset_vault: &AccountView,
+        vault_auth: &AccountView,
+        sys_prog: &AccountView,
+        leaf_page: &AccountView,
+        memo_page: Option<&AccountView>,
+        deposit_attester: &AccountView,
+        gross_amount: u64,
+        owner_pk: &[u8; 32],
+        rho: &[u8; 32],
+        sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+        signers: &[Signer],
+    ) -> ProgramResult {
+        deposit_with_backup(
+            audren_program,
+            [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog],
+            None, leaf_page, memo_page, Some(deposit_attester), gross_amount, owner_pk, rho, sb55, signers,
+        )
     }
 
     /// Zero-alloc CPI into Audren `0x03 DepositMasp` for SPL / Token-2022 (optional `55 B` encrypted self-backup).
+    /// For a vault with a deposit attester use [`cpi_deposit_token_attested`].
     #[allow(clippy::too_many_arguments)]
     pub fn cpi_deposit_token(
         audren_program: &Address,
@@ -397,63 +490,44 @@ pub mod cpi {
         sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
         signers: &[Signer],
     ) -> ProgramResult {
-        match crate::validate_optional_memo_pair(memo_page, sb55)
-            .map_err(|_| pinocchio::error::ProgramError::InvalidArgument)?
-        {
-            Some((mp, (vt, sb))) => {
-                let data = encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb);
-                let metas = [
-                    InstructionAccount::writable_signer(depositor.address()),
-                    InstructionAccount::writable(masp_pool.address()),
-                    InstructionAccount::writable(root_hist.address()),
-                    InstructionAccount::writable(pool_config.address()),
-                    InstructionAccount::writable(asset_vault.address()),
-                    InstructionAccount::readonly(vault_auth.address()),
-                    InstructionAccount::readonly(sys_prog.address()),
-                    InstructionAccount::writable(user_ata.address()),
-                    InstructionAccount::writable(vault_ata.address()),
-                    InstructionAccount::readonly(mint.address()),
-                    InstructionAccount::readonly(token_prog.address()),
-                    InstructionAccount::writable(leaf_page.address()),
-                    InstructionAccount::writable(mp.address()),
-                ];
-                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-                invoke_signed(
-                    &ix,
-                    &[
-                        depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog,
-                        user_ata, vault_ata, mint, token_prog, leaf_page, mp,
-                    ],
-                    signers,
-                )
-            }
-            None => {
-                let data = encode_deposit_bare(gross_amount, owner_pk, rho);
-                let metas = [
-                    InstructionAccount::writable_signer(depositor.address()),
-                    InstructionAccount::writable(masp_pool.address()),
-                    InstructionAccount::writable(root_hist.address()),
-                    InstructionAccount::readonly(pool_config.address()),
-                    InstructionAccount::writable(asset_vault.address()),
-                    InstructionAccount::readonly(vault_auth.address()),
-                    InstructionAccount::readonly(sys_prog.address()),
-                    InstructionAccount::writable(user_ata.address()),
-                    InstructionAccount::writable(vault_ata.address()),
-                    InstructionAccount::readonly(mint.address()),
-                    InstructionAccount::readonly(token_prog.address()),
-                    InstructionAccount::writable(leaf_page.address()),
-                ];
-                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-                invoke_signed(
-                    &ix,
-                    &[
-                        depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog,
-                        user_ata, vault_ata, mint, token_prog, leaf_page,
-                    ],
-                    signers,
-                )
-            }
-        }
+        deposit_with_backup(
+            audren_program,
+            [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog],
+            Some([user_ata, vault_ata, mint, token_prog]),
+            leaf_page, memo_page, None, gross_amount, owner_pk, rho, sb55, signers,
+        )
+    }
+
+    /// [`cpi_deposit_token`] into a vault whose `deposit_attester` has to co-sign.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cpi_deposit_token_attested(
+        audren_program: &Address,
+        depositor: &AccountView,
+        masp_pool: &AccountView,
+        root_hist: &AccountView,
+        pool_config: &AccountView,
+        asset_vault: &AccountView,
+        vault_auth: &AccountView,
+        sys_prog: &AccountView,
+        user_ata: &AccountView,
+        vault_ata: &AccountView,
+        mint: &AccountView,
+        token_prog: &AccountView,
+        leaf_page: &AccountView,
+        memo_page: Option<&AccountView>,
+        deposit_attester: &AccountView,
+        gross_amount: u64,
+        owner_pk: &[u8; 32],
+        rho: &[u8; 32],
+        sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+        signers: &[Signer],
+    ) -> ProgramResult {
+        deposit_with_backup(
+            audren_program,
+            [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog],
+            Some([user_ata, vault_ata, mint, token_prog]),
+            leaf_page, memo_page, Some(deposit_attester), gross_amount, owner_pk, rho, sb55, signers,
+        )
     }
 
     /// Zero-alloc CPI into Audren `0x03 DepositMasp` for Native SOL with dynamic DeFi memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`),
@@ -479,53 +553,13 @@ pub mod cpi {
         mask_16: &[u8; 16],
         signers: &[Signer],
     ) -> ProgramResult {
-        let data = encode_deposit_with_defi_dst(
-            gross_amount, owner_pk, rho, defi_nonce, view_tag, mask_16,
-        );
-        if let Some(att) = deposit_attester {
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::writable(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::writable(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-                InstructionAccount::writable(memo_page.address()),
-                InstructionAccount::readonly_signer(att.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[
-                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
-                    sys_prog, leaf_page, memo_page, att,
-                ],
-                signers,
-            )
-        } else {
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::writable(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::writable(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-                InstructionAccount::writable(memo_page.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[
-                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
-                    sys_prog, leaf_page, memo_page,
-                ],
-                signers,
-            )
-        }
+        deposit(
+            audren_program,
+            [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog],
+            None, leaf_page, Some(memo_page), deposit_attester,
+            &encode_deposit_with_defi_dst(gross_amount, owner_pk, rho, defi_nonce, view_tag, mask_16),
+            signers,
+        )
     }
 
     /// Zero-alloc CPI into Audren `0x03 DepositMasp` for SPL / Token-2022 with dynamic DeFi memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`),
@@ -555,61 +589,14 @@ pub mod cpi {
         mask_16: &[u8; 16],
         signers: &[Signer],
     ) -> ProgramResult {
-        let data = encode_deposit_with_defi_dst(
-            gross_amount, owner_pk, rho, defi_nonce, view_tag, mask_16,
-        );
-        if let Some(att) = deposit_attester {
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::writable(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::readonly(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(user_ata.address()),
-                InstructionAccount::writable(vault_ata.address()),
-                InstructionAccount::readonly(mint.address()),
-                InstructionAccount::readonly(token_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-                InstructionAccount::writable(memo_page.address()),
-                InstructionAccount::readonly_signer(att.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[
-                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
-                    sys_prog, user_ata, vault_ata, mint, token_prog, leaf_page, memo_page, att,
-                ],
-                signers,
-            )
-        } else {
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::writable(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::readonly(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(user_ata.address()),
-                InstructionAccount::writable(vault_ata.address()),
-                InstructionAccount::readonly(mint.address()),
-                InstructionAccount::readonly(token_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-                InstructionAccount::writable(memo_page.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[
-                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth,
-                    sys_prog, user_ata, vault_ata, mint, token_prog, leaf_page, memo_page,
-                ],
-                signers,
-            )
-        }
+        deposit(
+            audren_program,
+            [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog],
+            Some([user_ata, vault_ata, mint, token_prog]),
+            leaf_page, Some(memo_page), deposit_attester,
+            &encode_deposit_with_defi_dst(gross_amount, owner_pk, rho, defi_nonce, view_tag, mask_16),
+            signers,
+        )
     }
 
     /// Zero-alloc CPI into Audren `0x06 RegisterStealthDir`.
@@ -624,14 +611,10 @@ pub mod cpi {
         xwing_pk: &[u8; XWING_PK_LEN],
         signers: &[Signer],
     ) -> ProgramResult {
-        let data = encode_register_stealth_dir(bump, owner_pk, xwing_pk);
-        let metas = [
-            InstructionAccount::writable_signer(owner.address()),
-            InstructionAccount::writable(stealth_dir.address()),
-            InstructionAccount::readonly(sys_prog.address()),
-        ];
-        let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-        invoke_signed(&ix, &[owner, stealth_dir, sys_prog], signers)
+        let mut accounts = Accounts::new((owner, true, true));
+        accounts.push(w(stealth_dir));
+        accounts.push(r(sys_prog));
+        accounts.invoke(audren_program, &encode_register_stealth_dir(bump, owner_pk, xwing_pk), signers)
     }
 
     /// Zero-alloc CPI into Audren `0x16 PinCheckpoint` (permissionless time-spaced active-peaks pin).
@@ -641,14 +624,10 @@ pub mod cpi {
         pool_config: &AccountView,
         ckpt_ring: &AccountView,
     ) -> ProgramResult {
-        let data = encode_pin_checkpoint();
-        let metas = [
-            InstructionAccount::readonly(masp_pool.address()),
-            InstructionAccount::readonly(pool_config.address()),
-            InstructionAccount::writable(ckpt_ring.address()),
-        ];
-        let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-        invoke_signed(&ix, &[masp_pool, pool_config, ckpt_ring], &[])
+        let mut accounts = Accounts::new(r(masp_pool));
+        accounts.push(r(pool_config));
+        accounts.push(w(ckpt_ring));
+        accounts.invoke(audren_program, &encode_pin_checkpoint(), &[])
     }
 }
 

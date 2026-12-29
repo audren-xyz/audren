@@ -64,8 +64,8 @@ export default function PrivacyPage() {
                     the hosted UI). At the protocol level, self-hosting <code>apps/web</code> or using any SDK / raw
                     client connects directly to your chosen Solana RPC. Any RPC node or Gateway you call can see your IP
                     address and request timing unless you use a VPN, Tor, or self-hosted endpoint. Paying an{" "}
-                    <code>aud1…</code> or Solana address looks that address up on the RPC, which shows the recipient to
-                    it; a full <code>audpq1…</code> address avoids the lookup. Opening the Card tab reads your Card’s own
+                    <code>aud1…</code> or Solana address looks that address up on the RPC, together with the transaction in
+                    which its owner registered it, which shows the recipient to the RPC; a full <code>audpq1…</code> address avoids the lookup. Opening the Card tab reads your Card’s own
                     address.
                   </li>
                   <li>
@@ -73,7 +73,10 @@ export default function PrivacyPage() {
                     public Solana fee payer; in the hosted browser wallet (injected wallets like Phantom/Solflare), your
                     connected wallet signs one public funding transfer to a temporary local signer that submits and pays
                     the proof-upload and settlement fees (sweeping unused SOL back afterward). Sender note, recipient,
-                    token, and transfer amount inside the pool stay hidden with zero token-fee leg.
+                    token, and transfer amount inside the pool stay hidden with zero token-fee leg. The browser wallet
+                    keeps the keys of past temporary signers, so SOL that arrives late is not lost. On later refreshes it
+                    asks the RPC about up to three of them, one request each. From your IP address and the timing, the
+                    RPC can guess that these payments came from the same browser.
                   </li>
                   <li>
                     <strong>Token-Fee Gateway Vault Transfer:</strong> The Gateway is the SOL fee payer; sender,

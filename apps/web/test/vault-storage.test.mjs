@@ -91,3 +91,18 @@ test("Guarded record writes with the same name run one after the other, and a fa
   assert.equal(overlapped, false);
   assert.deepEqual(order, ["a in", "a out", "b in", "b out", "c in", "c out"]);
 });
+
+test("A browser that refuses even the name of its storage still opens a wallet, for this tab only", async (t) => {
+  const { hydrateSeedFromVault, openVaultStorage, resetVaultStorage, storeSeedInVault } = await loadLib("vault-storage");
+  const deny = { configurable: true, get: () => { throw new DOMException("The operation is insecure.", "SecurityError"); } };
+  const before = ["window", "indexedDB"].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  t.after(() => before.forEach(([name, d]) => (d ? Object.defineProperty(globalThis, name, d) : delete globalThis[name])));
+  Object.defineProperty(globalThis, "window", { configurable: true, value: Object.defineProperty({}, "localStorage", deny) });
+  Object.defineProperty(globalThis, "indexedDB", deny);
+
+  assert.equal((await openVaultStorage()).status, "unavailable");
+  assert.equal((await resetVaultStorage()).status, "unavailable");
+  const seed = "ab".repeat(32);
+  assert.deepEqual(await hydrateSeedFromVault(() => seed), { seedHex: seed, persisted: false });
+  assert.equal(await storeSeedInVault(seed), false);
+});

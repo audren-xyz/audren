@@ -50,7 +50,8 @@ fn hex_encode(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn resolve_verified_elf() -> (PathBuf, usize, String, String, Option<String>) {
+/// The `audren.so` under test. With `AUDREN_VERIFIABLE_ELF`, its size and hashes must match the build manifest.
+fn resolve_verified_elf() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -82,7 +83,6 @@ fn resolve_verified_elf() -> (PathBuf, usize, String, String, Option<String>) {
         None if explicit_elf.is_some() => Some(root.join("program/target/deploy/audren.verifiable.json")),
         None => None,
     };
-    let mut head_commit = None;
     if let Some(mp) = manifest_path {
         let meta: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mp).expect("read verifiable manifest")).expect("parse manifest");
@@ -90,7 +90,6 @@ fn resolve_verified_elf() -> (PathBuf, usize, String, String, Option<String>) {
         assert_eq!(meta["elf_sha256"].as_str(), Some(raw_sha.as_str()), "verifiable ELF raw SHA-256 mismatch");
         assert_eq!(meta["executable_hash"].as_str(), Some(exec_hash.as_str()), "verifiable ELF executable_hash mismatch");
         assert_eq!(meta["worktree_clean"].as_bool(), Some(true), "verifiable manifest worktree_clean must be true");
-        head_commit = meta["head_commit"].as_str().map(|s| s.to_string());
     }
     println!(
         "[cross_sdk_litesvm] Verified ELF {}: {} B, raw_sha256={}..., exec_hash={}...",
@@ -99,46 +98,7 @@ fn resolve_verified_elf() -> (PathBuf, usize, String, String, Option<String>) {
         &raw_sha[..16],
         &exec_hash[..16]
     );
-    (elf_path, bytes.len(), raw_sha, exec_hash, head_commit)
-}
-
-fn record_continuity_receipt(suite: &str, elf_bytes: usize, raw_sha: &str, exec_hash: &str, head_commit: Option<&str>) {
-    if std::env::var("AUDREN_WRITE_CONTINUITY_RECEIPT").ok().as_deref() != Some("1") {
-        return;
-    }
-    let Some(commit) = head_commit else { return; };
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-    let receipt_path = std::env::var("AUDREN_CONTINUITY_RECEIPT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|p| {
-            let pb = PathBuf::from(p);
-            if pb.is_absolute() { pb } else { root.join(pb) }
-        })
-        .unwrap_or_else(|| root.join("program/target/deploy/audren.continuity.json"));
-    let mut doc: serde_json::Value = std::fs::read_to_string(&receipt_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(|d: &serde_json::Value| {
-            d["head_commit"].as_str() == Some(commit)
-                && d["elf_sha256"].as_str() == Some(raw_sha)
-                && d["executable_hash"].as_str() == Some(exec_hash)
-        })
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "head_commit": commit,
-                "elf_bytes": elf_bytes,
-                "elf_sha256": raw_sha,
-                "executable_hash": exec_hash,
-                "suites": {}
-            })
-        });
-    doc["suites"][suite] = serde_json::Value::String("passed".to_string());
-    if let Some(parent) = receipt_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&receipt_path, format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()))
-        .expect("write continuity receipt");
+    elf_path
 }
 
 #[test]
@@ -147,7 +107,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     svm.warp_to_slot(100);
     let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
     let pid_str = pid.to_string();
-    let (elf, elf_bytes, raw_sha, exec_hash, head_commit) = resolve_verified_elf();
+    let elf = resolve_verified_elf();
     svm.add_program_from_file(pid, elf).expect("load audren.so");
 
     let auth = Keypair::new();
@@ -295,7 +255,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     assert!(audren_plan_ledger_fetch(pool0, cfg0, 0, Some(3)).is_ok());
     let ledger0 = fetch_ledger(&svm);
     assert!(ledger0.ct_pages[0].is_none() && ledger0.nf_pages.is_empty());
-    let scan = audren_gma_recover_wallet(alice_seed.clone(), ledger0.clone(), 8).unwrap();
+    let scan = audren_gma_recover_wallet(alice_seed.clone(), ledger0.clone(), 8, None).unwrap();
     assert_eq!(scan.unspent_notes.len(), 1);
     assert_eq!(scan.unspent_notes[0].amount, 2_000_000_000);
     assert!(scan.spent_notes.is_empty());
@@ -315,7 +275,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     assert!(fetch_ledger(&svm).ct_pages[0].is_none(), "owner check: a lamport-only address is not a page");
     let mut lamports_as_page = ledger0.clone();
     lamports_as_page.ct_pages = vec![Some(funded.data)];
-    let scan_funded = audren_gma_recover_wallet(alice_seed.clone(), lamports_as_page, 8).unwrap();
+    let scan_funded = audren_gma_recover_wallet(alice_seed.clone(), lamports_as_page, 8, None).unwrap();
     assert_eq!(scan_funded.unspent_notes.len(), 1);
 
     // Persisted floors: the host stores the record a recovery returns and passes it back. The
@@ -323,7 +283,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let with_floors = |f: FfiSnapshotFloors| {
         let mut l = ledger0.clone();
         l.floors = Some(f);
-        audren_gma_recover_wallet(alice_seed.clone(), l, 8)
+        audren_gma_recover_wallet(alice_seed.clone(), l, 8, None)
     };
     assert_eq!(with_floors(floors0.clone()).unwrap().floors, floors0);
     for behind in [
@@ -344,7 +304,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
         let mut l = as_epoch_1.clone();
         l.floors = floors;
         assert!(matches!(
-            audren_gma_recover_wallet(alice_seed.clone(), l, 8),
+            audren_gma_recover_wallet(alice_seed.clone(), l, 8, None),
             Err(AudrenFfiError::MalformedAccount { reason }) if reason.contains("different epoch")
         ));
     }
@@ -352,13 +312,13 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let mut no_memo_pages = ledger0.clone();
     no_memo_pages.memo_pages.clear();
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), no_memo_pages, 8),
+        audren_gma_recover_wallet(alice_seed.clone(), no_memo_pages, 8, None),
         Err(AudrenFfiError::MalformedAccount { .. })
     ));
     let mut extra_ct_page = ledger0.clone();
     extra_ct_page.ct_pages.push(None);
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), extra_ct_page, 8),
+        audren_gma_recover_wallet(alice_seed.clone(), extra_ct_page, 8, None),
         Err(AudrenFfiError::MalformedAccount { .. })
     ));
 
@@ -447,13 +407,13 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     assert_eq!(nf1_arr[0], spend_shard);
     let mut synced = ledger1.clone();
     synced.floors = Some(floors0.clone());
-    let scan1 = audren_gma_recover_wallet(alice_seed.clone(), synced, 8).unwrap();
+    let scan1 = audren_gma_recover_wallet(alice_seed.clone(), synced, 8, None).unwrap();
     assert_eq!((scan1.floors.min_next_seq, scan1.floors.min_nf_count), (2, 1));
     // The pre-spend snapshot is now behind what the wallet has accepted.
     let mut replayed = ledger0.clone();
     replayed.floors = Some(scan1.floors.clone());
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), replayed, 8),
+        audren_gma_recover_wallet(alice_seed.clone(), replayed, 8, None),
         Err(AudrenFfiError::StaleSnapshot { .. })
     ));
     // A read that straddles the spend: pool and config from before it, pages from after. The
@@ -464,7 +424,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     straddling.cfg_data = ledger0.cfg_data.clone();
     straddling.nf_pages.clear();
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), straddling.clone(), 8),
+        audren_gma_recover_wallet(alice_seed.clone(), straddling.clone(), 8, None),
         Err(AudrenFfiError::InconsistentSnapshot { .. })
     ));
     assert_ne!(straddling.pool_data, ledger1.pool_data, "the pool moved: this failure is worth one more read");
@@ -478,29 +438,29 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let mut shard_hidden = ledger1.clone();
     shard_hidden.imt_shards.retain(|sh| sh.shard != nf1_arr[0]);
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), shard_hidden.clone(), 8),
+        audren_gma_recover_wallet(alice_seed.clone(), shard_hidden.clone(), 8, None),
         Err(AudrenFfiError::InconsistentSnapshot { .. })
     ));
     let mut shard_as_lamports = shard_hidden.clone();
     shard_as_lamports.imt_shards.push(FfiImtShardAccount { shard: nf1_arr[0], data: vec![] });
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), shard_as_lamports, 8),
+        audren_gma_recover_wallet(alice_seed.clone(), shard_as_lamports, 8, None),
         Err(AudrenFfiError::InconsistentSnapshot { .. })
     ));
     let forged_nf = [0x5Au8; 32];
     let mut swapped = ledger1.clone();
     swapped.nf_pages[0][64..96].copy_from_slice(&forged_nf);
-    assert!(audren_gma_recover_wallet(alice_seed.clone(), swapped.clone(), 8).is_err());
+    assert!(audren_gma_recover_wallet(alice_seed.clone(), swapped.clone(), 8, None).is_err());
     swapped.imt_shards.retain(|sh| sh.shard != nf1_arr[0] && sh.shard != forged_nf[0]);
-    assert!(audren_gma_recover_wallet(alice_seed.clone(), swapped, 8).is_err());
+    assert!(audren_gma_recover_wallet(alice_seed.clone(), swapped, 8, None).is_err());
     let mut nf_page_withheld = ledger1.clone();
     nf_page_withheld.nf_pages.clear();
-    assert!(audren_gma_recover_wallet(alice_seed.clone(), nf_page_withheld, 8).is_err());
+    assert!(audren_gma_recover_wallet(alice_seed.clone(), nf_page_withheld, 8, None).is_err());
     // A memo entry pointing past the pool snapshot is an inconsistent snapshot, not a silent skip.
     let mut memo_beyond = ledger1.clone();
     memo_beyond.memo_pages[0].as_mut().unwrap()[64 + 1..64 + 5].copy_from_slice(&2u32.to_le_bytes());
     assert!(matches!(
-        audren_gma_recover_wallet(alice_seed.clone(), memo_beyond, 8),
+        audren_gma_recover_wallet(alice_seed.clone(), memo_beyond, 8, None),
         Err(AudrenFfiError::InconsistentSnapshot { .. })
     ));
 
@@ -559,13 +519,14 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
         expires_at_sec: t0 + 300,
     };
     let change = &scan1.unspent_notes[0];
-    let prove_with = |g: &FfiPermissionGrant, terms: FfiPermissionRequestTerms, expires_at_slot: u64| {
+    let prove_scoped = |g: &FfiPermissionGrant, terms: FfiPermissionRequestTerms, expires_at_slot: u64, scope: Option<u32>| {
         audren_prove_mode3_threshold(
             g.clone(), terms, ledger1.clone(), chain_slot,
             audren_export_spend_key(alice_seed.clone()).unwrap(), alice.nk.clone(), change.rho.clone(),
-            change.amount, change.global_pos, expires_at_slot, None, Some(vec![0x66; 32]),
+            change.amount, change.global_pos, expires_at_slot, scope, Some(vec![0x66; 32]),
         )
     };
+    let prove_with = |g: &FfiPermissionGrant, terms, expires_at_slot| prove_scoped(g, terms, expires_at_slot, None);
     let prove_m3 = |terms: FfiPermissionRequestTerms, expires_at_slot: u64| prove_with(&grant, terms, expires_at_slot);
     let presentation = prove_m3(terms.clone(), chain_slot + 600).unwrap();
     assert_eq!(presentation.request.request_nonce, terms.request_nonce, "the relying party's nonce, not a constant");
@@ -608,11 +569,48 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
             data: program_data(&svm, &pda::imt_shard_pda(&pid, 0, named.shard_id).0).expect("the shard account exists"),
         })
         .collect();
+    let sol_vault_data = program_data(&svm, &sol_vault).expect("the vault exists");
     let verify_m3 = |e: &FfiGrantExpectations, g: FfiPermissionGrant, issued: FfiPermissionRequestTerms, p: FfiMode3Presentation, pool: Vec<u8>, scope: Option<u32>, now: u64, slot: u64| {
-        audren_verify_mode3_presentation(e.clone(), g, issued, p, pool, shards_now.clone(), scope, now, slot).unwrap()
+        audren_verify_mode3_presentation(e.clone(), g, issued, p, pool, shards_now.clone(), sol_vault_data.clone(), scope, now, slot, vec![], None).unwrap()
     };
     let ok = verify_m3(&desk, grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), None, t0 + 5, chain_slot + 3);
     assert!(ok.ok, "honest presentation: {:?}", ok.code);
+    // What was accepted is recorded; with the stored keys the same proof is refused, on any server.
+    assert_eq!(ok.scope_id, Some(1));
+    // The wallet chooses the scope. A relying party that names none learns which one was proven.
+    let scoped = prove_scoped(&grant, terms.clone(), chain_slot + 600, Some(7)).unwrap();
+    for (required, proven) in [(None, Some(7)), (Some(7), Some(7)), (Some(1), None)] {
+        let v = verify_m3(&desk, grant.clone(), terms.clone(), scoped.clone(), pool_now.clone(), required, t0 + 5, chain_slot + 3);
+        assert_eq!((v.ok, v.scope_id), (proven.is_some(), proven), "{:?}", v.code);
+    }
+    assert_eq!(ok.use_keys, [format!("nonce:{}", "88".repeat(32)), format!("use:{}:1", "99".repeat(32))]);
+    let verify_with = |vault: Vec<u8>, used: &[&str], max_age: Option<u64>, slot: u64| {
+        audren_verify_mode3_presentation(
+            desk.clone(), grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), shards_now.clone(), vault, None, t0 + 5,
+            slot, used.iter().map(|k| k.to_string()).collect(), max_age,
+        )
+    };
+    let refusal = |v: Result<FfiPermissionVerdict, AudrenFfiError>| {
+        let v = v.unwrap();
+        assert!(!v.ok && v.use_keys.is_empty() && v.scope_id.is_none(), "{v:?}");
+        v.code.unwrap()
+    };
+    let at = chain_slot + 3;
+    assert_eq!(refusal(verify_with(sol_vault_data.clone(), &[&ok.use_keys[0]], None, at)), "AlreadyUsed");
+    assert_eq!(refusal(verify_with(sol_vault_data.clone(), &[&ok.use_keys[1]], None, at)), "LimitReached");
+    assert!(matches!(verify_with(sol_vault_data.clone(), &["nonce:88"], None, at), Err(AudrenFfiError::InvalidInput { .. })));
+    // A proof says nothing about the time since its snapshot.
+    assert_eq!(refusal(verify_with(sol_vault_data.clone(), &[], Some(2), at)), "SnapshotTooOld");
+    assert!(verify_with(sol_vault_data.clone(), &[], Some(3), at).unwrap().ok);
+    // The proof names its token by a 62-bit id. The pool's vault under that id holds the full mint:
+    // with another mint in it, or no vault at all, the token is not the one the desk requires.
+    assert!(audren_asset_vault_holds_mint(sol_vault_data.clone(), 0, desk.mint_bytes.clone()).unwrap());
+    let mut colliding = sol_vault_data.clone();
+    colliding[20] = 1;
+    colliding[32..64].copy_from_slice(&[7; 32]);
+    for vault in [colliding, vec![]] {
+        assert_eq!(refusal(verify_with(vault, &[], None, at)), "MintMismatch");
+    }
     let reject = |e: &FfiGrantExpectations, g: FfiPermissionGrant, issued: FfiPermissionRequestTerms, p: FfiMode3Presentation, pool: Vec<u8>, scope: Option<u32>, now: u64, slot: u64, code: &str| {
         let v = verify_m3(e, g, issued, p, pool, scope, now, slot);
         assert!(!v.ok && v.code.as_deref() == Some(code), "expected {code}, got {:?}", v);
@@ -701,7 +699,16 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     other_mint.mint_bytes = vec![9u8; 32];
     let mut other_mint_grant = grant.clone();
     other_mint_grant.mint_bytes = vec![9u8; 32];
-    reject(&other_mint, other_mint_grant, terms.clone(), presentation.clone(), pool_now.clone(), None, t0 + 5, chain_slot + 3, "TermsMismatch");
+    reject(&other_mint, other_mint_grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), None, t0 + 5, chain_slot + 3, "MintMismatch");
+    let mut other_mint_vault = sol_vault_data.clone();
+    other_mint_vault[12..20].copy_from_slice(&audren_derive_asset_id(other_mint.mint_bytes.clone()).unwrap());
+    other_mint_vault[20] = 1;
+    other_mint_vault[32..64].copy_from_slice(&other_mint.mint_bytes);
+    let v = audren_verify_mode3_presentation(
+        other_mint, other_mint_grant, terms.clone(), presentation.clone(), pool_now.clone(), shards_now.clone(), other_mint_vault, None, t0 + 5,
+        at, vec![], None,
+    );
+    assert_eq!(refusal(v), "TermsMismatch", "the proof is about SOL, whatever vault is shown");
     reject(&desk, grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), Some(2), t0 + 5, chain_slot + 3, "ScopeMismatch");
     // The verifier's chain clock decides expiry: seconds and slots.
     reject(&desk, grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), None, t0 + 300, chain_slot + 3, "ProofExpired");
@@ -718,7 +725,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let mut other_pool = pool_now.clone();
     other_pool[audren_core::MASP_ROOTS_OFF] ^= 1;
     assert!(
-        audren_verify_mode3_presentation(desk.clone(), grant.clone(), terms.clone(), presentation.clone(), other_pool, shards_now.clone(), None, t0 + 5, chain_slot + 3)
+        audren_verify_mode3_presentation(desk.clone(), grant.clone(), terms.clone(), presentation.clone(), other_pool, shards_now.clone(), sol_vault_data.clone(), None, t0 + 5, chain_slot + 3, vec![], None)
             .map(|v| !v.ok)
             .unwrap_or(true),
         "a pool that is not the proved snapshot never verifies"
@@ -729,7 +736,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let mut grant_epoch_1 = grant.clone();
     grant_epoch_1.epoch = 1;
     assert!(matches!(
-        audren_verify_mode3_presentation(desk_epoch_1, grant_epoch_1, terms.clone(), presentation.clone(), pool_now.clone(), shards_now.clone(), None, t0 + 5, chain_slot + 3),
+        audren_verify_mode3_presentation(desk_epoch_1, grant_epoch_1, terms.clone(), presentation.clone(), pool_now.clone(), shards_now.clone(), sol_vault_data.clone(), None, t0 + 5, chain_slot + 3, vec![], None),
         Err(AudrenFfiError::MalformedAccount { reason }) if reason.contains("different epoch")
     ));
     // A shard that the chain shows as holding one more nullifier never matches the snapshot.
@@ -743,7 +750,8 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     spent_shard[32..64].copy_from_slice(&populated.root());
     let v = audren_verify_mode3_presentation(
         desk.clone(), grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(),
-        vec![FfiImtShardAccount { shard: spend_shard, data: spent_shard.clone() }], None, t0 + 5, chain_slot + 3,
+        vec![FfiImtShardAccount { shard: spend_shard, data: spent_shard.clone() }], sol_vault_data.clone(), None, t0 + 5, chain_slot + 3,
+        vec![], None,
     )
     .unwrap();
     assert!(!v.ok && v.code.as_deref() == Some("SnapshotMismatch"), "{v:?}");
@@ -752,7 +760,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     // than letting list order decide which state the proof is checked against.
     let twice = vec![shards_now[0].clone(), FfiImtShardAccount { shard: spend_shard, data: spent_shard_bytes }];
     assert!(matches!(
-        audren_verify_mode3_presentation(desk.clone(), grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), twice, None, t0 + 5, chain_slot + 3),
+        audren_verify_mode3_presentation(desk.clone(), grant.clone(), terms.clone(), presentation.clone(), pool_now.clone(), twice, sol_vault_data.clone(), None, t0 + 5, chain_slot + 3, vec![], None),
         Err(AudrenFfiError::MalformedAccount { .. })
     ));
     // Relabelled proof fields fail the zero-knowledge check, not just a comparison.
@@ -826,7 +834,8 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     for withheld in [vec![], vec![FfiImtShardAccount { shard: spend_shard, data: vec![] }]] {
         let v = audren_verify_mode3_presentation(
             desk.clone(), grant.clone(), terms.clone(), spent_note_presentation.clone(), pool_now.clone(),
-            withheld, None, t0 + 5, chain_slot + 3,
+            withheld, sol_vault_data.clone(), None, t0 + 5, chain_slot + 3,
+            vec![], None,
         )
         .unwrap();
         assert!(!v.ok && v.code.as_deref() == Some("ShardAccountMissing"), "{v:?}");
@@ -885,8 +894,8 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
         imt_shards: vec![FfiImtShardAccount { shard: spend_shard, data: imt_sh }],
         floors: None,
     };
-    let rec_default = audren_gma_recover_wallet(alice_seed.clone(), ledger_ffi.clone(), 4).expect("FFI recover default pid");
-    let rec_explicit = audren_gma_recover_wallet_for_program(alice_seed, pid.to_string(), ledger_ffi.clone(), 4)
+    let rec_default = audren_gma_recover_wallet(alice_seed.clone(), ledger_ffi.clone(), 4, None).expect("FFI recover default pid");
+    let rec_explicit = audren_gma_recover_wallet_for_program(alice_seed, pid.to_string(), ledger_ffi.clone(), 4, None)
         .expect("FFI recover explicit pid");
     assert_eq!(rec_default.unspent_notes.len(), rec_explicit.unspent_notes.len());
     assert!(!rec_default.unspent_notes.is_empty());
@@ -894,10 +903,9 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let mut bad_ledger = ledger_ffi;
     bad_ledger.memo_pages[0].as_mut().unwrap()[64 + 10] ^= 0x01;
     assert!(
-        audren_gma_recover_wallet_for_program(vec![0x42u8; 32], pid.to_string(), bad_ledger, 4).is_err(),
+        audren_gma_recover_wallet_for_program(vec![0x42u8; 32], pid.to_string(), bad_ledger, 4, None).is_err(),
         "FFI MUST reject tampered CompactMemoPage against PoolConfig rolling SHA-256 head"
     );
 
-    record_continuity_receipt("cross_sdk_litesvm", elf_bytes, &raw_sha, &exec_hash, head_commit.as_deref());
     println!("[cross_sdk_litesvm] FFI -> sBPFv3 settled live! Spend={spend_cu} CU | CardPay={tap_cu} CU | ColdReclaim={rec_cu} CU | CatchUp={catchup_cu} CU");
 }

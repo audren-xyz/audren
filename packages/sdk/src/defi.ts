@@ -33,30 +33,56 @@ import {
 import { fetchBounded, sanitizeRemoteText } from "./http.js";
 import { hashRouterSpec, ixSettleDefiEscrow } from "./instructions.js";
 import {
+  assetVaultPda,
   associatedTokenAddress,
   base58Encode,
+  bytesEqual,
+  cardAtaPda,
+  checkpointRingPda,
+  defiTicketPda,
   deriveAssetId,
   escrowAuthPda,
+  findProgramAddress,
+  imtShardPda,
   isPubkeyString,
+  maspPoolPda,
+  poolConfigPda,
+  pubkeyBytes,
+  rootHistPda,
   sha256Slices,
   u64le,
   U64_MAX,
   utf8,
+  vaultAtaPda,
+  vaultAuthPda,
   type PdaResult,
 } from "./pda.js";
-import { foldTokenLabel, resolveTokenLabel, shortMintLabel, USDT_MINT_MAINNET } from "./tokens.js";
+import {
+  computeGrossForToken2022Net,
+  computeToken2022TransferFee,
+  foldTokenLabel,
+  parseMintAccountData,
+  resolveTokenLabel,
+  shortMintLabel,
+  USDT_MINT_MAINNET,
+} from "./tokens.js";
 import {
   SOLANA_TX_V1_MAX_ACCOUNTS,
   SOLANA_TX_V1_MAX_SIZE,
   base64ToBytes,
+  buildCreateAtaIdempotentIx,
   bytesToBase64,
   compileV1Message,
   createEd25519Signer,
+  serializeV1Transaction,
   type AccountMeta,
   type CompiledV1Message,
   type Ed25519Signer,
   type SolanaInstruction,
+  type SolanaRpcClient,
 } from "./solana-tx.js";
+import { parseAssetVault } from "./trees.js";
+import { describeTransactionError } from "./tx-error.js";
 
 // ---------------------------------------------------------------------------
 // Shared Constants, Program IDs & Venue Registries (Live Mainnet Verified)
@@ -233,7 +259,11 @@ export interface SwapQuoteParams {
   outputMint: string;
   amount: bigint;
   slippageBps: number;
-  /** `escrowAuthPda(programId, epoch, nf1)` for Vault DeFi OR `cardPda` for `0x12 CardSwap`. */
+  /**
+   * Whoever holds the input: `escrowAuthPda(programId, epoch, nf1)` for Vault DeFi, or a Spending Card's address for
+   * `0x12 CardSwap`. For a card also pass `dstAta` (see `SwapAdapterInstructionsRequest`): without it the route is built
+   * for an escrow and cannot spend a card's tokens.
+   */
   userAuthority: string;
   excludeDexes?: readonly string[];
 }
@@ -270,8 +300,14 @@ export interface RequiredEscrowAta {
 export interface SwapAggregatorCapabilities {
   supportsPlatformFeeBps: boolean;
   supportsSwapInstructions: boolean;
-  /** True when the provider binds `escrowAuthority` at quote time (Titan, OKX, bloXroute). */
+  /** True when the provider builds the route for one address already at quote time (Titan, OKX, bloXroute). */
   quoteRequiresUserPubkey: boolean;
+  /**
+   * True when the adapter never tells its provider `userAuthority`: it asks with a throwaway address and moves the
+   * route to `userAuthority` itself. All built-in adapters do. When an adapter does not say so, `planPrivateSwap`
+   * assumes that its provider learns the escrow address and reports it in `escrowAddressSharedWith`.
+   */
+  keepsUserAuthorityPrivate?: boolean;
   /** True when the adapter works against a keyless public endpoint out of the box. */
   keylessPublicDefault: boolean;
   feeSide: "output" | "input" | "either";
@@ -286,7 +322,11 @@ export interface NormalizedSwapQuote {
   outAmount: bigint;
   minOut: bigint;
   slippageBps: number;
-  /** Normalized percentage points string (e.g. `"1.25"` means `1.25%` price impact across ALL adapters). */
+  /**
+   * Percentage points as a decimal string (`"1.25"` means `1.25%`), or `"unknown"` when the provider reported none.
+   * `"unknown"` is not zero: show it as not reported. A positive number is a loss, as Jupiter and DFlow state it. OKX
+   * states a loss as negative, so its sign is turned around; bloXroute and Titan do not document theirs.
+   */
   priceImpactPct: string;
   routePlan: Array<{ swapInfo: SwapRouteLegSummary; percent?: number }>;
   contextSlot: number | null;
@@ -297,11 +337,12 @@ export interface NormalizedSwapQuote {
 export interface NormalizedSwapRoutePlan extends SwapRoutePlan {
   quotedOutAmount: bigint;
   effectiveMinOut: bigint;
-  /** Normalized percentage points string (e.g. `"1.25"` means `1.25%`). */
+  /** Percentage points as a decimal string (`"1.25"` means `1.25%`), or `"unknown"` when the provider reported none. */
   priceImpactPct: string;
   setupInstructions: SolanaInstruction[];
   cleanupInstruction?: SolanaInstruction;
   addressLookupTableAddresses: string[];
+  /** Token accounts of the escrow for intermediate mints. The route needs them to exist, so create them before it settles. */
   intermediateEscrowAtas: RequiredEscrowAta[];
   routerIxHash: Uint8Array;
   routerAccsHash: Uint8Array;
@@ -312,7 +353,7 @@ export interface SwapAdapterQuoteRequest {
   outputMint: string;
   amount: bigint;
   slippageBps: number;
-  /** `escrowAuthPda(programId, epoch, nf1).address` (required at quote time for Titan, OKX, bloXroute). */
+  /** `escrowAuthPda(programId, epoch, nf1).address`. The built-in adapters never send it to their provider. */
   userAuthority: string;
   onlyDirectRoutes?: boolean;
   maxAccounts?: number;
@@ -335,8 +376,18 @@ export interface SwapAdapterInstructionsRequest {
   outFeeAtomic?: bigint;
   feeAccountAta?: string;
   feeOwnerWallet?: string;
+  /**
+   * Further accounts that the transaction marks writable outside the route. The swap's own token accounts, and a
+   * Token-2022 mint among its two mints, are always included. A custom adapter passes this set, which then has them,
+   * to `normalizeRouterAccountsForHash`.
+   */
   outerWritablePubkeys?: ReadonlySet<string>;
+  /** The card's address, the same as `userAuthority`, when the route is for `0x12 CardSwap`. Needs `dstAta`, which implies it. */
   demoteCardPda?: string;
+  /** The card's own token account. Defaults to `cardAtaPda` of the Audren program. */
+  cardAta?: string;
+  /** The token account a card's swap pays into, as in `ixCardSwap`. Audren refuses one that belongs to the card (`7125`). */
+  dstAta?: string;
   allowedRouterPrograms?: readonly string[];
   allowUnverifiedRouter?: boolean;
   timeoutMs?: number;
@@ -364,7 +415,18 @@ export interface SwapQuoteCandidate {
   outAmount?: bigint;
   latencyMs?: number;
   error?: string;
+  /** Set when this quote promises more than two other aggregators, which agree with each other, expect. It is ranked last. */
+  warning?: string;
 }
+
+/** What `planPrivateSwap` reads from Solana. `SolanaRpcClient` provides it. */
+export type SwapPlanRpc = Pick<SolanaRpcClient, "call" | "getMultipleAccountsRich">;
+
+/**
+ * Whether the chosen route was run before the plan was returned. `tested: true` means a simulation against the
+ * current chain state delivered `outAmount`, at least the minimum the settlement enforces.
+ */
+export type SwapOutputCheck = { tested: true; outAmount: bigint } | { tested: false; reason: string };
 
 export interface JupiterAdapterConfig {
   apiKey?: string;
@@ -430,7 +492,12 @@ export interface AudrenSwapRouterConfig {
   customAdapters?: readonly SwapAggregatorAdapter[];
   defaultProvider?: AggregatorSelection;
   timeoutMs?: number;
+  /** The only programs a route may use. Binds every adapter, custom ones included. */
   allowedRouterPrograms?: readonly string[];
+  /**
+   * Without a list: `true` accepts any router program from any adapter, `false` only `AUDREN_KNOWN_SWAP_ROUTERS`.
+   * When neither option is set, built-in adapters accept their own routers only and custom adapters any program.
+   */
   allowUnverifiedRouter?: boolean;
   fetch?: typeof fetch;
 }
@@ -449,6 +516,33 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
+/** An address for a message. Text that is no address came from outside and is never repeated. */
+function shownKey(value: unknown): string {
+  return isPubkeyString(value) ? value : "(not a valid address)";
+}
+
+/** Longest label or code taken over from an aggregator. */
+const REMOTE_LABEL_MAX_CHARS = 64;
+
+function shownLabel(value: unknown, fallback = "unnamed"): string {
+  return sanitizeRemoteText(value, REMOTE_LABEL_MAX_CHARS) || fallback;
+}
+
+/** An error for a list of failures or a candidate's diagnosis. Adapters may put provider text in it. */
+function shownError(err: unknown): string {
+  return sanitizeRemoteText(err instanceof Error ? err.message : String(err), 400) || "failed";
+}
+
+/** The JSON body of an aggregator response. The parser's own message would quote the body, so it is replaced. */
+async function readJson(res: Response, providerLabel: string, parse: (text: string) => unknown = JSON.parse): Promise<unknown> {
+  const text = await res.text();
+  try {
+    return parse(text);
+  } catch {
+    throw new Error(`${providerLabel} returned a non-JSON body (HTTP ${res.status})`);
+  }
+}
+
 function parsePositiveBigInt(v: unknown): bigint | null {
   if (typeof v === "bigint") return v > 0n && v <= U64_MAX ? v : null;
   if (typeof v === "number") {
@@ -464,19 +558,21 @@ function parsePositiveBigInt(v: unknown): bigint | null {
   return null;
 }
 
-/** Convert decimal-fraction price impact (e.g. Jupiter/DFlow `"0.01"` = 1%) into normalized percentage points (`"1"`). */
-function normalizeFractionPriceImpactToPct(raw: unknown): string {
-  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
-  if (!Number.isFinite(n)) return "0";
-  const pct = n * 100;
-  return Number(pct.toFixed(6)).toString();
-}
+/** What `priceImpactPct` says when the provider reported no number. Never `"0"`, which would read as "no impact". */
+const PRICE_IMPACT_UNKNOWN = "unknown";
 
-/** Normalize already-percentage-point price impact (e.g. bloXroute/OKX `"-0.12"` = `-0.12%`). */
-function normalizeAlreadyPctPriceImpact(raw: unknown): string {
-  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
-  if (!Number.isFinite(n)) return "0";
-  return Number(n.toFixed(6)).toString();
+/**
+ * The first of `values` that states a number, in percentage points. `scale` is 100 for providers that state a fraction and
+ * -1 for those that state a loss as negative. bloXroute may wrap the number in `{ percent, infinity }`.
+ */
+function readPriceImpactPct(values: readonly unknown[], scale = 1): string {
+  for (const value of values) {
+    const wrapped = value as { percent?: unknown; infinity?: unknown } | null | undefined;
+    const raw = typeof value === "object" && (wrapped?.infinity ?? "INF_NOT") === "INF_NOT" ? wrapped?.percent : value;
+    const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+    if (Number.isFinite(n)) return Number((n * scale).toFixed(6)).toString();
+  }
+  return PRICE_IMPACT_UNKNOWN;
 }
 
 /** Enforce requested `slippageBps` floor strictly across every aggregator. */
@@ -492,7 +588,7 @@ function enforceSlippageFloor(
   }
   const providerMin = parsePositiveBigInt(providerMinRaw);
   if (providerMin === null) {
-    throw new Error(`${providerLabel} returned invalid minimum output threshold (${String(providerMinRaw)})`);
+    throw new Error(`${providerLabel} returned an invalid minimum output threshold`);
   }
   if (providerMin + 1n < floor) {
     throw new Error(
@@ -570,15 +666,150 @@ async function safeFetch(
   });
 }
 
+/** Most instructions, and accounts of one instruction, that any Solana transaction can carry. */
+const MAX_WIRE_INSTRUCTIONS = 64;
+const MAX_WIRE_ACCOUNTS = 255;
+
+/** Every address must be one: later checks compare and derive addresses and name them in messages. */
 function isValidWireIx(v: unknown): v is RawWireIx {
   if (!isPlainObject(v)) return false;
-  if (typeof v.programId !== "string" || !v.programId) return false;
+  if (!isPubkeyString(v.programId)) return false;
   if (typeof v.data !== "string") return false;
-  if (!Array.isArray(v.accounts)) return false;
-  for (const a of v.accounts) {
-    if (!isPlainObject(a) || typeof a.pubkey !== "string" || !a.pubkey) return false;
+  if (!Array.isArray(v.accounts) || v.accounts.length > MAX_WIRE_ACCOUNTS) return false;
+  return v.accounts.every((a) => isPlainObject(a) && isPubkeyString(a.pubkey));
+}
+
+/** A list of instructions from an aggregator. One that is malformed refuses the route: leaving it out would change what the route does. */
+function readWireIxs(raw: unknown, providerLabel: string): RawWireIx[] {
+  if (!Array.isArray(raw)) return [];
+  if (raw.length > MAX_WIRE_INSTRUCTIONS || !raw.every(isValidWireIx)) {
+    throw new Error(`${providerLabel} returned a malformed instruction list`);
   }
-  return true;
+  return raw;
+}
+
+/** The seed of the per-user account in Pump's programs, the one account derived from the user that swaps are known to list. */
+const USER_VOLUME_SEED = utf8("user_volume_accumulator");
+
+function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
+  for (let at = haystack.indexOf(needle[0]!); at >= 0 && at + needle.length <= haystack.length; at = haystack.indexOf(needle[0]!, at + 1)) {
+    if (needle.every((b, i) => haystack[at + i] === b)) return true;
+  }
+  return false;
+}
+
+/**
+ * The address an aggregator is asked with instead of the escrow. An escrow address is a fixed function of the
+ * note's nullifier, so whoever knows it recognises the note when it is spent, also when the swap was abandoned
+ * and the note went into a private payment. This one is derived the same way from random bytes: it looks like an
+ * escrow address, belongs to no note, and nobody holds a key for it.
+ */
+function throwawayRouteUser(): string {
+  return escrowAuthPda(DEFAULT_PROGRAM_ID, 0, crypto.getRandomValues(new Uint8Array(32))).address;
+}
+
+/**
+ * Which of the `listed` accounts belong to the user `from`, and what they are for `to`: the address itself, Pump's
+ * per-user accounts, and the associated token accounts of both.
+ */
+function userAccountMoves(listed: ReadonlySet<string>, from: string, to: string, mints: readonly string[]): Map<string, string> {
+  const owners = new Map<string, string>([[from, to]]);
+  const volumeAccount = (user: string, program: string): string => findProgramAddress([USER_VOLUME_SEED, pubkeyBytes(user)], program).address;
+  for (const program of listed) {
+    const own = volumeAccount(from, program);
+    if (listed.has(own)) owners.set(own, volumeAccount(to, program));
+  }
+  const moves = new Map(owners);
+  for (const mint of new Set([...mints, ...COMMON_BRIDGE_MINTS, ...listed])) {
+    for (const tokenProgram of [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+      for (const [owner, newOwner] of owners) {
+        const ata = associatedTokenAddress(owner, mint, tokenProgram).address;
+        if (listed.has(ata)) moves.set(ata, associatedTokenAddress(newOwner, mint, tokenProgram).address);
+      }
+    }
+  }
+  return moves;
+}
+
+/**
+ * Moves a route that was built for `from` to `to`. Every check of the route then runs on the result.
+ *
+ * Refused when instruction data contains one of the moved addresses, since its meaning there is unknown. An account
+ * derived from `from` in a way that `userAccountMoves` does not know is an address like any other here; its program
+ * would refuse it at settlement. The test run of `planPrivateSwap` finds that before anything is locked.
+ */
+function rebindRoute(
+  ixs: readonly RawWireIx[],
+  from: string,
+  to: string,
+  mints: readonly string[],
+  providerLabel: string,
+): RawWireIx[] {
+  if (from === to) return [...ixs];
+  const listed = new Set(ixs.flatMap((ix) => ix.accounts.map((a) => a.pubkey)));
+  // Each listed account costs a few address derivations, so the untrusted list is bounded first.
+  if (listed.size > 2 * MAX_ROUTER_ACCOUNTS) {
+    throw new Error(`${providerLabel} route uses ${listed.size} accounts (max ${MAX_ROUTER_ACCOUNTS})`);
+  }
+  const moves = userAccountMoves(listed, from, to, mints);
+  const needles = [...moves.keys()].map((key) => pubkeyBytes(key));
+  const namesUser = (data: Uint8Array): boolean => needles.some((needle) => containsBytes(data, needle));
+  if (ixs.some((ix) => namesUser(base64ToBytes(ix.data)))) {
+    throw new Error(
+      `${providerLabel} built a route that only works for the temporary address it was asked with. Nothing was sent and your funds have not moved. Choose another aggregator`,
+    );
+  }
+  return ixs.map((ix) => ({
+    ...ix,
+    accounts: ix.accounts.map((a) => ({ ...a, pubkey: moves.get(a.pubkey) ?? a.pubkey })),
+  }));
+}
+
+/** The mints a quote and its setup instructions name besides the input and output: where the route may stop over. */
+function stopoverMints(quote: NormalizedSwapQuote, setupInstructions: readonly SolanaInstruction[] = []): string[] {
+  const mints = new Set<string>();
+  for (const leg of quote.routePlan ?? []) {
+    for (const mint of [leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]) if (isPubkeyString(mint)) mints.add(mint);
+  }
+  for (const ix of setupInstructions) {
+    const mint = ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID ? ix.keys[3]?.pubkey : undefined;
+    if (mint !== undefined) mints.add(mint);
+  }
+  mints.delete(quote.inputMint);
+  mints.delete(quote.outputMint);
+  if (mints.size > MAX_ROUTER_ACCOUNTS) throw new Error(`the route names more than ${MAX_ROUTER_ACCOUNTS} mints`);
+  return [...mints];
+}
+
+const routeMints = (quote: NormalizedSwapQuote): string[] => [quote.inputMint, quote.outputMint, ...stopoverMints(quote)];
+
+/** `rebindRoute` for the providers that build the route at quote time: the quote carries the address it was built for. */
+function rebindQuotedRoute(ixs: readonly RawWireIx[], req: SwapAdapterInstructionsRequest, providerLabel: string): RawWireIx[] {
+  const builtFor = req.quote.rawQuote.escrowPubkey ?? req.userAuthority;
+  if (!isPubkeyString(builtFor)) throw new Error(`${providerLabel} quote does not say which address it was built for`);
+  return rebindRoute(ixs, builtFor, req.userAuthority, routeMints(req.quote), providerLabel);
+}
+
+/** One leg of a route, for display and the venue checks. Its text is cut and cleaned, its numbers are numbers. */
+function readRouteLeg(
+  raw: { label?: unknown; ammKey?: unknown; inputMint?: unknown; outputMint?: unknown; inAmount?: unknown; outAmount?: unknown; percent?: unknown },
+  fallback: { label: string; inputMint: string; outputMint: string; inAmount: bigint; outAmount: bigint },
+): { swapInfo: SwapRouteLegSummary; percent?: number } {
+  // A mint that is stated but is no address must not pass for the requested one.
+  const mint = (value: unknown, requested: string): string => (typeof value === "string" ? shownKey(value) : requested);
+  const percent = typeof raw.percent === "number" ? raw.percent : undefined;
+  return {
+    swapInfo: {
+      label: shownLabel(raw.label, fallback.label),
+      ammKey: isPubkeyString(raw.ammKey) ? raw.ammKey : undefined,
+      inputMint: mint(raw.inputMint, fallback.inputMint),
+      outputMint: mint(raw.outputMint, fallback.outputMint),
+      inAmount: (parsePositiveBigInt(raw.inAmount) ?? fallback.inAmount).toString(),
+      outAmount: (parsePositiveBigInt(raw.outAmount) ?? fallback.outAmount).toString(),
+      percent,
+    },
+    percent,
+  };
 }
 
 function wireIxToSolanaIx(ix: RawWireIx): SolanaInstruction {
@@ -600,21 +831,26 @@ function assertOnlyAuthoritySigns(
 ): void {
   const bad = ix.accounts.find((a) => Boolean(a.isSigner) && a.pubkey !== authority);
   if (bad) {
-    throw new Error(`${providerLabel} instruction requires unexpected external signer ${bad.pubkey}`);
+    throw new Error(`${providerLabel} instruction requires unexpected external signer ${shownKey(bad.pubkey)}`);
   }
 }
 
+interface RouterPolicy {
+  allowedRouterPrograms?: readonly string[];
+  allowUnverifiedRouter?: boolean;
+}
+
+/** A list always binds. Without one, `allowUnverifiedRouter: true` accepts any program, and else `known` does the limiting. */
 function assertRouterAllowed(
   programId: string,
   providerLabel: string,
-  allowedRouterPrograms?: readonly string[],
-  allowUnverifiedRouter?: boolean,
+  policy: RouterPolicy,
+  known: readonly string[] = AUDREN_KNOWN_SWAP_ROUTERS,
 ): void {
-  if (allowUnverifiedRouter) return;
-  const allow = allowedRouterPrograms ?? AUDREN_KNOWN_SWAP_ROUTERS;
-  if (!allow.includes(programId)) {
+  if (policy.allowedRouterPrograms === undefined && policy.allowUnverifiedRouter) return;
+  if (!(policy.allowedRouterPrograms ?? known).includes(programId)) {
     throw new Error(
-      `${providerLabel} returned unapproved router program ${programId} (pass allowedRouterPrograms or allowUnverifiedRouter: true to opt in)`,
+      `${providerLabel} returned unapproved router program ${shownKey(programId)} (add it to allowedRouterPrograms to accept it, or pass allowUnverifiedRouter: true without a list)`,
     );
   }
 }
@@ -628,7 +864,7 @@ function assertDirectRouteOnly(
 ): void {
   if (intermediateMints.length > 0) {
     throw new Error(
-      `${providerLabel} returned a multi-hop route (${intermediateMints.join(", ")}) despite onlyDirectRoutes=true`,
+      `${providerLabel} returned a multi-hop route (${intermediateMints.map(shownKey).join(", ")}) despite onlyDirectRoutes=true`,
     );
   }
   for (const leg of routePlan) {
@@ -636,7 +872,7 @@ function assertDirectRouteOnly(
     const legOut = leg.swapInfo?.outputMint;
     if ((legIn && legIn !== inputMint) || (legOut && legOut !== outputMint)) {
       throw new Error(
-        `${providerLabel} returned a multi-hop route (${String(legIn)} -> ${String(legOut)}) despite onlyDirectRoutes=true`,
+        `${providerLabel} returned a multi-hop route (${shownKey(legIn)} -> ${shownKey(legOut)}) despite onlyDirectRoutes=true`,
       );
     }
   }
@@ -680,7 +916,7 @@ function validateAndFilterSetupInstructions(
     const unexpectedSigner = ix.keys.find((k) => k.isSigner && k.pubkey !== userAuthority);
     if (unexpectedSigner) {
       throw new Error(
-        `${providerLabel} setupInstruction requires unexpected signer ${unexpectedSigner.pubkey}`,
+        `${providerLabel} setupInstruction requires unexpected signer ${shownKey(unexpectedSigner.pubkey)}`,
       );
     }
     if (ix.programId === COMPUTE_BUDGET_PROGRAM_ID) {
@@ -702,7 +938,7 @@ function validateAndFilterSetupInstructions(
       continue;
     }
     throw new Error(
-      `${providerLabel} setupInstruction targets disallowed program ${ix.programId} (only ComputeBudget and userAuthority-owned ATA creation are allowed)`,
+      `${providerLabel} setupInstruction targets disallowed program ${shownKey(ix.programId)} (only ComputeBudget and userAuthority-owned ATA creation are allowed)`,
     );
   }
   return safe;
@@ -712,21 +948,11 @@ function extractMainSwapIxFromList(
   ixs: readonly RawWireIx[],
   userAuthority: string,
   providerLabel: string,
-): { swapIx: RawWireIx; setupInstructions: SolanaInstruction[]; strippedEscrowAtas: RequiredEscrowAta[] } {
+): { swapIx: RawWireIx; setupInstructions: SolanaInstruction[] } {
   const nonWrapper: RawWireIx[] = [];
   const setupInstructions: SolanaInstruction[] = [];
-  const strippedEscrowAtas: RequiredEscrowAta[] = [];
   for (const ix of ixs) {
     if (WRAPPER_PROGRAM_IDS.has(ix.programId)) {
-      if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID && ix.accounts.length >= 6) {
-        const ata = ix.accounts[1]?.pubkey;
-        const owner = ix.accounts[2]?.pubkey;
-        const mint = ix.accounts[3]?.pubkey;
-        const tokProg = ix.accounts[5]?.pubkey;
-        if (ata && owner === userAuthority && mint && tokProg) {
-          strippedEscrowAtas.push({ ata, owner, mint, tokenProgram: tokProg });
-        }
-      }
       if (ix.programId !== COMPUTE_BUDGET_PROGRAM_ID) {
         setupInstructions.push(wireIxToSolanaIx(ix));
       }
@@ -746,7 +972,7 @@ function extractMainSwapIxFromList(
     );
   }
   assertOnlyAuthoritySigns(swapIx, userAuthority, providerLabel);
-  return { swapIx, setupInstructions, strippedEscrowAtas };
+  return { swapIx, setupInstructions };
 }
 
 /**
@@ -871,148 +1097,273 @@ export function normalizeRouterAccountsForHash(
   });
 }
 
+/**
+ * The accounts of a swap that the Audren instruction around the route marks writable: the token accounts of `authority`,
+ * and a Token-2022 mint, whose withheld fees are collected there. The program hashes a route with the flags the whole
+ * transaction gives it, so a route hashed without them opens and can then never settle. A mint counts as Token-2022
+ * when the caller says so or when the route lists its Token-2022 account. One account too many does no harm: the route
+ * then lists it as writable itself.
+ */
+function outerWritableAccounts(p: {
+  authority: string;
+  mints: readonly { mint: string; tokenProgram?: string }[];
+  listed: ReadonlySet<string>;
+  further?: Iterable<string>;
+}): Set<string> {
+  const writable = new Set<string>(p.further ?? []);
+  for (const { mint, tokenProgram } of p.mints) {
+    writable.add(associatedTokenAddress(p.authority, mint, SPL_TOKEN_PROGRAM_ID).address);
+    const token2022Account = associatedTokenAddress(p.authority, mint, TOKEN_2022_PROGRAM_ID).address;
+    writable.add(token2022Account);
+    if (tokenProgram === TOKEN_2022_PROGRAM_ID || p.listed.has(token2022Account)) writable.add(mint);
+  }
+  return writable;
+}
+
+/** `outerWritableAccounts` of a swap request, for a route that lists `accounts`. */
+function swapWritableAccounts(req: SwapAdapterInstructionsRequest, accounts: readonly { pubkey: string }[] = []): Set<string> {
+  const card = cardTokenAccounts(req);
+  return outerWritableAccounts({
+    authority: req.userAuthority,
+    mints: [
+      { mint: req.quote.inputMint, tokenProgram: req.inputTokenProgram },
+      { mint: req.quote.outputMint, tokenProgram: req.outputTokenProgram },
+    ],
+    listed: new Set(accounts.map((a) => a.pubkey)),
+    further: [...(req.outerWritablePubkeys ?? []), ...(card ? [card.cardAta, card.dstAta] : [])],
+  });
+}
+
+const isCardSwap = (req: SwapAdapterInstructionsRequest): boolean =>
+  req.demoteCardPda !== undefined || req.cardAta !== undefined || req.dstAta !== undefined;
+
+/**
+ * The token accounts of a Spending Card's swap, or undefined when the request is not for a card. A card's tokens sit in
+ * its `cardAtaPda` account and the output goes to an account of somebody else, while an aggregator builds every route
+ * for the associated token accounts of the user it is given: `replaces` maps those to the real ones.
+ */
+function cardTokenAccounts(req: SwapAdapterInstructionsRequest): { cardAta: string; dstAta: string; replaces: Map<string, string> } | undefined {
+  const card = req.userAuthority;
+  if (!isCardSwap(req)) return undefined;
+  if ((req.demoteCardPda ?? card) !== card) throw new Error("demoteCardPda and userAuthority must both be the address of the card that swaps");
+  const cardAta = req.cardAta ?? cardAtaPda(DEFAULT_PROGRAM_ID, card).address;
+  const { dstAta } = req;
+  if (!isPubkeyString(cardAta)) throw new Error("cardAta is not a valid address");
+  if (!isPubkeyString(dstAta)) {
+    throw new Error(
+      "A card swap needs dstAta: the token account that receives the output, which must not belong to the card. Nothing was signed and no tap was used",
+    );
+  }
+  const replaces = new Map<string, string>();
+  for (const program of [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+    replaces.set(associatedTokenAddress(card, req.quote.inputMint, program).address, cardAta);
+    replaces.set(associatedTokenAddress(card, req.quote.outputMint, program).address, dstAta);
+  }
+  if (dstAta === card || dstAta === cardAta || replaces.has(dstAta)) {
+    throw new Error(
+      "dstAta belongs to the card, and Audren refuses a card swap that pays into the card (7125). Nothing was signed and no tap was used. Pass a token account of another owner, or the vault's account to put the output back into the vault",
+    );
+  }
+  return { cardAta, dstAta, replaces };
+}
+
+/** The token accounts of the user, besides the input's and output's, that a route needs. A card cannot have any. */
+function stopoverAccounts(
+  venue: string,
+  req: SwapAdapterInstructionsRequest,
+  accounts: readonly AccountMeta[],
+  setupInstructions: readonly SolanaInstruction[],
+): RequiredEscrowAta[] {
+  const found = discoverIntermediateEscrowAtas({
+    escrowPubkey: req.userAuthority,
+    inputMint: req.quote.inputMint,
+    outputMint: req.quote.outputMint,
+    accounts,
+    candidateMints: stopoverMints(req.quote, setupInstructions),
+  });
+  if (found.length > 0 && isCardSwap(req)) {
+    throw new Error(
+      `${venue} route goes through another token account of the card (${found.map((x) => x.mint).join(", ")}), which Audren refuses (7125). Nothing was signed and no tap was used. Ask for the quote with onlyDirectRoutes`,
+    );
+  }
+  return found;
+}
+
 function finalizeNormalizedSwapPlan(params: {
   venue: string;
-  quote: NormalizedSwapQuote;
+  req: SwapAdapterInstructionsRequest;
   swapIx: RawWireIx;
-  userAuthority: string;
-  audrenProgramId?: string;
   setupInstructions?: SolanaInstruction[];
   cleanupInstruction?: SolanaInstruction;
   addressLookupTableAddresses?: string[];
-  prebuiltEscrowAtas?: readonly RequiredEscrowAta[];
   excludedDexes: readonly string[];
-  outFeeAtomic?: bigint;
-  outerWritablePubkeys?: ReadonlySet<string>;
-  demoteCardPda?: string;
-  allowedRouterPrograms?: readonly string[];
-  allowUnverifiedRouter?: boolean;
+  /** The provider's own routers, accepted when the request names none. */
+  knownRouters: readonly string[];
 }): NormalizedSwapRoutePlan {
-  if (
-    params.swapIx.programId === SYSTEM_PROGRAM_ID ||
-    (params.audrenProgramId && params.swapIx.programId === params.audrenProgramId)
-  ) {
-    throw new Error(`${params.venue} cannot target SystemProgram or Audren inside escrow CPI`);
+  const { venue, req, swapIx } = params;
+  const { quote, userAuthority } = req;
+  if (swapIx.programId === SYSTEM_PROGRAM_ID) {
+    throw new Error(`${venue} cannot target SystemProgram or Audren inside escrow CPI`);
   }
-  assertRouterAllowed(
-    params.swapIx.programId,
-    params.venue,
-    params.allowedRouterPrograms,
-    params.allowUnverifiedRouter,
-  );
-  if (params.swapIx.accounts.length === 0 || params.swapIx.accounts.length > MAX_ROUTER_ACCOUNTS) {
-    throw new Error(
-      `${params.venue} swapInstruction uses ${params.swapIx.accounts.length} accounts (max ${MAX_ROUTER_ACCOUNTS})`,
-    );
+  assertRouterAllowed(swapIx.programId, venue, req, params.knownRouters);
+  if (swapIx.accounts.length === 0 || swapIx.accounts.length > MAX_ROUTER_ACCOUNTS) {
+    throw new Error(`${venue} swapInstruction uses ${swapIx.accounts.length} accounts (max ${MAX_ROUTER_ACCOUNTS})`);
   }
-  assertOnlyAuthoritySigns(params.swapIx, params.userAuthority, params.venue);
-  const rawAccs: AccountMeta[] = params.swapIx.accounts.map((a) => ({
-    pubkey: a.pubkey,
+  assertOnlyAuthoritySigns(swapIx, userAuthority, venue);
+  if (!swapIx.accounts.some((a) => a.pubkey === userAuthority)) {
+    throw new Error(`${venue} swapInstruction does not name the account that holds the swap's input, so it could not spend it`);
+  }
+  const card = cardTokenAccounts(req);
+  const rawAccs: AccountMeta[] = swapIx.accounts.map((a) => ({
+    pubkey: card?.replaces.get(a.pubkey) ?? a.pubkey,
     isSigner: false,
-    isWritable: a.pubkey === params.userAuthority ? false : Boolean(a.isWritable),
+    isWritable: a.pubkey === userAuthority ? false : Boolean(a.isWritable),
   }));
   const remainingAccounts = normalizeRouterAccountsForHash(rawAccs, {
-    outerWritablePubkeys: params.outerWritablePubkeys,
-    demoteCardPda: params.demoteCardPda,
-    demoteEscrowAuth: params.demoteCardPda ? undefined : params.userAuthority,
+    outerWritablePubkeys: swapWritableAccounts(req, swapIx.accounts),
+    demoteEscrowAuth: userAuthority,
   });
-  const routerIxData = base64ToBytes(params.swapIx.data);
-  const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, remainingAccounts);
-  const outFee = params.outFeeAtomic ?? 0n;
-  if (outFee >= params.quote.minOut) {
-    throw new Error(`${params.venue} minimum output ${params.quote.minOut} does not cover the output fee ${outFee}`);
+  const routerIxData = base64ToBytes(swapIx.data);
+  const outFee = req.outFeeAtomic ?? 0n;
+  if (outFee >= quote.minOut) {
+    throw new Error(`${venue} minimum output ${quote.minOut} does not cover the output fee ${outFee}`);
   }
-  const effectiveMinOut = params.quote.minOut - outFee;
-  const safeSetupInstructions = validateAndFilterSetupInstructions(
-    params.setupInstructions ?? [],
-    params.userAuthority,
-    params.venue,
+  // The two token accounts of a card's swap exist already, so what the aggregator would do to its own is left out.
+  const setupInstructions = validateAndFilterSetupInstructions(params.setupInstructions ?? [], userAuthority, venue).filter(
+    (ix) => !(ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID && card?.replaces.has(ix.keys[1]!.pubkey)),
   );
-  const intermediateEscrowAtas = discoverIntermediateEscrowAtas({
-    escrowPubkey: params.userAuthority,
-    inputMint: params.quote.inputMint,
-    outputMint: params.quote.outputMint,
-    accounts: remainingAccounts,
-    prebuiltEscrowAtas: params.prebuiltEscrowAtas,
-  });
   return {
-    venue: params.venue,
-    routerProgramId: params.swapIx.programId,
-    inputMint: params.quote.inputMint,
-    outputMint: params.quote.outputMint,
-    amountIn: params.quote.inAmount,
-    minOut: params.quote.minOut,
-    quotedOutAmount: params.quote.outAmount,
-    effectiveMinOut,
-    priceImpactPct: params.quote.priceImpactPct,
+    venue,
+    routerProgramId: swapIx.programId,
+    inputMint: quote.inputMint,
+    outputMint: quote.outputMint,
+    amountIn: quote.inAmount,
+    minOut: quote.minOut,
+    quotedOutAmount: quote.outAmount,
+    effectiveMinOut: quote.minOut - outFee,
+    priceImpactPct: quote.priceImpactPct,
     routerIxData,
     remainingAccounts,
     excludedDexes: params.excludedDexes,
-    setupInstructions: safeSetupInstructions,
-    cleanupInstruction: params.cleanupInstruction,
+    setupInstructions,
+    cleanupInstruction: card ? undefined : params.cleanupInstruction,
     addressLookupTableAddresses: params.addressLookupTableAddresses ?? [],
-    intermediateEscrowAtas,
-    routerIxHash,
-    routerAccsHash,
+    intermediateEscrowAtas: stopoverAccounts(venue, req, remainingAccounts, setupInstructions),
+    ...hashRouterSpec(routerIxData, remainingAccounts),
   };
 }
 
 /**
+ * The accounts that `0x05`, `0x0D` and `0x0E` use themselves for a swap between `mints`. The program refuses a route
+ * that lists one, so that no router can touch the vaults while it runs. Leaf, memo and nullifier pages change with the
+ * pool and are not known here; they belong to the program, and `planPrivateSwap` finds them by that when it has an RPC.
+ */
+function settlementAccounts(programId: string, epoch: number, mints: Iterable<string>, nf1?: Uint8Array): Set<string> {
+  const own = [maspPoolPda(programId, epoch), rootHistPda(programId, epoch), poolConfigPda(programId, epoch), checkpointRingPda(programId, epoch)];
+  if (nf1) own.push(defiTicketPda(programId, epoch, nf1), imtShardPda(programId, epoch, nf1[0]!));
+  for (const mint of mints) {
+    const assetId = deriveAssetId(mint);
+    own.push(assetVaultPda(programId, epoch, assetId), vaultAuthPda(programId, epoch, assetId), vaultAtaPda(programId, epoch, assetId));
+  }
+  return new Set(own.map((pda) => pda.address));
+}
+
+/** What the router knows about the settlement of a route, besides the request. */
+interface SettlementContext {
+  programId: string;
+  epoch: number;
+  nf1?: Uint8Array;
+  /** Those who sign the settlement, as far as known. A route may not list them either. */
+  signers?: readonly (string | undefined)[];
+  requireNoIntermediateEscrowAtas?: boolean;
+}
+
+/**
  * Validate ANY `NormalizedSwapRoutePlan` (including custom adapters) against Audren's on-chain
- * escrow CPI firewall invariants before proving or opening a `DefiTicket`.
+ * escrow CPI firewall invariants before proving or opening a `DefiTicket`. Returns the plan with every token account
+ * of the escrow that the route needs besides the input's and output's in `intermediateEscrowAtas`.
  */
 function validateAnyRoutePlan(
   plan: NormalizedSwapRoutePlan,
-  userAuthority: string,
-  audrenProgramId: string,
-  opts: {
-    /** The quote's minimum output and the fee taken from it. */
-    minOut: bigint;
-    outFeeAtomic: bigint;
-    allowedRouterPrograms?: readonly string[];
-    allowUnverifiedRouter?: boolean;
-    requireNoIntermediateEscrowAtas?: boolean;
-  },
-): void {
-  const { minOut, outFeeAtomic } = opts;
-  if (plan.routerProgramId === SYSTEM_PROGRAM_ID || plan.routerProgramId === audrenProgramId) {
-    throw new Error(`${plan.venue} cannot target SystemProgram or Audren inside escrow CPI`);
+  req: SwapAdapterInstructionsRequest,
+  routerPolicy: RouterPolicy,
+  settlement: SettlementContext,
+): NormalizedSwapRoutePlan {
+  const { quote, userAuthority } = req;
+  const outFeeAtomic = req.outFeeAtomic ?? 0n;
+  // A custom adapter fills this in, so it is no more than a claim here.
+  const venue = shownLabel(plan.venue);
+  if (plan.routerProgramId === SYSTEM_PROGRAM_ID || plan.routerProgramId === settlement.programId) {
+    throw new Error(`${venue} cannot target SystemProgram or Audren inside escrow CPI`);
   }
-  assertRouterAllowed(
-    plan.routerProgramId,
-    plan.venue,
-    opts.allowedRouterPrograms,
-    opts.allowUnverifiedRouter,
-  );
+  assertRouterAllowed(plan.routerProgramId, venue, routerPolicy);
   // `effectiveMinOut` is the only limit the program puts on the swap's price.
-  const leastOut = minOut - outFeeAtomic;
+  const leastOut = quote.minOut - outFeeAtomic;
   if (leastOut <= 0n) {
-    throw new Error(`${plan.venue} minimum output ${minOut} does not cover the output fee ${outFeeAtomic}`);
+    throw new Error(`${venue} minimum output ${quote.minOut} does not cover the output fee ${outFeeAtomic}`);
   }
   if (!(plan.effectiveMinOut >= leastOut)) {
-    throw new Error(`${plan.venue} route enforces a minimum output of ${plan.effectiveMinOut}, below the quoted ${leastOut}`);
+    throw new Error(`${venue} route enforces a minimum output of ${typeof plan.effectiveMinOut === "bigint" ? plan.effectiveMinOut : "nothing"}, below the quoted ${leastOut}`);
   }
   if (plan.remainingAccounts.length === 0 || plan.remainingAccounts.length > MAX_ROUTER_ACCOUNTS) {
     throw new Error(
-      `${plan.venue} uses ${plan.remainingAccounts.length} router accounts (must be 1..=${MAX_ROUTER_ACCOUNTS})`,
+      `${venue} uses ${plan.remainingAccounts.length} router accounts (must be 1..=${MAX_ROUTER_ACCOUNTS})`,
     );
+  }
+  if (!isPubkeyString(plan.routerProgramId) || !plan.remainingAccounts.every((a) => isPubkeyString(a.pubkey))) {
+    throw new Error(`${venue} route names a program or account that is not a valid address`);
   }
   for (const a of plan.remainingAccounts) {
     if (a.isSigner) {
-      throw new Error(`${plan.venue} remainingAccounts must not mark ${a.pubkey} as outer signer`);
+      throw new Error(`${venue} remainingAccounts must not mark ${a.pubkey} as outer signer`);
     }
     if (a.pubkey === userAuthority && a.isWritable) {
-      throw new Error(`${plan.venue} remainingAccounts must keep escrow authority ${userAuthority} readonly`);
+      throw new Error(`${venue} remainingAccounts must keep escrow authority ${userAuthority} readonly`);
     }
   }
+  const card = cardTokenAccounts(req);
+  const listed = new Set(plan.remainingAccounts.map((a) => a.pubkey));
+  if (!listed.has(userAuthority)) {
+    throw new Error(`${venue} route does not list the account that holds the swap's input, so it could not spend it`);
+  }
+  const reserved = settlementAccounts(settlement.programId, settlement.epoch, [quote.inputMint, quote.outputMint], settlement.nf1);
+  for (const signer of settlement.signers ?? []) if (signer !== undefined) reserved.add(signer);
+  // A card may pay straight into the vault's own token account.
+  if (card) reserved.delete(card.dstAta);
+  const taken = [...listed].find((key) => reserved.has(key));
+  if (taken !== undefined) throw new Error(refusedAccount(venue, taken));
+
+  if (card && (!listed.has(card.cardAta) || !listed.has(card.dstAta) || [...listed].some((key) => card.replaces.has(key)))) {
+    throw new Error(`${venue} route does not spend from the card's own token account ${card.cardAta} and pay into ${card.dstAta}. Nothing was signed and no tap was used`);
+  }
+
+  // The program hashes the accounts with the flags the finished transaction gives them. A plan made with any others
+  // opens, and is then refused when it settles.
+  const normalized = normalizeRouterAccountsForHash(plan.remainingAccounts, {
+    outerWritablePubkeys: swapWritableAccounts(req, plan.remainingAccounts),
+    demoteEscrowAuth: userAuthority,
+  });
+  const expected = hashRouterSpec(plan.routerIxData, normalized);
+  const asListed = hashRouterSpec(plan.routerIxData, plan.remainingAccounts);
+  const matches = (hash: Uint8Array, stated: unknown): boolean => stated instanceof Uint8Array && bytesEqual(hash, stated);
+  if (
+    !matches(expected.routerIxHash, plan.routerIxHash) ||
+    !matches(expected.routerAccsHash, plan.routerAccsHash) ||
+    !matches(expected.routerAccsHash, asListed.routerAccsHash)
+  ) {
+    throw new Error(
+      `${venue} route carries hashes that do not match its data and accounts, so the program would refuse to settle it. Nothing was sent and your funds have not moved. The adapter has to hash the accounts it returns, after normalizeRouterAccountsForHash with the request's outerWritablePubkeys. For a Token-2022 token, also pass inputTokenProgram or outputTokenProgram`,
+    );
+  }
+
   if (plan.setupInstructions.length > 0) {
-    validateAndFilterSetupInstructions(plan.setupInstructions, userAuthority, plan.venue);
+    validateAndFilterSetupInstructions(plan.setupInstructions, userAuthority, venue);
   }
   if (plan.cleanupInstruction) {
     const c = plan.cleanupInstruction;
     const unexpectedSigner = c.keys.find((k) => k.isSigner && k.pubkey !== userAuthority);
     if (unexpectedSigner) {
-      throw new Error(`${plan.venue} cleanupInstruction requires unexpected signer ${unexpectedSigner.pubkey}`);
+      throw new Error(`${venue} cleanupInstruction requires unexpected signer ${shownKey(unexpectedSigner.pubkey)}`);
     }
     const isSafeCloseAccount =
       (c.programId === SPL_TOKEN_PROGRAM_ID || c.programId === TOKEN_2022_PROGRAM_ID) &&
@@ -1022,14 +1373,59 @@ function validateAnyRoutePlan(
       c.keys[1]?.pubkey === userAuthority &&
       c.keys[2]?.pubkey === userAuthority;
     if (!isSafeCloseAccount) {
-      validateAndFilterSetupInstructions([c], userAuthority, `${plan.venue} cleanupInstruction`);
+      validateAndFilterSetupInstructions([c], userAuthority, `${venue} cleanupInstruction`);
     }
   }
-  if (opts.requireNoIntermediateEscrowAtas && plan.intermediateEscrowAtas.length > 0) {
-    throw new Error(
-      `${plan.venue} route requires ${plan.intermediateEscrowAtas.length} unclosable intermediate escrow ATA(s) (${plan.intermediateEscrowAtas.map((x) => x.mint).join(", ")})`,
-    );
+
+  const found = stopoverAccounts(venue, req, plan.remainingAccounts, plan.setupInstructions);
+  const stated = plan.intermediateEscrowAtas ?? [];
+  const intermediateEscrowAtas = [...stated, ...found.filter((x) => !stated.some((y) => y.ata === x.ata))];
+  if (settlement.requireNoIntermediateEscrowAtas) {
+    if (intermediateEscrowAtas.length > 0) {
+      throw new Error(
+        `${venue} route requires ${intermediateEscrowAtas.length} unclosable intermediate escrow ATA(s) (${intermediateEscrowAtas.map((x) => shownKey(x.mint)).join(", ")})`,
+      );
+    }
+    // The router may hold another token in its own accounts. The setup may not create one of the escrow, and a leg whose
+    // token is no address cannot be checked.
+    const created = stopoverMints({ ...quote, routePlan: [] }, plan.setupInstructions)[0];
+    if (created !== undefined) throw new Error(`${venue} route creates an unclosable intermediate escrow ATA (${shownKey(created)})`);
+    const named = (quote.routePlan ?? []).flatMap((leg) => [leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]);
+    const unclear = named.find((mint) => mint !== undefined && !isPubkeyString(mint));
+    if (unclear !== undefined) throw new Error(`${venue} route names a token that is no address (${shownKey(unclear)}), so its token accounts cannot be checked`);
   }
+  return { ...plan, intermediateEscrowAtas, priceImpactPct: readPriceImpactPct([plan.priceImpactPct]) };
+}
+
+/** Every mint for which the escrow of this plan has a token account. */
+const planMints = (plan: NormalizedSwapRoutePlan): string[] => [
+  plan.inputMint,
+  plan.outputMint,
+  ...plan.intermediateEscrowAtas.map((x) => x.mint),
+];
+
+const refusedAccount = (venue: string, key: string): string =>
+  `${venue} route lists ${key}, an account that Audren itself uses to settle, so the program would refuse it. Nothing was sent and your funds have not moved. Use a route without that account`;
+
+/**
+ * Refuses a route that lists any account the Audren program owns, as the program itself does when the route runs. The
+ * escrow's own accounts do not exist yet; they are left out, so that the RPC does not learn the escrow address.
+ */
+async function assertRouteUsesNothingOfAudren(
+  rpc: SwapPlanRpc,
+  programId: string,
+  plan: NormalizedSwapRoutePlan,
+  escrow: string,
+): Promise<void> {
+  const listed = new Set(plan.remainingAccounts.map((a) => a.pubkey));
+  const own = userAccountMoves(listed, escrow, escrow, planMints(plan));
+  const keys = [...listed].filter((key) => !own.has(key));
+  if (keys.length === 0) return;
+  const accounts = await rpc.getMultipleAccountsRich(keys).catch((err: unknown) => {
+    throw new Error(`the RPC did not return the accounts of this route (${shownError(err)})`, { cause: err });
+  });
+  const at = accounts.findIndex((acc) => acc?.owner === programId);
+  if (at >= 0) throw new Error(refusedAccount(shownLabel(plan.venue), keys[at]!));
 }
 
 export interface SettlementTxFitCheck {
@@ -1059,6 +1455,11 @@ export function checkDefiSettlementTxFit(params: {
   routerIxData: Uint8Array;
   prependInstructions?: readonly SolanaInstruction[];
   maxWireBytes?: number;
+  /**
+   * `depositAttester` of the destination vault, as `parseAssetVault` returns it. It signs the settlement, which adds
+   * up to one account and 97 bytes. The all-zero key means the vault has none.
+   */
+  dstDepositAttester?: string;
 }): SettlementTxFitCheck {
   const pid = params.audrenProgramId ?? DEFAULT_PROGRAM_ID;
   const epoch = params.epoch ?? 0;
@@ -1089,6 +1490,7 @@ export function checkDefiSettlementTxFit(params: {
       routerAccs: [...params.routerAccs],
       routerIxData: params.routerIxData,
     },
+    dstDepositAttester: params.dstDepositAttester,
   });
   const instructions = [...(params.prependInstructions ?? []), settleIx];
   const unique = new Set<string>([params.payer]);
@@ -1173,6 +1575,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       supportsPlatformFeeBps: true,
       supportsSwapInstructions: true,
       quoteRequiresUserPubkey: false,
+      keepsUserAuthorityPrivate: true,
       keylessPublicDefault: true,
       feeSide: "output",
       feeAccountStyle: "ata",
@@ -1208,7 +1611,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       if (!res.ok) {
         throw new Error(`Jupiter quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
-      const raw = (await res.json()) as Record<string, unknown>;
+      const raw = await readJson(res, "Jupiter");
       if (!isPlainObject(raw)) throw new Error("Jupiter returned non-object quote JSON");
       if (raw.inputMint && raw.inputMint !== req.inputMint) throw new Error("Jupiter inputMint mismatch");
       if (raw.outputMint && raw.outputMint !== req.outputMint) throw new Error("Jupiter outputMint mismatch");
@@ -1221,21 +1624,12 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       const rawPlan = Array.isArray(raw.routePlan) ? raw.routePlan : [];
       const routePlan = rawPlan
         .filter((x): x is Record<string, unknown> => isPlainObject(x))
-        .map((x) => {
-          const si = isPlainObject(x.swapInfo) ? x.swapInfo : {};
-          return {
-            swapInfo: {
-              label: typeof si.label === "string" && si.label.trim() ? si.label.trim() : "Jupiter",
-              ammKey: typeof si.ammKey === "string" ? si.ammKey : undefined,
-              inputMint: typeof si.inputMint === "string" ? si.inputMint : req.inputMint,
-              outputMint: typeof si.outputMint === "string" ? si.outputMint : req.outputMint,
-              inAmount: typeof si.inAmount === "string" ? si.inAmount : req.amount.toString(),
-              outAmount: typeof si.outAmount === "string" ? si.outAmount : outBi.toString(),
-              percent: typeof x.percent === "number" ? x.percent : undefined,
-            },
-            percent: typeof x.percent === "number" ? x.percent : undefined,
-          };
-        });
+        .map((x) =>
+          readRouteLeg(
+            { ...(isPlainObject(x.swapInfo) ? x.swapInfo : {}), percent: x.percent },
+            { label: "Jupiter", inputMint: req.inputMint, outputMint: req.outputMint, inAmount: req.amount, outAmount: outBi },
+          ),
+        );
       if (req.onlyDirectRoutes) {
         assertDirectRouteOnly("Jupiter", req.inputMint, req.outputMint, routePlan);
       }
@@ -1250,7 +1644,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         outAmount: outBi,
         minOut,
         slippageBps: req.slippageBps,
-        priceImpactPct: normalizeFractionPriceImpactToPct(raw.priceImpactPct),
+        priceImpactPct: readPriceImpactPct([raw.priceImpactPct], 100),
         routePlan,
         contextSlot: typeof raw.contextSlot === "number" ? raw.contextSlot : null,
         latencyMs: Date.now() - t0,
@@ -1271,9 +1665,10 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         : JUPITER_CPI_EXCLUDED_DEXES;
       delete rawQuoteClean._audrenExcludedDexes;
 
+      const routeUser = throwawayRouteUser();
       const body: Record<string, unknown> = {
         quoteResponse: rawQuoteClean,
-        userPublicKey: req.userAuthority,
+        userPublicKey: routeUser,
         wrapAndUnwrapSol: false,
         useSharedAccounts,
         dynamicComputeUnitLimit: false,
@@ -1297,33 +1692,33 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
           `Jupiter swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
-      const payload = (await res.json()) as Record<string, unknown>;
+      const payload = await readJson(res, "Jupiter");
       if (!isPlainObject(payload) || !isValidWireIx(payload.swapInstruction)) {
         throw new Error("Jupiter response missing valid swapInstruction");
       }
-      const setups = Array.isArray(payload.setupInstructions)
-        ? payload.setupInstructions.filter(isValidWireIx).map(wireIxToSolanaIx)
-        : [];
-      const cleanup = isValidWireIx(payload.cleanupInstruction)
-        ? wireIxToSolanaIx(payload.cleanupInstruction)
-        : undefined;
+      const rawSetups = readWireIxs(payload.setupInstructions, "Jupiter");
+      const rawCleanup = readWireIxs(payload.cleanupInstruction ? [payload.cleanupInstruction] : [], "Jupiter");
+      const [swapIx, ...others] = rebindRoute(
+        [payload.swapInstruction, ...rawSetups, ...rawCleanup],
+        routeUser,
+        req.userAuthority,
+        routeMints(req.quote),
+        "Jupiter",
+      );
+      const setups = others.slice(0, rawSetups.length).map(wireIxToSolanaIx);
+      const cleanup = others.slice(rawSetups.length).map(wireIxToSolanaIx)[0];
       const alts = Array.isArray(payload.addressLookupTableAddresses)
-        ? payload.addressLookupTableAddresses.filter((s): s is string => typeof s === "string")
+        ? payload.addressLookupTableAddresses.filter(isPubkeyString)
         : [];
       return finalizeNormalizedSwapPlan({
         venue: "jupiter",
-        quote: req.quote,
-        swapIx: payload.swapInstruction,
-        userAuthority: req.userAuthority,
+        req,
+        swapIx: swapIx!,
         setupInstructions: setups,
         cleanupInstruction: cleanup,
         addressLookupTableAddresses: alts,
         excludedDexes: excl,
-        outFeeAtomic: req.outFeeAtomic,
-        outerWritablePubkeys: req.outerWritablePubkeys,
-        demoteCardPda: req.demoteCardPda,
-        allowedRouterPrograms: req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.jupiter,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        knownRouters: AGGREGATOR_ROUTER_PROGRAMS.jupiter,
       });
     },
   };
@@ -1353,6 +1748,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       supportsPlatformFeeBps: true,
       supportsSwapInstructions: true,
       quoteRequiresUserPubkey: true,
+      keepsUserAuthorityPrivate: true,
       keylessPublicDefault: false,
       feeSide: platformFeeMode === "inputMint" ? "input" : "output",
       feeAccountStyle: "ata",
@@ -1367,7 +1763,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       if (!this.isConfigured()) {
         throw new Error("bloXroute adapter not configured (set authHeader, apiUrl, or usePublicTestingEndpoint: true)");
       }
-      if (!req.userAuthority) throw new Error("bloXroute requires userAuthority (escrow PDA) at quote time");
+      const routeUser = throwawayRouteUser();
       const t0 = Date.now();
       const base = resolveBase();
       const excl = normalizeBloxrouteExcludeDexes(req.excludeDexes);
@@ -1376,7 +1772,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         inputMint: req.inputMint,
         outputMint: req.outputMint,
         amount: req.amount.toString(),
-        payer: req.userAuthority,
+        payer: routeUser,
         slippageBps: String(req.slippageBps),
         wrapUnwrapSol: "false",
         maxAccounts: String(maxAccounts),
@@ -1409,7 +1805,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
           `bloXroute swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
-      const decoded = parseBloxrouteJsonPreserveU64(await res.text());
+      const decoded = await readJson(res, "bloXroute", parseBloxrouteJsonPreserveU64);
       if (!isPlainObject(decoded)) throw new Error("bloXroute returned non-object JSON");
       if (decoded.inputMint && decoded.inputMint !== req.inputMint) throw new Error("bloXroute inputMint mismatch");
       if (decoded.outputMint && decoded.outputMint !== req.outputMint) throw new Error("bloXroute outputMint mismatch");
@@ -1425,18 +1821,12 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       const rawSteps = Array.isArray(decoded.routeSteps) ? decoded.routeSteps.filter(isPlainObject) : [];
       const routePlan =
         rawSteps.length > 0
-          ? rawSteps.map((s) => ({
-              swapInfo: {
-                label: typeof s.platform === "string" && s.platform.trim() ? s.platform.trim() : "bloXroute",
-                ammKey: typeof s.platformId === "string" ? s.platformId : undefined,
-                inputMint: typeof s.inputMint === "string" ? s.inputMint : req.inputMint,
-                outputMint: typeof s.outputMint === "string" ? s.outputMint : req.outputMint,
-                inAmount: String(s.inputAmount ?? req.amount.toString()),
-                outAmount: String(s.outputAmount ?? outBi.toString()),
-                percent: typeof s.percent === "number" ? s.percent : undefined,
-              },
-              percent: typeof s.percent === "number" ? s.percent : undefined,
-            }))
+          ? rawSteps.map((s) =>
+              readRouteLeg(
+                { ...s, label: s.platform, ammKey: s.platformId, inAmount: s.inputAmount, outAmount: s.outputAmount },
+                { label: "bloXroute", inputMint: req.inputMint, outputMint: req.outputMint, inAmount: req.amount, outAmount: outBi },
+              ),
+            )
           : [
               {
                 swapInfo: {
@@ -1454,7 +1844,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
 
       if (req.onlyDirectRoutes) {
         const discoveredMints = discoverIntermediateEscrowAtas({
-          escrowPubkey: req.userAuthority,
+          escrowPubkey: routeUser,
           inputMint: req.inputMint,
           outputMint: req.outputMint,
           accounts: decoded.swapInstruction.accounts.map((a) => ({
@@ -1474,13 +1864,14 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         outAmount: outBi,
         minOut,
         slippageBps: req.slippageBps,
-        priceImpactPct: normalizeAlreadyPctPriceImpact(decoded.priceImpact ?? decoded.effectivePriceImpact),
+        priceImpactPct: readPriceImpactPct([decoded.priceImpact, decoded.priceImpactPercent, decoded.effectivePriceImpact]),
         routePlan,
         contextSlot: null,
         latencyMs: Date.now() - t0,
         rawQuote: {
-          escrowPubkey: req.userAuthority,
-          setupInstructions: Array.isArray(decoded.setupInstructions) ? decoded.setupInstructions : [],
+          // The throwaway address the route was built for; `swapInstructions` moves the route from there.
+          escrowPubkey: routeUser,
+          setupInstructions: readWireIxs(decoded.setupInstructions, "bloXroute"),
           swapInstruction: decoded.swapInstruction,
           routeSteps: rawSteps,
           excludedDexes: excl,
@@ -1490,15 +1881,11 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
 
     async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapRoutePlan> {
       const raw = req.quote.rawQuote;
-      if (raw.escrowPubkey && raw.escrowPubkey !== req.userAuthority) {
-        throw new Error(`bloXroute quote was built for ${String(raw.escrowPubkey)}, not ${req.userAuthority}`);
-      }
       if (!isValidWireIx(raw.swapInstruction)) {
         throw new Error("bloXroute quote missing valid swapInstruction");
       }
-      const rawSetups = Array.isArray(raw.setupInstructions) ? raw.setupInstructions.filter(isValidWireIx) : [];
-      const { swapIx, setupInstructions, strippedEscrowAtas } = extractMainSwapIxFromList(
-        [...rawSetups, raw.swapInstruction],
+      const { swapIx, setupInstructions } = extractMainSwapIxFromList(
+        rebindQuotedRoute([...readWireIxs(raw.setupInstructions, "bloXroute"), raw.swapInstruction], req, "bloXroute"),
         req.userAuthority,
         "bloXroute",
       );
@@ -1507,17 +1894,11 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         : BLOXROUTE_CPI_EXCLUDED_DEXES;
       return finalizeNormalizedSwapPlan({
         venue: "bloxroute",
-        quote: req.quote,
+        req,
         swapIx,
-        userAuthority: req.userAuthority,
         setupInstructions,
-        prebuiltEscrowAtas: strippedEscrowAtas,
         excludedDexes,
-        outFeeAtomic: req.outFeeAtomic,
-        outerWritablePubkeys: req.outerWritablePubkeys,
-        demoteCardPda: req.demoteCardPda,
-        allowedRouterPrograms: req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.bloxroute,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        knownRouters: AGGREGATOR_ROUTER_PROGRAMS.bloxroute,
       });
     },
   };
@@ -1544,7 +1925,8 @@ function normalizeTitanIx(ix: unknown): RawWireIx | null {
       isWritable: Boolean(a.isWritable ?? a.w),
     });
   }
-  return { programId, data, accounts };
+  const normalized = { programId, data, accounts };
+  return isValidWireIx(normalized) ? normalized : null;
 }
 
 export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAggregatorAdapter {
@@ -1562,6 +1944,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
       supportsPlatformFeeBps: true,
       supportsSwapInstructions: true,
       quoteRequiresUserPubkey: true,
+      keepsUserAuthorityPrivate: true,
       keylessPublicDefault: false,
       feeSide: "output",
       feeAccountStyle: "ata",
@@ -1574,7 +1957,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
     async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
       validateQuoteReq(req);
       if (!this.isConfigured()) throw new Error("Titan adapter not configured (set apiKey or apiUrl)");
-      if (!req.userAuthority) throw new Error("Titan requires userAuthority (escrow PDA) at quote time");
+      const routeUser = throwawayRouteUser();
       const t0 = Date.now();
       const base = resolveBase();
       const excl = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
@@ -1589,7 +1972,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         outputMint: req.outputMint,
         amount: req.amount.toString(),
         slippageBps: String(req.slippageBps),
-        userPublicKey: req.userAuthority,
+        userPublicKey: routeUser,
         outputWsol: "true",
         accountsLimitTotal: String(accountsLimit),
       });
@@ -1616,7 +1999,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
       if (!res.ok) {
         throw new Error(`Titan quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
-      const decoded = (await res.json()) as Record<string, unknown>;
+      const decoded = await readJson(res, "Titan");
       if (!isPlainObject(decoded) || !isPlainObject(decoded.quotes)) {
         throw new Error("Titan returned invalid quotes object");
       }
@@ -1637,14 +2020,14 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         return b.out > a.out ? 1 : b.out < a.out ? -1 : 0;
       });
 
-      const allowed = req.allowUnverifiedRouter
-        ? undefined
-        : (req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.titan);
       let firstErr: unknown = null;
-      for (const cand of ranked) {
+      for (const [i, cand] of ranked.entries()) {
+        // Errors name it by its rank: the name is free text of the provider.
+        const which = `sub-provider #${i + 1}`;
+        const subProvider = shownLabel(cand.key);
         const inBi = parsePositiveBigInt(cand.route.inAmount);
         if (inBi !== req.amount) {
-          firstErr ??= new Error(`Titan sub-provider ${cand.key} missing or mismatched inAmount`);
+          firstErr ??= new Error(`Titan ${which} missing or mismatched inAmount`);
           continue;
         }
         const rawIxs = Array.isArray(cand.route.instructions) ? cand.route.instructions : [];
@@ -1659,36 +2042,21 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
           normIxs.push(n);
         }
         if (malformed || normIxs.length === 0) {
-          firstErr ??= new Error(`Titan sub-provider ${cand.key} missing valid instructions`);
+          firstErr ??= new Error(`Titan ${which} missing valid instructions`);
           continue;
         }
         try {
-          const { swapIx } = extractMainSwapIxFromList(normIxs, req.userAuthority, "Titan");
-          assertRouterAllowed(swapIx.programId, "Titan", allowed, req.allowUnverifiedRouter);
+          const { swapIx } = extractMainSwapIxFromList(normIxs, routeUser, "Titan");
+          assertRouterAllowed(swapIx.programId, "Titan", req, AGGREGATOR_ROUTER_PROGRAMS.titan);
           const steps = Array.isArray(cand.route.steps) ? cand.route.steps.filter(isPlainObject) : [];
-          const routePlan =
-            steps.length > 0
-              ? steps.map((s) => ({
-                  swapInfo: {
-                    label: typeof s.label === "string" && s.label.trim() ? s.label.trim() : `Titan:${cand.key}`,
-                    ammKey: typeof s.ammKey === "string" ? s.ammKey : undefined,
-                    inputMint: typeof s.inputMint === "string" ? s.inputMint : req.inputMint,
-                    outputMint: typeof s.outputMint === "string" ? s.outputMint : req.outputMint,
-                    inAmount: String(s.inAmount ?? req.amount.toString()),
-                    outAmount: String(s.outAmount ?? cand.out.toString()),
-                  },
-                }))
-              : [
-                  {
-                    swapInfo: {
-                      label: `Titan:${cand.key}`,
-                      inputMint: req.inputMint,
-                      outputMint: req.outputMint,
-                      inAmount: req.amount.toString(),
-                      outAmount: cand.out.toString(),
-                    },
-                  },
-                ];
+          const whole = {
+            label: `Titan:${subProvider}`,
+            inputMint: req.inputMint,
+            outputMint: req.outputMint,
+            inAmount: req.amount,
+            outAmount: cand.out,
+          };
+          const routePlan = (steps.length > 0 ? steps : [{}]).map((s) => readRouteLeg(s, whole));
           const badVenue = findExcludedCpiVenue({ routePlan }, excl);
           if (badVenue) throw new Error(`Titan routed via CPI-excluded venue "${badVenue}"`);
           if (req.onlyDirectRoutes) {
@@ -1704,13 +2072,13 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
             outAmount: cand.out,
             minOut,
             slippageBps: req.slippageBps,
-            priceImpactPct: normalizeAlreadyPctPriceImpact(cand.route.priceImpactPct),
+            priceImpactPct: readPriceImpactPct([cand.route.priceImpactPct]),
             routePlan,
             contextSlot: typeof cand.route.contextSlot === "number" ? cand.route.contextSlot : null,
             latencyMs: Date.now() - t0,
             rawQuote: {
-              escrowPubkey: req.userAuthority,
-              subProvider: cand.key,
+              escrowPubkey: routeUser,
+              subProvider,
               instructions: normIxs,
               excludedDexes: excl,
               addressLookupTables: Array.isArray(cand.route.addressLookupTables)
@@ -1727,32 +2095,22 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
 
     async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapRoutePlan> {
       const raw = req.quote.rawQuote;
-      if (raw.escrowPubkey && raw.escrowPubkey !== req.userAuthority) {
-        throw new Error(`Titan quote was built for ${String(raw.escrowPubkey)}, not ${req.userAuthority}`);
-      }
-      const normIxs = Array.isArray(raw.instructions) ? raw.instructions.filter(isValidWireIx) : [];
-      const { swapIx, setupInstructions, strippedEscrowAtas } = extractMainSwapIxFromList(
-        normIxs,
+      const { swapIx, setupInstructions } = extractMainSwapIxFromList(
+        rebindQuotedRoute(readWireIxs(raw.instructions, "Titan"), req, "Titan"),
         req.userAuthority,
         "Titan",
       );
       const alts = Array.isArray(raw.addressLookupTables)
-        ? raw.addressLookupTables.filter((s): s is string => typeof s === "string")
+        ? raw.addressLookupTables.filter(isPubkeyString)
         : [];
       return finalizeNormalizedSwapPlan({
         venue: "titan",
-        quote: req.quote,
+        req,
         swapIx,
-        userAuthority: req.userAuthority,
         setupInstructions,
         addressLookupTableAddresses: alts,
-        prebuiltEscrowAtas: strippedEscrowAtas,
         excludedDexes: Array.isArray(raw.excludedDexes) ? (raw.excludedDexes as string[]) : JUPITER_CPI_EXCLUDED_DEXES,
-        outFeeAtomic: req.outFeeAtomic,
-        outerWritablePubkeys: req.outerWritablePubkeys,
-        demoteCardPda: req.demoteCardPda,
-        allowedRouterPrograms: req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.titan,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        knownRouters: AGGREGATOR_ROUTER_PROGRAMS.titan,
       });
     },
   };
@@ -1783,6 +2141,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       supportsPlatformFeeBps: true,
       supportsSwapInstructions: true,
       quoteRequiresUserPubkey: false,
+      keepsUserAuthorityPrivate: true,
       keylessPublicDefault: false,
       feeSide: "output",
       feeAccountStyle: "ata",
@@ -1821,7 +2180,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       if (!res.ok) {
         throw new Error(`DFlow quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
-      const raw = (await res.json()) as Record<string, unknown>;
+      const raw = await readJson(res, "DFlow");
       if (!isPlainObject(raw)) throw new Error("DFlow returned non-object quote JSON");
       if (raw.inputMint && raw.inputMint !== req.inputMint) throw new Error("DFlow inputMint mismatch");
       if (raw.outputMint && raw.outputMint !== req.outputMint) throw new Error("DFlow outputMint mismatch");
@@ -1832,16 +2191,12 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       }
       const minOut = enforceSlippageFloor("DFlow", outBi, req.slippageBps, raw.minOutAmount ?? raw.otherAmountThreshold);
       const legs = Array.isArray(raw.routePlan) ? raw.routePlan.filter(isPlainObject) : [];
-      const routePlan = legs.map((leg) => ({
-        swapInfo: {
-          label: typeof leg.venue === "string" && leg.venue.trim() ? leg.venue.trim() : "DFlow",
-          ammKey: typeof leg.marketKey === "string" ? leg.marketKey : undefined,
-          inputMint: typeof leg.inputMint === "string" ? leg.inputMint : req.inputMint,
-          outputMint: typeof leg.outputMint === "string" ? leg.outputMint : req.outputMint,
-          inAmount: String(leg.inAmount ?? req.amount.toString()),
-          outAmount: String(leg.outAmount ?? outBi.toString()),
-        },
-      }));
+      const routePlan = legs.map((leg) =>
+        readRouteLeg(
+          { ...leg, label: leg.venue, ammKey: leg.marketKey },
+          { label: "DFlow", inputMint: req.inputMint, outputMint: req.outputMint, inAmount: req.amount, outAmount: outBi },
+        ),
+      );
       if (req.onlyDirectRoutes) {
         assertDirectRouteOnly("DFlow", req.inputMint, req.outputMint, routePlan);
       }
@@ -1856,7 +2211,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         outAmount: outBi,
         minOut,
         slippageBps: req.slippageBps,
-        priceImpactPct: normalizeFractionPriceImpactToPct(raw.priceImpactPct),
+        priceImpactPct: readPriceImpactPct([raw.priceImpactPct], 100),
         routePlan,
         contextSlot: typeof raw.contextSlot === "number" ? raw.contextSlot : null,
         latencyMs: Date.now() - t0,
@@ -1871,6 +2226,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         ? (rawQuoteClean._audrenExcludedDexes as string[])
         : JUPITER_CPI_EXCLUDED_DEXES;
       delete rawQuoteClean._audrenExcludedDexes;
+      const routeUser = throwawayRouteUser();
       const res = await safeFetch(
         fetchImpl,
         `${base}/swap-instructions`,
@@ -1878,7 +2234,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
           method: "POST",
           headers: makeHeaders(),
           body: JSON.stringify({
-            userPublicKey: req.userAuthority,
+            userPublicKey: routeUser,
             quoteResponse: rawQuoteClean,
             wrapAndUnwrapSol: false,
             transactionVersion: "v1",
@@ -1894,29 +2250,28 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
           `DFlow swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
-      const payload = (await res.json()) as Record<string, unknown>;
+      const payload = await readJson(res, "DFlow");
       if (!isPlainObject(payload) || !isValidWireIx(payload.swapInstruction)) {
         throw new Error("DFlow response missing valid swapInstruction");
       }
-      const setups = Array.isArray(payload.setupInstructions)
-        ? payload.setupInstructions.filter(isValidWireIx).map(wireIxToSolanaIx)
-        : [];
+      const [swapIx, ...setups] = rebindRoute(
+        [payload.swapInstruction, ...readWireIxs(payload.setupInstructions, "DFlow")],
+        routeUser,
+        req.userAuthority,
+        routeMints(req.quote),
+        "DFlow",
+      );
       const alts = Array.isArray(payload.addressLookupTableAddresses)
-        ? payload.addressLookupTableAddresses.filter((s): s is string => typeof s === "string")
+        ? payload.addressLookupTableAddresses.filter(isPubkeyString)
         : [];
       return finalizeNormalizedSwapPlan({
         venue: "dflow",
-        quote: req.quote,
-        swapIx: payload.swapInstruction,
-        userAuthority: req.userAuthority,
-        setupInstructions: setups,
+        req,
+        swapIx: swapIx!,
+        setupInstructions: setups.map(wireIxToSolanaIx),
         addressLookupTableAddresses: alts,
         excludedDexes: excl,
-        outFeeAtomic: req.outFeeAtomic,
-        outerWritablePubkeys: req.outerWritablePubkeys,
-        demoteCardPda: req.demoteCardPda,
-        allowedRouterPrograms: req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.dflow,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        knownRouters: AGGREGATOR_ROUTER_PROGRAMS.dflow,
       });
     },
   };
@@ -1971,6 +2326,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       supportsPlatformFeeBps: true,
       supportsSwapInstructions: true,
       quoteRequiresUserPubkey: true,
+      keepsUserAuthorityPrivate: true,
       keylessPublicDefault: false,
       feeSide: "output",
       feeAccountStyle: "owner_wallet",
@@ -1985,7 +2341,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       if (!this.isConfigured()) {
         throw new Error("OKX adapter not configured (set apiKey, secretKey, passphrase, or proxy apiUrl)");
       }
-      if (!req.userAuthority) throw new Error("OKX requires userAuthority (escrow PDA) at quote time");
+      const routeUser = throwawayRouteUser();
       const t0 = Date.now();
       const base = resolveBase();
       const qs = new URLSearchParams({
@@ -1994,7 +2350,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         fromTokenAddress: req.inputMint,
         toTokenAddress: req.outputMint,
         slippagePercent: (req.slippageBps / 100).toString(),
-        userWalletAddress: req.userAuthority,
+        userWalletAddress: routeUser,
         swapMode: "exactIn",
       });
       if (req.onlyDirectRoutes) qs.set("directRoute", "true");
@@ -2015,9 +2371,10 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       if (!res.ok) {
         throw new Error(`OKX swap-instruction HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
-      const body = (await res.json()) as Record<string, unknown>;
+      const body = await readJson(res, "OKX");
       if (!isPlainObject(body) || body.code !== "0") {
-        throw new Error(`OKX API returned no valid route (code ${String(body?.code ?? "unknown")})`);
+        const code = isPlainObject(body) && typeof body.code === "string" && /^\d{1,10}$/.test(body.code) ? body.code : "unknown";
+        throw new Error(`OKX API returned no valid route (code ${code})`);
       }
       const entry = Array.isArray(body.data) ? body.data[0] : body.data;
       if (!isPlainObject(entry) || !isPlainObject(entry.routerResult)) {
@@ -2034,14 +2391,9 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       if (fromAddr !== req.inputMint || toAddr !== req.outputMint) {
         throw new Error("OKX API returned mismatched token addresses");
       }
-      const rawIxs = Array.isArray(entry.instructionLists) ? entry.instructionLists.filter(isValidWireIx) : [];
-      const { swapIx } = extractMainSwapIxFromList(rawIxs, req.userAuthority, "OKX");
-      assertRouterAllowed(
-        swapIx.programId,
-        "OKX",
-        req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.okx,
-        req.allowUnverifiedRouter,
-      );
+      const rawIxs = readWireIxs(entry.instructionLists, "OKX");
+      const { swapIx } = extractMainSwapIxFromList(rawIxs, routeUser, "OKX");
+      assertRouterAllowed(swapIx.programId, "OKX", req, AGGREGATOR_ROUTER_PROGRAMS.okx);
 
       const routePlan: Array<{ swapInfo: SwapRouteLegSummary; percent?: number }> = [];
       const dexList = Array.isArray(rr.dexRouterList) ? rr.dexRouterList.filter(isPlainObject) : [];
@@ -2054,15 +2406,12 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
               ? [sub.dexProtocol]
               : [];
           for (const p of protos) {
-            routePlan.push({
-              swapInfo: {
-                label: typeof p.dexName === "string" && p.dexName.trim() ? p.dexName.trim() : "OKX",
-                inputMint: req.inputMint,
-                outputMint: req.outputMint,
-                inAmount: req.amount.toString(),
-                outAmount: outBi.toString(),
-              },
-            });
+            routePlan.push(
+              readRouteLeg(
+                { label: p.dexName },
+                { label: "OKX", inputMint: req.inputMint, outputMint: req.outputMint, inAmount: req.amount, outAmount: outBi },
+              ),
+            );
           }
         }
       }
@@ -2083,7 +2432,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       if (badVenue) throw new Error(`OKX routed via CPI-excluded venue "${badVenue}"`);
       if (req.onlyDirectRoutes) {
         const discoveredMints = discoverIntermediateEscrowAtas({
-          escrowPubkey: req.userAuthority,
+          escrowPubkey: routeUser,
           inputMint: req.inputMint,
           outputMint: req.outputMint,
           accounts: swapIx.accounts.map((a) => ({
@@ -2104,12 +2453,12 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         outAmount: outBi,
         minOut,
         slippageBps: req.slippageBps,
-        priceImpactPct: normalizeAlreadyPctPriceImpact(rr.priceImpactPercentage),
+        priceImpactPct: readPriceImpactPct([rr.priceImpactPercent, rr.priceImpactPercentage], -1),
         routePlan,
         contextSlot: null,
         latencyMs: Date.now() - t0,
         rawQuote: {
-          escrowPubkey: req.userAuthority,
+          escrowPubkey: routeUser,
           instructionLists: rawIxs,
           excludedDexes: excl,
           addressLookupTableAccount: Array.isArray(entry.addressLookupTableAccount)
@@ -2121,32 +2470,22 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
 
     async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapRoutePlan> {
       const raw = req.quote.rawQuote;
-      if (raw.escrowPubkey && raw.escrowPubkey !== req.userAuthority) {
-        throw new Error(`OKX quote was built for ${String(raw.escrowPubkey)}, not ${req.userAuthority}`);
-      }
-      const rawIxs = Array.isArray(raw.instructionLists) ? raw.instructionLists.filter(isValidWireIx) : [];
-      const { swapIx, setupInstructions, strippedEscrowAtas } = extractMainSwapIxFromList(
-        rawIxs,
+      const { swapIx, setupInstructions } = extractMainSwapIxFromList(
+        rebindQuotedRoute(readWireIxs(raw.instructionLists, "OKX"), req, "OKX"),
         req.userAuthority,
         "OKX",
       );
       const alts = Array.isArray(raw.addressLookupTableAccount)
-        ? raw.addressLookupTableAccount.filter((s): s is string => typeof s === "string")
+        ? raw.addressLookupTableAccount.filter(isPubkeyString)
         : [];
       return finalizeNormalizedSwapPlan({
         venue: "okx",
-        quote: req.quote,
+        req,
         swapIx,
-        userAuthority: req.userAuthority,
         setupInstructions,
         addressLookupTableAddresses: alts,
-        prebuiltEscrowAtas: strippedEscrowAtas,
         excludedDexes: Array.isArray(raw.excludedDexes) ? (raw.excludedDexes as string[]) : JUPITER_CPI_EXCLUDED_DEXES,
-        outFeeAtomic: req.outFeeAtomic,
-        outerWritablePubkeys: req.outerWritablePubkeys,
-        demoteCardPda: req.demoteCardPda,
-        allowedRouterPrograms: req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.okx,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        knownRouters: AGGREGATOR_ROUTER_PROGRAMS.okx,
       });
     },
   };
@@ -2176,6 +2515,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       supportsPlatformFeeBps: true,
       supportsSwapInstructions: true,
       quoteRequiresUserPubkey: false,
+      keepsUserAuthorityPrivate: true,
       keylessPublicDefault: false,
       feeSide: "output",
       feeAccountStyle: "owner_wallet",
@@ -2209,7 +2549,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       if (!res.ok) {
         throw new Error(`Bedrock quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
-      const raw = (await res.json()) as Record<string, unknown>;
+      const raw = await readJson(res, "Bedrock");
       if (!isPlainObject(raw)) throw new Error("Bedrock returned non-object quote JSON");
       if (raw.inputMint && raw.inputMint !== req.inputMint) throw new Error("Bedrock inputMint mismatch");
       if (raw.outputMint && raw.outputMint !== req.outputMint) throw new Error("Bedrock outputMint mismatch");
@@ -2232,7 +2572,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         outAmount: outBi,
         minOut,
         slippageBps: req.slippageBps,
-        priceImpactPct: normalizeAlreadyPctPriceImpact(raw.priceImpactPct),
+        priceImpactPct: readPriceImpactPct([raw.priceImpactPct]),
         routePlan: [
           {
             swapInfo: {
@@ -2254,6 +2594,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
     async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapRoutePlan> {
       if (!this.isConfigured()) throw new Error("Bedrock adapter not configured (set apiUrl)");
       const base = validateBaseUrl(rawUrl, "Bedrock");
+      const routeUser = throwawayRouteUser();
       const res = await safeFetch(
         fetchImpl,
         `${base}/swap-instructions`,
@@ -2262,7 +2603,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           headers: makeHeaders(),
           body: JSON.stringify({
             quoteResponse: req.quote.rawQuote,
-            userPublicKey: req.userAuthority,
+            userPublicKey: routeUser,
             programAuthority: true,
             skipSetup: true,
             wrapAndUnwrapSol: false,
@@ -2278,28 +2619,259 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           `Bedrock swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
-      const payload = (await res.json()) as Record<string, unknown>;
+      const payload = await readJson(res, "Bedrock");
       if (!isPlainObject(payload) || !isValidWireIx(payload.swapInstruction)) {
         throw new Error("Bedrock response missing valid swapInstruction");
       }
+      const [swapIx] = rebindRoute(
+        [payload.swapInstruction],
+        routeUser,
+        req.userAuthority,
+        routeMints(req.quote),
+        "Bedrock",
+      );
       const alts = Array.isArray(payload.addressLookupTableAddresses)
-        ? payload.addressLookupTableAddresses.filter((s): s is string => typeof s === "string")
+        ? payload.addressLookupTableAddresses.filter(isPubkeyString)
         : [];
       return finalizeNormalizedSwapPlan({
         venue: "bedrock",
-        quote: req.quote,
-        swapIx: payload.swapInstruction,
-        userAuthority: req.userAuthority,
+        req,
+        swapIx: swapIx!,
         addressLookupTableAddresses: alts,
         excludedDexes: [],
-        outFeeAtomic: req.outFeeAtomic,
-        outerWritablePubkeys: req.outerWritablePubkeys,
-        demoteCardPda: req.demoteCardPda,
-        allowedRouterPrograms: req.allowedRouterPrograms ?? AGGREGATOR_ROUTER_PROGRAMS.bedrock,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        knownRouters: AGGREGATOR_ROUTER_PROGRAMS.bedrock,
       });
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Test run of a route before the swap is opened
+// ---------------------------------------------------------------------------
+
+/** What the test run of a route needs besides the route. Read once per plan. */
+interface RouteTestBench {
+  rpc: SwapPlanRpc;
+  feePayer: string;
+  /** Owner of the source vault's token account, which holds the input of every swap. It stands in for the escrow. */
+  standIn: string;
+  inputAccount: string;
+  inputMint: string;
+  inputTokenProgram: string;
+  outputMint: string;
+  outputTokenProgram: string;
+  outputAccount: string;
+  outputBefore: bigint;
+  /** What the output token itself takes when `amount` moves from the escrow into the vault. */
+  transferFee: (amount: bigint) => bigint;
+  /** The least output that settles at a given `effectiveMinOut`, before the output token's own transfer fee. */
+  leastOutput: (effectiveMinOut: bigint) => bigint;
+}
+
+/** Compute units a settlement leaves for the router. */
+const ROUTER_COMPUTE_UNITS = 1_300_000;
+/** Lamports the simulated fee payer must hold: the fee and the rent of a few token accounts. */
+const TEST_RUN_LAMPORTS = 20_000_000n;
+
+/** Balance of a token account of `mint`, or undefined when the account is not one. */
+function tokenBalance(acc: { owner: string; data: Uint8Array } | null | undefined, mint: string, tokenProgram: string): bigint | undefined {
+  if (!acc || acc.owner !== tokenProgram || acc.data.length < 165 || base58Encode(acc.data.subarray(0, 32)) !== mint) return undefined;
+  return new DataView(acc.data.buffer, acc.data.byteOffset, acc.data.byteLength).getBigUint64(64, true);
+}
+
+/**
+ * Reads the vaults of a swap before any aggregator is asked. Throws when the destination vault needs a deposit
+ * attester that was not given: such a swap could be opened, but not settled before it expires.
+ * `bench` is a text that says why routes cannot be tested, when they cannot.
+ */
+async function prepareRouteTest(
+  programId: string,
+  req: {
+    epoch: number;
+    inputMint: string;
+    outputMint: string;
+    amount: bigint;
+    inputTokenProgram?: string;
+    outputTokenProgram?: string;
+    rpc?: SwapPlanRpc;
+    dstDepositAttester?: string;
+    outFeeAtomic?: bigint;
+  },
+): Promise<{
+  dstDepositAttester?: string;
+  bench: RouteTestBench | string;
+  /** What the output token takes when `amount` moves into the vault; known with `rpc`, also when no test can run. */
+  transferFee?: (amount: bigint) => bigint;
+}> {
+  if (req.dstDepositAttester !== undefined && !isPubkeyString(req.dstDepositAttester)) {
+    throw new Error("dstDepositAttester is not a valid address");
+  }
+  // The all-zero key is how a vault says that it has no attester.
+  const given = req.dstDepositAttester === SYSTEM_PROGRAM_ID ? undefined : req.dstDepositAttester;
+  const { rpc } = req;
+  if (!rpc) return { dstDepositAttester: given, bench: "no rpc was given to test the route with" };
+
+  const inputTokenProgram = req.inputTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+  const outputTokenProgram = req.outputTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+  const srcAssetId = deriveAssetId(req.inputMint);
+  const dstVault = assetVaultPda(programId, req.epoch, deriveAssetId(req.outputMint)).address;
+  const standIn = vaultAuthPda(programId, req.epoch, srcAssetId).address;
+  const inputAccount = vaultAtaPda(programId, req.epoch, srcAssetId).address;
+  const outputAccount = associatedTokenAddress(standIn, req.outputMint, outputTokenProgram).address;
+  // A simulation needs a fee payer that exists and holds SOL. The current leader's identity always does, and
+  // naming it says nothing about the caller.
+  const [leader, epochInfo] = await Promise.all([
+    rpc.call<unknown>("getSlotLeader", [{ commitment: "confirmed" }]).catch(() => undefined),
+    rpc.call<{ epoch?: unknown }>("getEpochInfo", [{ commitment: "confirmed" }]).catch(() => undefined),
+  ]);
+  const feePayer = isPubkeyString(leader) ? leader : undefined;
+  const [vaultAcc, inputAcc, outputAcc, mintAcc, payerAcc] = await rpc
+    .getMultipleAccountsRich([dstVault, inputAccount, outputAccount, req.outputMint, feePayer ?? SYSTEM_PROGRAM_ID])
+    .catch((err: unknown) => {
+      throw new Error(
+        `The RPC did not return the vault this swap pays into (${shownError(err)}). Nothing was sent and your funds have not moved. Try again, or use another RPC endpoint`,
+        { cause: err },
+      );
+    });
+
+  let dstDepositAttester = given;
+  let minDeposit = 0n;
+  if (vaultAcc && vaultAcc.owner === programId) {
+    const vault = parseAssetVault(vaultAcc.data);
+    minDeposit = vault.minDeposit;
+    const needed = vault.depositAttester === SYSTEM_PROGRAM_ID ? undefined : vault.depositAttester;
+    if (needed !== undefined && given !== needed) {
+      throw new Error(
+        `The vault this swap pays into only accepts deposits that ${needed} co-signs, and ${given === undefined ? "no dstDepositAttester was given" : "another dstDepositAttester was given"}. Nothing was sent and your funds have not moved. Pass that key as dstDepositAttester if it will sign the settlement, or swap into another token`,
+      );
+    }
+    dstDepositAttester = needed;
+  }
+
+  const epoch = epochInfo?.epoch;
+  const mint = mintAcc
+    ? parseMintAccountData(req.outputMint, mintAcc.owner, mintAcc.data, typeof epoch === "number" ? epoch : undefined)
+    : undefined;
+  const nothingMoved = "Nothing was sent and your funds have not moved";
+  if (mint?.initialized && mint.tokenProgram !== outputTokenProgram) {
+    throw new Error(
+      `The output token ${req.outputMint} belongs to the token program ${mint.tokenProgram}, and this swap was planned for ${outputTokenProgram}. ${nothingMoved}. Pass its own program as outputTokenProgram`,
+    );
+  }
+  const feeKnown = mint?.initialized === true && !mint.transferFeeEpochUnknown;
+  if (!feeKnown && outputTokenProgram === TOKEN_2022_PROGRAM_ID && req.outFeeAtomic === undefined) {
+    throw new Error(
+      `The RPC did not return the transfer fee of the output token ${req.outputMint}, which the minimum output depends on. ${nothingMoved}. Try again, use another RPC endpoint, or pass the fee as outFeeAtomic`,
+    );
+  }
+  const feeBps = mint?.hasTransferFee ? mint.transferFeeBps : 0;
+  const feeMax = mint?.transferFeeMax ?? 0n;
+  const transferFee = feeKnown ? (amount: bigint) => computeToken2022TransferFee(amount, feeBps, feeMax) : undefined;
+
+  const untested = (reason: string) => ({ dstDepositAttester, bench: reason, transferFee });
+  if (!feePayer || !payerAcc || payerAcc.owner !== SYSTEM_PROGRAM_ID || payerAcc.data.length > 0 || payerAcc.lamports < TEST_RUN_LAMPORTS) {
+    return untested("the RPC named no account that could pay for a test run");
+  }
+  if ((tokenBalance(inputAcc, req.inputMint, inputTokenProgram) ?? 0n) < req.amount) {
+    return untested("the source vault does not hold this amount, so the route cannot be tested with it");
+  }
+  if (!transferFee) return untested("the RPC did not return the output token's current transfer rules");
+  return {
+    dstDepositAttester,
+    transferFee,
+    bench: {
+      rpc,
+      feePayer,
+      standIn,
+      inputAccount,
+      inputMint: req.inputMint,
+      inputTokenProgram,
+      outputMint: req.outputMint,
+      outputTokenProgram,
+      outputAccount,
+      outputBefore: tokenBalance(outputAcc, req.outputMint, outputTokenProgram) ?? 0n,
+      transferFee,
+      leastOutput: (effectiveMinOut) =>
+        computeGrossForToken2022Net(effectiveMinOut > minDeposit ? effectiveMinOut : minDeposit, feeBps, feeMax),
+    },
+  };
+}
+
+/**
+ * Runs a finished route in a simulation, with the source vault in place of the escrow, and throws unless it
+ * delivers what the settlement will demand. The RPC sees the route but not the escrow address.
+ *
+ * When the RPC gives no result, the same transaction without the route decides who is to blame: if that runs, the
+ * route is refused, so that a route cannot escape its test by breaking it.
+ */
+async function testRunRoute(bench: RouteTestBench, plan: NormalizedSwapRoutePlan, escrow: string): Promise<SwapOutputCheck> {
+  const { rpc, feePayer, standIn } = bench;
+  const listed = new Set(plan.remainingAccounts.map((a) => a.pubkey));
+  const moves = userAccountMoves(listed, escrow, standIn, planMints(plan));
+  moves.set(associatedTokenAddress(escrow, bench.inputMint, bench.inputTokenProgram).address, bench.inputAccount);
+  const prepare = [
+    buildCreateAtaIdempotentIx({ payer: feePayer, owner: standIn, mint: bench.outputMint, tokenProgramId: bench.outputTokenProgram }).instruction,
+  ];
+  for (const extra of plan.intermediateEscrowAtas) {
+    prepare.push(buildCreateAtaIdempotentIx({ payer: feePayer, owner: standIn, mint: extra.mint, tokenProgramId: extra.tokenProgram }).instruction);
+  }
+  const route: SolanaInstruction = {
+    programId: plan.routerProgramId,
+    keys: plan.remainingAccounts.map((a) => ({
+      pubkey: moves.get(a.pubkey) ?? a.pubkey,
+      isSigner: a.pubkey === escrow,
+      isWritable: a.isWritable,
+    })),
+    data: plan.routerIxData,
+  };
+
+  /** `delivered` is set only when the transaction ran and the output account could be read. */
+  const simulate = async (instructions: SolanaInstruction[]): Promise<{ err: unknown; delivered?: bigint }> => {
+    const compiled = compileV1Message({
+      feePayer,
+      recentBlockhash: base58Encode(new Uint8Array(32).fill(1)),
+      instructions,
+      config: { computeUnitLimit: ROUTER_COMPUTE_UNITS },
+    });
+    const wire = serializeV1Transaction(compiled, Array.from({ length: compiled.numRequiredSignatures }, () => new Uint8Array(64)));
+    const res = await rpc.call<{ value?: { err?: unknown; accounts?: unknown } }>("simulateTransaction", [
+      bytesToBase64(wire),
+      {
+        encoding: "base64",
+        commitment: "confirmed",
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        accounts: { encoding: "base64", addresses: [bench.outputAccount] },
+      },
+    ]);
+    const err = res?.value?.err;
+    if (err !== null) return { err };
+    const acc: unknown = Array.isArray(res.value?.accounts) ? res.value.accounts[0] : undefined;
+    if (!isPlainObject(acc) || typeof acc.owner !== "string" || !Array.isArray(acc.data) || typeof acc.data[0] !== "string") return { err };
+    const after = tokenBalance({ owner: acc.owner, data: base64ToBytes(acc.data[0]) }, bench.outputMint, bench.outputTokenProgram);
+    return after === undefined ? { err } : { err, delivered: after - bench.outputBefore };
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const run = await simulate([...prepare, route]).catch(() => undefined);
+    if (run?.delivered !== undefined) {
+      const least = bench.leastOutput(plan.effectiveMinOut);
+      if (run.delivered < least) {
+        throw new Error(`the route delivers ${run.delivered > 0n ? run.delivered : 0n} in a test run, less than the ${least} it has to`);
+      }
+      return { tested: true, outAmount: run.delivered };
+    }
+    const without = await simulate(prepare).catch(() => undefined);
+    if (without?.delivered === undefined) return { tested: false, reason: "the RPC did not run the test" };
+    if (run) {
+      throw new Error(
+        run.err === null
+          ? "the route leaves no readable output account in a test run"
+          : `the route fails in a test run (${describeTransactionError(run.err)})`,
+      );
+    }
+  }
+  throw new Error("the route could not be test-run, although the RPC runs other transactions");
 }
 
 // ---------------------------------------------------------------------------
@@ -2312,14 +2884,14 @@ export class AudrenSwapRouter {
   private readonly defaultProvider: AggregatorSelection;
   private readonly defaultTimeoutMs: number;
   private readonly defaultAllowedRouters?: readonly string[];
-  private readonly defaultAllowUnverifiedRouter: boolean;
+  private readonly defaultAllowUnverifiedRouter?: boolean;
 
   constructor(programId: string = DEFAULT_PROGRAM_ID, config: AudrenSwapRouterConfig = {}) {
     this.programId = programId;
     this.defaultProvider = config.defaultProvider ?? "auto";
     this.defaultTimeoutMs = config.timeoutMs ?? 10_000;
     this.defaultAllowedRouters = config.allowedRouterPrograms;
-    this.defaultAllowUnverifiedRouter = Boolean(config.allowUnverifiedRouter);
+    this.defaultAllowUnverifiedRouter = config.allowUnverifiedRouter;
 
     const sharedFetch = config.fetch;
     const builtins: SwapAggregatorAdapter[] = [
@@ -2354,6 +2926,21 @@ export class AudrenSwapRouter {
     }));
   }
 
+  /**
+   * Which router programs a route may use. A list, of the request or else of the router's configuration, binds
+   * every adapter. Without a list the developer's own adapters may use any program unless told otherwise, since
+   * the program they target is the developer's choice; built-in adapters are held to their known routers.
+   */
+  private routerPolicy(req: RouterPolicy, adapterId: string): RouterPolicy {
+    const allowedRouterPrograms = req.allowedRouterPrograms ?? this.defaultAllowedRouters;
+    if (allowedRouterPrograms !== undefined) return { allowedRouterPrograms, allowUnverifiedRouter: false };
+    const isBuiltin = (SUPPORTED_AGGREGATORS as readonly string[]).includes(normalizeAggregatorId(adapterId));
+    return {
+      allowedRouterPrograms: undefined,
+      allowUnverifiedRouter: req.allowUnverifiedRouter ?? this.defaultAllowUnverifiedRouter ?? !isBuiltin,
+    };
+  }
+
   /** Derive the unique per-spend isolated Escrow Authority PDA `["audren_esca", epoch, nf1]`. */
   deriveEscrowAuthority(epoch: number, nf1: Uint8Array): PdaResult {
     return escrowAuthPda(this.programId, epoch, nf1);
@@ -2368,6 +2955,10 @@ export class AudrenSwapRouter {
    * Quote a specific aggregator (`"jupiter"`, `"bloxroute"`/`"blox"`, `"titan"`, `"dflow"`,
    * `"okx"`, `"bedrock"`, or custom id) — or `"auto"` to race configured aggregators in
    * parallel and return ranked candidates sorted highest-`outAmount`-first.
+   *
+   * A quote is only a claim. When one promises, even at its minimum, more than every other aggregator expects while
+   * the next two agree with each other, it is ranked last and its candidate carries a `warning`. With one or two
+   * quotes nothing tells which is right, so the order stays; `planPrivateSwap` with `rpc` tests the route itself.
    */
   async quote(
     req: SwapAdapterQuoteRequest & { provider?: AggregatorSelection; excludeQuoteTimePubkeyProviders?: boolean },
@@ -2405,12 +2996,8 @@ export class AudrenSwapRouter {
     await Promise.all(
       targets.map(async (adapter) => {
         try {
-          const q = await adapter.quote({
-            ...req,
-            timeoutMs,
-            allowedRouterPrograms: req.allowedRouterPrograms ?? this.defaultAllowedRouters,
-            allowUnverifiedRouter: req.allowUnverifiedRouter ?? this.defaultAllowUnverifiedRouter,
-          });
+          const answer = await adapter.quote({ ...req, timeoutMs, ...this.routerPolicy(req, adapter.id) });
+          const q = { ...answer, priceImpactPct: readPriceImpactPct([answer.priceImpactPct]) };
           // Shared cross-adapter invariants (guards custom adapters too!)
           if (q.inputMint !== req.inputMint || q.outputMint !== req.outputMint || q.inAmount !== req.amount) {
             throw new Error(`${adapter.id} quote mismatched requested mints or inAmount`);
@@ -2419,10 +3006,7 @@ export class AudrenSwapRouter {
           quotes.push(q);
           candidates.push({ provider: adapter.id, outAmount: q.outAmount, latencyMs: q.latencyMs });
         } catch (err) {
-          candidates.push({
-            provider: adapter.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
+          candidates.push({ provider: adapter.id, error: shownError(err) });
         }
       }),
     );
@@ -2432,33 +3016,49 @@ export class AudrenSwapRouter {
       throw new Error(`All swap aggregators failed to quote (${summary})`);
     }
     quotes.sort((a, b) => (b.outAmount > a.outAmount ? 1 : b.outAmount < a.outAmount ? -1 : a.latencyMs - b.latencyMs));
+    const [first, second, third] = quotes;
+    if (
+      first && second && third &&
+      first.minOut > second.outAmount &&
+      AudrenSwapRouter.applySlippage(second.outAmount, req.slippageBps) <= third.outAmount
+    ) {
+      quotes.push(quotes.shift()!);
+      const entry = candidates.find((c) => c.provider === first.provider);
+      if (entry) entry.warning = "promises more than the other aggregators, which agree with each other";
+    }
     return { winner: quotes[0]!, rankedQuotes: quotes, candidates };
   }
 
-  /** Compile and firewall-validate executable Audren CPI instructions for a previously fetched quote. */
+  /**
+   * Compile and firewall-validate executable Audren CPI instructions for a previously fetched quote.
+   * `epoch` is the pool the swap settles in, 0 by default: a route may not list that pool's accounts.
+   */
   async swapInstructions(
-    req: SwapAdapterInstructionsRequest & { requireNoIntermediateEscrowAtas?: boolean },
+    req: SwapAdapterInstructionsRequest & { requireNoIntermediateEscrowAtas?: boolean; epoch?: number },
   ): Promise<NormalizedSwapRoutePlan> {
     const id = normalizeAggregatorId(req.quote.provider);
     const adapter = this.adapters.get(id);
     if (!adapter) throw new Error(`Unknown swap aggregator "${id}"`);
-    const isBuiltin = (SUPPORTED_AGGREGATORS as readonly string[]).includes(id);
-    const plan = await adapter.swapInstructions({
-      ...req,
-      timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
-      allowedRouterPrograms: req.allowedRouterPrograms ?? this.defaultAllowedRouters,
-      allowUnverifiedRouter:
-        req.allowUnverifiedRouter ?? (isBuiltin ? this.defaultAllowUnverifiedRouter : true),
-    });
-    validateAnyRoutePlan(plan, req.userAuthority, this.programId, {
-      minOut: req.quote.minOut,
-      outFeeAtomic: req.outFeeAtomic ?? 0n,
-      allowedRouterPrograms: req.allowedRouterPrograms ?? this.defaultAllowedRouters,
-      allowUnverifiedRouter:
-        req.allowUnverifiedRouter ?? (isBuiltin ? this.defaultAllowUnverifiedRouter : true),
-      requireNoIntermediateEscrowAtas: req.requireNoIntermediateEscrowAtas,
-    });
-    return plan;
+    const { epoch = 0, ...request } = req;
+    return this.buildRoute(adapter, request, { epoch, requireNoIntermediateEscrowAtas: req.requireNoIntermediateEscrowAtas });
+  }
+
+  /** The one way from a quote to a plan: completes the request, asks the adapter, and checks what comes back. */
+  private async buildRoute(
+    adapter: SwapAggregatorAdapter,
+    request: SwapAdapterInstructionsRequest,
+    settlement: Omit<SettlementContext, "programId">,
+  ): Promise<NormalizedSwapRoutePlan> {
+    const routerPolicy = this.routerPolicy(request, adapter.id);
+    const cardAta = request.cardAta ?? (isCardSwap(request) ? cardAtaPda(this.programId, request.userAuthority).address : undefined);
+    const req: SwapAdapterInstructionsRequest = {
+      ...request,
+      timeoutMs: request.timeoutMs ?? this.defaultTimeoutMs,
+      ...routerPolicy,
+      ...(cardAta === undefined ? {} : { cardAta }),
+    };
+    req.outerWritablePubkeys = swapWritableAccounts(req);
+    return validateAnyRoutePlan(await adapter.swapInstructions(req), req, routerPolicy, { ...settlement, programId: this.programId });
   }
 
   /**
@@ -2467,11 +3067,18 @@ export class AudrenSwapRouter {
    * falling back to the next valid candidate if the top quote fails CPI firewall, intermediate-ATA,
    * or Solana Tx v1 settlement-size validation!
    *
-   * The escrow address appears on chain when the swap settles, so whoever sees it beforehand can tie the
-   * swap to the caller. In an `'auto'` race every aggregator therefore quotes for a throwaway address. Only
-   * the one being compiled learns the escrow address, and one that binds the address into its quote is asked
-   * again: its new quote must still pay at least the minimum output of the one that won, and that minimum is
-   * what the settlement then enforces, however much lower the new quote's own minimum is.
+   * Pass `rpc`. Opening a swap locks its input until the swap settles or expires, so an aggregator that claims more
+   * than its route delivers would lock it for nothing. With `rpc` each route is first simulated against the current
+   * chain state, a route that does not deliver its minimum is dropped, and a race is won by the output a route
+   * demonstrated. `outputCheck` says whether that happened. With `rpc` it also refuses, before any aggregator is
+   * asked, a destination vault that needs a `dstDepositAttester` which was not given.
+   *
+   * The escrow address appears on chain when the swap settles, and it is tied to the note for good: whoever sees
+   * it beforehand recognises the note later, also when this swap is never opened and the note is spent another
+   * way. The built-in adapters therefore never send it. A custom adapter that does not declare
+   * `keepsUserAuthorityPrivate` gets it once its route is built, and is then listed in `escrowAddressSharedWith`.
+   * When such an adapter binds the address into its quote, it is asked again: the new quote must still pay at least
+   * the minimum output of the one that won, and that minimum is what the settlement then enforces.
    */
   async planPrivateSwap(
     req: Omit<SwapAdapterQuoteRequest, "userAuthority"> & {
@@ -2481,42 +3088,95 @@ export class AudrenSwapRouter {
       inputTokenProgram?: string;
       outputTokenProgram?: string;
       useSharedAccounts?: boolean;
+      /** Taken off the minimum output. With `rpc` it defaults to the output token's own transfer fee on that minimum. */
       outFeeAtomic?: bigint;
       outerWritablePubkeys?: ReadonlySet<string>;
+      /**
+       * Refuse a route that needs a token account of the escrow for another token, because nothing closes it. A route
+       * that goes through another token inside the router's own accounts is fine.
+       */
       requireNoIntermediateEscrowAtas?: boolean;
       verifySettlementTxFit?: boolean;
       settlementPayer?: string;
+      /** Tests every route before it is returned, e.g. a `SolanaRpcClient`. It is not told the escrow address. */
+      rpc?: SwapPlanRpc;
+      /**
+       * The key that will co-sign the settlement, when the destination vault has a deposit attester. With `rpc` it is
+       * checked against the vault, and a plan without it stops with a message that names the key. Without `rpc` it is
+       * all the planner knows about the attester.
+       */
+      dstDepositAttester?: string;
     },
   ): Promise<{
     escrowAuthority: PdaResult;
     quote: NormalizedSwapQuote;
     candidates: SwapQuoteCandidate[];
     plan: NormalizedSwapRoutePlan;
+    outputCheck: SwapOutputCheck;
+    /** What to pass on to `ixOpenDefiEscrow`, `ixSettleDefiEscrow` or `ixExecViaEscrowMasp`: with `rpc`, as the vault states it. */
+    dstDepositAttester?: string;
+    /** Providers that learned the escrow address, also when their route was not chosen. Empty with the built-in ones. */
+    escrowAddressSharedWith: string[];
   }> {
     const escrowAuthority = this.deriveEscrowAuthority(req.epoch, req.nf1);
+    // Adapters get the request without what identifies the note.
+    const { epoch: _epoch, nf1: _nf1, rpc: _rpc, ...quoteReq } = req;
+    validateQuoteReq({ ...quoteReq, userAuthority: escrowAuthority.address });
+    const { dstDepositAttester, bench, transferFee } = await prepareRouteTest(this.programId, req);
     const isRace = normalizeAggregatorId(req.provider ?? this.defaultProvider) === "auto";
-    const { rankedQuotes, candidates } = await this.quote({
-      ...req,
-      userAuthority: isRace ? base58Encode(crypto.getRandomValues(new Uint8Array(32))) : escrowAuthority.address,
-    });
+    const sharedWith = new Set<string>();
+    const keepsPrivate = (provider: string): boolean =>
+      this.adapters.get(normalizeAggregatorId(provider))?.capabilities.keepsUserAuthorityPrivate === true;
+    const share = (provider: string): void => {
+      if (!keepsPrivate(provider)) sharedWith.add(provider);
+    };
+    const failed = (message: string, cause?: unknown): Error => {
+      const told = [...sharedWith].map((provider) => shownLabel(provider)).join(", ");
+      const advice = told
+        ? `. ${told} learned the address of this swap and could recognise the note when you spend it another way. Swap it after all, or send it to yourself before you use it for something else`
+        : "";
+      return new Error(`${message}${advice}`, { cause });
+    };
+
+    let quoted: Awaited<ReturnType<AudrenSwapRouter["quote"]>>;
+    try {
+      if (!isRace) {
+        const only = this.adapters.get(normalizeAggregatorId(req.provider ?? this.defaultProvider));
+        if (only?.isConfigured()) share(only.id);
+      }
+      quoted = await this.quote({ ...quoteReq, userAuthority: isRace ? throwawayRouteUser() : escrowAuthority.address });
+    } catch (err) {
+      throw sharedWith.size > 0 ? failed(shownError(err), err) : err;
+    }
+    const { rankedQuotes, candidates } = quoted;
+
     const failures: string[] = [];
+    let best: { quote: NormalizedSwapQuote; plan: NormalizedSwapRoutePlan; outputCheck: SwapOutputCheck } | undefined;
     for (const rankedQuote of rankedQuotes) {
+      if (best) {
+        // A quote is the most its aggregator promises, so a route that claims less than the best one delivered is not
+        // tested. Finding a better one must not cost the note's privacy either.
+        if (!best.outputCheck.tested) break;
+        if (rankedQuote.outAmount <= best.outputCheck.outAmount || !keepsPrivate(rankedQuote.provider)) continue;
+      }
       let candidateQuote = rankedQuote;
       try {
-        if (isRace && this.adapters.get(rankedQuote.provider)?.capabilities.quoteRequiresUserPubkey) {
-          candidateQuote = (await this.quote({ ...req, provider: rankedQuote.provider, userAuthority: escrowAuthority.address })).winner;
+        const adapter = this.adapters.get(normalizeAggregatorId(rankedQuote.provider));
+        share(rankedQuote.provider);
+        if (isRace && adapter?.capabilities.quoteRequiresUserPubkey && !keepsPrivate(rankedQuote.provider)) {
+          candidateQuote = (await this.quote({ ...quoteReq, provider: rankedQuote.provider, userAuthority: escrowAuthority.address })).winner;
           if (candidateQuote.outAmount < rankedQuote.minOut) {
             throw new Error("the price fell below the quoted minimum output before the route was built");
           }
           if (candidateQuote.minOut < rankedQuote.minOut) candidateQuote = { ...candidateQuote, minOut: rankedQuote.minOut };
         }
-        const plan = await this.swapInstructions({
+        const request = {
           quote: candidateQuote,
           userAuthority: escrowAuthority.address,
           inputTokenProgram: req.inputTokenProgram,
           outputTokenProgram: req.outputTokenProgram,
           useSharedAccounts: req.useSharedAccounts,
-          outFeeAtomic: req.outFeeAtomic,
+          outFeeAtomic: req.outFeeAtomic ?? transferFee?.(candidateQuote.minOut),
           feeAccountAta: req.feeAccountAta,
           feeOwnerWallet: req.feeOwnerWallet,
           outerWritablePubkeys: req.outerWritablePubkeys,
@@ -2525,7 +3185,15 @@ export class AudrenSwapRouter {
           requireNoIntermediateEscrowAtas: req.requireNoIntermediateEscrowAtas,
           timeoutMs: req.timeoutMs,
           signal: req.signal,
+        };
+        if (!adapter) throw new Error(`Unknown swap aggregator "${shownLabel(rankedQuote.provider)}"`);
+        const plan = await this.buildRoute(adapter, request, {
+          epoch: req.epoch,
+          nf1: req.nf1,
+          signers: [req.settlementPayer, dstDepositAttester],
+          requireNoIntermediateEscrowAtas: req.requireNoIntermediateEscrowAtas,
         });
+        if (req.rpc) await assertRouteUsesNothingOfAudren(req.rpc, this.programId, plan, escrowAuthority.address);
         if (req.verifySettlementTxFit) {
           const syntheticPayer = base58Encode(sha256Slices(utf8("audren/synthetic-settle-payer/v1")));
           const fit = checkDefiSettlementTxFit({
@@ -2540,20 +3208,30 @@ export class AudrenSwapRouter {
             routerProg: plan.routerProgramId,
             routerAccs: plan.remainingAccounts,
             routerIxData: plan.routerIxData,
+            dstDepositAttester,
           });
           if (!fit.ok) {
             throw new Error(fit.error ?? "Settlement transaction exceeds Solana Tx v1 limits");
           }
         }
-        return { escrowAuthority, quote: candidateQuote, candidates, plan };
+        const outputCheck: SwapOutputCheck =
+          typeof bench === "string" ? { tested: false, reason: bench } : await testRunRoute(bench, plan, escrowAuthority.address);
+        if (!best || (outputCheck.tested && best.outputCheck.tested && outputCheck.outAmount > best.outputCheck.outAmount)) {
+          best = { quote: candidateQuote, plan, outputCheck };
+        }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = shownError(err);
         failures.push(`${rankedQuote.provider}: ${msg}`);
         const entry = candidates.find((c) => c.provider === rankedQuote.provider);
         if (entry) entry.error = msg;
       }
     }
-    throw new Error(`No aggregator produced an executable Audren escrow plan (${failures.join("; ")})`);
+    if (!best) {
+      throw failed(
+        `No aggregator produced an executable Audren escrow plan (${failures.join("; ")}). Nothing was sent and your funds have not moved`,
+      );
+    }
+    return { escrowAuthority, ...best, candidates, dstDepositAttester, escrowAddressSharedWith: [...sharedWith] };
   }
 
   /**
@@ -2571,7 +3249,8 @@ export class AudrenSwapRouter {
       inputTokenProgram?: string;
       outputTokenProgram?: string;
       useSharedAccounts?: boolean;
-    },
+      onlyDirectRoutes?: boolean;
+    } & Pick<SwapAdapterInstructionsRequest, "demoteCardPda" | "cardAta" | "dstAta">,
   ): Promise<NormalizedSwapRoutePlan> {
     const adapter = createJupiterSwapAdapter({
       quoteUrl: params.quoteBaseUrl,
@@ -2587,15 +3266,15 @@ export class AudrenSwapRouter {
       userAuthority: params.userAuthority,
       excludeDexes: params.excludeDexes,
       maxAccounts: params.maxAccounts,
+      onlyDirectRoutes: params.onlyDirectRoutes,
+      ...this.routerPolicy({}, adapter.id),
     });
-    return adapter.swapInstructions({
-      quote,
-      userAuthority: params.userAuthority,
-      inputTokenProgram: params.inputTokenProgram,
-      outputTokenProgram: params.outputTokenProgram,
-      useSharedAccounts: params.useSharedAccounts,
-      outFeeAtomic: params.outFeeAtomic,
-    });
+    const { userAuthority, inputTokenProgram, outputTokenProgram, useSharedAccounts, outFeeAtomic, demoteCardPda, cardAta, dstAta } = params;
+    return this.buildRoute(
+      adapter,
+      { quote, userAuthority, inputTokenProgram, outputTokenProgram, useSharedAccounts, outFeeAtomic, demoteCardPda, cardAta, dstAta },
+      { epoch: 0 },
+    );
   }
 }
 
@@ -2619,6 +3298,9 @@ export interface ArbitraryEscrowCpiPlan {
  * Normalize ANY compatible Solana program instruction (DEX, lending market, staking pool,
  * custom Anchor/Pinocchio contract) whose authority signer is readonly (`isWritable = false`)
  * for Audren's `0x05 ExecViaEscrowMasp` or `0x0D OpenDefiEscrow` -> `0x0E SettleDefiEscrow`.
+ *
+ * The escrow's token accounts, and the mint of a Token-2022 one, are marked writable as the settlement marks them. Name
+ * such a mint in `outerWritablePubkeys` when the instruction lists it without the escrow's token account for it.
  */
 export function planArbitraryEscrowCpi(params: {
   audrenProgramId: string;
@@ -2643,8 +3325,18 @@ export function planArbitraryEscrowCpi(params: {
       `remainingAccounts must include escrowAuthority (${escrowAuthority.address}) so Audren's invoke_signed CPI can pass the escrow signer`,
     );
   }
+  // Any listed account may be a mint. The escrow's token accounts show which ones are.
+  const listed = new Set(params.remainingAccounts.map((a) => a.pubkey));
+  const reserved = settlementAccounts(params.audrenProgramId, params.epoch, listed, params.nf1);
+  const taken = [...listed].find((key) => reserved.has(key));
+  if (taken !== undefined) throw new Error(refusedAccount("The", taken));
   const remainingAccounts = normalizeRouterAccountsForHash(params.remainingAccounts, {
-    outerWritablePubkeys: params.outerWritablePubkeys,
+    outerWritablePubkeys: outerWritableAccounts({
+      authority: escrowAuthority.address,
+      mints: [...listed].map((mint) => ({ mint })),
+      listed,
+      further: params.outerWritablePubkeys,
+    }),
     demoteEscrowAuth: escrowAuthority.address,
   });
   const { routerIxHash, routerAccsHash } = hashRouterSpec(params.routerIxData, remainingAccounts);
@@ -3108,7 +3800,7 @@ export class JupiterLendPrivateClient {
     if (!res.ok) {
       throw new Error(`Jupiter Lend earn/tokens HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
     }
-    const rows = (await res.json()) as unknown;
+    const rows = await readJson(res, "Jupiter Lend");
     if (!Array.isArray(rows)) throw new Error("Jupiter Lend earn/tokens returned non-array JSON");
     const out: JupiterLendEarnToken[] = [];
     const seenShareMints = new Set<string>();
@@ -3156,7 +3848,8 @@ export class JupiterLendPrivateClient {
    * Fetch and STRICTLY validate Jupiter Lend Earn instructions:
    * - Rejects ALL SystemProgram, SPL Token, Token-2022, and unrecognized program instructions
    *   so a compromised upstream cannot smuggle `System.Transfer` or `Token.Approve` signed by the burner!
-   * - Permits ONLY ComputeBudget, ATA `CreateIdempotent` (`data = [1]`) with `payer === owner === ephemeralSigner`,
+   * - Permits ONLY ComputeBudget, ATA `CreateIdempotent` (`data = [1]`) with `payer === owner === ephemeralSigner`
+   *   for the asset's or the share's account,
    *   and the canonical Earn instruction matching the exact expected Anchor discriminator and signer ATAs!
    */
   private async fetchEarnInstructions(params: {
@@ -3185,7 +3878,7 @@ export class JupiterLendPrivateClient {
     if (!res.ok) {
       throw new Error(`Jupiter Lend ${params.endpoint} HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
     }
-    const payload = (await res.json()) as Record<string, unknown>;
+    const payload = await readJson(res, "Jupiter Lend");
     if (!isPlainObject(payload) || !Array.isArray(payload.instructions) || payload.instructions.length === 0) {
       throw new Error(`Jupiter Lend ${params.endpoint} returned empty instructions`);
     }
@@ -3204,8 +3897,10 @@ export class JupiterLendPrivateClient {
         const isCreateIdempotent = solIx.data.length === 1 && solIx.data[0] === 1;
         const payerOk = solIx.keys[0]?.pubkey === params.ephemeralSigner;
         const ownerOk = solIx.keys[2]?.pubkey === params.ephemeralSigner;
-        if (!isCreateIdempotent || !payerOk || !ownerOk || solIx.keys.length < 6) {
-          throw new Error(`Jupiter Lend ${params.endpoint} returned unsafe ATA instruction (only CreateIdempotent for ephemeralSigner allowed)`);
+        const ata = solIx.keys[1]?.pubkey;
+        const ataOk = ata === params.expectedSrcAta || ata === params.expectedDstAta;
+        if (!isCreateIdempotent || !payerOk || !ownerOk || !ataOk || solIx.keys.length < 6) {
+          throw new Error(`Jupiter Lend ${params.endpoint} returned unsafe ATA instruction (only CreateIdempotent of ephemeralSigner's asset and share accounts allowed)`);
         }
         ixs.push(solIx);
         continue;
@@ -3238,7 +3933,7 @@ export class JupiterLendPrivateClient {
         continue;
       }
       throw new Error(
-        `Jupiter Lend ${params.endpoint} returned disallowed program ${solIx.programId} (only Earn, ComputeBudget, and signer-owned ATA CreateIdempotent are permitted)`,
+        `Jupiter Lend ${params.endpoint} returned disallowed program ${shownKey(solIx.programId)} (only Earn, ComputeBudget, and signer-owned ATA CreateIdempotent are permitted)`,
       );
     }
     if (earnIxCount !== 1) {

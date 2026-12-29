@@ -1,6 +1,16 @@
-import { ASSET_VAULT_SIZE, type SolanaRpcClient, computeToken2022TransferFee, formatTokenAmount, INV_REF_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT, type ParsedAssetVault } from "@audren-xyz/sdk";
-import type { DiscoveredAsset } from "./asset-discovery";
-import { parseStrictWebAmount, type SendFeePreviewRecord } from "./withdrawal-plan";
+import { ASSET_VAULT_SIZE, type SolanaRpcClient, computeToken2022TransferFee, extractBearerLinkFromUrl, formatTokenAmount, INV_REF_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT, type ParsedAssetVault } from "@audren-xyz/sdk";
+import type { DiscoveredAsset, IssuerFee } from "./asset-discovery";
+import { formatTransferFeeKey, parseStrictWebAmount, type SendFeePreviewRecord } from "./withdrawal-plan";
+
+/** Whether an address fragment carries a claim link, whole or damaged, in any of the forms the app opens. */
+export function carriesClaimLink(hash: string): boolean {
+  return /^#(?:claim|link)=/.test(hash) || (hash.startsWith("#") && extractBearerLinkFromUrl(hash) !== null);
+}
+
+/** Whether `text`, an address bar fragment or the claim field, holds exactly this Claim Link. */
+export function holdsClaimLink(text: string, link: string): boolean {
+  return extractBearerLinkFromUrl(text)?.link === link;
+}
 
 /** Amounts, fees and receipts are exact. Only compact overview rows opt in to truncation. */
 export function formatBalance(atomic: bigint, decimals: number, maxFrac = decimals): string {
@@ -108,6 +118,11 @@ export function cardIssuerEstimate(asset: DiscoveredAsset | null, gross: bigint)
     bps, fee, net,
     error: net <= 0n ? "The issuer fee would take the entire amount. Enter a larger amount or choose a different token." : null,
   };
+}
+
+/** Whether the net amount on screen was worked out with the issuer fee that applies now. */
+export function issuerFeeAsShown(shown: IssuerFee, live: IssuerFee): boolean {
+  return formatTransferFeeKey(shown) === formatTransferFeeKey(live);
 }
 
 /** Send, create-link, load and tap add the fee to the amount. Claim and

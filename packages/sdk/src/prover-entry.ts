@@ -2,7 +2,8 @@
  * `@audren-xyz/sdk/prover` — Standalone zero-knowledge `SmallWood+GKR` WASM prover,
  * Verifier, Mode-3 Proof Permissions Prover/Verifier, and Isolated Sandbox (`0 B` proving key!).
  *
- * Verifies exact byte length (`652,586 B`) and SHA-256 integrity of `audren_prover.wasm` before instantiating.
+ * `fromBytes` and `fromUrl` check the exact byte length (`652,586 B`) and SHA-256 of `audren_prover.wasm` before
+ * instantiating. `fromModule` takes an already compiled module, which cannot be hashed: pass only one you trust.
  * Matches `crates/audren-prover/src/wasm.rs` byte-for-byte.
  */
 
@@ -16,7 +17,7 @@ import {
   type ProofSuiteId,
 } from "./constants.js";
 import { fetchBounded } from "./http.js";
-import { bytesToHex, concatBytes, pubkeyBytes, u16le, u32le, u64le } from "./pda.js";
+import { bytesToHex, concatBytes, isByteArray, pubkeyBytes, u16le, u32le, u64le } from "./pda.js";
 import {
   ZERO_NOTE_DIGEST,
   assetIdToBytes,
@@ -279,18 +280,28 @@ export function serializeSpendWitnessWire(req: WasmSpendRequest): Uint8Array {
   }
 }
 
+/**
+ * The verifier splits the wire at fixed offsets, so a field that is not exactly 32 real bytes would shift its
+ * neighbours: the proof would then be checked against other values than the ones the caller passed.
+ */
+function wireBytes32(value: Uint8Array, name: string): Uint8Array {
+  if (!isByteArray(value, 32)) throw new RangeError(`${name} must be a Uint8Array of 32 bytes`);
+  return value;
+}
+
 export function serializeSpendPublicWire(req: Omit<WasmVerifySpendRequest, "suiteId" | "proofBytes">): Uint8Array {
   const z32 = new Uint8Array(32);
   const zeroNote = digestToBytes(ZERO_NOTE_DIGEST);
+  if (!isByteArray(req.domainCtx, req.domainCtx.length)) throw new RangeError("domainCtx must be a Uint8Array");
   return concatBytes(
     serializeForestSnapshot(req.forestRoots, req.forestBasePos),
     u16le(assertU16(req.domainCtx.length, "domainCtx.length")),
     req.domainCtx,
-    req.nf1,
-    req.nf2 ?? z32,
-    req.cmChg ?? zeroNote,
+    wireBytes32(req.nf1, "nf1"),
+    wireBytes32(req.nf2 ?? z32, "nf2"),
+    wireBytes32(req.cmChg ?? zeroNote, "cmChg"),
     new Uint8Array([req.hasChg ? 1 : 0]),
-    req.cmBob ?? zeroNote,
+    wireBytes32(req.cmBob ?? zeroNote, "cmBob"),
     new Uint8Array([req.hasBob ? 1 : 0]),
     u64le(assertU64(req.pubTotal, "pubTotal")),
     assetIdToBytes(req.pubAsset),
@@ -340,16 +351,16 @@ export function serializeMode3VerifyWire(req: Omit<WasmMode3VerifyRequest, "suit
     pubkeyBytes(req.programId),
     u32le(assertU32(req.epoch, "epoch")),
     serializeForestSnapshot(req.forestRoots, req.forestBasePos),
-    req.nf1,
-    req.nf2 ?? new Uint8Array(32),
-    req.remCm,
+    wireBytes32(req.nf1, "nf1"),
+    wireBytes32(req.nf2 ?? new Uint8Array(32), "nf2"),
+    wireBytes32(req.remCm, "remCm"),
     u64le(assertU64(req.minThreshold, "minThreshold")),
     assetIdToBytes(req.assetId),
     u64le(assertU64(req.expiresAtSlot, "expiresAtSlot")),
     u64le(assertU64(req.currentSlot, "currentSlot")),
-    req.verifierId,
+    wireBytes32(req.verifierId, "verifierId"),
     u32le(assertU32(req.scopeId, "scopeId")),
-    req.verifierChallenge,
+    wireBytes32(req.verifierChallenge, "verifierChallenge"),
   );
 }
 
@@ -435,6 +446,11 @@ export class AudrenWasmProver {
     new Uint8Array(this.ex.memory.buffer).set(bytes, ptr);
   }
 
+  /**
+   * For hosts that compile WASM themselves (a static `.wasm` import in a Cloudflare Worker). A compiled module no longer
+   * gives its bytes, so nothing is checked here: it must come from your own build of this package. A replaced module could
+   * accept false proofs and sees the spend key.
+   */
   static async fromModule(wasmModule: WebAssembly.Module): Promise<AudrenWasmProver> {
     const instance = await WebAssembly.instantiate(wasmModule, {});
     return new AudrenWasmProver(instance.exports as unknown as AudrenWasmExports, wasmModule);

@@ -60,7 +60,7 @@ export function DemoPrivacyLens({
       visibleTitle: "Visible only to you",
       visible: [
         ["Unspent shielded notes", String(shieldedNoteCount)],
-        ["Shareable address", shortHash(compactAddress, 10, 6)],
+        ["Shareable address", compactAddress ? shortHash(compactAddress, 10, 6) : "Shown once your seed is saved"],
         ["Everyday Card", "1,024 one-time taps (single tx, public checkout)"],
       ],
       hiddenTitle: "Never leaves your device",
@@ -74,13 +74,13 @@ export function DemoPrivacyLens({
       shortHint: "Share one transaction (audtx1…), an Audit Bundle, a balance proof, or optional watch-only keys.",
       title: "What an auditor, recipient, or verifier learns",
       summary:
-        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees ONLY those payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage, mint metadata, and optional StealthDir address if checking a Solana recipient). Only share continuous watch-only keys (audivk1… / audfvk1…) when ongoing visibility is required.",
+        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees those payments and which vault they paid, not your balance or private payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage, mint metadata, and optional StealthDir address if checking a Solana recipient). Only share continuous watch-only keys (audivk1… / audfvk1…) when ongoing visibility is required.",
       visibleTitle: "Only what you authorize",
       visible: [
-        ["TX view key (audtx1…)", "Exact token, amount & on-chain match for ONE payment only"],
+        ["TX view key (audtx1…)", "Exact token, amount & on-chain match for one payment, and the vault it paid"],
         ["Audit bundle", "Chosen subset of verified payments & per-asset totals"],
         ["Proof Permission", "Minimum balance, recipient, purpose, expiry & live/historical root"],
-        ["Watch-only keys", "Incoming-only (audivk1…) or Vault history (audfvk1…); swap outputs and refunds are hints, not in the balance"],
+        ["Watch-only keys", "Incoming-only (audivk1…) or Vault history (audfvk1…); swap outputs, refunds and Token-2022 deposits are hints, not in the balance"],
       ],
       hiddenTitle: "Stays sealed",
       hidden: [

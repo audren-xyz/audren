@@ -894,6 +894,7 @@ pub(crate) fn ix_finish_resumable_spend(
                 if accounts[ri].address() == accounts[vai].address() {
                     return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
                 }
+                check_native_payout_recipient(program_id, &accounts[ri])?;
                 let (left, right) = accounts.split_at_mut(ri);
                 transfer_native_from_vault(&mut left[vai], &mut right[0], ps.pub_amount, min_rent)?;
             }
@@ -901,6 +902,7 @@ pub(crate) fn ix_finish_resumable_spend(
                 if accounts[fi].address() == accounts[vai].address() {
                     return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
                 }
+                check_native_payout_recipient(program_id, &accounts[fi])?;
                 let (left, right) = accounts.split_at_mut(fi);
                 transfer_native_from_vault(&mut left[vai], &mut right[0], ps.relayer_fee, min_rent)?;
             }

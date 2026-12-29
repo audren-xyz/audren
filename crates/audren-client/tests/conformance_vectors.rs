@@ -288,7 +288,7 @@ fn build_canonical_vectors() -> Value {
     .unwrap();
     let b58 = |k: &[u8; 32]| Address::new_from_array(*k).to_string();
 
-    let reclaim_sig = card.sign_reclaim(HostSha256, card_addr.as_array(), reclaim_dest.as_array());
+    let reclaim_sig = card.sign_reclaim(HostSha256, card_addr.as_array(), reclaim_dest.as_array()).unwrap();
     verify_card_reclaim_sig(
         HostSha256, &card.card_id, card_addr.as_array(), &card.recovery_root, reclaim_dest.as_array(), &reclaim_sig,
     )

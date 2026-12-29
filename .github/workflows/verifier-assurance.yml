@@ -111,21 +111,8 @@ jobs:
           }
           pathlib.Path("program/target/deploy/audren.verifiable.json").write_text(json.dumps(meta, indent=2) + "\n")
           PY
-      - name: Fetch immutable v1.0.0 baseline ELF for 16-account live-state upgrade continuity
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://github.com/audren-xyz/audren/releases/download/v1.0.0/audren.so" -o /tmp/audren-v1.0.0.so
-          echo "395c541bfcc6556c253b2e90ff8e7535f0597230593d820b617b0e44618b5f99  /tmp/audren-v1.0.0.so" | sha256sum -c -
-      - name: Run manifest-verified LiteSVM live-state continuity & cross-SDK suites
-        env:
-          AUDREN_VERIFIABLE_ELF: program/target/deploy/audren.so
-          AUDREN_VERIFIABLE_MANIFEST: program/target/deploy/audren.verifiable.json
-          AUDREN_BASELINE_V1_0_0_ELF: /tmp/audren-v1.0.0.so
-          AUDREN_WRITE_CONTINUITY_RECEIPT: "1"
-        run: |
-          set -euo pipefail
-          cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
-          cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+      - name: Run manifest-verified LiteSVM live-state continuity (from the pinned v1.0.0 and v1.2.0 ELFs) & cross-SDK suites
+        run: ./scripts/upgrade-program.sh continuity
       - uses: actions/upload-artifact@v4
         with:
           name: audren-continuity-receipt-${{ github.sha }}

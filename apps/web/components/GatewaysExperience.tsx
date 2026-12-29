@@ -33,7 +33,7 @@ import {
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { useCopyText } from "./useCopyText";
-import { gatewaySettings, isValidBase58Pubkey } from "@/lib/gateway-settings";
+import { gatewaySettings, gatewayWranglerConfig, isValidBase58Pubkey } from "@/lib/gateway-settings";
 import { WalletGateway } from "@/lib/gateway-fee";
 import { checkGatewayUrl, explainOperationError, gatewayReported } from "@/lib/gateway-url";
 import { AUDREN } from "@/lib/protocol";
@@ -130,7 +130,7 @@ export function GatewaysExperience() {
   const [probeError, setProbeError] = useState<{ kind: "validation" | "network"; message: string } | null>(null);
 
   const clusterTokens = getWellKnownTokens(cluster);
-  const settings = gatewaySettings({ cluster, pricingMode, priceOracle, feeOwner, dailyCapSol, marginPct, staticSolUsd });
+  const settings = gatewaySettings({ cluster, pricingMode, priceOracle, feeOwner, dailyCapSol, marginPct, staticSolUsd, corsOrigins });
   const { errors, firstInvalid, marginPct: effectiveMarginPct } = settings;
   function focusInvalidSetting() {
     if (!firstInvalid) return;
@@ -268,26 +268,8 @@ export function GatewaysExperience() {
     for (const r of customRates) rateObj[r.mint] = { usdPrice: Number(r.usdPrice) };
     vars.MINT_RATES_JSON = JSON.stringify(rateObj);
   }
-  if (corsOrigins.trim() && corsOrigins.trim() !== "*") vars.CORS_ORIGINS = corsOrigins.trim();
 
-  const wranglerConfig = JSON.stringify(
-    {
-      $schema: "node_modules/wrangler/config-schema.json",
-      name: cluster === "devnet" ? "my-audren-gateway-devnet" : "my-audren-gateway",
-      main: "src/index.ts",
-      compatibility_date: "2026-11-01",
-      minify: true,
-      workers_dev: true,
-      observability: { logs: { enabled: true, invocation_logs: false } },
-      // Budgets, relay locks and operation records for every isolate; `wrangler deploy` creates it.
-      durable_objects: { bindings: [{ name: "GATEWAY_STATE", class_name: "GatewayState" }] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["GatewayState"] }],
-      triggers: { crons: ["*/2 * * * *"] },
-      vars,
-    },
-    null,
-    2,
-  );
+  const wranglerConfig = gatewayWranglerConfig(cluster, vars);
 
   const cliCommands = `# 1. Clone the standalone Audren Gateway repo and build
 git clone https://github.com/audren-xyz/gateway.git
@@ -296,14 +278,20 @@ cd cloudflare
 
 # 2. Save the wrangler.prod.jsonc shown in Tab 1, then attach your secrets
 #    (Epoch 0 PDAs, fee-payer address, SPL & Token-2022 fee ATAs, and temporary ProofBuf PDAs derive automatically!)
-#    Note: Solana's public api.mainnet-beta.solana.com may rate-limit or return HTTP 403 to Cloudflare edge IPs;
-#    for Mainnet Cloudflare Workers, use a dedicated RPC (e.g. QuickNode, Helius, Triton, or Alchemy) with sufficient sendTransaction throughput.
+#    Note: Solana's public endpoints (mainnet and devnet) answer HTTP 403 to every request from a Cloudflare Worker.
+#    Use a dedicated RPC (e.g. QuickNode, Helius, Triton, or Alchemy) with sufficient sendTransaction throughput.
 npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
 npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
 
 # 3. Deploy to Cloudflare Workers and verify live conformance
 npx wrangler deploy --config wrangler.prod.jsonc
-npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-ready`;
+npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-ready
+
+# 4. Before you publish the address: put the Gateway on your own domain. Add this line to wrangler.prod.jsonc
+#      "routes": [{ "pattern": "gateway.example.com", "custom_domain": true }],
+#    deploy again, and add a Cloudflare rate-limiting rule for that hostname. With a route set, the workers.dev
+#    address is switched off, so nobody can go around the rule. Do not set "workers_dev": true.
+npx wrangler deploy --config wrangler.prod.jsonc`;
 
   const nodeEnv = [
     ...Object.entries(vars).map(([k, v]) => `${k}=${v}`),
@@ -1117,12 +1105,19 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                         <span className={s.compareLabel}>Allowed CORS Origins (<code>CORS_ORIGINS</code>)</span>
                         <input
                           name="corsOrigins"
+                          aria-invalid={Boolean(errors.corsOrigins)}
+                          aria-describedby={errors.corsOrigins ? "corsOrigins-error" : undefined}
                           type="text"
                           value={corsOrigins}
                           onChange={(e) => setCorsOrigins(e.target.value)}
                           placeholder="* or https://app.example.com"
                           style={INPUT_STYLE}
                         />
+                        {errors.corsOrigins && (
+                          <span id="corsOrigins-error" role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                            {errors.corsOrigins}
+                          </span>
+                        )}
                       </label>
                     </div>
                   </details>

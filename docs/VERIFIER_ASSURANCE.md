@@ -1,4 +1,4 @@
-# Audren Verifier Assurance & Cryptographic Testing Register (`v1.2.0`)
+# Audren Verifier Assurance & Cryptographic Testing Register (`v1.3.0`)
 
 This document records the verifier error-code completeness matrix, the static `unsafe` inventory, date-pinned nightly Miri execution, check-disabling verifier mutation testing, bounded zero-panic fuzzing, and verifiable-ELF live-state upgrade continuity gates for **Audren `v1.2.0`**.
 
@@ -63,7 +63,7 @@ python3 scripts/mutate-verifier.py \
 - **Target `stark-core` (`field.rs`, `sha_backend.rs`, `smallwood.rs`, `gkr.rs`, `wallet.rs::card_pq`):**
   - **59** check-disabling verifier mutants discovered.
   - **54 killed**, **5 written-justified** (`8225 #1`, `8399 #1`, `8313 #1`, and defense-in-depth redundant guards `8304 #2` & `8305 #3` in `verify_mode3_permission` that are identically enforced by `validate_public_inputs`), **0 unjustified survivors**, **0 invalid**, **0 timeouts**.
-- **Target `program` (`program/src/lib.rs` `0x06`/`0x07`/`0x08` + `program/src/helpers.rs` rolling-history checks):**
+- **Target `program` (the functions listed in `PROGRAM_FUNCTIONS`: the `0x03`/`0x06`/`0x07`/`0x08`/`0x0B` checks in `program/src/lib.rs` and the rolling-history checks in `program/src/helpers.rs`):**
   - Supported for targeted pre-release checks via `python3 scripts/mutate-verifier.py --target program`.
 
 ---
@@ -77,9 +77,9 @@ python3 scripts/mutate-verifier.py \
 
 ---
 
-## 6. Verifiable-ELF Live-State Upgrade Continuity (`v1.0.0 -> v1.2.0`)
+## 6. Verifiable-ELF Live-State Upgrade Continuity (`v1.0.0` and `v1.2.0` `-> v1.3.0`)
 
-Both `crates/audren-client/tests/litesvm_e2e.rs` (`T19: litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim` plus `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST` & `0x12 CardSwap RE_SHIELD` tests) and `crates/audren-ffi/tests/cross_sdk_litesvm.rs` support manifest-checked verifiable ELF resolution (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`) and emit `program/target/deploy/audren.continuity.json` (`AUDREN_WRITE_CONTINUITY_RECEIPT=1`), which `scripts/upgrade-program.sh` requires before any Devnet or Mainnet deploy.
+Both `crates/audren-client/tests/litesvm_e2e.rs` (`T19: litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim` plus `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST` & `0x12 CardSwap RE_SHIELD` tests) and `crates/audren-ffi/tests/cross_sdk_litesvm.rs` support manifest-checked verifiable ELF resolution (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`) and `scripts/upgrade-program.sh continuity` runs both, complete. The two upgrade tests in the first suite create every account type with a released ELF (`v1.0.0`, and `v1.2.0`, the release before this one) and then upgrade in place; every other test, and the cross-SDK suite, starts on the candidate. Only after both have passed does it write `program/target/deploy/audren.continuity.json`, which the same script requires before any Devnet or Mainnet deploy.
 
 Empirically measured on stock `LiteSVM 0.18.3` against the immutable `v1.0.0` ELF (`395c541b…`) upgraded in-place to `v1.2.0` without resetting any accounts (preserving all `v1.1.0` continuity invariants plus additive `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST = 0x04` and `0x12 CARD_FLAG_RE_SHIELD = 0x04`):
 

@@ -98,7 +98,7 @@ test("Balance previews verify both named examples and return only their check ou
     const report = checkBalanceExample({ id, cluster }, prover);
     assert.deepEqual(Object.keys(report).sort(), ["checks", "verifiedOk"]);
     assert.equal(report.verifiedOk, true);
-    assert.equal(report.checks.length, 6);
+    assert.equal(report.checks.length, 7);
     for (const row of report.checks) {
       assert.deepEqual(Object.keys(row).sort(), ["label", "passed"]);
       assert.equal(row.passed, true, row.label);

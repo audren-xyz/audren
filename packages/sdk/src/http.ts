@@ -169,7 +169,7 @@ export function parseBoundedJson<T>(res: BoundedResponse, label: string): T {
   }
 }
 
-const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
 
 /** Removes control, zero-width and bidirectional-override characters from untrusted text. */
 export function stripUnsafeText(value: string): string {
@@ -184,6 +184,11 @@ export function sanitizeRemoteText(value: unknown, maxLen: number): string {
   if (typeof value !== "string") return "";
   const cleaned = value.replace(UNSAFE_TEXT, " ").trim();
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
+/** The message of an error that may quote an RPC or gateway, made safe to show. */
+export function remoteErrorText(err: unknown): string {
+  return sanitizeRemoteText(err instanceof Error ? err.message : String(err), 200);
 }
 
 const UNSAFE_JSON_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);

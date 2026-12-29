@@ -1,4 +1,4 @@
-import type { AudrenLedgerState, RecoveredNote } from "@audren-xyz/sdk";
+import type { AudrenLedgerState, ContactChannelScanStatus, RecoveredNote } from "@audren-xyz/sdk";
 import { formatWithdrawalNotesKey } from "./withdrawal-plan";
 
 export type VaultRead = {
@@ -7,6 +7,8 @@ export type VaultRead = {
   ledger: AudrenLedgerState;
   allVaultNotes: RecoveredNote[];
   recoveredNotes: RecoveredNote[];
+  /** What the scan for repeat payments covered; null for a read of the pool alone. */
+  scan: ContactChannelScanStatus | null;
   lastSyncedAt: number;
 };
 
@@ -14,6 +16,7 @@ const pending = {
   ledger: null,
   allVaultNotes: [] as RecoveredNote[],
   recoveredNotes: [] as RecoveredNote[],
+  scan: null,
   lastSyncedAt: null,
 };
 

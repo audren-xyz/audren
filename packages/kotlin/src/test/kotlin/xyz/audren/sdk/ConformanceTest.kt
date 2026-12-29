@@ -139,10 +139,53 @@ class ConformanceTest {
         assertEquals(cardV.getString("reclaim_sig_576_hex"), bytesToHex(recSig))
         assertTrue(audrenCardVerifyReclaim(cder.cardId, cder.cardPda, cder.recoveryRoot, cardV.getString("reclaim_dest"), recSig))
 
+        // Cold reclaim of a card found on chain: the call derives the address itself, and signs (the
+        // same bytes as above) only for the wallet's own card on the card's own cluster.
+        fun cardAccount(wotsRoot: ByteArray): ByteArray {
+            val d = ByteArray(288)
+            "AUDRCRD1".toByteArray(Charsets.UTF_8).copyInto(d, 0)
+            cder.cardId.copyInto(d, 8)
+            wotsRoot.copyInto(d, 40)
+            d[72] = 1
+            wsolMintBytes.copyInto(d, 80)
+            cder.recoveryRoot.copyInto(d, 144)
+            ByteArray(32) { 0x55 }.copyInto(d, 176) // reclaim_dest
+            d[208] = 200.toByte()
+            audrenPdaCardAta(pid, cder.cardPda).bytes.copyInto(d, 224)
+            cder.configHash.copyInto(d, 256)
+            return d
+        }
+        val ownCard = cardAccount(cder.wotsRoot)
+        assertEquals(cder.cardPda, audrenMatchCardAccount(aliceSeed, ownCard, "mainnet-beta", 8uL)?.cardPda)
+        assertContentEquals(recSig, audrenCardSignColdReclaim(aliceSeed, ownCard, cder.cardPda, "mainnet-beta"))
+        assertEquals(null, audrenMatchCardAccount(aliceSeed, ownCard, "devnet", 8uL))
+        assertFailsWith<AudrenFfiException.InvalidInput>("a mainnet card number is refused on devnet") {
+            audrenMatchCardAccount(aliceSeed, ownCard, "devnet", 8uL, listOf(0uL))
+        }
+        assertFailsWith<AudrenFfiException>("a devnet flow must not produce a signature that a mainnet card accepts") {
+            audrenCardSignColdReclaim(aliceSeed, ownCard, cder.cardPda, "devnet")
+        }
+        assertFailsWith<AudrenFfiException>("another address is not the wallet's card") {
+            audrenCardSignColdReclaim(aliceSeed, ownCard, cder.cardAta, "mainnet-beta")
+        }
+        assertFailsWith<AudrenFfiException> {
+            audrenCardSignColdReclaim(aliceSeed, cardAccount(ByteArray(32) { 0x66 }), cder.cardPda, "mainnet-beta")
+        }
+        assertFailsWith<AudrenFfiException.InvalidInput>("signing for an unchecked address is refused") {
+            audrenCardSignColdReclaimFast(ByteArray(32) { 1 }, cder.cardId, cder.cardPda, cardV.getString("reclaim_dest"))
+        }
+
         // A bearer link string is spend authority: it must not appear when the record, or a result
         // that contains it, is printed.
         val bearer = audrenCreateSenderBearerLink(aliceSeed, pid, "mainnet-beta", 0u, 0uL, ByteArray(32))
         assertTrue(bearer.link.startsWith("audb1"))
+        // The link is funded with a sealed memo, not with the record's own `rho`, which nobody can find.
+        val solAsset = audrenDeriveAssetId(ByteArray(32))
+        val funding = audrenSealBearerFundingMemo(bearer.bearerSeed, 500uL, solAsset)
+        assertFalse(funding.rho.contentEquals(bearer.rho))
+        assertEquals(55, funding.memo55.size)
+        assertEquals(bytesToHex(funding.commitment), bytesToHex(audrenHashNote(bearer.ownerPk, funding.rho, 500uL, solAsset)))
+        assertFailsWith<AudrenFfiException.InvalidInput> { audrenSealBearerFundingMemo(bearer.bearerSeed, 0uL, solAsset) }
         val discovered = FfiDiscoveredBearerLink(0uL, "claimable", bearer.link, bearer.bearerSeed, emptyList(), emptyList())
         val scanResult = FfiSenderBearerScanResult(listOf(discovered), 1uL, false)
         for (printed in listOf(bearer.toString(), discovered.toString(), scanResult.toString(), listOf(discovered).toString())) {
@@ -257,7 +300,7 @@ class ConformanceTest {
         )
         val desk = FfiGrantExpectations(mintBytes = zero32, minAmount = 1_000uL, recipient = "desk.example")
         fun m3Code(grant: FfiPermissionGrant, terms: FfiGrantExpectations): String? =
-            audrenVerifyMode3Presentation(terms, grant, m3Terms, m3Placeholder, ByteArray(0), emptyList(), null, 1uL, 1uL).code
+            audrenVerifyMode3Presentation(terms, grant, m3Terms, m3Placeholder, ByteArray(0), emptyList(), ByteArray(0), null, 1uL, 1uL).code
         assertEquals("ClusterMismatch", m3Code(m3Grant(cluster = "devnet"), desk))
         assertEquals("MinAmountMismatch", m3Code(m3Grant(minAmount = 999uL), desk))
         assertEquals("TermsMismatch", m3Code(m3Grant(ttl = 3_601uL), desk))
@@ -317,14 +360,23 @@ class ConformanceTest {
         val decTx = audrenDecodeTxViewKey(txViewKey)
         assertEquals("mainnet-beta", decTx.cluster)
         assertEquals(amt0, decTx.amount)
-        assertEquals("INV-2026-01", decTx.invRef.toString(Charsets.UTF_8))
+        assertEquals("INV-2026-01", audrenInvRefText(decTx.invRef))
         assertEquals(p2.getString("cm0_hex"), bytesToHex(decTx.commitment))
         val leafPage = ByteArray(8_256)
         "AUDRLFP1".toByteArray(Charsets.UTF_8).copyInto(leafPage, 0)
         leafPage[16] = 1
         decTx.commitment.copyInto(leafPage, 64)
-        assertTrue(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, null, null))
-        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, null, "devnet"), "a mainnet key must not verify against another cluster")
+        // The chain names a token by a 62-bit id; the pool's vault for that id names the mint.
+        fun vault(mint: ByteArray, asset: ByteArray = wsolAsset, kind: Byte = 1): ByteArray {
+            val d = ByteArray(288)
+            "AUDRVLT1".toByteArray(Charsets.UTF_8).copyInto(d, 0)
+            asset.copyInto(d, 12)
+            d[20] = kind
+            mint.copyInto(d, 32)
+            return d
+        }
+        assertTrue(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, vault(wsolMintBytes), null, null))
+        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, vault(wsolMintBytes), null, "devnet"), "a mainnet key must not verify against another cluster")
         // Mode 1 receipt: preimage consistency is not verification; verification needs the on-chain leaf page.
         val receipt = FfiPaymentReceiptInput(0u, 0u, alice.ownerPk, rho0, amt0, wsolMintBytes, ByteArray(0), decTx.commitment)
         val fakeAmount = 9_000_000_000_000uL
@@ -333,12 +385,17 @@ class ConformanceTest {
             audrenHashNote(alice.ownerPk, rho0, fakeAmount, wsolAsset),
         )
         assertTrue(audrenPaymentReceiptIsPreimageConsistent(fabricated))
-        assertFalse(audrenVerifyPaymentReceipt(fabricated, leafPage))
-        assertTrue(audrenVerifyPaymentReceipt(receipt, leafPage))
-        assertFalse(audrenVerifyPaymentReceipt(receipt, ByteArray(0)))
+        assertFalse(audrenVerifyPaymentReceipt(fabricated, leafPage, vault(wsolMintBytes)))
+        assertTrue(audrenVerifyPaymentReceipt(receipt, leafPage, vault(wsolMintBytes)))
+        assertFalse(audrenVerifyPaymentReceipt(receipt, ByteArray(0), vault(wsolMintBytes)))
+        assertTrue(audrenAssetVaultHoldsMint(vault(wsolMintBytes), 0u, wsolMintBytes))
+        assertFalse(audrenVerifyPaymentReceipt(receipt, leafPage, vault(ByteArray(32) { 7 })))
+        assertFalse(audrenVerifyPaymentReceipt(receipt, leafPage, ByteArray(0)))
+        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, ByteArray(0), null, null), "without its vault a token is not confirmed")
+        assertEquals("INV-1", audrenInvRefText("INV\u202E-1\n".toByteArray(Charsets.UTF_8)))
         assertTrue(receipt.toString().contains("<REDACTED>"))
         leafPage[64] = (leafPage[64].toInt() xor 1).toByte()
-        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, null, null))
+        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, vault(wsolMintBytes), null, null))
 
         // Full-flags Native SOL + short 9-byte invRef + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 default-program pinning
         val expectedFullFlags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5"
@@ -361,8 +418,9 @@ class ConformanceTest {
         "AUDRLFP1".toByteArray(Charsets.UTF_8).copyInto(lpCustom, 0)
         lpCustom[16] = 1
         decFull.commitment.copyInto(lpCustom, 64)
-        assertFalse(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, null, "devnet"))
-        assertFalse(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, customPid, null), "a devnet key must fail the default mainnet-beta expectation")
-        assertTrue(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, customPid, "devnet"))
+        val solVault = vault(ByteArray(32), audrenDeriveAssetId(ByteArray(32)), 0)
+        assertFalse(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, solVault, null, "devnet"))
+        assertFalse(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, solVault, customPid, null), "a devnet key must fail the default mainnet-beta expectation")
+        assertTrue(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, solVault, customPid, "devnet"))
     }
 }

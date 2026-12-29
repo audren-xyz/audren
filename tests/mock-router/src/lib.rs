@@ -43,10 +43,22 @@ pub const MODE_SET_CLOSE_AUTHORITY: u8 = 4;
 /// Close the emptied input token account and send its rent to the attacker.
 pub const MODE_CLOSE_INPUT: u8 = 5;
 
+/// Take the input, pay nothing, and turn SOL that already sat on the output account into its token balance.
+pub const MODE_SYNC_OUTPUT: u8 = 6;
+/// Pay, then take the SOL above the rent minimum from the escrow's Token-2022 input account.
+pub const MODE_WITHDRAW_EXCESS_LAMPORTS: u8 = 7;
+/// Pay, then grow the escrow's Token-2022 input account and make it refuse transfers without a memo.
+pub const MODE_REQUIRE_MEMO: u8 = 8;
+
 const TOKEN_IX_APPROVE: u8 = 4;
 const TOKEN_IX_SET_AUTHORITY: u8 = 6;
 const TOKEN_IX_CLOSE_ACCOUNT: u8 = 9;
 const TOKEN_IX_TRANSFER_CHECKED: u8 = 12;
+const TOKEN_IX_SYNC_NATIVE: u8 = 17;
+const TOKEN_IX_REALLOCATE: u8 = 29;
+const TOKEN_IX_MEMO_TRANSFER: u8 = 30;
+const TOKEN_IX_WITHDRAW_EXCESS_LAMPORTS: u8 = 38;
+const EXTENSION_MEMO_TRANSFER: u8 = 8;
 const AUTHORITY_TYPE_ACCOUNT_OWNER: u8 = 2;
 const AUTHORITY_TYPE_CLOSE_ACCOUNT: u8 = 3;
 
@@ -108,6 +120,11 @@ fn swap(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramR
     };
 
     transfer_checked(token_prog_in, escrow_in, mint_in, dex_in, escrow, amount_in, dec_in, &[])?;
+    if mode == MODE_SYNC_OUTPUT {
+        let metas = [InstructionAccount::writable(escrow_out.address())];
+        let ix = InstructionView { program_id: token_prog_out.address(), accounts: &metas, data: &[TOKEN_IX_SYNC_NATIVE] };
+        return invoke(&ix, &[escrow_out]);
+    }
     if mode != MODE_PAY_NOTHING {
         let b = [bump];
         let seeds = [Seed::from(DEX_POOL_SEED), Seed::from(&b)];
@@ -139,18 +156,41 @@ fn swap(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramR
             let ix = InstructionView { program_id: token_prog_in.address(), accounts: &metas, data: &ix_data };
             invoke(&ix, &[escrow_in, attacker, escrow])
         }
-        MODE_CLOSE_INPUT => {
+        MODE_CLOSE_INPUT | MODE_WITHDRAW_EXCESS_LAMPORTS => {
+            let tag = if mode == MODE_CLOSE_INPUT { TOKEN_IX_CLOSE_ACCOUNT } else { TOKEN_IX_WITHDRAW_EXCESS_LAMPORTS };
             let metas = [
                 InstructionAccount::writable(escrow_in.address()),
                 InstructionAccount::writable(attacker.address()),
                 InstructionAccount::readonly_signer(escrow.address()),
             ];
+            let ix = InstructionView { program_id: token_prog_in.address(), accounts: &metas, data: &[tag] };
+            invoke(&ix, &[escrow_in, attacker, escrow])
+        }
+        MODE_REQUIRE_MEMO => {
+            // `Reallocate`'s third account is the system program; it is not called, because the account already holds
+            // the extra rent.
+            let metas = [
+                InstructionAccount::writable(escrow_in.address()),
+                InstructionAccount::writable(attacker.address()),
+                InstructionAccount::readonly(mint_in.address()),
+                InstructionAccount::readonly_signer(escrow.address()),
+            ];
             let ix = InstructionView {
                 program_id: token_prog_in.address(),
                 accounts: &metas,
-                data: &[TOKEN_IX_CLOSE_ACCOUNT],
+                data: &[TOKEN_IX_REALLOCATE, EXTENSION_MEMO_TRANSFER, 0],
             };
-            invoke(&ix, &[escrow_in, attacker, escrow])
+            invoke(&ix, &[escrow_in, attacker, mint_in, escrow])?;
+            let metas = [
+                InstructionAccount::writable(escrow_in.address()),
+                InstructionAccount::readonly_signer(escrow.address()),
+            ];
+            let ix = InstructionView {
+                program_id: token_prog_in.address(),
+                accounts: &metas,
+                data: &[TOKEN_IX_MEMO_TRANSFER, 0],
+            };
+            invoke(&ix, &[escrow_in, escrow])
         }
         _ => Err(ProgramError::InvalidAccountData),
     }

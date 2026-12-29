@@ -6,7 +6,9 @@
   "name": "audren-web",
   "main": "./worker/index.ts",
   "compatibility_date": "2026-11-01",
-  "workers_dev": true,
+  // `workers_dev` is left out on purpose: the workers.dev address is on until the config names `routes`, and off
+  // after that, so a rate-limiting rule on your own domain cannot be bypassed through it.
+  "preview_urls": false,
   "assets": {
     "directory": "./out",
     "binding": "ASSETS",

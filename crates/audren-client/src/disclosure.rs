@@ -25,7 +25,7 @@ use audren_prover::{
 
 use solana_address::Address;
 
-use crate::trees::{compute_forest_snapshot_hash, verify_imt_non_membership_bytes};
+use crate::trees::{asset_vaults_hold_mint, compute_forest_snapshot_hash, verify_imt_non_membership_bytes, ParsedAssetVault};
 
 pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"AUDR-PERM-CHALLENGE-V2|";
 pub const SELECTIVE_DISCLOSURE_BUNDLE_VERSION: &str = "audren-disclosure-bundle/v1";
@@ -87,6 +87,17 @@ impl std::fmt::Debug for PaymentReceipt {
     }
 }
 
+/// The `audtx1…` key in `input`: the text itself, or the one a share link carries after `verify=`.
+fn tx_view_key_text(input: &str) -> &str {
+    let input = input.trim();
+    let lower = input.to_ascii_lowercase();
+    let Some(at) = ["#verify=audtx1", "&verify=audtx1", "?verify=audtx1"].iter().find_map(|mark| lower.find(mark)) else {
+        return input;
+    };
+    let key = &input[at + "#verify=".len()..];
+    &key[..key.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(key.len())]
+}
+
 impl PaymentReceipt {
     pub fn build(
         epoch: u32,
@@ -140,8 +151,22 @@ impl PaymentReceipt {
     /// `on_chain_leaf_cm` must be the leaf the caller read at exactly that epoch and position
     /// (e.g. `AudrenLedgerState::leaves[global_pos]` of a ledger for `self.epoch`); this method
     /// cannot check where the 32 bytes came from.
-    pub fn verify_on_chain(&self, on_chain_leaf_cm: &[u8; 32]) -> bool {
-        self.is_preimage_consistent() && on_chain_leaf_cm == &self.commitment
+    ///
+    /// `asset_vaults` must hold the `AssetVault` of `self.mint`, read from
+    /// [`crate::pda::asset_vault_pda`]`(program, epoch, derive_asset_id(mint))` and owned by the
+    /// program. A commitment holds only a 62-bit id of the token, and the vault stores the full mint,
+    /// so a receipt whose mint has no such vault is refused
+    /// ([`ParsedAssetVault::holds_mint`]).
+    ///
+    /// A receipt for an amount of zero is never valid: such a note pays nobody.
+    ///
+    /// `true` says that a note with this opening exists. It does not say who was paid, so compare
+    /// `owner_pk` with the recipient you expect.
+    pub fn verify_on_chain(&self, on_chain_leaf_cm: &[u8; 32], asset_vaults: &[ParsedAssetVault]) -> bool {
+        self.amount > 0
+            && self.is_preimage_consistent()
+            && on_chain_leaf_cm == &self.commitment
+            && asset_vaults_hold_mint(asset_vaults, self.epoch, &self.mint)
     }
 
     /// Encode this single-transaction receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
@@ -202,13 +227,14 @@ impl PaymentReceipt {
         Ok(encode_bech32m(HRP_TX_VIEW, &buf))
     }
 
-    /// Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
+    /// Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**, or a share link that carries
+    /// one (`https://audren.xyz/demo/?mode=permissions&view=verify#verify=audtx1…`).
     ///
     /// Decoding checks the encoding and recomputes the commitment from the embedded opening; it
     /// proves nothing about the chain. `cluster`, `inv_ref` and `tx_signature` are
     /// presenter-supplied and unauthenticated.
     pub fn decode_tx_view_key(encoded: &str) -> Option<DecodedTxViewKey> {
-        let (hrp, p) = decode_bech32m(encoded.trim())?;
+        let (hrp, p) = decode_bech32m(tx_view_key_text(encoded))?;
         if hrp != HRP_TX_VIEW || p.len() < TX_VIEW_BASE_LEN || p[0] != ADDRESS_PAYLOAD_VERSION {
             return None;
         }
@@ -292,8 +318,9 @@ impl PaymentReceipt {
     /// epoch, page id and that `global_pos` is populated, but a single page is not authenticated
     /// against the `MaspPool` roots: the result is as trustworthy as the RPC endpoint that
     /// served the page. Use [`crate::trees::verify_leaf_pages`] + [`Self::verify_on_chain`] for
-    /// root-authenticated verification.
-    pub fn verify_against_leaf_page(&self, leaf_page_data: &[u8]) -> bool {
+    /// root-authenticated verification. `asset_vaults` and the limit on the recipient are those of
+    /// [`Self::verify_on_chain`].
+    pub fn verify_against_leaf_page(&self, leaf_page_data: &[u8], asset_vaults: &[ParsedAssetVault]) -> bool {
         if leaf_page_data.len() != LEAF_PAGE_SIZE || leaf_page_data[..8] != MAGIC_LEAF {
             return false;
         }
@@ -316,7 +343,7 @@ impl PaymentReceipt {
         let off = LEAF_PAGE_HDR + local_slot * 32;
         let mut leaf = [0u8; 32];
         leaf.copy_from_slice(&leaf_page_data[off..off + 32]);
-        self.verify_on_chain(&leaf)
+        self.verify_on_chain(&leaf, asset_vaults)
     }
 }
 
@@ -365,8 +392,8 @@ impl SelectiveDisclosureBundle {
         receipts: Vec<PaymentReceipt>,
         created_at_ms: u64,
     ) -> Result<Self, &'static str> {
-        let label = label.into();
-        if label.trim().is_empty() || label.len() > 64 {
+        let label = label.into().trim().to_string();
+        if label.is_empty() || label.len() > 64 {
             return Err("bundle label must be 1..=64 UTF-8 bytes");
         }
         if receipts.is_empty() || receipts.len() > MAX_DISCLOSURE_BUNDLE_RECEIPTS {
@@ -406,13 +433,15 @@ impl SelectiveDisclosureBundle {
     /// Verify every receipt against the authenticated leaf commitments of `ledger_epoch`
     /// (`on_chain_leaves[global_pos]`, e.g. the leaves returned by
     /// [`crate::trees::verify_leaf_pages`]), rejecting duplicates and returning exact verified
-    /// per-mint atomic totals.
+    /// per-mint atomic totals. `asset_vaults` must hold the on-chain `AssetVault` of every mint in
+    /// the bundle; see [`PaymentReceipt::verify_on_chain`].
     pub fn verify_on_chain(
         &self,
         ledger_epoch: u32,
         on_chain_leaves: &[Digest],
+        asset_vaults: &[ParsedAssetVault],
     ) -> SelectiveDisclosureVerification {
-        match self.check(Some((ledger_epoch, on_chain_leaves))) {
+        match self.check(Some((ledger_epoch, on_chain_leaves, asset_vaults))) {
             Ok(totals_by_mint) => SelectiveDisclosureVerification {
                 ok: true,
                 verified_count: self.receipts.len(),
@@ -432,7 +461,7 @@ impl SelectiveDisclosureBundle {
 
     fn check(
         &self,
-        chain: Option<(u32, &[Digest])>,
+        chain: Option<(u32, &[Digest], &[ParsedAssetVault])>,
     ) -> Result<HashMap<[u8; 32], u128>, SelectiveDisclosureFailure> {
         let fail = |reason: &str, failed_index: Option<usize>| SelectiveDisclosureFailure {
             reason: reason.to_string(),
@@ -441,7 +470,7 @@ impl SelectiveDisclosureBundle {
         if self.version != SELECTIVE_DISCLOSURE_BUNDLE_VERSION {
             return Err(fail("Unsupported selective disclosure bundle version", None));
         }
-        if self.label.trim().is_empty() || self.label.len() > 64 {
+        if !(1..=64).contains(&self.label.trim().len()) {
             return Err(fail("Bundle label must be 1..=64 UTF-8 bytes", None));
         }
         if self.receipts.is_empty() || self.receipts.len() > MAX_DISCLOSURE_BUNDLE_RECEIPTS {
@@ -461,14 +490,17 @@ impl SelectiveDisclosureBundle {
                 return Err(fail("Duplicate note commitment in bundle", Some(i)));
             }
             match chain {
-                Some((ledger_epoch, leaves)) => {
+                Some((ledger_epoch, leaves, asset_vaults)) => {
                     if r.epoch != ledger_epoch {
                         return Err(fail("Receipt epoch mismatch against verified ledger", Some(i)));
                     }
                     let Some(leaf) = leaves.get(r.global_pos as usize) else {
                         return Err(fail("Receipt global_pos out of verified LeafPage bounds", Some(i)));
                     };
-                    if !r.verify_on_chain(&digest_to_bytes(leaf)) {
+                    if !asset_vaults_hold_mint(asset_vaults, r.epoch, &r.mint) {
+                        return Err(fail("No on-chain AssetVault confirms the token of this receipt", Some(i)));
+                    }
+                    if !r.verify_on_chain(&digest_to_bytes(leaf), asset_vaults) {
                         return Err(fail("Receipt commitment preimage or on-chain leaf mismatch", Some(i)));
                     }
                 }
@@ -777,7 +809,8 @@ pub fn permission_verifier_id(recipient: &str) -> [u8; 32] {
 pub struct Mode3Expectations {
     pub program_id: [u8; 32],
     pub epoch: u32,
-    pub asset_id: [Kb; 2],
+    /// Mint the holdings must be in (all zero for native SOL).
+    pub mint: [u8; 32],
     /// The proof must prove at least this amount (`proof.threshold >= min_threshold`).
     pub min_threshold: u64,
     /// Identity the proof must have been made for (see [`permission_verifier_id`]).
@@ -796,6 +829,8 @@ pub struct Mode3Expectations {
 pub enum Mode3Reject {
     ProgramMismatch,
     EpochMismatch,
+    /// No `AssetVault` passed by the verifier holds `expected.mint` in the epoch.
+    MintNotConfirmed,
     AssetMismatch,
     ThresholdBelowMinimum,
     VerifierMismatch,
@@ -817,20 +852,41 @@ pub enum Mode3Reject {
 /// proof made for another verifier, scope, asset, program, challenge or a lower threshold is
 /// rejected before any cryptography runs. `forest_roots` / `forest_base_pos` and `snapshot` must
 /// come from the verifier's own read of the chain.
+///
+/// `asset_vaults` must hold the on-chain `AssetVault` of `expected.mint`, because the proof names its
+/// token by a 62-bit id alone; see [`PaymentReceipt::verify_on_chain`].
 pub fn verify_mode3_threshold_proof(
     tbp: &ThresholdBalanceProof,
     expected: &Mode3Expectations,
     forest_roots: &[Digest; FOREST_SUBTREES],
     forest_base_pos: &[u32; FOREST_SUBTREES],
     snapshot: &PermissionSnapshot,
+    asset_vaults: &[ParsedAssetVault],
 ) -> Result<(), Mode3Reject> {
+    if !asset_vaults_hold_mint(asset_vaults, tbp.epoch, &expected.mint) {
+        return Err(Mode3Reject::MintNotConfirmed);
+    }
+    self_check_mode3_threshold_proof(tbp, expected, forest_roots, forest_base_pos, snapshot)
+}
+
+/// For the wallet that made a proof, before it sends it: every check of
+/// [`verify_mode3_threshold_proof`] except the token's `AssetVault`. It does not tell a relying party
+/// which token was proved.
+pub fn self_check_mode3_threshold_proof(
+    tbp: &ThresholdBalanceProof,
+    expected: &Mode3Expectations,
+    forest_roots: &[Digest; FOREST_SUBTREES],
+    forest_base_pos: &[u32; FOREST_SUBTREES],
+    snapshot: &PermissionSnapshot,
+) -> Result<(), Mode3Reject> {
+    let asset_id = derive_asset_id(&expected.mint);
     if tbp.program_id != expected.program_id {
         return Err(Mode3Reject::ProgramMismatch);
     }
     if tbp.epoch != expected.epoch || snapshot.epoch != expected.epoch {
         return Err(Mode3Reject::EpochMismatch);
     }
-    if tbp.asset_id != expected.asset_id {
+    if tbp.asset_id != asset_id {
         return Err(Mode3Reject::AssetMismatch);
     }
     if tbp.threshold == 0 || expected.min_threshold == 0 || tbp.threshold < expected.min_threshold {
@@ -878,7 +934,7 @@ pub fn verify_mode3_threshold_proof(
         nf2,
         cm_surplus,
         tbp.threshold,
-        expected.asset_id,
+        asset_id,
         tbp.expires_at_slot,
         expected.current_slot,
         &expected.verifier_id,
@@ -928,6 +984,7 @@ pub enum PermissionReject {
     ClusterMismatch,
     /// The grant names another epoch, or a pool address that is not this program's `MaspPool`.
     PoolMismatch,
+    /// The grant is for another token, or no `AssetVault` passed by the verifier holds its mint.
     MintMismatch,
     /// The grant's threshold is below the relying party's minimum (or that minimum is zero).
     MinAmountMismatch,
@@ -936,6 +993,7 @@ pub enum PermissionReject {
     /// snapshot other than the relying party's own, or a live grant that carries a snapshot.
     HistoricalSnapshotUntrusted,
     RecipientMismatch,
+    /// Another purpose than the required one, or one longer than [`MAX_PERMISSION_PURPOSE_LEN`].
     PurposeMismatch,
     Revoked,
     NotYetActive,
@@ -946,6 +1004,8 @@ pub enum PermissionReject {
     PeriodAlreadyUsed,
     AlreadyUsed,
     SnapshotMismatch,
+    /// The snapshot is older than [`PermissionProofVerifier::max_snapshot_age_slots`].
+    SnapshotTooOld,
     /// The presented request is not one this verifier issued (unknown nonce, or its times or
     /// snapshot differ from the issued ones).
     UnissuedRequest,
@@ -961,6 +1021,7 @@ pub enum PermissionReject {
 impl From<Mode3Reject> for PermissionReject {
     fn from(r: Mode3Reject) -> Self {
         match r {
+            Mode3Reject::MintNotConfirmed => Self::MintMismatch,
             Mode3Reject::ProgramMismatch
             | Mode3Reject::EpochMismatch
             | Mode3Reject::AssetMismatch
@@ -980,6 +1041,13 @@ impl From<Mode3Reject> for PermissionReject {
 
 /// Longest `proof_ttl_sec` a relying party accepts unless it says otherwise (one hour).
 pub const DEFAULT_MAX_PROOF_TTL_SEC: u64 = 3_600;
+
+/// Most slots a live snapshot may lie behind the current slot unless the relying party says
+/// otherwise (10 minutes at [`PERMISSION_MAX_SLOTS_PER_SEC`]).
+pub const DEFAULT_MAX_SNAPSHOT_AGE_SLOTS: u64 = 3_000;
+
+/// Longest `purpose` of a grant, in UTF-8 bytes.
+pub const MAX_PERMISSION_PURPOSE_LEN: usize = 1_024;
 
 /// The terms a relying party requires before it accepts proofs under a grant.
 ///
@@ -1060,7 +1128,9 @@ impl GrantExpectations {
         if grant.recipient != self.recipient {
             return Err(PermissionReject::RecipientMismatch);
         }
-        if self.purpose.as_ref().is_some_and(|p| *p != grant.purpose) {
+        if grant.purpose.len() > MAX_PERMISSION_PURPOSE_LEN
+            || self.purpose.as_ref().is_some_and(|p| *p != grant.purpose)
+        {
             return Err(PermissionReject::PurposeMismatch);
         }
         Ok(())
@@ -1099,9 +1169,6 @@ pub fn validate_permission_policy(
         if now_sec >= until {
             return Err(PermissionReject::GrantExpired);
         }
-        if req.expires_at_sec > until {
-            return Err(PermissionReject::TermsMismatch);
-        }
     }
     if now_sec < req.not_before_sec {
         return Err(PermissionReject::NotYetValid);
@@ -1112,7 +1179,9 @@ pub fn validate_permission_policy(
     if req.not_before_sec < req.issued_at_sec {
         return Err(PermissionReject::TermsMismatch);
     }
-    if req.expires_at_sec > req.not_before_sec.saturating_add(grant.proof_ttl_sec) {
+    if req.expires_at_sec > req.not_before_sec.saturating_add(grant.proof_ttl_sec)
+        || grant.valid_until_sec.is_some_and(|until| req.expires_at_sec > until)
+    {
         return Err(PermissionReject::TermsMismatch);
     }
     if let Some(active_period) = (now_sec - grant.valid_from_sec).checked_div(grant.cadence_sec) {
@@ -1143,7 +1212,6 @@ pub fn validate_permission_policy(
 pub const MAX_OPEN_REQUESTS_PER_GRANT: usize = 256;
 
 struct IssuedRequest {
-    grant_id: [u8; 32],
     challenge: [u8; 32],
     expires_at_sec: u64,
 }
@@ -1155,17 +1223,90 @@ struct IssuedRequest {
 /// recorded by [`Self::register_issued_request`]; the nonce, times and snapshot of the request are
 /// therefore the verifier's, never the presenter's.
 ///
-/// All state lives in memory. A verifier that must survive restarts persists the grants it
-/// accepted, the requests it issued and the `request_nonce`s it has consumed, and registers them
-/// again on start.
-#[derive(Default)]
+/// All state lives in memory, so "once", "once per period" and `max_uses` hold within one object.
+/// A relying party that restarts, or runs several instances, also keeps the grants, the issued
+/// requests and a table of use keys with a unique constraint. When a presentation is accepted, insert
+/// every key of [`PermissionVerdict::use_keys`] into that table in one transaction **before** granting
+/// anything; if one is already there, the use was spent elsewhere and the presentation is refused.
+/// After a restart, pass the stored keys to [`Self::register_used`], and register the grants and
+/// open requests again.
 pub struct PermissionProofVerifier {
+    /// Most slots a live snapshot may lie behind the current slot; at first
+    /// [`DEFAULT_MAX_SNAPSHOT_AGE_SLOTS`].
+    pub max_snapshot_age_slots: u64,
     grants: HashMap<[u8; 32], ProofPermissionGrant>,
-    /// `request_nonce` -> every unexpired request this verifier issued.
-    issued_requests: HashMap<[u8; 32], IssuedRequest>,
-    consumed_nonces: HashSet<[u8; 32]>,
-    consumed_periods: HashSet<([u8; 32], u64)>,
-    consumed_counts: HashMap<[u8; 32], u32>,
+    /// Grant id -> `request_nonce` -> the requests this verifier issued for the grant.
+    issued_requests: HashMap<[u8; 32], HashMap<[u8; 32], IssuedRequest>>,
+    /// Every use key accepted here or passed to [`Self::register_used`].
+    used: HashSet<String>,
+    /// Grant id in hex -> the highest use number known for it.
+    use_counts: HashMap<String, u64>,
+    /// The relying party's clock as last passed in; tells [`Self::register_grant`] which grants ended.
+    last_now_sec: u64,
+    /// `last_now_sec` when the ended grants were last forgotten, so that many registrations stay cheap.
+    swept_at_sec: Option<u64>,
+}
+
+impl Default for PermissionProofVerifier {
+    fn default() -> Self {
+        Self {
+            max_snapshot_age_slots: DEFAULT_MAX_SNAPSHOT_AGE_SLOTS,
+            grants: HashMap::new(),
+            issued_requests: HashMap::new(),
+            used: HashSet::new(),
+            use_counts: HashMap::new(),
+            last_now_sec: 0,
+            swept_at_sec: None,
+        }
+    }
+}
+
+/// An accepted presentation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionVerdict {
+    /// The scope the proof is bound to.
+    pub scope_id: u32,
+    /// What this acceptance used up, to be recorded before acting on it (see
+    /// [`PermissionProofVerifier`]). The same strings as in every Audren SDK, in this order:
+    /// `nonce:<request nonce>` when the grant is single-use, `period:<grant id>:<period index>` when
+    /// it has a cadence, and `use:<grant id>:<n>` when it has `max_uses`, `n` being the highest use
+    /// known so far plus one. Nonce and grant id are 64 lowercase hex digits. Empty for a grant with
+    /// none of the three limits.
+    pub use_keys: Vec<String>,
+}
+
+/// A string passed to [`PermissionProofVerifier::register_used`] is not a use key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidUseKey {
+    pub index: usize,
+}
+
+impl std::fmt::Display for InvalidUseKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Not a permission use key (item {}); nothing was registered. Pass the use_keys of a verdict unchanged.",
+            self.index
+        )
+    }
+}
+
+impl std::error::Error for InvalidUseKey {}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `None` when `key` is not a use key; for a `use:` key, its grant id and use number.
+fn parse_use_key(key: &str) -> Option<Option<(&str, u64)>> {
+    let id = |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let number = |s: &str, max: usize| (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    match key.split(':').collect::<Vec<_>>()[..] {
+        ["nonce", nonce] if id(nonce) => Some(None),
+        ["period", grant, period] if id(grant) && number(period, 20) => Some(None),
+        ["use", grant, n] if id(grant) && number(n, 15) && !n.starts_with('0') => Some(Some((grant, n.parse().ok()?))),
+        _ => None,
+    }
 }
 
 impl PermissionProofVerifier {
@@ -1173,23 +1314,49 @@ impl PermissionProofVerifier {
         Self::default()
     }
 
+    /// Mark uses as spent that another verifier, or this one before a restart, accepted: the
+    /// [`PermissionVerdict::use_keys`] of its verdicts. Before or after [`Self::register_grant`], and
+    /// any number of times. When one key is malformed, none is registered.
+    pub fn register_used<S: AsRef<str>>(&mut self, use_keys: &[S]) -> Result<(), InvalidUseKey> {
+        let parsed = use_keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| parse_use_key(key.as_ref()).ok_or(InvalidUseKey { index }))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.used.extend(use_keys.iter().map(|key| key.as_ref().to_owned()));
+        for (grant, n) in parsed.into_iter().flatten() {
+            let count = self.use_counts.entry(grant.to_owned()).or_insert(0);
+            *count = n.max(*count);
+        }
+        Ok(())
+    }
+
     /// Accept `grant` only if it matches what this relying party requires ([`GrantExpectations`]).
     /// On rejection nothing is registered.
     ///
-    /// A `grant_id` is registered once: a second registration is refused with
-    /// [`PermissionReject::TermsMismatch`], whatever terms it carries. The terms, the use count
-    /// and a revocation recorded for a grant can therefore not be replaced by handing the verifier
-    /// another copy of it.
+    /// While a `grant_id` is registered, a second registration is refused with
+    /// [`PermissionReject::TermsMismatch`], whatever terms it carries. The terms and a revocation
+    /// recorded for a grant can therefore not be replaced by handing the verifier another copy of it.
+    /// What was used under an id stays used, also after the grant has been removed.
+    ///
+    /// Also forgets the registered grants that had ended by the last `now_sec` of
+    /// [`Self::verify_presentation`] or `issued_at_sec` of [`Self::register_issued_request`]; proofs
+    /// for them are then refused as [`PermissionReject::UnknownGrant`]. A grant without an end stays
+    /// until [`Self::remove_grant`].
     pub fn register_grant(
         &mut self,
         grant: ProofPermissionGrant,
         expected: &GrantExpectations,
     ) -> Result<(), PermissionReject> {
+        let now_sec = self.last_now_sec;
+        if self.swept_at_sec.replace(now_sec) != Some(now_sec) {
+            self.grants.retain(|_, g| g.valid_until_sec.is_none_or(|until| now_sec < until));
+            self.issued_requests.retain(|grant_id, _| self.grants.contains_key(grant_id));
+        }
         if self.grants.contains_key(&grant.grant_id) {
             return Err(PermissionReject::TermsMismatch);
         }
         expected.check(&grant)?;
-        self.consumed_counts.entry(grant.grant_id).or_insert(0);
         self.grants.insert(grant.grant_id, grant);
         Ok(())
     }
@@ -1198,20 +1365,21 @@ impl PermissionProofVerifier {
     /// must be 32 fresh random bytes; `req.snapshot` is the pool state the relying party read
     /// (for a historical grant, the pinned snapshot).
     ///
+    /// The request is accepted once per verifier object. Two objects that know the same request would
+    /// each accept its proof once: record [`PermissionVerdict::use_keys`] in a shared table.
+    ///
     /// Requests that expired by `req.issued_at_sec` can never be accepted and are dropped. A grant
     /// with [`MAX_OPEN_REQUESTS_PER_GRANT`] unexpired requests gets no further one.
     pub fn register_issued_request(&mut self, req: &ProofPermissionRequest) -> Result<(), PermissionReject> {
+        self.last_now_sec = req.issued_at_sec;
         let grant = self.grants.get(&req.grant_id).ok_or(PermissionReject::UnknownGrant)?;
         let challenge = compute_permission_challenge(grant, req);
-        self.issued_requests.retain(|_, issued| issued.expires_at_sec > req.issued_at_sec);
-        let open_for_grant = self.issued_requests.values().filter(|issued| issued.grant_id == req.grant_id).count();
-        if open_for_grant >= MAX_OPEN_REQUESTS_PER_GRANT {
+        let open = self.issued_requests.entry(req.grant_id).or_default();
+        open.retain(|_, issued| issued.expires_at_sec > req.issued_at_sec);
+        if open.len() >= MAX_OPEN_REQUESTS_PER_GRANT {
             return Err(PermissionReject::TooManyOpenRequests);
         }
-        self.issued_requests.insert(
-            req.request_nonce,
-            IssuedRequest { grant_id: req.grant_id, challenge, expires_at_sec: req.expires_at_sec },
-        );
+        open.insert(req.request_nonce, IssuedRequest { challenge, expires_at_sec: req.expires_at_sec });
         Ok(())
     }
 
@@ -1227,19 +1395,31 @@ impl PermissionProofVerifier {
         }
     }
 
+    /// Forget a grant and its open requests. Returns `false` when the grant is not registered.
+    /// What was used under its id stays used.
+    pub fn remove_grant(&mut self, grant_id: &[u8; 32]) -> bool {
+        self.issued_requests.remove(grant_id);
+        self.grants.remove(grant_id).is_some()
+    }
+
     /// Verify `proof` as the answer to the presented request `req`.
     ///
     /// The grant is the registered one named by `req.grant_id`, and `req` must reproduce a request
     /// this verifier issued. Beyond [`validate_permission_policy`], the proof must be bound to
-    /// `permission_verifier_id(&grant.recipient)`, to `expected_scope_id`, to the challenge
-    /// recomputed from the grant and the issued request, and must expire no earlier than
+    /// `permission_verifier_id(&grant.recipient)`, to `expected_scope_id` (`None` accepts any
+    /// scope and [`PermissionVerdict::scope_id`] says which; the request does not name one), to the
+    /// challenge recomputed from the grant and the issued request, and must expire no earlier than
     /// `current_slot` and no later than
     /// `current_slot + grant.proof_ttl_sec * PERMISSION_MAX_SLOTS_PER_SEC`.
     ///
     /// `now_sec` and `current_slot` are the verifier's own readings of the chain clock; there is
     /// no fallback to a slot named by the presenter. `trusted_snapshot` is the verifier's own read
     /// of the pool (for a historical grant: of the pool as archived at the pinned snapshot), and
-    /// `req.snapshot.slot` may not lie in the future of `current_slot`.
+    /// `req.snapshot.slot` may not lie in the future of `current_slot`. For a live grant the snapshot
+    /// may be at most [`Self::max_snapshot_age_slots`] old. `asset_vaults` must hold the on-chain
+    /// `AssetVault` of the grant's mint; see [`PaymentReceipt::verify_on_chain`].
+    ///
+    /// Record [`PermissionVerdict::use_keys`] before acting on the result.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_presentation(
         &mut self,
@@ -1247,30 +1427,42 @@ impl PermissionProofVerifier {
         proof: &ThresholdBalanceProof,
         forest_roots: &[Digest; FOREST_SUBTREES],
         forest_base_pos: &[u32; FOREST_SUBTREES],
-        expected_scope_id: u32,
+        expected_scope_id: impl Into<Option<u32>>,
         now_sec: u64,
         current_slot: u64,
         trusted_snapshot: &PermissionSnapshot,
-    ) -> Result<(), PermissionReject> {
+        asset_vaults: &[ParsedAssetVault],
+    ) -> Result<PermissionVerdict, PermissionReject> {
+        self.last_now_sec = now_sec;
         let grant = self.grants.get(&req.grant_id).ok_or(PermissionReject::UnknownGrant)?;
         validate_permission_policy(grant, req, &grant.recipient, None, now_sec, trusted_snapshot)?;
         if req.snapshot.slot > current_slot {
             return Err(PermissionReject::SnapshotMismatch);
         }
-        if grant.single_use && self.consumed_nonces.contains(&req.request_nonce) {
+        if grant.snapshot_kind == SnapshotKind::Live
+            && current_slot.saturating_sub(trusted_snapshot.slot) > self.max_snapshot_age_slots
+        {
+            return Err(PermissionReject::SnapshotTooOld);
+        }
+        if !asset_vaults_hold_mint(asset_vaults, grant.epoch, &grant.mint) {
+            return Err(PermissionReject::MintMismatch);
+        }
+        let grant_hex = hex32(&grant.grant_id);
+        let nonce_use = format!("nonce:{}", hex32(&req.request_nonce));
+        if grant.single_use && self.used.contains(&nonce_use) {
             return Err(PermissionReject::AlreadyUsed);
         }
-        let used = *self.consumed_counts.get(&grant.grant_id).unwrap_or(&0);
-        if let Some(limit) = grant.max_uses {
-            if used >= limit {
-                return Err(PermissionReject::LimitReached);
-            }
+        let use_count = self.use_counts.get(&grant_hex).copied().unwrap_or(0);
+        if grant.max_uses.is_some_and(|limit| use_count >= u64::from(limit)) {
+            return Err(PermissionReject::LimitReached);
         }
-        if grant.cadence_sec > 0 && self.consumed_periods.contains(&(grant.grant_id, req.period_index)) {
+        let period_use = format!("period:{grant_hex}:{}", req.period_index);
+        if grant.cadence_sec > 0 && self.used.contains(&period_use) {
             return Err(PermissionReject::PeriodAlreadyUsed);
         }
         let challenge = compute_permission_challenge(grant, req);
-        if self.issued_requests.get(&req.request_nonce).map(|issued| issued.challenge) != Some(challenge) {
+        let issued = self.issued_requests.get(&req.grant_id).and_then(|open| open.get(&req.request_nonce));
+        if issued.map(|issued| issued.challenge) != Some(challenge) {
             return Err(PermissionReject::UnissuedRequest);
         }
         if proof.threshold != grant.min_amount {
@@ -1279,33 +1471,42 @@ impl PermissionProofVerifier {
         let expected = Mode3Expectations {
             program_id: grant.program_id,
             epoch: grant.epoch,
-            asset_id: derive_asset_id(&grant.mint),
+            mint: grant.mint,
             min_threshold: grant.min_amount,
             verifier_id: permission_verifier_id(&grant.recipient),
-            scope_id: expected_scope_id,
+            scope_id: expected_scope_id.into().unwrap_or(proof.scope_id),
             challenge,
             current_slot,
             max_expires_at_slot: current_slot
                 .saturating_add(grant.proof_ttl_sec.saturating_mul(PERMISSION_MAX_SLOTS_PER_SEC)),
         };
-        verify_mode3_threshold_proof(proof, &expected, forest_roots, forest_base_pos, trusted_snapshot)?;
-        let (grant_id, single_use, cadence_sec) = (grant.grant_id, grant.single_use, grant.cadence_sec);
-        if single_use {
-            self.consumed_nonces.insert(req.request_nonce);
+        verify_mode3_threshold_proof(proof, &expected, forest_roots, forest_base_pos, trusted_snapshot, asset_vaults)?;
+        let mut use_keys = Vec::new();
+        if grant.single_use {
+            use_keys.push(nonce_use);
         }
-        if cadence_sec > 0 {
-            self.consumed_periods.insert((grant_id, req.period_index));
+        if grant.cadence_sec > 0 {
+            use_keys.push(period_use);
         }
-        self.consumed_counts.insert(grant_id, used.saturating_add(1));
-        Ok(())
+        if grant.max_uses.is_some() {
+            use_keys.push(format!("use:{grant_hex}:{}", use_count + 1));
+        }
+        self.register_used(&use_keys).expect("the verifier writes well-formed use keys");
+        Ok(PermissionVerdict { scope_id: proof.scope_id, use_keys })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trees::test_vault;
     use crate::AudrenWallet;
     use audren_prover::{HostSha256, RedundantForestClient};
+
+    /// The on-chain vault of native SOL in `epoch`.
+    fn sol_vault(epoch: u32) -> [ParsedAssetVault; 1] {
+        [test_vault(epoch, 0, &[0; 32], &[0; 32])]
+    }
 
     fn make_snap(
         slot: u64,
@@ -1442,7 +1643,7 @@ mod tests {
             Mode3Expectations {
                 program_id: self.grant.program_id,
                 epoch: self.grant.epoch,
-                asset_id: derive_asset_id(&self.mint),
+                mint: self.mint,
                 min_threshold: self.grant.min_amount,
                 verifier_id: permission_verifier_id(&self.grant.recipient),
                 scope_id: DEFAULT_PERMISSION_SCOPE_ID,
@@ -1477,6 +1678,18 @@ mod tests {
             now_sec: u64,
             current_slot: u64,
         ) -> Result<(), PermissionReject> {
+            self.verdict(verifier, req, proof, Some(scope_id), now_sec, current_slot).map(|_| ())
+        }
+
+        fn verdict(
+            &self,
+            verifier: &mut PermissionProofVerifier,
+            req: &ProofPermissionRequest,
+            proof: &ThresholdBalanceProof,
+            scope_id: Option<u32>,
+            now_sec: u64,
+            current_slot: u64,
+        ) -> Result<PermissionVerdict, PermissionReject> {
             verifier.verify_presentation(
                 req,
                 proof,
@@ -1486,6 +1699,7 @@ mod tests {
                 now_sec,
                 current_slot,
                 &self.snap,
+                &sol_vault(0),
             )
         }
     }
@@ -1502,8 +1716,7 @@ mod tests {
             nonce[8..].copy_from_slice(&grant_id[8..]);
             ProofPermissionRequest { grant_id, request_nonce: nonce, ..fx.req.clone() }
         };
-        while verifier.issued_requests.values().filter(|r| r.grant_id == fx.grant.grant_id).count() < MAX_OPEN_REQUESTS_PER_GRANT {
-            let n = verifier.issued_requests.len();
+        for n in 1..MAX_OPEN_REQUESTS_PER_GRANT {
             verifier.register_issued_request(&request(fx.grant.grant_id, n)).unwrap();
         }
         let one_more = request(fx.grant.grant_id, 9_999);
@@ -1517,7 +1730,8 @@ mod tests {
             ..one_more
         };
         verifier.register_issued_request(&later).unwrap();
-        assert_eq!(verifier.issued_requests.len(), 1);
+        let open = |grant: &ProofPermissionGrant| verifier.issued_requests[&grant.grant_id].len();
+        assert_eq!((open(&fx.grant), open(&other)), (1, 1));
     }
 
     #[test]
@@ -1562,7 +1776,7 @@ mod tests {
         imt_spent.insert(HostSha256, &proof.nf1).unwrap();
         let s_spent = make_snap(105, 0, &fx.forest, &imt_spent, &[proof.nf1[0]]);
         assert_eq!(
-            verify_mode3_threshold_proof(&proof, &fx.expectations(), &roots0, &bp0, &s_spent),
+            verify_mode3_threshold_proof(&proof, &fx.expectations(), &roots0, &bp0, &s_spent, &sol_vault(0)),
             Err(Mode3Reject::NotProvenUnspent)
         );
 
@@ -1675,6 +1889,11 @@ mod tests {
             let req = ProofPermissionRequest { grant_id: grant.grant_id, ..fx.req.clone() };
             assert_eq!(v.register_issued_request(&req), Err(PermissionReject::UnknownGrant));
         }
+        // A purpose is text the wallet side chooses, so its length is bounded.
+        let any_purpose = GrantExpectations { purpose: None, ..terms.clone() };
+        let with_purpose = |bytes: usize| ProofPermissionGrant { purpose: "é".repeat(bytes / 2) + &"x".repeat(bytes % 2), ..g.clone() };
+        assert_eq!(any_purpose.check(&with_purpose(MAX_PERMISSION_PURPOSE_LEN)), Ok(()));
+        assert_eq!(any_purpose.check(&with_purpose(1_025)), Err(PermissionReject::PurposeMismatch));
         // A relying party that states no minimum accepts nothing.
         assert_eq!(
             GrantExpectations { min_amount: 0, ..terms.clone() }.check(&fx.grant),
@@ -1769,6 +1988,228 @@ mod tests {
         assert_eq!(fx.present(&mut verifier, &fx.req, &proof, 1, t0 + 5, SNAP_SLOT), Ok(()));
     }
 
+    /// The use keys of a verdict are what a relying party stores so that another instance, or the
+    /// same one after a restart, does not accept the use again. Their text is shared by all SDKs.
+    #[test]
+    fn accepted_presentations_stay_accepted_once_across_restarts_and_instances() {
+        let fx = fixture();
+        let t0 = fx.t0;
+        let vid = permission_verifier_id(&fx.grant.recipient);
+        let id = "aa".repeat(32);
+        let proof = fx.prove(&vid, DEFAULT_PERMISSION_SCOPE_ID, SNAP_SLOT + 600, 9);
+        let mut first = fx.verifier();
+        let verdict = fx.verdict(&mut first, &fx.req, &proof, None, t0 + 5, SNAP_SLOT).unwrap();
+        assert_eq!(verdict.scope_id, DEFAULT_PERMISSION_SCOPE_ID);
+        assert_eq!(verdict.use_keys, [format!("nonce:{}", "bb".repeat(32)), format!("period:{id}:0"), format!("use:{id}:1")]);
+
+        // A second instance adopted the same request and was given the first one's keys.
+        let mut second = fx.verifier();
+        second.register_used(&verdict.use_keys).unwrap();
+        assert_eq!(fx.present(&mut second, &fx.req, &proof, 1, t0 + 5, SNAP_SLOT), Err(PermissionReject::AlreadyUsed));
+
+        // Each limit alone survives a restart, whether the keys or the grant are registered first.
+        let base = ProofPermissionGrant { single_use: false, cadence_sec: 0, max_uses: None, ..fx.grant.clone() };
+        let terms = GrantExpectations { single_use: false, ..fx.relying_party_terms() };
+        let limits = [
+            (ProofPermissionGrant { max_uses: Some(1), ..base.clone() }, format!("use:{id}:1"), PermissionReject::LimitReached),
+            (ProofPermissionGrant { cadence_sec: 3_600, ..base.clone() }, format!("period:{id}:0"), PermissionReject::PeriodAlreadyUsed),
+        ];
+        let answer = |v: &mut PermissionProofVerifier, grant: &ProofPermissionGrant, nonce: [u8; 32], seed: u8| {
+            let req = ProofPermissionRequest { request_nonce: nonce, ..fx.req.clone() };
+            v.register_issued_request(&req).unwrap();
+            let proof = fx.prove_for(grant, &req, &vid, DEFAULT_PERMISSION_SCOPE_ID, SNAP_SLOT + 600, seed);
+            fx.verdict(v, &req, &proof, None, t0 + 5, SNAP_SLOT).map(|v| v.use_keys)
+        };
+        for (grant, key, want) in limits {
+            let mut before = PermissionProofVerifier::new();
+            before.register_grant(grant.clone(), &terms).unwrap();
+            assert_eq!(answer(&mut before, &grant, [1; 32], 1), Ok(vec![key.clone()]));
+            for keys_first in [true, false] {
+                let mut after = PermissionProofVerifier::new();
+                if keys_first {
+                    after.register_used(&[&key]).unwrap();
+                }
+                after.register_grant(grant.clone(), &terms).unwrap();
+                if !keys_first {
+                    after.register_used(&[&key, &key]).unwrap();
+                }
+                assert_eq!(answer(&mut after, &grant, [2; 32], 2), Err(want.clone()));
+            }
+        }
+        // A grant without limits uses nothing up.
+        let mut unlimited = PermissionProofVerifier::new();
+        unlimited.register_grant(base.clone(), &terms).unwrap();
+        assert_eq!(answer(&mut unlimited, &base, [3; 32], 3), Ok(vec![]));
+    }
+
+    #[test]
+    fn use_keys_are_registered_all_or_none_and_a_count_never_falls() {
+        let id = "0a".repeat(32);
+        let mut v = PermissionProofVerifier::new();
+        let count = |v: &PermissionProofVerifier| v.use_counts.get(&id).copied();
+        let good = format!("use:{id}:7");
+        for bad in [
+            String::new(),
+            format!("use:{id}:0"),
+            format!("use:{id}:07"),
+            format!("use:{id}:1234567890123456"),
+            format!("use:{id}"),
+            format!("use:{id}:7:1"),
+            format!("use:{id}:+7"),
+            format!("USE:{id}:7"),
+            format!("use:{}:7", id.to_uppercase()),
+            format!("nonce:{id}:1"),
+            format!("nonce:{}", &id[1..]),
+            format!("period:{id}:"),
+            format!("period:{id}:123456789012345678901"),
+            format!(" nonce:{id}"),
+            format!("nonce:{id}\n"),
+        ] {
+            assert_eq!(v.register_used(&[&good, &bad]), Err(InvalidUseKey { index: 1 }), "{bad:?}");
+            assert!(v.used.is_empty() && count(&v).is_none());
+        }
+        v.register_used(&[good, format!("nonce:{id}"), format!("period:{id}:{}", u64::MAX)]).unwrap();
+        assert_eq!((v.used.len(), count(&v)), (3, Some(7)));
+        v.register_used(&[format!("use:{id}:3")]).unwrap();
+        assert_eq!(count(&v), Some(7));
+    }
+
+    #[test]
+    fn a_grant_that_ended_or_was_removed_is_forgotten_but_its_uses_are_not() {
+        let fx = fixture();
+        let t0 = fx.t0;
+        let vid = permission_verifier_id(&fx.grant.recipient);
+        let proof = fx.prove(&vid, DEFAULT_PERMISSION_SCOPE_ID, SNAP_SLOT + 600, 9);
+        let mut v = fx.verifier();
+        assert_eq!(fx.present(&mut v, &fx.req, &proof, 1, t0 + 5, SNAP_SLOT), Ok(()));
+        assert!(v.remove_grant(&fx.grant.grant_id) && !v.remove_grant(&fx.grant.grant_id));
+        assert!(v.issued_requests.is_empty());
+        assert_eq!(fx.present(&mut v, &fx.req, &proof, 1, t0 + 5, SNAP_SLOT), Err(PermissionReject::UnknownGrant));
+        // Agreed again under the same id: the request that was answered stays answered.
+        v.register_grant(fx.grant.clone(), &fx.relying_party_terms()).unwrap();
+        v.register_issued_request(&fx.req).unwrap();
+        assert_eq!(fx.present(&mut v, &fx.req, &proof, 1, t0 + 5, SNAP_SLOT), Err(PermissionReject::AlreadyUsed));
+
+        // Registering a grant forgets every one that had ended by the relying party's clock.
+        let terms = fx.relying_party_terms();
+        let grant = |id: u8, until: Option<u64>| ProofPermissionGrant { grant_id: [id; 32], valid_until_sec: until, ..fx.grant.clone() };
+        v.register_grant(grant(1, Some(t0 + 60)), &terms).unwrap();
+        v.register_grant(grant(2, None), &terms).unwrap();
+        let at = |id: u8, issued_at_sec: u64| ProofPermissionRequest { grant_id: [id; 32], request_nonce: [id; 32], issued_at_sec, ..fx.req.clone() };
+        v.register_issued_request(&at(1, t0 + 59)).unwrap();
+        v.register_grant(grant(3, None), &terms).unwrap();
+        assert_eq!((v.grants.len(), v.issued_requests.contains_key(&[1; 32])), (4, true));
+        assert_eq!(fx.present(&mut v, &fx.req, &proof, 1, t0 + 60, SNAP_SLOT), Err(PermissionReject::AlreadyUsed));
+        v.register_grant(grant(4, None), &terms).unwrap();
+        assert_eq!((v.grants.len(), v.issued_requests.contains_key(&[1; 32])), (4, false));
+        assert_eq!(v.register_issued_request(&at(1, t0)), Err(PermissionReject::UnknownGrant));
+    }
+
+    #[test]
+    fn a_live_snapshot_may_be_3000_slots_old_and_the_scope_is_reported() {
+        let fx = fixture();
+        let t0 = fx.t0;
+        let vid = permission_verifier_id(&fx.grant.recipient);
+        let oldest = SNAP_SLOT + DEFAULT_MAX_SNAPSHOT_AGE_SLOTS;
+        assert_eq!(oldest, 3_100);
+        let proof = fx.prove(&vid, 7, oldest + 600, 9);
+        let try_at = |v: &mut PermissionProofVerifier, scope: Option<u32>, slot: u64| {
+            fx.verdict(v, &fx.req, &proof, scope, t0 + 5, slot).map(|v| v.scope_id)
+        };
+        assert_eq!(try_at(&mut fx.verifier(), Some(7), oldest), Ok(7));
+        assert_eq!(try_at(&mut fx.verifier(), Some(7), oldest + 1), Err(PermissionReject::SnapshotTooOld));
+        let mut patient = fx.verifier();
+        patient.max_snapshot_age_slots += 1;
+        assert_eq!(try_at(&mut patient, Some(7), oldest + 1), Ok(7));
+        assert_eq!(try_at(&mut fx.verifier(), None, oldest), Ok(7), "no scope required: the verdict says which");
+        assert_eq!(try_at(&mut fx.verifier(), Some(1), oldest), Err(PermissionReject::ScopeMismatch));
+    }
+
+    /// Two mints can share the 62-bit id a commitment and a proof carry. Only the vault tells them apart.
+    #[test]
+    fn nothing_is_accepted_as_a_token_without_the_vault_of_its_mint() {
+        let fx = fixture();
+        let receipt = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.mint);
+        let leaf = digest_to_bytes(&fx.cm);
+        let bundle = SelectiveDisclosureBundle::new("Audit", vec![receipt.clone()], 1).unwrap();
+        let proof = fx.prove(&permission_verifier_id(&fx.grant.recipient), DEFAULT_PERMISSION_SCOPE_ID, SNAP_SLOT + 600, 9);
+        let (roots, bp) = (fx.forest.forest_roots(), fx.forest.forest_base_pos());
+        let results = |vaults: &[ParsedAssetVault]| {
+            let bundled = bundle.verify_on_chain(0, &[fx.cm], vaults);
+            assert_eq!(bundled.failed_index, if bundled.ok { None } else { Some(0) });
+            let permitted = fx.verifier().verify_presentation(
+                &fx.req, &proof, &roots, &bp, None, fx.t0 + 5, SNAP_SLOT, &fx.snap, vaults,
+            );
+            assert!(matches!(permitted, Ok(_) | Err(PermissionReject::MintMismatch)));
+            let proved = verify_mode3_threshold_proof(&proof, &fx.expectations(), &roots, &bp, &fx.snap, vaults);
+            assert!(matches!(proved, Ok(()) | Err(Mode3Reject::MintNotConfirmed)));
+            [receipt.verify_on_chain(&leaf, vaults), bundled.ok, permitted.is_ok(), proved.is_ok()]
+        };
+        let another = test_vault(0, 1, &[9; 32], &[9; 32]);
+        assert_eq!(results(&sol_vault(0)), [true; 4]);
+        assert_eq!(results(&[another.clone(), sol_vault(0)[0].clone()]), [true; 4]);
+        let refused = [
+            vec![],
+            vec![another],
+            sol_vault(1).to_vec(),
+            // The vault of a mint made to have the same id.
+            vec![test_vault(0, 1, &fx.mint, &[9; 32])],
+            vec![test_vault(0, 1, &fx.mint, &fx.mint)],
+        ];
+        for vaults in refused {
+            assert_eq!(results(&vaults), [false; 4], "{vaults:?}");
+        }
+    }
+
+    /// A two-note proof over an unspent dust note and a large note that was already spent cannot
+    /// be passed off as fresh by leaving its second nullifier out, blank or duplicated.
+    #[test]
+    fn a_spent_second_note_cannot_be_hidden_by_the_shape_of_the_proof() {
+        let wallet = AudrenWallet::from_seed([0x42u8; 32]);
+        let asset = derive_asset_id(&[0u8; 32]);
+        let notes = [(5u64, [1u8; 1]), (AMOUNT, [2u8; 1])].map(|(amount, tag)| {
+            let rho = audren_prover::digest_from_seed(HostSha256, b"shape|", &tag);
+            (amount, rho, hash_note_u64(&wallet.owner_pk(), &rho, amount, asset))
+        });
+        let forest = RedundantForestClient::from_leaf_commitments(&notes.map(|(_, _, cm)| cm)).unwrap();
+        let nf = |i: usize| digest_to_bytes(&audren_prover::hash_nullifier(&wallet.nk(), &notes[i].1, i as u32));
+        let witness = |i: usize| {
+            forest.witness_for(wallet.spend_sk(), wallet.nk(), notes[i].1, notes[i].0, asset, i as u32)
+        };
+        let exp = Mode3Expectations {
+            program_id: DEFAULT_PROGRAM_ID,
+            epoch: 0,
+            mint: [0; 32],
+            min_threshold: AMOUNT,
+            verifier_id: [7; 32],
+            scope_id: 1,
+            challenge: [8; 32],
+            current_slot: SNAP_SLOT,
+            max_expires_at_slot: SNAP_SLOT + 600,
+        };
+        let unspent = ImtClient::new();
+        let proof = generate_mode3_threshold_proof(
+            &exp.program_id, 0, &forest.forest_roots(), &forest.forest_base_pos(), &unspent, witness(0), Some(witness(1)),
+            AMOUNT, SNAP_SLOT + 600, &exp.verifier_id, 1, exp.challenge, [9; 32],
+        )
+        .unwrap();
+        assert_eq!((proof.nf1, proof.nf2), (nf(0), Some(nf(1))));
+        let check = |p: &ThresholdBalanceProof, imt: &ImtClient| {
+            let snap = make_snap(SNAP_SLOT, 0, &forest, imt, &[nf(0)[0], nf(1)[0]]);
+            verify_mode3_threshold_proof(p, &exp, &forest.forest_roots(), &forest.forest_base_pos(), &snap, &sol_vault(0))
+        };
+        assert_eq!(check(&proof, &unspent), Ok(()));
+
+        let mut spent = ImtClient::new();
+        spent.insert(HostSha256, &nf(1)).unwrap();
+        assert!(check(&proof, &spent).is_err());
+        let hidden = |nf2: Option<[u8; 32]>| ThresholdBalanceProof { nf2, imt_proof_2: None, ..proof.clone() };
+        assert_eq!(check(&hidden(None), &spent), Err(Mode3Reject::CryptoFailed));
+        assert_eq!(check(&hidden(Some([0; 32])), &spent), Err(Mode3Reject::CryptoFailed));
+        assert_eq!(check(&hidden(Some(nf(0))), &spent), Err(Mode3Reject::MalformedProof));
+        assert_eq!(check(&hidden(Some(nf(1))), &spent), Err(Mode3Reject::MalformedProof));
+    }
+
     #[test]
     fn a_historical_grant_verifies_only_against_the_relying_partys_own_pinned_snapshot() {
         let fx = fixture();
@@ -1792,7 +2233,7 @@ mod tests {
         let live = make_snap(SNAP_SLOT + 50, 0, &later, &fx.imt, &[proof.nf1[0]]);
         assert_eq!(
             verifier.verify_presentation(
-                &fx.req, &proof, &later.forest_roots(), &later.forest_base_pos(), 1, t0 + 5, SNAP_SLOT + 60, &live,
+                &fx.req, &proof, &later.forest_roots(), &later.forest_base_pos(), 1, t0 + 5, SNAP_SLOT + 60, &live, &sol_vault(0),
             ),
             Err(PermissionReject::SnapshotMismatch)
         );
@@ -1819,7 +2260,7 @@ mod tests {
         let roots = fx.forest.forest_roots();
         let bp = fx.forest.forest_base_pos();
         let check = |p: &ThresholdBalanceProof, e: &Mode3Expectations| {
-            verify_mode3_threshold_proof(p, e, &roots, &bp, &fx.snap)
+            verify_mode3_threshold_proof(p, e, &roots, &bp, &fx.snap, &[sol_vault(0)[0].clone(), test_vault(0, 1, &[9; 32], &[9; 32])])
         };
         let exp = fx.expectations();
         assert_eq!(check(&proof, &exp), Ok(()));
@@ -1830,7 +2271,7 @@ mod tests {
         let cases: Vec<(Mode3Expectations, Mode3Reject)> = vec![
             (Mode3Expectations { program_id: [7u8; 32], ..exp.clone() }, Mode3Reject::ProgramMismatch),
             (Mode3Expectations { epoch: 1, ..exp.clone() }, Mode3Reject::EpochMismatch),
-            (Mode3Expectations { asset_id: derive_asset_id(&[9u8; 32]), ..exp.clone() }, Mode3Reject::AssetMismatch),
+            (Mode3Expectations { mint: [9u8; 32], ..exp.clone() }, Mode3Reject::AssetMismatch),
             (
                 Mode3Expectations { min_threshold: fx.grant.min_amount + 1, ..exp.clone() },
                 Mode3Reject::ThresholdBelowMinimum,
@@ -1927,19 +2368,24 @@ mod tests {
         let real = PaymentReceipt::build_with_ref(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.mint, *b"INV-2026-01");
         let real_leaf = digest_to_bytes(&fx.cm);
         assert!(real.is_preimage_consistent());
-        assert!(real.verify_on_chain(&real_leaf));
+        assert!(real.verify_on_chain(&real_leaf, &sol_vault(0)));
 
         // A receipt for a note that was never deposited: perfectly self-consistent, and false
         // against every real leaf.
         let fake_rho = audren_prover::digest_from_seed(HostSha256, b"fake|", &[1]);
         let fabricated = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fake_rho, 1_000_000_000_000, fx.mint);
         assert!(fabricated.is_preimage_consistent());
-        assert!(!fabricated.verify_on_chain(&real_leaf));
+        assert!(!fabricated.verify_on_chain(&real_leaf, &sol_vault(0)));
 
         let mut tampered = real.clone();
         tampered.amount += 1;
         assert!(!tampered.is_preimage_consistent());
-        assert!(!tampered.verify_on_chain(&real_leaf));
+        assert!(!tampered.verify_on_chain(&real_leaf, &sol_vault(0)));
+
+        // A note of zero can exist on chain, but a receipt for it proves no payment.
+        let nothing = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fake_rho, 0, fx.mint);
+        assert!(nothing.is_preimage_consistent());
+        assert!(!nothing.verify_on_chain(&nothing.commitment, &sol_vault(0)));
 
         // Scoped Single-TX View Key (`audtx1…`) round trip + single-LeafPage verification.
         let sig64 = [0x3cu8; 64];
@@ -1960,12 +2406,12 @@ mod tests {
         lp[..8].copy_from_slice(&MAGIC_LEAF);
         lp[16..18].copy_from_slice(&1u16.to_le_bytes()); // epoch = 0, page_id = 0, count = 1
         lp[LEAF_PAGE_HDR..LEAF_PAGE_HDR + 32].copy_from_slice(&real_leaf);
-        assert!(decoded.receipt.verify_against_leaf_page(&lp));
-        assert!(!fabricated.verify_against_leaf_page(&lp));
+        assert!(decoded.receipt.verify_against_leaf_page(&lp, &sol_vault(0)));
+        assert!(!fabricated.verify_against_leaf_page(&lp, &sol_vault(0)));
         // An address that merely holds lamports has no page data.
-        assert!(!decoded.receipt.verify_against_leaf_page(&[]));
+        assert!(!decoded.receipt.verify_against_leaf_page(&[], &sol_vault(0)));
         lp[LEAF_PAGE_HDR] ^= 0xff;
-        assert!(!decoded.receipt.verify_against_leaf_page(&lp));
+        assert!(!decoded.receipt.verify_against_leaf_page(&lp, &sol_vault(0)));
     }
 
     #[test]
@@ -1977,10 +2423,10 @@ mod tests {
         let leaves = [fx.cm];
 
         let honest = SelectiveDisclosureBundle::new("Audit", vec![real.clone()], 1).unwrap();
-        let v = honest.verify_on_chain(0, &leaves);
+        let v = honest.verify_on_chain(0, &leaves, &sol_vault(0));
         assert!(v.ok && v.verified_count == 1);
         assert_eq!(v.totals_by_mint.get(&fx.mint).copied(), Some(AMOUNT as u128));
-        assert!(!honest.verify_on_chain(1, &leaves).ok, "ledger of another epoch");
+        assert!(!honest.verify_on_chain(1, &leaves, &sol_vault(1)).ok, "ledger of another epoch");
 
         // Self-consistent but never paid: passes the preimage check, fails on-chain verification.
         let forged = SelectiveDisclosureBundle::new("Audit", vec![fabricated], 1).unwrap();
@@ -1988,7 +2434,7 @@ mod tests {
             forged.check_preimage_consistency().unwrap().get(&fx.mint).copied(),
             Some(9_000_000_000_000u128)
         );
-        let v = forged.verify_on_chain(0, &leaves);
+        let v = forged.verify_on_chain(0, &leaves, &sol_vault(0));
         assert!(!v.ok && v.verified_count == 0 && v.totals_by_mint.is_empty());
         assert_eq!(v.failed_index, Some(0));
 
@@ -1998,9 +2444,32 @@ mod tests {
             old.check_preimage_consistency().unwrap_err().reason,
             "Unsupported selective disclosure bundle version"
         );
-        assert!(!old.verify_on_chain(0, &leaves).ok);
+        assert!(!old.verify_on_chain(0, &leaves, &sol_vault(0)).ok);
         let current = SelectiveDisclosureBundle::from_received(SELECTIVE_DISCLOSURE_BUNDLE_VERSION, "Audit", vec![real.clone()], 1);
-        assert!(current.verify_on_chain(0, &leaves).ok);
+        assert!(current.verify_on_chain(0, &leaves, &sol_vault(0)).ok);
+
+        // Spaces around a label do not count towards its 64 bytes, as in the TypeScript SDK.
+        let label = "a".repeat(64);
+        assert_eq!(SelectiveDisclosureBundle::new(format!(" {label} "), vec![real.clone()], 1).unwrap().label, label);
+        for (text, ok) in [(format!("{label} "), true), (format!("{label}a"), false), ("  ".into(), false)] {
+            let b = SelectiveDisclosureBundle::from_received(SELECTIVE_DISCLOSURE_BUNDLE_VERSION, text, vec![real.clone()], 1);
+            assert_eq!(b.check_preimage_consistency().is_ok(), ok);
+        }
+
+        // A view key is read from the link it is shared as.
+        let key = real.encode_tx_view_key("devnet", &[7; 32], None).unwrap();
+        for text in [
+            key.clone(),
+            format!(" https://audren.xyz/demo/?mode=permissions&view=verify#verify={key}\n"),
+            format!("https://audren.xyz/demo/?verify={key}&view=verify"),
+            format!("https://audren.xyz/demo/#VERIFY={}", key.to_uppercase()),
+        ] {
+            let read = PaymentReceipt::decode_tx_view_key(&text);
+            assert_eq!(read.map(|d| d.receipt.commitment), Some(real.commitment), "{text}");
+        }
+        for text in ["https://audren.xyz/demo/#verify=audtx1", "#verify=", "é#verify=audtx1é"] {
+            assert!(PaymentReceipt::decode_tx_view_key(text).is_none());
+        }
 
         let dup = SelectiveDisclosureBundle::from_received(SELECTIVE_DISCLOSURE_BUNDLE_VERSION, "Audit", vec![real.clone(), real], 1);
         assert_eq!(dup.check_preimage_consistency().unwrap_err().failed_index, Some(1));

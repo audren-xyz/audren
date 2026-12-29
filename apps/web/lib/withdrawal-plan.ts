@@ -1068,14 +1068,6 @@ export function walletRestoreGenLockName(walletId: string): string {
 const PENDING_DEFI_TICKETS_KEY = "audren_demo_defi_tickets_v2";
 
 /**
- * Separates Devnet and Mainnet Spending Card derivations into disjoint nonce domains so a
- * WOTS+ signature broadcast on Devnet can never match or replay against a Mainnet Card PDA.
- */
-export function clusterCardNonceOffset(cluster: "mainnet-beta" | "devnet"): number {
-  return cluster === "devnet" ? 1_000_000 : 0;
-}
-
-/**
  * Computes exact Direct Self-Pay temporary burner funding in lamports from the live Solana
  * rent-per-byte rate and every temporary or rollover account the session may initialize
  * (ProofBuf, ProofState, LeafPage 8,256 B, CompactMemoPage 8,256 B, CiphertextPage 9,600 B,
@@ -1105,9 +1097,18 @@ export function computeDirectSelfPayFundingLamports(params: {
 
 /**
  * Why Solana would refuse this payment of SOL, or null. An address that holds nothing yet must receive at least
- * the rent minimum of an empty account (`minimum`) in its first payment.
+ * the rent minimum of an empty account (`minimum`) in its first payment. SOL sent to an account of the Audren
+ * program itself (`programAccount`), such as a closed Card, may not be movable by anyone.
  */
-export function firstSolPaymentRefusal(p: { lamports: bigint; recipientExists: boolean; minimum: bigint }): string | null {
+export function firstSolPaymentRefusal(p: {
+  lamports: bigint;
+  recipientExists: boolean;
+  minimum: bigint;
+  programAccount?: boolean;
+}): string | null {
+  if (p.programAccount) {
+    return "This address is a Spending Card or another Audren account, not a Solana wallet, and SOL sent there could be lost. Enter a wallet address. To load a Card, use the Card tab. Nothing was sent.";
+  }
   if (p.recipientExists || p.lamports >= p.minimum) return null;
   return `The recipient's Solana wallet is empty, and Solana accepts no first payment below ${formatTokenAmount(p.minimum, 9)} SOL. Nothing was sent.`;
 }
@@ -1267,6 +1268,19 @@ export function advanceWalletRestoreGeneration(
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/**
+ * Starts the restore of a seed or backup by advancing the restore generation, or throws, and then the restore must
+ * stop: without the new generation this browser would still take Cards it made earlier for its own, and could sign
+ * with a one-time key that another device has used meanwhile. Without any storage no Card is ever payable here, so
+ * there is nothing to invalidate.
+ */
+export function startWalletRestore(storage: InspectableCardStorage | null): void {
+  if (!storage || advanceWalletRestoreGeneration(storage).ok) return;
+  throw new Error(
+    "Nothing was restored, because this browser could not store the record that keeps older Spending Cards from signing twice. Your funds are safe. Free some browser storage or use another browser, then restore again.",
+  );
 }
 
 export type CardProvenanceRead =
@@ -1613,7 +1627,7 @@ export function verifyDiscoveredCardOwnership(params: {
   if (!bytesEqual(expectedCfgHash, p.configHash)) {
     return { ok: false, reason: "On-chain configHash does not match derived Card parameters." };
   }
-  const expectedPda = cardPda(pid, expectedCardId, expectedCfgHash).address;
+  const expectedPda = signer.bindToCard({ ...p, mintKey, programId: pid });
   if (expectedPda !== params.cardPdaAddress) {
     return { ok: false, reason: "Card address does not match canonical PDA for these parameters." };
   }

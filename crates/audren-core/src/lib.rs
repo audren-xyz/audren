@@ -483,6 +483,9 @@ pub const WOTS_CHAINS: usize = 35; // 32 message nibbles + 3 checksum nibbles
 pub const WOTS_SIG_LEN: usize = WOTS_CHAINS * WOTS_N; // 560 B
 pub const CARD_PROOF_LEN: usize = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 896 B
 pub const CARD_RECLAIM_SIG_LEN: usize = 16 + WOTS_SIG_LEN; // 576 B
+/// `0x11 CardReclaim` `mode = 2` (sweep SOL from a closed card to its `reclaim_dest`) instruction length:
+/// `[0x11, 2, card_bump(1), asset_kind(1), card_id(32), mint(32), wots_root(32), recovery_root(32), inactivity_slots(8)]`.
+pub const CARD_SWEEP_CLOSED_LEN: usize = 140;
 
 /// Bech32m address & viewing-key HRPs & version byte (`0x01`).
 pub const HRP_ADDRESS_COMPACT: &str = "aud";

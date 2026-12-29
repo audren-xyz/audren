@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { buildSystemTransferIx, generateEd25519Signer } from "@audren-xyz/sdk";
 import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
 const {
@@ -14,6 +15,7 @@ const {
   SWAP_OUTCOME_WAIT_MS,
   readSwapOutcome,
   createSelfPayGate,
+  settleSelfPaidSpend,
   createSessionRecordStore,
   describeUnknownOutcome,
   discardInDoubtSpends,
@@ -40,6 +42,7 @@ const {
   watchUnresolvedPayments,
 } = await loadLib("settlement");
 const { WalletGateway } = await loadLib("gateway-fee");
+const { explainOperationError } = await loadLib("gateway-url");
 
 const NF_A = "aa".repeat(32);
 const NF_B = "bb".repeat(32);
@@ -599,6 +602,79 @@ test("A self-paid payment the wallet's own RPC confirmed has landed, whether or 
   assert.equal(second.outcome, "landed");
   assert.deepEqual(loadInDoubtSpends(retry.storage, SCOPE), []);
   assert.deepEqual((await reconcileInDoubtSpends(retry.deps, null)).announcements, []);
+});
+
+test("A settling transaction refused over a stale witness is replaced until the proof expires", async () => {
+  const { signer } = generateEd25519Signer();
+  const blockhash = "11111111111111111111111111111112";
+  const stale = (sig) => new Error(`Transaction ${sig} failed on-chain: {"InstructionError":[0,{"Custom":7141}]}`);
+  /** `answers[i]` is what attempt i meets: an error to throw, or null when it lands. */
+  const run = async (answers, { validUntilSlot = 1_000n, slots = [], heights = [], now } = {}) => {
+    const log = { heights: [], builds: [], fees: [], signatures: [] };
+    const gate = createSelfPayGate({ onSettlementBroadcast: async (tx) => void log.heights.push(tx.lastValidBlockHeight) });
+    const outcome = await settleSelfPaidSpend({
+      gate,
+      signer,
+      validUntilSlot,
+      config: { computeUnitLimit: 1_000, priorityFeeLamports: 2_000n },
+      sleep: async () => {},
+      now,
+      build: async (retry) => {
+        assert.ok(log.builds.length < 60, "the retries never end");
+        log.builds.push(retry);
+        return [buildSystemTransferIx({ from: signer.publicKey, to: signer.publicKey, lamports: 1n })];
+      },
+      rpc: {
+        getLatestBlockhash: async () => ({ blockhash, lastValidBlockHeight: heights[log.signatures.length] ?? 500 + log.signatures.length }),
+        getSlot: async () => slots[log.signatures.length - 1] ?? 100,
+        sendRawTransaction: async (wire, opts) => {
+          // The u64 priority fee is the first config value, right behind the account list.
+          log.fees.push(new DataView(wire.buffer, wire.byteOffset).getBigUint64(42 + 32 * wire[41], true));
+          log.signatures.push(opts.expectedSignature);
+          const answer = answers[log.signatures.length - 1];
+          if (answer) throw answer === "stale" ? stale(opts.expectedSignature) : answer;
+          return opts.expectedSignature;
+        },
+        confirmTransaction: async () => ({ slot: 77 }),
+      },
+    }).catch((error) => ({ error }));
+    return { outcome, log };
+  };
+
+  const landed = await run(["stale", "stale", "stale", null]);
+  assert.deepEqual(landed.outcome, { signature: landed.log.signatures[3], slot: 77 });
+  assert.deepEqual(landed.log.builds, [false, true, true, true], "every replacement asks for a fresh witness");
+  assert.deepEqual(landed.log.fees, [2_000n, 4_000n, 8_000n, 16_000n]);
+  assert.deepEqual(landed.log.heights, [500n, 501n, 502n, 503n], "each replacement is recorded before it is signed");
+
+  // An RPC that names a lower height cannot shorten the time in which an earlier transaction may still land.
+  assert.deepEqual((await run(["stale", null], { heights: [500, 400] })).log.heights, [500n, 500n]);
+  // A preflight refusal has the same code in another notation.
+  assert.equal((await run([new Error("Transaction simulation failed: custom program error: 0x1be5"), null])).outcome.slot, 77);
+
+  const expired = await run(Array(9).fill("stale"), { slots: [100, 500, 990] });
+  assert.match(expired.outcome.error.message, /7141/);
+  assert.equal(expired.log.signatures.length, 3, "nothing is signed once the proof is about to expire");
+
+  // An RPC whose slot stands still cannot keep the wallet signing: the tries and the time have limits of their own.
+  const stopped = await run(Array(80).fill("stale"));
+  assert.equal(stopped.log.signatures.length, 8);
+  assert.match(explainOperationError(stopped.outcome.error), /^Solana refused it 8 times because other payments changed the ledger first, so the wallet stopped trying\.$/);
+  // The time runs out while a refusal is awaited, or while the ledger is read again: nothing is signed after it.
+  for (const [startsAt, step, signed] of [[0, 50_000, 2], [0, 130_000, 1], [0, 30_000, 2]]) {
+    let clock = startsAt;
+    const slow = await run(Array(80).fill("stale"), { now: () => (clock += step) });
+    assert.equal(slow.log.signatures.length, signed, `a clock that moves ${step} ms at every look`);
+    assert.match(slow.outcome.error.message, new RegExp(`refused it ${signed} time`));
+    assert.match(explainOperationError(slow.outcome.error), /so the wallet stopped trying/);
+    assert.equal(slow.log.heights.length, signed, "a replacement that is not signed is not recorded either");
+  }
+
+  for (const other of [new Error('failed on-chain: {"InstructionError":[0,{"Custom":7107}]}'), new Error("confirmation timed out after 60000 ms")]) {
+    const once = await run([other, null]);
+    assert.equal(once.outcome.error, other);
+    assert.equal(once.log.signatures.length, 1);
+  }
 });
 
 test("On the self-paid route the payment is recorded before its first proof upload, and the signer settles once", async () => {

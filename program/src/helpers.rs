@@ -1453,6 +1453,83 @@ pub fn spl_close_account(
     invoke_signed(&ix, &[acc, dst, auth], signers)
 }
 
+/// Moves `amount` from an escrow token account into the pool's own vault account, signed by the escrow PDA, and
+/// returns what the vault really received (less than `amount` when the mint charges a transfer fee).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn sweep_escrow_to_vault(
+    token_prog: &AccountView,
+    escrow_ata: &AccountView,
+    mint: &AccountView,
+    vault_ata: &AccountView,
+    escrow_auth: &AccountView,
+    vm: &VaultMeta,
+    amount: u64,
+    signers: &[Signer],
+) -> Result<u64, ProgramError> {
+    let before = read_verified_token_balance(vault_ata, &vm.tok_prog_key, &vm.mint_key, None, false)?;
+    spl_transfer_checked(token_prog, escrow_ata, mint, vault_ata, escrow_auth, amount, vm.decimals, signers)?;
+    let after = read_verified_token_balance(vault_ata, &vm.tok_prog_key, &vm.mint_key, None, false)?;
+    after.checked_sub(before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))
+}
+
+/// Refuses to credit an attested vault unless its `deposit_attester` signs, as the account at `idx`
+/// (`[0; 32]` = permissionless vault, no account needed). Every path that mints a note from tokens that come from
+/// outside the vault must call this: `0x03`, `0x05`, `0x0D`/`0x0E` mode 0, and `0x12` with re-shield.
+/// A swap's leftover has its own check, `require_leftover_attester`.
+#[inline(never)]
+pub fn require_deposit_attester(
+    accounts: &[AccountView],
+    idx: usize,
+    deposit_attester: &[u8; 32],
+) -> ProgramResult {
+    if is_all_zero(deposit_attester) {
+        return Ok(());
+    }
+    match accounts.get(idx) {
+        Some(a) if a.is_signer() && a.address().as_ref() == deposit_attester => Ok(()),
+        _ => Err(ProgramError::Custom(ERR_ATTESTER_REQUIRED)),
+    }
+}
+
+/// The source vault's side of `require_deposit_attester`, for the note a swap leaves over. The router may have sent the
+/// input away and put tokens from outside in its place, so an attested source vault wants its attester's signature too:
+/// any account from `first_idx` on, where the destination's attester sits. One signature serves both when it is the same key.
+#[inline(never)]
+pub fn require_leftover_attester(accounts: &[AccountView], first_idx: usize, src_attester: &[u8; 32]) -> ProgramResult {
+    let signed = |tail: &[AccountView]| tail.iter().any(|a| a.is_signer() && a.address().as_ref() == src_attester);
+    if is_all_zero(src_attester) || accounts.get(first_idx..).is_some_and(signed) {
+        return Ok(());
+    }
+    Err(ProgramError::Custom(ERR_ATTESTER_REQUIRED))
+}
+
+/// Whether a token account wraps SOL, so that its lamports above the rent are its balance. Read from the account and not
+/// from the mint, because Token-2022 has a wrapped-SOL mint of its own.
+pub fn wraps_sol(tok_acc: &AccountView) -> Result<bool, ProgramError> {
+    let d = tok_acc.try_borrow()?;
+    Ok(d.len() >= 165 && read_u32_le(&d, 109) == 1)
+}
+
+/// Brings a wrapped-SOL token account's `amount` up to its lamports (`SyncNative`), so that SOL sent to it by a plain
+/// transfer counts as balance. Does nothing for any other token account, and nothing when there is no such SOL: the token
+/// programs subtract today's rent, so on an account opened at a lower rent `SyncNative` would fail or shrink the balance.
+#[inline(never)]
+pub fn sync_native_if_wrapped(token_prog: &AccountView, tok_acc: &AccountView) -> ProgramResult {
+    if !wraps_sol(tok_acc)? {
+        return Ok(());
+    }
+    let synced = read_u64_le(&tok_acc.try_borrow()?, 64);
+    let rent = Rent::get()?.try_minimum_balance(tok_acc.data_len())?;
+    if tok_acc.lamports() <= synced.saturating_add(rent) {
+        return Ok(());
+    }
+    let ix_data = [17u8]; // SyncNative
+    let metas = [InstructionAccount::writable(tok_acc.address())];
+    let ix = InstructionView { program_id: token_prog.address(), accounts: &metas, data: &ix_data };
+    invoke_signed(&ix, &[tok_acc], &[])
+}
+
 #[inline(never)]
 pub fn t22_harvest_if_withheld(
     token_prog: &AccountView,
@@ -1500,6 +1577,21 @@ pub fn t22_harvest_if_withheld(
     ];
     let ix = InstructionView { program_id: token_prog.address(), accounts: &metas, data: &ix_data };
     invoke_signed(&ix, &[mint, tok_acc], &[])
+}
+
+/// Refuses a native SOL payout to an account of this program that is not a live Spending Card. No instruction can move
+/// SOL out of any other one on the payee's behalf, and a card can be closed by anyone between signing and landing (its
+/// inactivity timeout is permissionless), so the payout must revert and leave the payer's note or card untouched.
+#[inline(never)]
+pub fn check_native_payout_recipient(program_id: &Address, recipient: &AccountView) -> ProgramResult {
+    if !recipient.owned_by(program_id) {
+        return Ok(());
+    }
+    let d = recipient.try_borrow()?;
+    if d.len() == CARD_ACCOUNT_SIZE && d[0..8] == MAGIC_CARD {
+        return Ok(());
+    }
+    Err(ProgramError::Custom(ERR_BAD_RECIPIENT))
 }
 
 #[inline]
@@ -2065,29 +2157,72 @@ pub fn close_program_account(acc: &mut AccountView, dst: &mut AccountView) -> Pr
     Ok(())
 }
 
-/// Permanently tombstone a closed `CardAccount` to `16 B` (`MAGIC_CARD_CLOSED`) while refunding all remaining balance
-/// & excess PDA rent to `dst` (prevents ANY re-initialization of the same Card PDA forever!).
+/// Permanently tombstone a closed `CardAccount` to `16 B` (`MAGIC_CARD_CLOSED`; prevents ANY re-initialization of the
+/// same Card PDA forever!). At most `max_refund` lamports go to `dst`. Anything above that stays on the tombstone, from
+/// where `0x11 CardReclaim` mode 2 can only send it to the card's `reclaim_dest`. Returns what stayed above rent.
 #[inline(never)]
-pub fn tombstone_card_account(acc: &mut AccountView, dst: &mut AccountView) -> ProgramResult {
+pub fn tombstone_card_account(
+    acc: &mut AccountView,
+    dst: &mut AccountView,
+    max_refund: u64,
+) -> Result<u64, ProgramError> {
     if acc.address() == dst.address() {
         return Err(ProgramError::Custom(ERR_BAD_OWNER));
     }
-    let tomb_rent = Rent::get()?.try_minimum_balance(CARD_TOMBSTONE_SIZE)?;
     {
         let mut d = acc.try_borrow_mut()?;
         d.fill(0);
         d[0..8].copy_from_slice(&MAGIC_CARD_CLOSED);
     }
     acc.resize(CARD_TOMBSTONE_SIZE)?;
+    move_lamports_above_tombstone_rent(acc, dst, max_refund)
+}
+
+/// Moves up to `max` lamports above the tombstone's own rent from `acc` to `dst`. Returns what is left above that rent.
+#[inline(never)]
+pub fn move_lamports_above_tombstone_rent(
+    acc: &mut AccountView,
+    dst: &mut AccountView,
+    max: u64,
+) -> Result<u64, ProgramError> {
+    if acc.address() == dst.address() {
+        return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+    }
+    let tomb_rent = Rent::get()?.try_minimum_balance(CARD_TOMBSTONE_SIZE)?;
     let cur_lam = acc.lamports();
-    if cur_lam > tomb_rent {
-        let refund = cur_lam - tomb_rent;
-        acc.set_lamports(tomb_rent);
+    let above = cur_lam.saturating_sub(tomb_rent);
+    let moved = if above < max { above } else { max };
+    if moved > 0 {
+        acc.set_lamports(cur_lam - moved);
         dst.set_lamports(
-            dst.lamports().checked_add(refund).ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?,
+            dst.lamports().checked_add(moved).ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?,
         );
     }
-    Ok(())
+    Ok(above - moved)
+}
+
+/// Close an emptied SPL/Token-2022 card: close `card_ata`, tombstone the card, and refund `payer` the rent of the two
+/// accounts and no more. SOL beyond that rent belongs to the holder and stays on the tombstone (see
+/// [`tombstone_card_account`]). Returns that surplus.
+#[inline(never)]
+pub fn close_token_card(
+    token_prog: &AccountView,
+    mint: &AccountView,
+    card_ata: &AccountView,
+    card: &mut AccountView,
+    payer: &mut AccountView,
+    signers: &[Signer],
+) -> Result<u64, ProgramError> {
+    let rent = Rent::get()?;
+    let rent_refund = rent
+        .try_minimum_balance(CARD_ACCOUNT_SIZE)?
+        .saturating_sub(rent.try_minimum_balance(CARD_TOMBSTONE_SIZE)?)
+        .checked_add(rent.try_minimum_balance(card_ata.data_len())?)
+        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+    t22_harvest_if_withheld(token_prog, mint, card_ata)?;
+    // The card PDA itself receives the token account's lamports, so that the split below covers both accounts.
+    spl_close_account(token_prog, card_ata, card, card, signers)?;
+    tombstone_card_account(card, payer, rent_refund)
 }
 
 #[cfg(test)]

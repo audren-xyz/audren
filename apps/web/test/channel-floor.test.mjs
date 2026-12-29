@@ -2,10 +2,25 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
-const { CHANNEL_FLOOR_PREFIX, ChannelFloorNotStoredError, ChannelFloorUnreadableError, loadChannelFloor, sealFirstContact } =
-  await loadLib("channel-floor");
+const {
+  CHANNEL_FLOOR_PREFIX,
+  ChannelFloorNotStoredError,
+  ChannelFloorUnreadableError,
+  forgetSeedCreatedHere,
+  loadChannelFloor,
+  recordSeedCreatedHere,
+  sealFirstContact: sealFirstContactIn,
+} = await loadLib("channel-floor");
 
 const scope = { cluster: "mainnet-beta", walletId: "aa", recipientId: "bb" };
+/** The store of a browser that created the wallet's seed. */
+const originStore = () => {
+  const store = memoryStorage();
+  recordSeedCreatedHere(store, scope.walletId);
+  return store;
+};
+const noFresh = () => assert.fail("the browser that created the seed takes an index");
+const sealFirstContact = (store, sc, fromSeed, lock) => sealFirstContactIn(store, sc, { fromSeed, fresh: noFresh }, lock);
 /** Stands in for the SDK: picks the lowest index that is at or above the floor and not on chain. */
 const sealer = (onChain) => (calls) => (minChannelIndex) => {
   let index = minChannelIndex;
@@ -15,7 +30,7 @@ const sealer = (onChain) => (calls) => (minChannelIndex) => {
 };
 
 test("A first-contact payment that timed out is never followed by one with the same channel index", async () => {
-  const store = memoryStorage();
+  const store = originStore();
   const onChain = new Set();
   const calls = [];
   const seal = sealer(onChain)(calls);
@@ -34,32 +49,32 @@ test("A first-contact payment that timed out is never followed by one with the s
   assert.equal((await sealFirstContact(store, scope, seal)).channelIndex, 4);
   assert.equal(loadChannelFloor(store, scope), 5);
 
-  assert.equal(loadChannelFloor(store, { ...scope, recipientId: "cc" }), 0, "one floor per recipient");
-  assert.equal(loadChannelFloor(store, { ...scope, walletId: "dd" }), 0, "one floor per wallet");
-  assert.equal(loadChannelFloor(store, { ...scope, cluster: "devnet" }), 0, "one floor per network");
+  assert.equal(loadChannelFloor(store, { ...scope, recipientId: "cc" }), null, "one floor per recipient");
+  assert.equal(loadChannelFloor(store, { ...scope, walletId: "dd" }), null, "one floor per wallet");
+  assert.equal(loadChannelFloor(store, { ...scope, cluster: "devnet" }), null, "one floor per network");
 });
 
 test("A floor that cannot be stored blocks the payment", async () => {
   const calls = [];
   const seal = sealer(new Set())(calls);
-  const full = memoryStorage();
+  const full = originStore();
   full.setItem = () => {
     throw new Error("QuotaExceededError");
   };
   await assert.rejects(sealFirstContact(full, scope, seal), (e) => e instanceof ChannelFloorNotStoredError && /Nothing was sent/.test(e.message));
 
-  const silent = memoryStorage();
+  const silent = originStore();
   silent.setItem = () => {};
   await assert.rejects(sealFirstContact(silent, scope, seal), ChannelFloorNotStoredError, "a write that does not read back counts as not stored");
 
-  const store = memoryStorage();
+  const store = originStore();
   await assert.rejects(sealFirstContact(store, scope, () => ({ channelIndex: -1 })), RangeError);
   await sealFirstContact(store, scope, seal);
   await assert.rejects(sealFirstContact(store, scope, () => ({ channelIndex: 0 })), RangeError, "an index below the floor is never accepted");
 });
 
 test("A stored floor that cannot be read stops the payment instead of counting as zero", async () => {
-  const store = memoryStorage();
+  const store = originStore();
   const key = `${CHANNEL_FLOOR_PREFIX}${scope.cluster}:${scope.walletId}:${scope.recipientId}`;
   let sealed = 0;
   for (const damaged of ["", "seven", "-1", "1.5", "12345678901234567890"]) {
@@ -75,7 +90,7 @@ test("A stored floor that cannot be read stops the payment instead of counting a
 });
 
 test("Two tabs taking an index for the same recipient do so one after the other", async () => {
-  const store = memoryStorage();
+  const store = originStore();
   const names = [];
   let inside = 0;
   let overlapped = false;
@@ -111,4 +126,34 @@ test("Two tabs taking an index for the same recipient do so one after the other"
   release();
   assert.equal(second.channelIndex, 2);
   assert.equal((await first).channelIndex, 3, "the floor is read when the lock is held, not when the payment was started");
+});
+
+test("A wallet that was restored, or whose history is unknown, never takes a seed-derived index", async () => {
+  const taken = [];
+  const seal = {
+    fromSeed: (min) => (taken.push(min), { channelIndex: min, from: "seed" }),
+    fresh: () => ({ from: "fresh" }),
+  };
+  const send = (store) => sealFirstContactIn(store, scope, seal);
+
+  // Nothing recorded: a restored seed, or a wallet from before the record existed. A payment that never
+  // reached the chain may already have used index 0.
+  assert.equal((await send(memoryStorage())).from, "fresh");
+  // A floor alone says only what this browser did, not what another copy of the seed did.
+  const older = memoryStorage();
+  older.setItem(`${CHANNEL_FLOOR_PREFIX}${scope.cluster}:${scope.walletId}:${scope.recipientId}`, "3");
+  assert.equal((await send(older)).from, "fresh");
+  assert.deepEqual(taken, []);
+
+  // The browser that created the seed takes indices until the seed is restored in it.
+  const store = originStore();
+  assert.equal((await send(store)).from, "seed");
+  assert.equal((await sealFirstContactIn(store, { ...scope, walletId: "dd" }, seal)).from, "fresh", "the record is per wallet");
+  forgetSeedCreatedHere(store, scope.walletId);
+  assert.equal((await send(store)).from, "fresh");
+  assert.deepEqual(taken, [0]);
+
+  const stuck = originStore();
+  stuck.removeItem = () => {};
+  assert.throws(() => forgetSeedCreatedHere(stuck, scope.walletId), /Nothing was restored/);
 });

@@ -14,6 +14,8 @@ import { runExclusive } from "./named-lock";
 const DIRECT_BURNER_BASE_PREFIX = "audren_demo_direct_burner_v2_base:";
 export const DIRECT_BURNER_FUND_PREFIX = "audren_demo_direct_burner_v2_fund:";
 export const DIRECT_BURNER_CLEAR_PREFIX = "audren_demo_direct_burner_v2_clear:";
+/** Keys of funded sessions the wallet no longer shows. See `keepBurnerKey`. */
+const DIRECT_BURNER_KEPT_PREFIX = "audren_demo_direct_burner_v2_kept:";
 const DIRECT_BURNER_HINT_KEY = "audren_demo_direct_burner_v2_hint";
 /** Lock that every change to a self-pay signer's records is made under. */
 export const DIRECT_BURNER_LOCK_NAME = "audren_demo_direct_burner_lock_v2";
@@ -82,6 +84,10 @@ function fundKey(pubkey: string): string {
 
 function clearKey(pubkey: string): string {
   return `${DIRECT_BURNER_CLEAR_PREFIX}${pubkey}`;
+}
+
+function keptKey(pubkey: string): string {
+  return `${DIRECT_BURNER_KEPT_PREFIX}${pubkey}`;
 }
 
 /**
@@ -159,6 +165,7 @@ function enumerateKeys(storage: StorageLike): string[] {
           if (storage.getItem(fundKey(pk)) !== null) keys.add(fundKey(pk));
           if (storage.getItem(baseKey(pk)) !== null) keys.add(baseKey(pk));
           if (storage.getItem(clearKey(pk)) !== null) keys.add(clearKey(pk));
+          if (storage.getItem(keptKey(pk)) !== null) keys.add(keptKey(pk));
         }
       }
     }
@@ -485,12 +492,25 @@ export function mergeDirectBurnerPostBroadcast(
 }
 
 /**
+ * Puts a funded session's record aside before it stops being shown. No seed or backup can derive this key, and
+ * "it is empty" is only ever what one RPC provider said, so the wallet keeps the key instead of trusting that:
+ * `reviveKeptDirectBurner` looks at it again later. Throws when the copy cannot be stored; the record then stays.
+ */
+function keepBurnerKey(storage: StorageLike, record: PersistedDirectBurner): void {
+  const value = JSON.stringify(record);
+  storageSetRetry(storage, keptKey(record.pubkey), value);
+  if (storage.getItem(keptKey(record.pubkey)) !== value) {
+    throw new Error("This browser could not store the temporary signer's key, so the session stays listed. Free up storage for this site and try again.");
+  }
+}
+
+/**
  * Disjoint-key compare-and-delete:
  * - For UNSIGNED snapshots (`expected.fundingSubmitted === false`), executes disjoint-key write/read ordering:
  *   writes `CLEAR_KEY(pk)` FIRST, then checks `FUND_KEY(pk)`. NEVER touches or removes `FUND_KEY(pk)`!
  *   If `FUND_KEY(pk)` exists, returns `{ removed: false, replacement: fundRecord }`.
  * - For FUNDED snapshots (`expected.fundingSubmitted === true`), verifies full snapshot identity on `FUND_KEY(pk)`
- *   before removing `FUND_KEY(pk)`, `BASE_KEY(pk)`, `CLEAR_KEY(pk)`.
+ *   before removing `FUND_KEY(pk)`, `BASE_KEY(pk)`, `CLEAR_KEY(pk)`. The record itself is kept under `KEPT_KEY(pk)`.
  */
 export function removeDirectBurnerIfMatches(
   storage: StorageLike | null | undefined,
@@ -534,6 +554,7 @@ export function removeDirectBurnerIfMatches(
     if (!sameBurnerSnapshot(fundParsed.record, expected)) {
       return { removed: false, replacement: fundParsed.record };
     }
+    keepBurnerKey(storage, fundParsed.record);
     storageRemoveRetry(storage, fundKey(pk));
   }
   storageRemoveRetry(storage, baseKey(pk));
@@ -640,9 +661,10 @@ async function fundingDecidedAt(
 }
 
 /**
- * Forgets a session, and with it the only key to what it holds. This happens in one case only: the outcome of its
- * funding is decided, and a read at or after that slot (and after `sinceSlot`, that of a transaction sent since)
- * shows it empty. The record is taken from storage before the reads and removed only if no tab changed it meanwhile.
+ * Stops showing a session, so that it no longer blocks the next payment. This happens in one case only: the outcome
+ * of its funding is decided, and a read at or after that slot (and after `sinceSlot`, that of a transaction sent since)
+ * shows it empty. The record is taken from storage before the reads and moved only if no tab changed it meanwhile.
+ * The key of a funded session is never deleted (see `keepBurnerKey`).
  */
 export async function safelyClearEmptyDirectBurner(params: {
   rpc: BurnerReader & Pick<SolanaRpcClient, "getSignatureOutcomes" | "getEpochInfo">;
@@ -682,6 +704,48 @@ export async function safelyClearEmptyDirectBurner(params: {
   } catch (err) {
     return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** How many kept sessions one check looks at. Each has a request of its own: one that named several would tell the RPC that they belong together. */
+const KEPT_PER_CHECK = 3;
+
+/**
+ * Looks again at temporary signers that an earlier RPC answer showed empty. One that holds SOL or an open proof
+ * account becomes the active session again, to be recovered like any other. Returns it, or `null` when there is
+ * none or another session is active. The newest kept key is checked every time, older ones from a random start.
+ */
+export async function reviveKeptDirectBurner(params: {
+  rpc: BurnerReader;
+  storage: StorageLike | null | undefined;
+  cluster: DirectClusterId;
+  programId: string;
+  nowMs?: number;
+  random?: () => number;
+}): Promise<PendingDirectBurnerState | null> {
+  const { rpc, storage, programId } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const random = params.random ?? Math.random;
+  if (!storage || loadNormalizedDirectBurner(storage, programId, nowMs)) return null;
+  const kept = enumerateKeys(storage)
+    .filter((k) => k.startsWith(DIRECT_BURNER_KEPT_PREFIX))
+    .flatMap((k) => parseNormalizedRecord(storage.getItem(k), programId, nowMs, true)?.record ?? [])
+    .filter((r) => r.cluster === params.cluster)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const newest = kept.slice(0, 1);
+  const older = kept.slice(newest.length);
+  const start = Math.floor(random() * older.length);
+  const turn = [...older.slice(start), ...older.slice(0, start)].slice(0, KEPT_PER_CHECK - newest.length);
+  for (const record of [...newest, ...turn]) {
+    const held = await readDirectBurner(rpc, record, programId, record.fundedSlot).catch(() => null);
+    if (!held) continue;
+    if (isEmpty(held)) continue;
+    return withDirectBurnerLock(() => {
+      if (loadNormalizedDirectBurner(storage, programId, nowMs)) return null;
+      const res = mergeDirectBurnerPostBroadcast(storage, record, programId, nowMs);
+      return res.ok ? { ...res.saved, held } : null;
+    });
+  }
+  return null;
 }
 
 /**

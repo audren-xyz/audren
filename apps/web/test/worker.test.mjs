@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { loadLib } from "./helpers/load-lib.mjs";
 import worker from "../dist/test-lib/worker/index.js";
 
 test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC proxy and never marks 404 /wasm/ as immutable application/wasm", async () => {
@@ -188,8 +190,8 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       assert.equal(okGpa.status, 200, `Scoped Audren discovery gPA must be allowed: ${JSON.stringify(goodBody)}`);
     }
 
-    // 3. Valid 200 /wasm/audren_prover.wasm gets immutable + application/wasm
-    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm"), env);
+    // 3. The prover under the URL that names its content gets immutable + application/wasm
+    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm?v=758c7733"), env);
     assert.equal(okWasm.status, 200);
     assert.equal(okWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.equal(okWasm.headers.get("content-type"), "application/wasm");
@@ -737,6 +739,8 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["getLatestBlockhash", [{ commitment: "confirmed" }]],
       ["getSlot", []],
       ["getEpochInfo", [{ commitment: "finalized" }]],
+      ["getSlotLeader", [{ commitment: "confirmed" }]],
+      ["simulateTransaction", ["A".repeat(5_464), { ...b64cfg, sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "base64", addresses: [KEY_A] } }]],
       ["getBalance", [KEY_A, { commitment: "confirmed" }]],
       ["getMinimumBalanceForRentExemption", [165]],
       ["getTokenAccountsByOwner", [KEY_A, { programId: TOKEN_PROGRAM }, b64cfg]],
@@ -745,6 +749,8 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["sendTransaction", [TX_B64, { encoding: "base64", preflightCommitment: "confirmed", minContextSlot: 5 }]],
       ["getSignatureStatuses", [[SIG], { searchTransactionHistory: true }]],
       ["getSignatureStatuses", [Array(64).fill(SIG), { searchTransactionHistory: true }]],
+      ["getSignaturesForAddress", [KEY_A, { limit: 25, commitment: "confirmed" }]],
+      ["getTransaction", [SIG, { encoding: "base64", commitment: "confirmed", maxSupportedTransactionVersion: 2 }]],
     ];
     for (const [method, params] of allowed) {
       const r = await rpc(method, params);
@@ -755,7 +761,26 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
     assert.equal(relayed, allowed.length);
 
     // Anything else is refused with 400 before the upstream is contacted.
+    const testRun = { ...b64cfg, sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "base64", addresses: [KEY_A] } };
+    const without = (key) => Object.fromEntries(Object.entries(testRun).filter(([k]) => k !== key));
     const refused = [
+      // Only the SDK's own test run of a swap route is a simulation this proxy relays.
+      ["simulateTransaction", [TX_B64]],
+      ["simulateTransaction", ["not base64!", testRun]],
+      ["simulateTransaction", ["A".repeat(5_468), testRun]],
+      ["simulateTransaction", [TX_B64, testRun, null]],
+      ["simulateTransaction", [TX_B64, { ...testRun, sigVerify: true }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, replaceRecentBlockhash: false }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, commitment: "processed" }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, encoding: "base58" }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, innerInstructions: true }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "jsonParsed", addresses: [KEY_A] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A, KEY_B] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: ["not-a-key"] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A], extra: 1 } }]],
+      ...Object.keys(testRun).map((key) => ["simulateTransaction", [TX_B64, without(key)]]),
+      ["getSlotLeader", [{ commitment: "confirmed", minContextSlot: 5 }]],
+      ["getSlotLeader", [{ commitment: "confirmed" }, "extra"]],
       ["getAccountInfo", [KEY_A]], // base58 default encoding
       ["getAccountInfo", [KEY_A, { encoding: "jsonParsed" }]],
       ["getAccountInfo", ["not-a-key", b64cfg]],
@@ -789,6 +814,16 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["sendTransaction", [TX_B64, { encoding: "base64", sigVerify: true }]],
       ["getSignatureStatuses", [Array(65).fill(SIG), { searchTransactionHistory: true }]],
       ["getSignatureStatuses", [["short"]]],
+      ["getSignaturesForAddress", [KEY_A]],
+      ["getSignaturesForAddress", [KEY_A, { commitment: "confirmed" }]],
+      ["getSignaturesForAddress", [KEY_A, { limit: 0 }]],
+      ["getSignaturesForAddress", [KEY_A, { limit: 26 }]],
+      ["getSignaturesForAddress", [KEY_A, { limit: 5, before: SIG }]],
+      ["getSignaturesForAddress", ["not-a-key", { limit: 5 }]],
+      ["getTransaction", [SIG]],
+      ["getTransaction", [SIG, { encoding: "jsonParsed" }]],
+      ["getTransaction", [SIG, { ...b64cfg, maxSupportedTransactionVersion: 3 }]],
+      ["getTransaction", ["short", b64cfg]],
       ["getMinimumBalanceForRentExemption", [1e12]],
       ["getBalance", [KEY_A, { commitment: "bogus" }]],
       ["getSlot", [{ commitment: "confirmed" }, "extra"]],
@@ -801,7 +836,6 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
 
     // Methods no caller of this proxy uses are not relayed in any shape.
     const unlisted = [
-      ["simulateTransaction", [TX_B64, { encoding: "base64", commitment: "confirmed", sigVerify: false }]],
       ["getTokenAccountBalance", [KEY_A]],
       ["getTokenAccountBalance", [KEY_A, { commitment: "confirmed" }]],
       ["getBlockTime", [1]],
@@ -1618,6 +1652,25 @@ test("The policy table holds 64 asset versions, and a new ETag at the same path 
   }
 });
 
+test("Without an RPC setting the proxy names the missing setting and asks no public endpoint", async () => {
+  for (const [network, setting, other] of [["mainnet", "MAINNET_RPC_URL", "DEVNET_RPC_URL"], ["devnet", "DEVNET_RPC_URL", "MAINNET_RPC_URL"]]) {
+    for (const missing of [undefined, "", "  "]) {
+      const asked = [];
+      const ask = (init) => new Request(`${ORIGIN}/api/rpc/${network}`, { method: "POST", headers: sameOrigin, body: JSON.stringify(SLOT_CALL), ...init });
+      await withFetch(async (url) => { asked.push(String(url)); return new Response("Forbidden", { status: 403 }); }, async () => {
+        const res = await worker.fetch(ask(), baseEnv({ [setting]: missing }));
+        assert.equal(res.status, 501);
+        const { error } = await res.json();
+        assert.match(error, new RegExp(`no Solana RPC for ${network}\\. Operator: set ${setting} on this Worker`));
+        assert.ok(!error.includes(other));
+        // The guard still comes first.
+        assert.equal((await worker.fetch(ask({ headers: { origin: "https://evil.example" } }), baseEnv({ [setting]: missing }))).status, 403);
+      });
+      assert.deepEqual(asked, []);
+    }
+  }
+});
+
 test("An unexpected failure answers 500 JSON with the security headers and an error id, and logs the cause under that id only", async () => {
   const logged = [];
   const originalError = console.error;
@@ -2012,4 +2065,74 @@ test("A discovery scan may be narrowed to a 1..4-byte prefix of its kind's hash-
     }
     assert.equal(calls.length, forwarded, "no rejected scan reaches the upstream");
   });
+});
+
+test("Only the prover file under the URL that names its content is cached for good", async () => {
+  const { AUDREN } = await loadLib("protocol");
+  const env = baseEnv({ ASSETS: { async fetch() { return new Response("bytes", { status: 200 }); } } });
+  const cacheOf = async (path) => (await worker.fetch(new Request(`${ORIGIN}${path}`), env)).headers.get("cache-control");
+  const pinned = AUDREN.wasmSha256.slice(0, 8);
+  // The page, the Worker and the file that is served must name the same prover.
+  const served = createHash("sha256").update(readFileSync(new URL("../public/wasm/audren_prover.wasm", import.meta.url))).digest("hex");
+  assert.equal(served, AUDREN.wasmSha256);
+  assert.equal(await cacheOf(`/wasm/audren_prover.wasm?v=${pinned}`), "public, max-age=31536000, immutable");
+  for (const path of ["/wasm/audren_prover.wasm", "/wasm/audren_prover.wasm?v=", "/wasm/audren_prover.wasm?v=00000000", `/wasm/other.wasm?v=${pinned}`, `/wasm/glue.js?v=${pinned}`]) {
+    assert.equal(await cacheOf(path), "no-cache", path);
+  }
+});
+
+test("A request body that stops arriving is given up after a fixed time, however it trickles in", async (t) => {
+  const real = setImmediate;
+  const settle = async () => { for (let i = 0; i < 5; i += 1) await new Promise((r) => real(r)); };
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const env = baseEnv({ JUPITER_API_KEY: "jk-1" });
+  for (const path of ["/api/rpc/mainnet", "/api/jupiter/swap-instructions"]) {
+    let cancelled = false;
+    let feed;
+    const body = new ReadableStream({ start(c) { feed = c; c.enqueue(new TextEncoder().encode("{")); }, cancel() { cancelled = true; } });
+    let response = null;
+    let upstream = 0;
+    await withFetch(async () => { upstream += 1; return new Response("{}"); }, async () => {
+      const pending = worker.fetch(new Request(`${ORIGIN}${path}`, { method: "POST", headers: sameOrigin, body, duplex: "half" }), env).then((r) => { response = r; });
+      for (let second = 0; second < 15 && !response; second += 1) {
+        await settle();
+        // One more byte each second does not buy more time.
+        if (!cancelled) feed.enqueue(new TextEncoder().encode(" "));
+        t.mock.timers.tick(1_000);
+        await settle();
+      }
+      assert.ok(response, `${path} must answer within 15 s`);
+      await pending;
+    });
+    assert.equal(response.status, 408, path);
+    assert.match((await response.json()).error, /did not arrive in time/);
+    assert.equal(cancelled, true, "the rest of the body is not read");
+    assert.equal(upstream, 0);
+  }
+});
+
+test("An aggregator's error text repeats no part of this deployment's address or credentials", async () => {
+  const reason = async (extra, path, error) => {
+    let text = "";
+    await withFetch(async () => Response.json({ error }, { status: 400 }), async () => {
+      const r = await worker.fetch(new Request(`${ORIGIN}${path}`, { headers: sameOrigin }), baseEnv(extra));
+      assert.equal(r.status, 400);
+      text = (await r.json()).error;
+    });
+    return text;
+  };
+  const quote = "/api/jupiter/quote?inputMint=a&outputMint=b&amount=1";
+  // The token of a private endpoint sits in the path, in the query or before the host.
+  const JUPITER_API_URL = "https://us%2Der:pa55word@private-jup.example/pathTOKEN77/swap/v1?key=queryTOKEN88";
+  assert.equal(
+    await reason({ JUPITER_API_URL }, quote, "plan of pathTOKEN77 / PATHTOKEN77 / queryTOKEN88 / pa55word / us-er ended at private-jup.example, no swap v1 quote"),
+    "plan of [redacted] / [redacted] / [redacted] / [redacted] / [redacted] ended at [redacted], no swap v1 quote",
+  );
+  assert.equal(await reason({}, quote, "no route for this swap"), "no route for this swap", "ordinary words stay");
+  // An upstream may repeat the bare token of the `Authorization` value.
+  const blox = "/api/bloxroute/swap-instructions?inputMint=a&outputMint=b&amount=1";
+  for (const scheme of ["Bearer ", "Basic ", ""]) {
+    const out = await reason({ BLOXROUTE_AUTH_HEADER: `${scheme}tok-ABCDEF99` }, blox, "token tok-ABCDEF99 is not valid for this basic plan");
+    assert.equal(out, "token [redacted] is not valid for this basic plan", scheme);
+  }
 });

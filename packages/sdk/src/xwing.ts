@@ -7,6 +7,7 @@
  * Matches `crates/audren-stark-core/src/wallet.rs::pq_wallet` and official IETF X-Wing KATs byte-for-byte.
  */
 
+import { sha256 } from "@noble/hashes/sha2.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { sha3_256, shake256 } from "@noble/hashes/sha3.js";
@@ -35,7 +36,8 @@ import {
   XWING_LABEL,
   XWING_PK_LEN,
 } from "./constants.js";
-import { base58Decode, bytesEqual, concatBytes, digestFromSeed, sha256Slices, u32le, utf8 } from "./pda.js";
+import { stripUnsafeText } from "./http.js";
+import { base58Decode, bytesEqual, bytesToHex, concatBytes, digestFromSeed, sha256Slices, u32le, utf8 } from "./pda.js";
 import {
   digestEqual,
   digestFromBytes,
@@ -68,12 +70,16 @@ export function normalizeInvRef(invRef?: Uint8Array | string): Uint8Array {
   return out;
 }
 
-/** Decode an 11-byte `invRef` as a trimmed UTF-8 string (returns `""` if all zero). */
+/**
+ * An 11-byte `invRef` as text to show (`""` if all zero). The payer chose the bytes, so control, zero-width and
+ * text-direction characters are left out. Two different references can therefore read the same: compare the bytes, not
+ * this text, to tell which invoice was paid.
+ */
 export function decodeInvRefUtf8(invRef: Uint8Array): string {
   let end = invRef.length;
   while (end > 0 && invRef[end - 1] === 0) end--;
   if (end === 0) return "";
-  return new TextDecoder().decode(invRef.subarray(0, end));
+  return stripUnsafeText(new TextDecoder().decode(invRef.subarray(0, end)));
 }
 
 /**
@@ -234,32 +240,11 @@ export class XWingScanner {
     const ssXwing = xwingCombine(ssM, ssX, ctX, pkX);
 
     const ctXwing = mail1166.subarray(0, XWING_CT_LEN);
-    const wireVt = mail1166.subarray(XWING_CT_LEN, XWING_CT_LEN + VIEW_TAG_LEN);
-    const { rho, aeadKey, nonce, viewTag: expVt } = deriveXwingNoteKeys(ssXwing, this.xwingPk, ctXwing);
-    if (!bytesEqual(wireVt, expVt)) return null;
-
-    const aad = sha256Slices(utf8("AUDR-XW-AAD|"), digestToBytes(this.ownerPk), ctXwing, wireVt);
-    const pt = chacha20Poly1305DecryptDetached(
-      aeadKey,
-      nonce,
-      aad,
-      mail1166.subarray(XWING_CT_LEN + VIEW_TAG_LEN, XWING_CT_LEN + VIEW_TAG_LEN + 27),
-      mail1166.subarray(XWING_CT_LEN + VIEW_TAG_LEN + 27, STEALTH_XWING_MAIL_LEN),
-    );
-    if (!pt) return null;
-
-    const dv = new DataView(pt.buffer, pt.byteOffset, 27);
-    const amount = dv.getBigUint64(0, true);
-    const a0 = dv.getUint32(8, true);
-    const a1 = dv.getUint32(12, true);
-    const invRef = pt.slice(16, 27);
-    if (a0 >= KB_P || a1 >= KB_P) return null;
-    const assetId: AssetIdKb = [a0, a1];
-    const cm = hashNoteU64(this.ownerPk, rho, amount, assetId);
-    if (expectedCm && !digestEqual(cm, expectedCm)) return null;
+    const note = openXwingMailWithSecret(ssXwing, this.ownerPk, this.xwingPk, mail1166, expectedCm);
+    if (!note) return null;
 
     const channel = ContactChannel.fromXwingSharedSecret(this.ownerPk, ssXwing, ctXwing);
-    return { note: { rho, amount, assetId, cm, invRef }, channel };
+    return { note, channel };
   }
 }
 
@@ -564,6 +549,19 @@ export class ContactChannel {
     ).slice(0, VIEW_TAG_LEN);
   }
 
+  /** Checks the view tags of many memos at this rotation. Same rule as `viewTagFor`, without rebuilding the hash input. */
+  viewTagMatcher(dir: number): (viewTag3: Uint8Array, memo55: Uint8Array) => boolean {
+    const head = concatBytes(utf8("AUDR-VT-CH|"), this.chKey, u32le(this.rotEpoch), new Uint8Array([dir & 0xff]));
+    const input = new Uint8Array(head.length + 12);
+    input.set(head);
+    return (viewTag3, memo55) => {
+      if (viewTag3.length !== VIEW_TAG_LEN || memo55.length !== CHANNEL_MEMO_LEN) return false;
+      for (let i = 0; i < 12; i++) input[head.length + i] = memo55[i];
+      const tag = sha256(input);
+      return tag[0] === viewTag3[0] && tag[1] === viewTag3[1] && tag[2] === viewTag3[2];
+    };
+  }
+
   sealPaymentRandom(
     dir: number,
     amount: bigint,
@@ -685,6 +683,39 @@ function deriveXwingNoteKeys(ssXwing: Uint8Array, pkBytes: Uint8Array, ctBytes: 
   const nonce = okm.subarray(64, 76);
   const viewTag = okm.subarray(76, 79);
   return { rho, aeadKey, nonce, viewTag };
+}
+
+/** Opens a first-contact mail with its KEM shared secret, which both the recipient and the sender can derive. */
+function openXwingMailWithSecret(
+  ssXwing: Uint8Array,
+  recipientOwnerPk: DigestKb,
+  recipientXwingPk: Uint8Array,
+  mail1166: Uint8Array,
+  expectedCm?: DigestKb,
+): DecryptedNote | null {
+  if (mail1166.length !== STEALTH_XWING_MAIL_LEN) return null;
+  const ctXwing = mail1166.subarray(0, XWING_CT_LEN);
+  const wireVt = mail1166.subarray(XWING_CT_LEN, XWING_CT_LEN + VIEW_TAG_LEN);
+  const { rho, aeadKey, nonce, viewTag } = deriveXwingNoteKeys(ssXwing, recipientXwingPk, ctXwing);
+  if (!bytesEqual(wireVt, viewTag)) return null;
+  const aad = sha256Slices(utf8("AUDR-XW-AAD|"), digestToBytes(recipientOwnerPk), ctXwing, wireVt);
+  const pt = chacha20Poly1305DecryptDetached(
+    aeadKey,
+    nonce,
+    aad,
+    mail1166.subarray(XWING_CT_LEN + VIEW_TAG_LEN, XWING_CT_LEN + VIEW_TAG_LEN + 27),
+    mail1166.subarray(XWING_CT_LEN + VIEW_TAG_LEN + 27, STEALTH_XWING_MAIL_LEN),
+  );
+  if (!pt) return null;
+  const dv = new DataView(pt.buffer, pt.byteOffset, 27);
+  const a0 = dv.getUint32(8, true);
+  const a1 = dv.getUint32(12, true);
+  if (a0 >= KB_P || a1 >= KB_P) return null;
+  const amount = dv.getBigUint64(0, true);
+  const assetId: AssetIdKb = [a0, a1];
+  const cm = hashNoteU64(recipientOwnerPk, rho, amount, assetId);
+  if (expectedCm && !digestEqual(cm, expectedCm)) return null;
+  return { rho, amount, assetId, cm, invRef: pt.slice(16, 27) };
 }
 
 export function sendStealthXwingDeterministic(
@@ -1051,6 +1082,18 @@ export function deriveDeterministicContactChannelCoins(
   return concatBytes(half("AUDR-CHAN-COINS0-V2|"), half("AUDR-CHAN-COINS1-V2|"));
 }
 
+/**
+ * A payment found on a contact channel. Both sides hold the channel's key, and the note belongs to the recipient either
+ * way, so the recipient can deposit one that looks like the sender's.
+ */
+export interface ContactChannelRepeatPayment {
+  globalPos: number;
+  rotEpoch: number;
+  note: DecryptedNote;
+  /** Always `"either_side"`: label the entry accordingly, and do not present it as proof that the sender paid. */
+  createdBy: "either_side";
+}
+
 export interface RecoveredOutgoingContactChannel {
   channelIndex: number;
   /** The channel at `nextRotEpoch`, ready for the next payment. */
@@ -1058,11 +1101,64 @@ export interface RecoveredOutgoingContactChannel {
   /** The channel as its first message set it up, before any rotation. */
   baseChannel: ContactChannel;
   firstContactGlobalPos: number;
-  /** Decrypted first-contact X-Wing payment note (verified against `ledger.leaves[firstContactGlobalPos]`), enabling seed-only `audtx1…` receipt export for outgoing first contacts too! */
-  firstContactNote: DecryptedNote | null;
-  repeatPayments: Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }>;
+  /**
+   * Decrypted first-contact X-Wing payment note (verified against `ledger.leaves[firstContactGlobalPos]`), enabling seed-only `audtx1…` receipt export for outgoing first contacts too!
+   * The recipient can replace its amount only by landing a copy while the sender's own transaction is still in flight.
+   */
+  firstContactNote: DecryptedNote;
+  /**
+   * Payments on this channel after the first, in ledger order. They are on chain and belong to the recipient, but EITHER
+   * side of the channel can have created them: a recipient can make entries here for payments the sender never made. What
+   * the sender paid is what the sender's own spends show.
+   */
+  repeatPayments: ContactChannelRepeatPayment[];
   nextRotEpoch: number;
+  /**
+   * Whether the recipient's default scan finds a payment made on `channel`. When `false`, pay with a new first contact:
+   * the channel is past `MAX_CHANNEL_ROTATIONS`, or more than `DEFAULT_CHANNEL_ROTATION_GAP` rotations in a row were
+   * skipped on it, and the recipient sees nothing that comes after such a gap.
+   */
+  recipientCanFollow: boolean;
+  /**
+   * `false` when the search stopped at `maxChannelChecks`, so later payments can be missing from `repeatPayments`, here
+   * or in `earlierChannels`. The channel can still be used for the next payment.
+   */
+  complete: boolean;
+  /**
+   * The channels this sender opened to the recipient before this one, newest first, each with its own payments. Do not
+   * pay on them. A list of everything sent to the recipient needs them.
+   */
+  earlierChannels: Omit<RecoveredOutgoingContactChannel, "earlierChannels">[];
 }
+
+/**
+ * Most rotations past its first message that a contact channel is searched for, as in the Rust client. The sender picks
+ * the rotation of every payment, so without a ceiling one sender decides how much work each scan of the recipient does.
+ * Recipients do not look further: once `channel.rotEpoch` is above it, pay with a new first contact.
+ */
+export const MAX_CHANNEL_ROTATIONS = 1_024;
+
+/**
+ * How many rotations past the last payment it found a recipient's scan looks, unless it is told otherwise
+ * (`maxChannelRotations`). A sender must not skip more than that on a channel.
+ */
+export const DEFAULT_CHANNEL_ROTATION_GAP = 64;
+
+/** Whether a recipient who scans with the defaults gets from payment to payment on `used`, and then on to `next`. */
+function defaultScanReaches(used: Iterable<number>, next: number): boolean {
+  let last = 0;
+  for (const rotEpoch of [...used, next].sort((a, b) => a - b)) {
+    if (rotEpoch > Math.min(last + DEFAULT_CHANNEL_ROTATION_GAP, MAX_CHANNEL_ROTATIONS)) return false;
+    last = rotEpoch;
+  }
+  return true;
+}
+
+/**
+ * Most repeat-payment checks one recovery scan runs (one check: one memo, one channel, one rotation). About as long as a
+ * few seconds of work on a laptop. Anyone who knows an address can open channels to it, and the checks grow with every one.
+ */
+export const DEFAULT_MAX_CHANNEL_CHECKS = 1 << 23;
 
 /**
  * How many first contacts one sender can make with one recipient (per program, cluster and epoch).
@@ -1072,14 +1168,40 @@ export interface RecoveredOutgoingContactChannel {
 export const CONTACT_CHANNEL_INDICES = 64;
 
 /**
+ * Finds every mail that starts with a given X-Wing ciphertext, in ledger order. The mails are indexed once: anyone can
+ * add mails to the pool, and both callers look up 64 ciphertexts.
+ */
+function mailsByCiphertext<M extends { mail: Uint8Array }>(mails: readonly M[]): (ct: Uint8Array) => M[] {
+  const byPrefix = new Map<string, M[]>();
+  const prefix = (bytes: Uint8Array): string => bytesToHex(bytes.subarray(0, 16));
+  for (const m of mails) {
+    if (m.mail.length < XWING_CT_LEN) continue;
+    const key = prefix(m.mail);
+    const same = byPrefix.get(key);
+    if (same) same.push(m);
+    else byPrefix.set(key, [m]);
+  }
+  return (ct) => (byPrefix.get(prefix(ct)) ?? []).filter((m) => bytesEqual(m.mail.subarray(0, XWING_CT_LEN), ct));
+}
+
+/**
  * Recover an outgoing seed-derived Contact Channel to a recipient purely from
  * `(senderSeed32, recipientOwnerPk, recipientXwingPk, scope)` and an on-chain `AudrenLedgerState`
  * (ZERO localStorage, ZERO public sender-recipient linkage!).
  *
- * Looks for the first contact of every `channelIndex` in the `CiphertextPage` X-Wing ciphertexts
- * (`ctXwing`), takes the highest one found, then scans ALL `55 B` repeat `CompactMemoPage` payments from
- * its base channel epoch (never skipping out-of-order lower-epoch memos!) and returns the channel
- * fast-forwarded to `nextRotEpoch`.
+ * Goes through the channel indices from the highest to the lowest. For each one it looks at EVERY mail that carries
+ * the index's X-Wing ciphertext, in ledger order, and takes the first that decrypts to a note whose commitment is the
+ * leaf the mail points at. A ciphertext is public before it lands and a deposit can carry any mail bytes, so somebody
+ * may have placed a copy ahead of the real one; a copy next to another note does not open, and says nothing. An index
+ * with no mail that opens has no channel the recipient could know. The highest index that has one is the channel to pay
+ * on, and the lower ones are its `earlierChannels`.
+ *
+ * Then, newest channel first, scans the `55 B` repeat `CompactMemoPage` payments from the base channel epoch (never skipping out-of-order
+ * lower-epoch memos!) to `maxRotations` (default 128) past the last one found, and returns the channel fast-forwarded to
+ * `nextRotEpoch`. Pay on it only when `recipientCanFollow` is true, else with a new first contact. The search looks
+ * further than the recipient's own default, so that a rotation that was used is not used again. It still misses a payment
+ * made after more than `maxRotations` skipped rotations, also when it is `complete`. The recipient can make entries here
+ * too, so one call runs at most `maxChannelChecks` checks over all channels; `complete` says whether that was enough.
  */
 export function recoverOutgoingContactChannel(
   senderSeed32: Uint8Array,
@@ -1096,6 +1218,10 @@ export function recoverOutgoingContactChannel(
     programId?: string | Uint8Array;
     epoch?: number;
     maxRotations?: number;
+    /** Defaults to `DEFAULT_MAX_CHANNEL_CHECKS`; `Infinity` never stops early. */
+    maxChannelChecks?: number;
+    /** Leaves `earlierChannels` empty. That is all the next payment needs, and it saves the work of scanning them. */
+    newestOnly?: boolean;
   },
 ): RecoveredOutgoingContactChannel | null {
   if (senderSeed32.length !== 32) throw new RangeError("senderSeed must be exactly 32 bytes");
@@ -1109,73 +1235,72 @@ export function recoverOutgoingContactChannel(
   const maxRot = Math.max(1, opts.maxRotations ?? 128);
   const ownerBytes = digestToBytes(recipientOwnerPk);
 
+  const mailsWith = mailsByCiphertext(ledger.mails);
+  // Every CONTACT_CH memo is checked from `baseChannel` (rotEpoch = 0) so out-of-order lower-epoch memos are never missed!
+  const candidates = ledger.memos.filter((m) => m.flags === MEMO_FLAG.CONTACT_CH && m.globalPos < ledger.leaves.length);
+  let checksLeft = opts.maxChannelChecks ?? DEFAULT_MAX_CHANNEL_CHECKS;
+  const channels: RecoveredOutgoingContactChannel["earlierChannels"] = [];
   for (let channelIndex = CONTACT_CHANNEL_INDICES - 1; channelIndex >= 0; channelIndex--) {
     const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, channelIndex, scope);
     const { sharedSecret: ssXwing, ciphertext: ctXwing } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
-    const mailHit = ledger.mails.find(
-      (m) => m.mail.length >= XWING_CT_LEN && bytesEqual(m.mail.subarray(0, XWING_CT_LEN), ctXwing),
-    );
-    if (!mailHit) continue;
+    const openFirstContact = (m: { globalPos: number; mail: Uint8Array }): DecryptedNote | null =>
+      m.globalPos < ledger.leaves.length
+        ? openXwingMailWithSecret(ssXwing, recipientOwnerPk, recipientXwingPk, m.mail, ledger.leaves[m.globalPos])
+        : null;
+    let firstContact: { globalPos: number; note: DecryptedNote } | null = null;
+    for (const m of mailsWith(ctXwing)) {
+      const note = openFirstContact(m);
+      if (note) {
+        firstContact = { globalPos: m.globalPos, note };
+        break;
+      }
+    }
+    if (!firstContact) continue;
     const baseChannel = ContactChannel.fromXwingSharedSecret(recipientOwnerPk, ssXwing, ctXwing);
 
-    // Also decrypt the sender's own first-contact X-Wing mail using deterministic `ssXwing` so outgoing receipts recover purely from seed!
-    let firstContactNote: DecryptedNote | null = null;
-    if (mailHit.mail.length === STEALTH_XWING_MAIL_LEN && mailHit.globalPos < ledger.leaves.length) {
-      const { rho, aeadKey, nonce, viewTag } = deriveXwingNoteKeys(ssXwing, recipientXwingPk, ctXwing);
-      const mailVt = mailHit.mail.subarray(XWING_CT_LEN, XWING_CT_LEN + VIEW_TAG_LEN);
-      if (bytesEqual(mailVt, viewTag)) {
-        const aad = sha256Slices(utf8("AUDR-XW-AAD|"), ownerBytes, ctXwing, viewTag);
-        const ct27 = mailHit.mail.subarray(XWING_CT_LEN + VIEW_TAG_LEN, XWING_CT_LEN + VIEW_TAG_LEN + 27);
-        const tag16 = mailHit.mail.subarray(XWING_CT_LEN + VIEW_TAG_LEN + 27, STEALTH_XWING_MAIL_LEN);
-        const pt = chacha20Poly1305DecryptDetached(aeadKey, nonce, aad, ct27, tag16);
-        if (pt && pt.length === 27) {
-          const dv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
-          const amount = dv.getBigUint64(0, true);
-          const a0 = dv.getUint32(8, true);
-          const a1 = dv.getUint32(12, true);
-          if (a0 < KB_P && a1 < KB_P) {
-            const assetId: AssetIdKb = [a0, a1];
-            const cm = hashNoteU64(recipientOwnerPk, rho, amount, assetId);
-            if (digestEqual(cm, ledger.leaves[mailHit.globalPos])) {
-              firstContactNote = {
-                rho,
-                amount,
-                assetId,
-                cm,
-                invRef: pt.slice(16, 16 + INV_REF_LEN),
-              };
-            }
-          }
-        }
-      }
-    }
-
-    const repeatPayments: Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }> = [];
+    const repeats = new Map<number, { rotEpoch: number; note: DecryptedNote }>();
+    const probe = baseChannel.clone();
+    let complete = true;
     let maxUsedEpoch = -1;
-    // Scan every CONTACT_CH memo from `baseChannel` (rotEpoch = 0) so out-of-order lower-epoch memos are never missed!
-    for (const memo of ledger.memos) {
-      if (memo.flags !== MEMO_FLAG.CONTACT_CH || memo.globalPos >= ledger.leaves.length) continue;
-      const expectedCm = ledger.leaves[memo.globalPos];
-      const hit = baseChannel.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, memo.viewTag, memo.payload, maxRot, expectedCm);
-      if (hit) {
-        if (hit.rotEpoch > maxUsedEpoch) maxUsedEpoch = hit.rotEpoch;
-        repeatPayments.push({ globalPos: memo.globalPos, rotEpoch: hit.rotEpoch, note: hit.note });
+    for (let rot = 0; rot <= Math.max(0, maxUsedEpoch) + maxRot; rot++) {
+      const left = candidates.length - repeats.size;
+      if (left === 0) break;
+      if (left > checksLeft) {
+        complete = false;
+        break;
       }
+      checksLeft -= left;
+      if (rot > 0) probe.rotate();
+      const tagMatches = probe.viewTagMatcher(CH_DIR_INIT_TO_RESP);
+      candidates.forEach((m, i) => {
+        if (repeats.has(i) || !tagMatches(m.viewTag, m.payload)) return;
+        const note = probe.openPayment(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, ledger.leaves[m.globalPos]);
+        if (!note) return;
+        repeats.set(i, { rotEpoch: rot, note });
+        maxUsedEpoch = rot;
+      });
     }
+    const repeatPayments = [...repeats]
+      .sort(([a], [b]) => a - b)
+      .map(([i, r]) => ({ globalPos: candidates[i].globalPos, ...r, createdBy: "either_side" as const }));
     const readyChannel = baseChannel.clone();
     const targetRot = maxUsedEpoch >= 0 ? maxUsedEpoch + 1 : 0;
     while (readyChannel.rotEpoch < targetRot) readyChannel.rotate();
-    return {
+    channels.push({
       channelIndex,
       channel: readyChannel,
       baseChannel,
-      firstContactGlobalPos: mailHit.globalPos,
-      firstContactNote,
+      firstContactGlobalPos: firstContact.globalPos,
+      firstContactNote: firstContact.note,
       repeatPayments,
       nextRotEpoch: readyChannel.rotEpoch,
-    };
+      recipientCanFollow: defaultScanReaches(repeatPayments.map((p) => p.rotEpoch), readyChannel.rotEpoch),
+      complete,
+    });
+    if (opts.newestOnly) break;
   }
-  return null;
+  const [newest, ...earlierChannels] = channels;
+  return newest ? { ...newest, complete: channels.every((c) => c.complete), earlierChannels } : null;
 }
 
 /**
@@ -1221,8 +1346,9 @@ export function sendStealthXwingSeedRecoverable(
   encodeChannelScopeParts(scope);
   const ownerBytes = digestToBytes(recipientOwnerPk);
 
-  const isCtOnChain = (ct: Uint8Array): boolean =>
-    ledger.mails.some((m) => m.mail.length >= XWING_CT_LEN && bytesEqual(m.mail.subarray(0, XWING_CT_LEN), ct));
+  // Any copy counts here, whoever put it on chain: an index whose ciphertext was seen once must not be used again.
+  const mailsWith = mailsByCiphertext(ledger.mails);
+  const isCtOnChain = (ct: Uint8Array): boolean => mailsWith(ct).length > 0;
 
   const floor = opts.minChannelIndex ?? 0;
   if (!Number.isInteger(floor) || floor < 0) throw new RangeError("minChannelIndex must be a non-negative integer");

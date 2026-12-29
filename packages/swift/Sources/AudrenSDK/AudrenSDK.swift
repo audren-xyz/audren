@@ -621,7 +621,15 @@ public struct FfiBearerLink: Equatable, Hashable, CustomDebugStringConvertible, 
      */
     public var bearerSeed: Data
     public var assetHint: Data
+    /**
+     * Owner key of the link's notes. To fund the link, pay it with the `rho` and memo from
+     * `audren_seal_bearer_funding_memo`.
+     */
     public var ownerPk: Data
+    /**
+     * **Do not fund the link with this value.** It comes without a memo, and nobody finds a note that
+     * has none: not the sender's scan, not the person who opens the link.
+     */
     public var rho: Data
 
     // Default memberwise initializers are never public by default, so we
@@ -629,7 +637,15 @@ public struct FfiBearerLink: Equatable, Hashable, CustomDebugStringConvertible, 
     public init(
         /**
          * Bearer spend authority over the linked note.
-         */bearerSeed: Data, assetHint: Data, ownerPk: Data, rho: Data) {
+         */bearerSeed: Data, assetHint: Data, 
+        /**
+         * Owner key of the link's notes. To fund the link, pay it with the `rho` and memo from
+         * `audren_seal_bearer_funding_memo`.
+         */ownerPk: Data, 
+        /**
+         * **Do not fund the link with this value.** It comes without a memo, and nobody finds a note that
+         * has none: not the sender's scan, not the person who opens the link.
+         */rho: Data) {
         self.bearerSeed = bearerSeed
         self.assetHint = assetHint
         self.ownerPk = ownerPk
@@ -846,7 +862,8 @@ public struct FfiDecryptedNote: Equatable, Hashable, CustomDebugStringConvertibl
     public var rho: Data
     public var commitment: Data
     /**
-     * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD).
+     * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD). Show it with
+     * `audren_inv_ref_text`.
      */
     public var invRef: Data
 
@@ -854,7 +871,8 @@ public struct FfiDecryptedNote: Equatable, Hashable, CustomDebugStringConvertibl
     // declare one manually.
     public init(amount: UInt64, assetId: Data, rho: Data, commitment: Data, 
         /**
-         * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD).
+         * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD). Show it with
+         * `audren_inv_ref_text`.
          */invRef: Data) {
         self.amount = amount
         self.assetId = assetId
@@ -1326,8 +1344,26 @@ public struct FfiGmaScanResult: Equatable, Hashable {
     public var forestSnapshotHash: Data
     public var discoveredChannels: UInt32
     /**
+     * `false` = the search for repeat payments stopped at `max_channel_trials`, so payments may be
+     * missing from both note lists. They are safe on chain. Show the balance as incomplete and call
+     * again with `max_channel_trials` of at least `channel_trials_needed`.
+     * `true` covers the search as asked for: a payment made after more than `max_channel_rotations`
+     * unused rotations in a row is found only with a larger `max_channel_rotations`.
+     */
+    public var channelScanComplete: Bool
+    /**
+     * Trials the whole search takes as far as this call could tell.
+     */
+    public var channelTrialsNeeded: UInt64
+    /**
+     * Channels paid on so close to rotation 1,024 (or `max_channel_rotations`, when that is larger), the
+     * last one searched, that this call could not look `max_channel_rotations` past the last payment. If a payment from such a sender is missing,
+     * it is safe on chain; ask the sender to pay again as a first contact from now on.
+     */
+    public var channelsAtRotationLimit: UInt32
+    /**
      * Notes whose nullifier is absent from the spent set authenticated against the on-chain
-     * `ImtShard` roots. This is the wallet balance.
+     * `ImtShard` roots. This is the wallet balance once `channel_scan_complete` is `true`.
      */
     public var unspentNotes: [FfiRecoveredNote]
     /**
@@ -1357,8 +1393,23 @@ public struct FfiGmaScanResult: Equatable, Hashable {
          * `(cluster, program, epoch)`, and pass it back as `FfiLedgerAccounts.floors` next time.
          */floors: FfiSnapshotFloors, forestSnapshotHash: Data, discoveredChannels: UInt32, 
         /**
+         * `false` = the search for repeat payments stopped at `max_channel_trials`, so payments may be
+         * missing from both note lists. They are safe on chain. Show the balance as incomplete and call
+         * again with `max_channel_trials` of at least `channel_trials_needed`.
+         * `true` covers the search as asked for: a payment made after more than `max_channel_rotations`
+         * unused rotations in a row is found only with a larger `max_channel_rotations`.
+         */channelScanComplete: Bool, 
+        /**
+         * Trials the whole search takes as far as this call could tell.
+         */channelTrialsNeeded: UInt64, 
+        /**
+         * Channels paid on so close to rotation 1,024 (or `max_channel_rotations`, when that is larger), the
+         * last one searched, that this call could not look `max_channel_rotations` past the last payment. If a payment from such a sender is missing,
+         * it is safe on chain; ask the sender to pay again as a first contact from now on.
+         */channelsAtRotationLimit: UInt32, 
+        /**
          * Notes whose nullifier is absent from the spent set authenticated against the on-chain
-         * `ImtShard` roots. This is the wallet balance.
+         * `ImtShard` roots. This is the wallet balance once `channel_scan_complete` is `true`.
          */unspentNotes: [FfiRecoveredNote], 
         /**
          * Notes whose nullifier is in the authenticated spent set (payment history; their
@@ -1377,6 +1428,9 @@ public struct FfiGmaScanResult: Equatable, Hashable {
         self.floors = floors
         self.forestSnapshotHash = forestSnapshotHash
         self.discoveredChannels = discoveredChannels
+        self.channelScanComplete = channelScanComplete
+        self.channelTrialsNeeded = channelTrialsNeeded
+        self.channelsAtRotationLimit = channelsAtRotationLimit
         self.unspentNotes = unspentNotes
         self.spentNotes = spentNotes
     }
@@ -1401,6 +1455,9 @@ public struct FfiConverterTypeFfiGmaScanResult: FfiConverterRustBuffer {
                 floors: FfiConverterTypeFfiSnapshotFloors.read(from: &buf), 
                 forestSnapshotHash: FfiConverterData.read(from: &buf), 
                 discoveredChannels: FfiConverterUInt32.read(from: &buf), 
+                channelScanComplete: FfiConverterBool.read(from: &buf), 
+                channelTrialsNeeded: FfiConverterUInt64.read(from: &buf), 
+                channelsAtRotationLimit: FfiConverterUInt32.read(from: &buf), 
                 unspentNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf), 
                 spentNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf)
         )
@@ -1411,6 +1468,9 @@ public struct FfiConverterTypeFfiGmaScanResult: FfiConverterRustBuffer {
         FfiConverterTypeFfiSnapshotFloors.write(value.floors, into: &buf)
         FfiConverterData.write(value.forestSnapshotHash, into: &buf)
         FfiConverterUInt32.write(value.discoveredChannels, into: &buf)
+        FfiConverterBool.write(value.channelScanComplete, into: &buf)
+        FfiConverterUInt64.write(value.channelTrialsNeeded, into: &buf)
+        FfiConverterUInt32.write(value.channelsAtRotationLimit, into: &buf)
         FfiConverterSequenceTypeFfiRecoveredNote.write(value.unspentNotes, into: &buf)
         FfiConverterSequenceTypeFfiRecoveredNote.write(value.spentNotes, into: &buf)
     }
@@ -2030,13 +2090,13 @@ public func FfiConverterTypeFfiLedgerFetchPlan_lower(_ value: FfiLedgerFetchPlan
 /**
  * An on-chain `CardAccount` matched to the wallet seed.
  *
- * Authenticated by the match: `card_id`, `recovery_root`, `asset_kind`, `mint_bytes`,
- * `reclaim_dest`, `inactivity_slots` (the seed derives `card_id` and `recovery_root` for exactly
- * these values) and `config_hash` (recomputed from the account's own fields).
+ * Authenticated by the match: `card_id`, `wots_root`, `recovery_root`, `asset_kind`, `mint_bytes`,
+ * `reclaim_dest`, `inactivity_slots` and `config_hash` are what the seed derives, and `card_pda` and
+ * `card_ata` are the addresses that follow from them. Load, pay and reclaim only `card_pda`.
  *
  * **Not** authenticated, copied from the supplied account data and only as trustworthy as the
  * RPC endpoint that served it: `account_next_tap`, `account_remaining_taps`, `decimals`,
- * `token_program_bytes`, `card_ata`, `reclaim_after_slot`.
+ * `token_program_bytes`, `reclaim_after_slot`.
  */
 public struct FfiMatchedCardAccount: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var effectiveCardNonce: UInt64
@@ -2066,12 +2126,17 @@ public struct FfiMatchedCardAccount: Equatable, Hashable, CustomDebugStringConve
     public var reclaimDest: String
     public var inactivitySlots: UInt64
     public var reclaimAfterSlot: UInt64
+    /**
+     * The card's one address under `program_id`.
+     */
+    public var cardPda: String
     public var cardAta: String
     public var cardId: Data
     public var configHash: Data
+    public var wotsRoot: Data
     public var recoveryRoot: Data
     /**
-     * Secret: signs the card's one cold-reclaim message (`audren_card_sign_cold_reclaim_fast`).
+     * Secret: the card's one-time recovery key. `audren_card_sign_cold_reclaim` signs with it.
      */
     public var recoverySeed: Data
 
@@ -2092,9 +2157,12 @@ public struct FfiMatchedCardAccount: Equatable, Hashable, CustomDebugStringConve
          */accountNextTap: UInt16, 
         /**
          * `1024 - account_next_tap` (unauthenticated).
-         */accountRemainingTaps: UInt16, mintBytes: Data, tokenProgramBytes: Data, reclaimDest: String, inactivitySlots: UInt64, reclaimAfterSlot: UInt64, cardAta: String, cardId: Data, configHash: Data, recoveryRoot: Data, 
+         */accountRemainingTaps: UInt16, mintBytes: Data, tokenProgramBytes: Data, reclaimDest: String, inactivitySlots: UInt64, reclaimAfterSlot: UInt64, 
         /**
-         * Secret: signs the card's one cold-reclaim message (`audren_card_sign_cold_reclaim_fast`).
+         * The card's one address under `program_id`.
+         */cardPda: String, cardAta: String, cardId: Data, configHash: Data, wotsRoot: Data, recoveryRoot: Data, 
+        /**
+         * Secret: the card's one-time recovery key. `audren_card_sign_cold_reclaim` signs with it.
          */recoverySeed: Data) {
         self.effectiveCardNonce = effectiveCardNonce
         self.displayCardNonce = displayCardNonce
@@ -2108,9 +2176,11 @@ public struct FfiMatchedCardAccount: Equatable, Hashable, CustomDebugStringConve
         self.reclaimDest = reclaimDest
         self.inactivitySlots = inactivitySlots
         self.reclaimAfterSlot = reclaimAfterSlot
+        self.cardPda = cardPda
         self.cardAta = cardAta
         self.cardId = cardId
         self.configHash = configHash
+        self.wotsRoot = wotsRoot
         self.recoveryRoot = recoveryRoot
         self.recoverySeed = recoverySeed
     }
@@ -2165,9 +2235,11 @@ public struct FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer {
                 reclaimDest: FfiConverterString.read(from: &buf), 
                 inactivitySlots: FfiConverterUInt64.read(from: &buf), 
                 reclaimAfterSlot: FfiConverterUInt64.read(from: &buf), 
+                cardPda: FfiConverterString.read(from: &buf), 
                 cardAta: FfiConverterString.read(from: &buf), 
                 cardId: FfiConverterData.read(from: &buf), 
                 configHash: FfiConverterData.read(from: &buf), 
+                wotsRoot: FfiConverterData.read(from: &buf), 
                 recoveryRoot: FfiConverterData.read(from: &buf), 
                 recoverySeed: FfiConverterData.read(from: &buf)
         )
@@ -2186,9 +2258,11 @@ public struct FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer {
         FfiConverterString.write(value.reclaimDest, into: &buf)
         FfiConverterUInt64.write(value.inactivitySlots, into: &buf)
         FfiConverterUInt64.write(value.reclaimAfterSlot, into: &buf)
+        FfiConverterString.write(value.cardPda, into: &buf)
         FfiConverterString.write(value.cardAta, into: &buf)
         FfiConverterData.write(value.cardId, into: &buf)
         FfiConverterData.write(value.configHash, into: &buf)
+        FfiConverterData.write(value.wotsRoot, into: &buf)
         FfiConverterData.write(value.recoveryRoot, into: &buf)
         FfiConverterData.write(value.recoverySeed, into: &buf)
     }
@@ -2990,8 +3064,8 @@ public func FfiConverterTypeFfiPermissionRequestTerms_lower(_ value: FfiPermissi
  */
 public struct FfiPermissionSnapshot: Equatable, Hashable {
     /**
-     * Slot at which the prover read the pool. Informational; a verifier only requires that it
-     * is not in the future of its own chain clock.
+     * Slot at which the prover read the pool. A verifier refuses one in the future of its own chain
+     * clock, and for a live grant one more than `max_snapshot_age_slots` behind it.
      */
     public var slot: UInt64
     public var epoch: UInt32
@@ -3003,8 +3077,8 @@ public struct FfiPermissionSnapshot: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * Slot at which the prover read the pool. Informational; a verifier only requires that it
-         * is not in the future of its own chain clock.
+         * Slot at which the prover read the pool. A verifier refuses one in the future of its own chain
+         * clock, and for a live grant one more than `max_snapshot_age_slots` behind it.
          */slot: UInt64, epoch: UInt32, forestSeq: UInt32, forestHash: Data, imtShards: [FfiImtShardSnap]) {
         self.slot = slot
         self.epoch = epoch
@@ -3068,15 +3142,31 @@ public func FfiConverterTypeFfiPermissionSnapshot_lower(_ value: FfiPermissionSn
 public struct FfiPermissionVerdict: Equatable, Hashable {
     public var ok: Bool
     /**
+     * What this acceptance used up; empty unless `ok`. Before granting anything, insert all of them in
+     * one transaction into a table with a unique key. If one is already there, the use was spent
+     * before or on another server: refuse.
+     *
+     * `nonce:<request nonce>` for a single-use grant, `period:<grant id>:<period index>` for one with a
+     * cadence, `use:<grant id>:<n>` for one with `max_uses` (`n` = highest known use + 1). Nonce and
+     * grant id are 64 lowercase hex digits. Every Audren SDK writes the same strings.
+     */
+    public var useKeys: [String]
+    /**
+     * The scope the proof is bound to; `nil` unless `ok`.
+     */
+    public var scopeId: UInt32?
+    /**
      * Stable rejection code; `nil` when `ok`.
      *
      * The grant is not what the relying party requires: `ProgramMismatch`, `ClusterMismatch`,
      * `PoolMismatch`, `MintMismatch`, `MinAmountMismatch`, `HistoricalSnapshotUntrusted`,
      * `RecipientMismatch`, `PurposeMismatch`, `TermsMismatch` (single-use setting or proof
      * lifetime). The grant or request window: `Revoked`, `NotYetActive`, `GrantExpired`,
-     * `NotYetValid`, `ProofExpired`, `LimitReached` (`max_uses` of `0`). The proof: `ChallengeMismatch`, `VerifierMismatch`,
-     * `ScopeMismatch`, `TermsMismatch`, `CryptoFailed`. The chain state: `SnapshotMismatch`,
-     * and `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
+     * `NotYetValid`, `ProofExpired`. Used up according to `used_keys`: `AlreadyUsed`, `LimitReached`,
+     * `PeriodAlreadyUsed`. The proof: `ChallengeMismatch`, `VerifierMismatch`, `ScopeMismatch`,
+     * `TermsMismatch`, `CryptoFailed`. The chain state: `MintMismatch` (also when the vault passed in is
+     * missing, of another epoch or holds another mint), `SnapshotMismatch`, `SnapshotTooOld`, and
+     * `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
      * account in `imt_shards`, so the note cannot be shown unspent.
      */
     public var code: String?
@@ -3085,18 +3175,34 @@ public struct FfiPermissionVerdict: Equatable, Hashable {
     // declare one manually.
     public init(ok: Bool, 
         /**
+         * What this acceptance used up; empty unless `ok`. Before granting anything, insert all of them in
+         * one transaction into a table with a unique key. If one is already there, the use was spent
+         * before or on another server: refuse.
+         *
+         * `nonce:<request nonce>` for a single-use grant, `period:<grant id>:<period index>` for one with a
+         * cadence, `use:<grant id>:<n>` for one with `max_uses` (`n` = highest known use + 1). Nonce and
+         * grant id are 64 lowercase hex digits. Every Audren SDK writes the same strings.
+         */useKeys: [String], 
+        /**
+         * The scope the proof is bound to; `nil` unless `ok`.
+         */scopeId: UInt32?, 
+        /**
          * Stable rejection code; `nil` when `ok`.
          *
          * The grant is not what the relying party requires: `ProgramMismatch`, `ClusterMismatch`,
          * `PoolMismatch`, `MintMismatch`, `MinAmountMismatch`, `HistoricalSnapshotUntrusted`,
          * `RecipientMismatch`, `PurposeMismatch`, `TermsMismatch` (single-use setting or proof
          * lifetime). The grant or request window: `Revoked`, `NotYetActive`, `GrantExpired`,
-         * `NotYetValid`, `ProofExpired`, `LimitReached` (`max_uses` of `0`). The proof: `ChallengeMismatch`, `VerifierMismatch`,
-         * `ScopeMismatch`, `TermsMismatch`, `CryptoFailed`. The chain state: `SnapshotMismatch`,
-         * and `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
+         * `NotYetValid`, `ProofExpired`. Used up according to `used_keys`: `AlreadyUsed`, `LimitReached`,
+         * `PeriodAlreadyUsed`. The proof: `ChallengeMismatch`, `VerifierMismatch`, `ScopeMismatch`,
+         * `TermsMismatch`, `CryptoFailed`. The chain state: `MintMismatch` (also when the vault passed in is
+         * missing, of another epoch or holds another mint), `SnapshotMismatch`, `SnapshotTooOld`, and
+         * `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
          * account in `imt_shards`, so the note cannot be shown unspent.
          */code: String?) {
         self.ok = ok
+        self.useKeys = useKeys
+        self.scopeId = scopeId
         self.code = code
     }
 
@@ -3117,12 +3223,16 @@ public struct FfiConverterTypeFfiPermissionVerdict: FfiConverterRustBuffer {
         return
             try FfiPermissionVerdict(
                 ok: FfiConverterBool.read(from: &buf), 
+                useKeys: FfiConverterSequenceString.read(from: &buf), 
+                scopeId: FfiConverterOptionUInt32.read(from: &buf), 
                 code: FfiConverterOptionString.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiPermissionVerdict, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.ok, into: &buf)
+        FfiConverterSequenceString.write(value.useKeys, into: &buf)
+        FfiConverterOptionUInt32.write(value.scopeId, into: &buf)
         FfiConverterOptionString.write(value.code, into: &buf)
     }
 }
@@ -3268,9 +3378,16 @@ public func FfiConverterTypeFfiProtocolConstants_lower(_ value: FfiProtocolConst
 public struct FfiRecoveredNote: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var globalPos: UInt32
     public var amount: UInt64
+    /**
+     * 62-bit token id. A second mint with the id of a well-known one can be made on purpose, so
+     * call `audren_asset_vault_holds_mint` before showing the amount under a token's name.
+     */
     public var assetId: Data
     public var rho: Data
     public var commitment: Data
+    /**
+     * Bytes the payer chose. Show them with `audren_inv_ref_text`.
+     */
     public var invRef: Data
     public var nullifier: Data?
     /**
@@ -3278,14 +3395,29 @@ public struct FfiRecoveredNote: Equatable, Hashable, CustomDebugStringConvertibl
      */
     public var ephemSpendSk: Data?
     public var ephemNk: Data?
+    /**
+     * Where the note was found. `ContactChannel` entries can have been made by either side, because
+     * sender and recipient hold the same channel key: they do not prove who paid.
+     */
     public var sourceKind: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(globalPos: UInt32, amount: UInt64, assetId: Data, rho: Data, commitment: Data, invRef: Data, nullifier: Data?, 
+    public init(globalPos: UInt32, amount: UInt64, 
+        /**
+         * 62-bit token id. A second mint with the id of a well-known one can be made on purpose, so
+         * call `audren_asset_vault_holds_mint` before showing the amount under a token's name.
+         */assetId: Data, rho: Data, commitment: Data, 
+        /**
+         * Bytes the payer chose. Show them with `audren_inv_ref_text`.
+         */invRef: Data, nullifier: Data?, 
         /**
          * Spend key of an Ephemeral DeFi output/refund note (secret).
-         */ephemSpendSk: Data?, ephemNk: Data?, sourceKind: String) {
+         */ephemSpendSk: Data?, ephemNk: Data?, 
+        /**
+         * Where the note was found. `ContactChannel` entries can have been made by either side, because
+         * sender and recipient hold the same channel key: they do not prove who paid.
+         */sourceKind: String) {
         self.globalPos = globalPos
         self.amount = amount
         self.assetId = assetId
@@ -3766,12 +3898,30 @@ public struct FfiSenderBearerLink: Equatable, Hashable, CustomDebugStringConvert
     public var linkIndex: UInt64
     public var link: String
     public var bearerSeed: Data
+    /**
+     * Owner key of the link's notes. To fund the link, pay it with the `rho` and memo from
+     * `audren_seal_bearer_funding_memo`.
+     */
     public var ownerPk: Data
+    /**
+     * **Do not fund the link with this value.** It comes without a memo, and nobody finds a note that
+     * has none: not the person who opens the link, and not `audren_scan_sender_bearer_links`, which
+     * then hands out the same `link_index` again. Two people would hold one link.
+     */
     public var rho: Data
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(linkIndex: UInt64, link: String, bearerSeed: Data, ownerPk: Data, rho: Data) {
+    public init(linkIndex: UInt64, link: String, bearerSeed: Data, 
+        /**
+         * Owner key of the link's notes. To fund the link, pay it with the `rho` and memo from
+         * `audren_seal_bearer_funding_memo`.
+         */ownerPk: Data, 
+        /**
+         * **Do not fund the link with this value.** It comes without a memo, and nobody finds a note that
+         * has none: not the person who opens the link, and not `audren_scan_sender_bearer_links`, which
+         * then hands out the same `link_index` again. Two people would hold one link.
+         */rho: Data) {
         self.linkIndex = linkIndex
         self.link = link
         self.bearerSeed = bearerSeed
@@ -3857,6 +4007,8 @@ public struct FfiSenderBearerScanResult: Equatable, Hashable {
      * prefixes authenticate against `PoolConfig.memo_chain_head` when `auth_version == 1`, while
      * uncovered active entries or a dishonest/stale RPC can still omit links): persist the
      * highest index you have used and never create a link below `max(next_unused_index, persisted)`.
+     * A link that was funded without `audren_seal_bearer_funding_memo` is not found, and its index
+     * still looks unused.
      */
     public var nextUnusedIndex: UInt64
     public var truncated: Bool
@@ -3869,6 +4021,8 @@ public struct FfiSenderBearerScanResult: Equatable, Hashable {
          * prefixes authenticate against `PoolConfig.memo_chain_head` when `auth_version == 1`, while
          * uncovered active entries or a dishonest/stale RPC can still omit links): persist the
          * highest index you have used and never create a link below `max(next_unused_index, persisted)`.
+         * A link that was funded without `audren_seal_bearer_funding_memo` is not found, and its index
+         * still looks unused.
          */nextUnusedIndex: UInt64, truncated: Bool) {
         self.links = links
         self.nextUnusedIndex = nextUnusedIndex
@@ -4112,12 +4266,18 @@ public struct FfiTxViewKey: Equatable, Hashable, CustomDebugStringConvertible, C
     public var ownerPk: Data
     public var rho: Data
     public var commitment: Data
+    /**
+     * Bytes the presenter chose. Show them with `audren_inv_ref_text`.
+     */
     public var invRef: Data
     public var txSignature: Data?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(cluster: String, programId: String, epoch: UInt32, globalPos: UInt32, amount: UInt64, mintBytes: Data, ownerPk: Data, rho: Data, commitment: Data, invRef: Data, txSignature: Data?) {
+    public init(cluster: String, programId: String, epoch: UInt32, globalPos: UInt32, amount: UInt64, mintBytes: Data, ownerPk: Data, rho: Data, commitment: Data, 
+        /**
+         * Bytes the presenter chose. Show them with `audren_inv_ref_text`.
+         */invRef: Data, txSignature: Data?) {
         self.cluster = cluster
         self.programId = programId
         self.epoch = epoch
@@ -5108,6 +5268,40 @@ fileprivate struct FfiConverterSequenceOptionData: FfiConverterRustBuffer {
         return seq
     }
 }
+/**
+ * `true` when the pool's vault for a token in `epoch` holds exactly `mint_bytes` (32 zero bytes for
+ * native SOL).
+ *
+ * Notes, receipts and proofs name a token only by its 62-bit `asset_id`, and someone can make a
+ * worthless mint with the id of a well-known one and register it first in an epoch. Call this once
+ * per token and epoch before showing an amount under the token's name; when it is `false`, show the
+ * token as unknown. The verifiers of receipts, bundles and threshold proofs make this check
+ * themselves and need the same account.
+ *
+ * `asset_vault_data` is the raw data of the program-owned account at
+ * `audren_pda_asset_vault(program_id, epoch, audren_derive_asset_id(mint_bytes))`, or empty when
+ * there is no such account (`false`).
+ */
+public func audrenAssetVaultHoldsMint(assetVaultData: Data, epoch: UInt32, mintBytes: Data)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_asset_vault_holds_mint(
+        FfiConverterData.lower(assetVaultData),
+        FfiConverterUInt32.lower(epoch),
+        FfiConverterData.lower(mintBytes),uniffiCallStatus
+    )
+})
+}
+/**
+ * Derive a Spending Card's public values from the seed.
+ *
+ * `card_nonce` is the card's number, here and in every `audren_card_sign_*` call. **Use only the
+ * numbers of the cluster you are on: mainnet below 1,000,000, devnet 1,000,000 to 1,999,999, localnet
+ * 2,000,000 and up.** Card addresses and signatures carry no cluster id: with the same seed, a tap,
+ * swap or reclaim signed on devnet for a mainnet number is also valid for that card on mainnet. These
+ * calls do not know the cluster and cannot check it; `audren_match_card_account` finds a card only
+ * under its cluster's numbers.
+ */
 public func audrenCardDerive(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64)throws  -> FfiCardDerived  {
     return try  FfiConverterTypeFfiCardDerived_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -5123,11 +5317,38 @@ public func audrenCardDerive(programId: String, masterSeed: Data, cardNonce: UIn
 })
 }
 /**
- * Deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
- * without building the 1,024-leaf WOTS+ tree.
+ * Cold-Seed Lost-Phone Recovery signature (`576 B`, `0x11 CardReclaim mode=0`) for a card found on
+ * chain, from the seed alone.
  *
- * The recovery key is one-time: sign only for the card's own canonical `card_pda`
- * (`audren_pda_card(program_id, card_id, config_hash)`) and its configured `reclaim_dest`.
+ * The recovery key is one-time, and its signature names a card address but no cluster. This call
+ * therefore decides itself what it signs: it matches the account to the seed as
+ * `audren_match_card_account` does, derives the card's address, and signs only when that is
+ * `card_address`. Anything else is an error and nothing is signed. The signature is deterministic, so
+ * calling again for the same card returns the same bytes.
+ *
+ * `card_account_data` is the raw data of the program-owned account at `card_address`. The other
+ * parameters are those of `audren_match_card_account`, but without `nonce_offsets` the first million
+ * numbers of the cluster are tried, which is all of them on mainnet and devnet. The usual card, with a
+ * low number, is found at once; an account that is not this wallet's takes a second or more.
+ */
+public func audrenCardSignColdReclaim(masterSeed: Data, cardAccountData: Data, cardAddress: String, cluster: String, nonceOffsets: [UInt64]? = nil, programId: String? = nil)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_card_sign_cold_reclaim(
+        FfiConverterData.lower(masterSeed),
+        FfiConverterData.lower(cardAccountData),
+        FfiConverterString.lower(cardAddress),
+        FfiConverterString.lower(cluster),
+        FfiConverterOptionSequenceUInt64.lower(nonceOffsets),
+        FfiConverterOptionString.lower(programId),uniffiCallStatus
+    )
+})
+}
+/**
+ * Refuses every call; use `audren_card_sign_cold_reclaim`.
+ *
+ * This function signed for any `card_pda` it was given. It cannot tell whether that is the wallet's
+ * own card, and a signature for another address breaks the card's one-time recovery key.
  */
 public func audrenCardSignColdReclaimFast(recoverySeed: Data, cardId: Data, cardPda: String, reclaimDest: String)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
@@ -5140,6 +5361,11 @@ public func audrenCardSignColdReclaimFast(recoverySeed: Data, cardId: Data, card
     )
 })
 }
+/**
+ * Sign the cold reclaim (`0x11 CardReclaim mode=0`) of the card these values derive, for its own
+ * address. See `audren_card_derive` for the `card_nonce` to use on each cluster. To reclaim a card found on
+ * chain, use `audren_card_sign_cold_reclaim`, which needs no card number.
+ */
 public func audrenCardSignReclaim(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -5158,7 +5384,9 @@ public func audrenCardSignReclaim(programId: String, masterSeed: Data, cardNonce
  * Sign a `0x12 CardSwap` (`896 B` WOTS+ proof). The one-payment-per-`leaf_idx` rule,
  * `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
  * unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
- * is a different message and must use a higher `leaf_idx`.
+ * is a different message and must use a higher `leaf_idx`. Swaps and taps use up the same leaves: a
+ * `card_nonce` has **one** counter for both, and for every cluster. Use only the cluster's own numbers
+ * (see `audren_card_derive`).
  *
  * Take `router_ix_hash` / `router_accs_hash` from `audren_hash_router_spec` (authority = the
  * card PDA) and build the transaction with the accounts it returns: the program hashes the
@@ -5206,6 +5434,10 @@ public func audrenCardSignSwap(programId: String, masterSeed: Data, cardNonce: U
  * - Any change to recipient, relayer, amount, fee, flags or expiry is a different payment and
  * must use a higher `leaf_idx`. The earlier signature stays valid on-chain until its
  * `expiry_slot` passes or a higher leaf lands, so keep `expiry_slot` short.
+ * - The counter belongs to the card's keys, not to a network. The same `card_nonce` has the same
+ * one-time leaves on every cluster and for every `program_id`, so it needs **one** counter for all of
+ * them: with a counter per cluster, a tap on devnet and a tap on mainnet sign two payments with one
+ * leaf. Use only the cluster's own numbers (see `audren_card_derive`), which keeps the two apart.
  *
  * Signing is deterministic (its `rand16` derives from the card secret, `leaf_idx` and the exact
  * payment). That is a second line of defence, not a substitute for the counter: a host that
@@ -5344,6 +5576,13 @@ public func audrenComputeSpendCtx(programId: String, epoch: UInt32, suiteId: UIn
     )
 })
 }
+/**
+ * Create the wallet's `link_index`-th outbound claim link, scoped to `(program_id, cluster, epoch)`.
+ *
+ * Nothing is funded yet. Call `audren_seal_bearer_funding_memo` with the returned `bearer_seed`, and pay
+ * the note it describes to `owner_pk`. Take `link_index` from `next_unused_index` of
+ * `audren_scan_sender_bearer_links`, and keep it above every index this wallet has used before.
+ */
 public func audrenCreateSenderBearerLink(masterSeed: Data, programId: String, cluster: String, epoch: UInt32, linkIndex: UInt64, mintBytes: Data)throws  -> FfiSenderBearerLink  {
     return try  FfiConverterTypeFfiSenderBearerLink_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -5556,16 +5795,20 @@ public func audrenExportSpendKey(masterSeed: Data)throws  -> Data  {
  *
  * On success, store `floors` from the result in place of the previous value for this epoch.
  *
- * `max_channel_rotations` bounds how many forward rotations of each Contact Channel are tried
- * per repeat-payment memo (values above 1,024 are treated as 1,024).
+ * `max_channel_rotations` is how many rotations of each Contact Channel are searched after its last
+ * payment (values above 1,024 are treated as 1,024). Anyone who knows the wallet's address can open
+ * channels to it, so the search has a budget: `max_channel_trials` trials of one memo against one
+ * rotation, `nil`/`null` = 8,388,608. Channels in use are searched first. When the budget runs out
+ * the result says so in `channel_scan_complete`.
  */
-public func audrenGmaRecoverWallet(masterSeed: Data, ledger: FfiLedgerAccounts, maxChannelRotations: UInt32)throws  -> FfiGmaScanResult  {
+public func audrenGmaRecoverWallet(masterSeed: Data, ledger: FfiLedgerAccounts, maxChannelRotations: UInt32, maxChannelTrials: UInt64? = nil)throws  -> FfiGmaScanResult  {
     return try  FfiConverterTypeFfiGmaScanResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(
         FfiConverterData.lower(masterSeed),
         FfiConverterTypeFfiLedgerAccounts_lower(ledger),
-        FfiConverterUInt32.lower(maxChannelRotations),uniffiCallStatus
+        FfiConverterUInt32.lower(maxChannelRotations),
+        FfiConverterOptionUInt64.lower(maxChannelTrials),uniffiCallStatus
     )
 })
 }
@@ -5573,14 +5816,15 @@ public func audrenGmaRecoverWallet(masterSeed: Data, ledger: FfiLedgerAccounts, 
  * Program-aware variant of `audren_gma_recover_wallet` for custom deployments whose rolling
  * SHA-256 memo/mail history chains are bound to `program_id`.
  */
-public func audrenGmaRecoverWalletForProgram(masterSeed: Data, programId: String, ledger: FfiLedgerAccounts, maxChannelRotations: UInt32)throws  -> FfiGmaScanResult  {
+public func audrenGmaRecoverWalletForProgram(masterSeed: Data, programId: String, ledger: FfiLedgerAccounts, maxChannelRotations: UInt32, maxChannelTrials: UInt64? = nil)throws  -> FfiGmaScanResult  {
     return try  FfiConverterTypeFfiGmaScanResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_gma_recover_wallet_for_program(
         FfiConverterData.lower(masterSeed),
         FfiConverterString.lower(programId),
         FfiConverterTypeFfiLedgerAccounts_lower(ledger),
-        FfiConverterUInt32.lower(maxChannelRotations),uniffiCallStatus
+        FfiConverterUInt32.lower(maxChannelRotations),
+        FfiConverterOptionUInt64.lower(maxChannelTrials),uniffiCallStatus
     )
 })
 }
@@ -5658,11 +5902,38 @@ public func audrenHashRouterSpec(routerIxData: Data, routerAccounts: [FfiRouterA
 })
 }
 /**
- * Decide whether a `CardAccount` (`AUDRCRD1`, raw data of a program-owned account) belongs to
- * this seed, without building the 1,024-leaf WOTS+ tree. See `FfiMatchedCardAccount` for
- * exactly which fields a match authenticates. Returns `nil`/`null` for a foreign or closed card.
+ * An `inv_ref` as text to show (empty when all zero). The payer chose the bytes, so control, zero-width
+ * and text-direction characters are left out. Two different references can therefore read the same:
+ * compare the bytes, not this text, to tell which invoice was paid.
  */
-public func audrenMatchCardAccount(masterSeed: Data, cardAccountData: Data, cluster: String, maxNonce: UInt64, nonceOffsets: [UInt64]?)throws  -> FfiMatchedCardAccount?  {
+public func audrenInvRefText(invRef: Data) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_inv_ref_text(
+        FfiConverterData.lower(invRef),uniffiCallStatus
+    )
+})
+}
+/**
+ * Decide whether a `CardAccount` (`AUDRCRD1`, raw data of a program-owned account) is this seed's
+ * own card. Returns `nil`/`null` for a foreign or closed card.
+ *
+ * Anyone can create an account that copies a card's public `card_id`, recovery root and destination
+ * but carries their own tap key, so a match covers the whole configuration; `FfiMatchedCardAccount`
+ * lists exactly which fields. A foreign card costs four hashes per number tried. The first match of a
+ * card takes about 0.1 s, because it derives the card's 1,024 tap keys.
+ *
+ * - `cluster`: `"mainnet-beta"`, `"devnet"` or `"localnet"`; anything else is `InvalidInput`.
+ * - `max_nonce`: card numbers tried per offset, at most 4,096.
+ * - `nonce_offsets`: `nil`/`null` = the first number of the cluster's range (see
+ * `audren_card_derive`). An offset outside that range is `InvalidInput`, and a number outside it
+ * never matches.
+ * - `card_address`: the address the account was read from. When it is passed, an account served
+ * under any address but the card's own is not a match.
+ * - `program_id`: `nil`/`null` = the canonical Audren program. A custom deployment must pass its own,
+ * or its token cards do not match and `card_pda` is an address of another program.
+ */
+public func audrenMatchCardAccount(masterSeed: Data, cardAccountData: Data, cluster: String, maxNonce: UInt64, nonceOffsets: [UInt64]? = nil, cardAddress: String? = nil, programId: String? = nil)throws  -> FfiMatchedCardAccount?  {
     return try  FfiConverterOptionTypeFfiMatchedCardAccount.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_match_card_account(
@@ -5670,7 +5941,9 @@ public func audrenMatchCardAccount(masterSeed: Data, cardAccountData: Data, clus
         FfiConverterData.lower(cardAccountData),
         FfiConverterString.lower(cluster),
         FfiConverterUInt64.lower(maxNonce),
-        FfiConverterOptionSequenceUInt64.lower(nonceOffsets),uniffiCallStatus
+        FfiConverterOptionSequenceUInt64.lower(nonceOffsets),
+        FfiConverterOptionString.lower(cardAddress),
+        FfiConverterOptionString.lower(programId),uniffiCallStatus
     )
 })
 }
@@ -6056,6 +6329,32 @@ public func audrenScanSenderBearerLinks(masterSeed: Data, programId: String, clu
 })
 }
 /**
+ * Seal the note that funds a Bearer Claim Link, with the `55 B` memo by which both the sender's scan and
+ * the person who opens the link find it. This is the way to fund a link.
+ *
+ * Pay `amount` of `asset_id` to the link's `owner_pk` with the returned `rho`, and attach `view_tag` and
+ * `memo_55` to that output of the deposit or private spend. Without them the money is on chain but
+ * neither side finds it, and the sender's scan hands out the same link again.
+ *
+ * - `bearer_seed`: from `audren_create_sender_bearer_link` or `audren_decode_bearer_link`.
+ * - `amount`: atomic units, more than 0.
+ * - `inv_ref_11`: encrypted reference; `nil`/`null` = none.
+ * - `nonce_12`: `nil`/`null` = 12 fresh OS-CSPRNG bytes. Only supply one to reproduce a test vector: a
+ * second note with the same nonce gets the same `rho` and encryption key.
+ */
+public func audrenSealBearerFundingMemo(bearerSeed: Data, amount: UInt64, assetId: Data, invRef11: Data? = nil, nonce12: Data? = nil)throws  -> FfiSelfBackupResult  {
+    return try  FfiConverterTypeFfiSelfBackupResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_seal_bearer_funding_memo(
+        FfiConverterData.lower(bearerSeed),
+        FfiConverterUInt64.lower(amount),
+        FfiConverterData.lower(assetId),
+        FfiConverterOptionData.lower(invRef11),
+        FfiConverterOptionData.lower(nonce12),uniffiCallStatus
+    )
+})
+}
+/**
  * Decrypt one SelfBackup memo and return its note only if the decrypted opening reproduces
  * `on_chain_commitment` (the authenticated leaf at the memo entry's `global_pos`).
  */
@@ -6126,10 +6425,21 @@ public func audrenSelfBackupSeal(fvkBech32: String, amount: UInt64, assetId: Dat
  * party archived, and `pool_data` / `imt_shards` are the account data it archived with it;
  * they must reproduce that snapshot exactly. The pinned snapshot is never taken from the
  * grant or the presentation alone.
- * - `scope_id`: scope the relying party requires; `nil`/`null` = the default scope `1`.
+ * - `asset_vault_data`: the vault of `expectations.mint_bytes`, described on
+ * `audren_asset_vault_holds_mint`. The proof names its token only by a 62-bit id, so without the
+ * vault (empty data), or when it holds another mint, the presentation is `MintMismatch`.
+ * - `scope_id`: scope the relying party requires. The wallet chooses the scope and the request does not
+ * name one, so pass it if you use scopes; `nil`/`null` accepts any, and the verdict says which.
  * - `now_sec`, `current_slot`: the relying party's own reading of the chain clock
  * (`Clock` sysvar / `getSlot` + block time). Both are required; there is no fallback to a
  * slot or time named by the presenter.
+ * - `used_keys`: the stored `FfiPermissionVerdict.use_keys` of earlier acceptances under this grant
+ * (all of them, or at least those with this request's nonce, this period and the highest `use:`
+ * number). A string that is not a use key is `InvalidInput`.
+ * - `max_snapshot_age_slots`: most slots a live snapshot may lie behind `current_slot`; `nil`/`null` =
+ * 3,000 (`SnapshotTooOld` beyond that). A proof says nothing about the time since its snapshot. Accounts
+ * read together with the clock, as above, are current whatever slot the snapshot names: pass
+ * `current_slot` then.
  *
  * Checked, all fail-closed: the grant against `expectations`, grant validity window and
  * revocation, request window, challenge recomputed from `(grant, issued_terms, snapshot)`,
@@ -6139,10 +6449,11 @@ public func audrenSelfBackupSeal(fvkBech32: String, amount: UInt64, assetId: Dat
  * the snapshot, the zero-knowledge proof itself, and non-membership of the proved note's
  * nullifier.
  *
- * This call keeps no state: issue a fresh random `request_nonce` per session, mark it consumed
- * once a presentation for it is accepted, and enforce `max_uses` / cadence across calls.
+ * This call keeps no state. Issue a fresh random `request_nonce` per session, and record the verdict's
+ * `use_keys` as described there **before** granting anything: that insert, not `used_keys`, is what
+ * stops two servers from accepting the same proof at the same moment.
  */
-public func audrenVerifyMode3Presentation(expectations: FfiGrantExpectations, grant: FfiPermissionGrant, issuedTerms: FfiPermissionRequestTerms, presentation: FfiMode3Presentation, poolData: Data, imtShards: [FfiImtShardAccount], scopeId: UInt32?, nowSec: UInt64, currentSlot: UInt64)throws  -> FfiPermissionVerdict  {
+public func audrenVerifyMode3Presentation(expectations: FfiGrantExpectations, grant: FfiPermissionGrant, issuedTerms: FfiPermissionRequestTerms, presentation: FfiMode3Presentation, poolData: Data, imtShards: [FfiImtShardAccount], assetVaultData: Data, scopeId: UInt32?, nowSec: UInt64, currentSlot: UInt64, usedKeys: [String] = [], maxSnapshotAgeSlots: UInt64? = nil)throws  -> FfiPermissionVerdict  {
     return try  FfiConverterTypeFfiPermissionVerdict_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_mode3_presentation(
@@ -6152,9 +6463,12 @@ public func audrenVerifyMode3Presentation(expectations: FfiGrantExpectations, gr
         FfiConverterTypeFfiMode3Presentation_lower(presentation),
         FfiConverterData.lower(poolData),
         FfiConverterSequenceTypeFfiImtShardAccount.lower(imtShards),
+        FfiConverterData.lower(assetVaultData),
         FfiConverterOptionUInt32.lower(scopeId),
         FfiConverterUInt64.lower(nowSec),
-        FfiConverterUInt64.lower(currentSlot),uniffiCallStatus
+        FfiConverterUInt64.lower(currentSlot),
+        FfiConverterSequenceString.lower(usedKeys),
+        FfiConverterOptionUInt64.lower(maxSnapshotAgeSlots),uniffiCallStatus
     )
 })
 }
@@ -6164,19 +6478,25 @@ public func audrenVerifyMode3Presentation(expectations: FfiGrantExpectations, gr
  * `leaf_page_data` is the raw data of the account at
  * `audren_pda_leaf_page(program_id, receipt.epoch, receipt.global_pos / 256)`, **owned by the
  * Audren program**, read from the cluster the payment is claimed on. Returns `true` only if the
- * page is for that epoch and page id, holds a leaf at `global_pos`, and that leaf equals the
- * commitment recomputed from the receipt's opening.
+ * page is for that epoch and page id, holds a leaf at `global_pos`, that leaf equals the commitment
+ * recomputed from the receipt's opening, and the amount is more than 0.
  *
  * A single page is not authenticated against the pool roots, so the result is as trustworthy
  * as the RPC endpoint that served it; `audren_verify_selective_disclosure_bundle` authenticates
- * the leaves against `MaspPool`. `inv_ref_11` is never verified.
+ * the leaves against `MaspPool`. `inv_ref_11` is never verified. `true` does not say who was paid:
+ * compare `receipt.owner_pk` with the recipient you expect.
+ *
+ * `asset_vault_data`: the vault of `receipt.mint_bytes` in `receipt.epoch`, described on
+ * `audren_asset_vault_holds_mint`. The leaf names the token only by a 62-bit id, so without the vault
+ * (empty data), or when it holds another mint, the result is `false`.
  */
-public func audrenVerifyPaymentReceipt(receipt: FfiPaymentReceiptInput, leafPageData: Data)throws  -> Bool  {
+public func audrenVerifyPaymentReceipt(receipt: FfiPaymentReceiptInput, leafPageData: Data, assetVaultData: Data)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(
         FfiConverterTypeFfiPaymentReceiptInput_lower(receipt),
-        FfiConverterData.lower(leafPageData),uniffiCallStatus
+        FfiConverterData.lower(leafPageData),
+        FfiConverterData.lower(assetVaultData),uniffiCallStatus
     )
 })
 }
@@ -6188,6 +6508,9 @@ public func audrenVerifyPaymentReceipt(receipt: FfiPaymentReceiptInput, leafPage
  * - `pool_data`: raw data of the program-owned `MaspPool` PDA of `epoch`.
  * - `leaf_pages`: raw data of the program-owned `LeafPage` PDAs `0, 1, 2, …` in order, exactly
  * `ceil(next_seq / 256)` pages. They are authenticated bit-for-bit against the pool roots.
+ * - `asset_vaults`: raw data of the vault of every token in the bundle, in any order (see
+ * `audren_asset_vault_holds_mint` for the address). A receipt whose mint has no matching vault
+ * fails the bundle.
  * - `epoch`: the epoch those addresses were derived for (default `0`). A pool that reports
  * another epoch is `MalformedAccount`; receipts of another epoch do not verify.
  * - `floors`: the `floors` a previous verification (or wallet recovery) returned for this
@@ -6199,7 +6522,7 @@ public func audrenVerifyPaymentReceipt(receipt: FfiPaymentReceiptInput, leafPage
  * same three variants and retry rule as `FfiLedgerAccounts`); a bundle that fails verification
  * is `ok == false`.
  */
-public func audrenVerifySelectiveDisclosureBundle(version: String, label: String, receipts: [FfiPaymentReceiptInput], poolData: Data, leafPages: [Data], epoch: UInt32 = UInt32(0), floors: FfiSnapshotFloors? = nil)throws  -> FfiSelectiveDisclosureVerification  {
+public func audrenVerifySelectiveDisclosureBundle(version: String, label: String, receipts: [FfiPaymentReceiptInput], poolData: Data, leafPages: [Data], assetVaults: [Data], epoch: UInt32 = UInt32(0), floors: FfiSnapshotFloors? = nil)throws  -> FfiSelectiveDisclosureVerification  {
     return try  FfiConverterTypeFfiSelectiveDisclosureVerification_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(
@@ -6208,6 +6531,7 @@ public func audrenVerifySelectiveDisclosureBundle(version: String, label: String
         FfiConverterSequenceTypeFfiPaymentReceiptInput.lower(receipts),
         FfiConverterData.lower(poolData),
         FfiConverterSequenceData.lower(leafPages),
+        FfiConverterSequenceData.lower(assetVaults),
         FfiConverterUInt32.lower(epoch),
         FfiConverterOptionTypeFfiSnapshotFloors.lower(floors),uniffiCallStatus
     )
@@ -6247,13 +6571,18 @@ public func audrenVerifySpend(suiteId: UInt8, domainCtx: Data, leaves: [Data], n
  *
  * A single page is not authenticated against the pool roots: the result is as trustworthy as
  * the RPC endpoint that served the page. The key's `inv_ref` and `tx_signature` are never verified.
+ * `true` does not say who was paid: compare the decoded `owner_pk` with the recipient you expect.
+ *
+ * `asset_vault_data`: the vault of the decoded `mint_bytes`, as on `audren_verify_payment_receipt`.
+ * Without it the result is `false`.
  */
-public func audrenVerifyTxViewKeyLeafPage(encoded: String, leafPageData: Data, expectedProgramId: String?, expectedCluster: String?)throws  -> Bool  {
+public func audrenVerifyTxViewKeyLeafPage(encoded: String, leafPageData: Data, assetVaultData: Data, expectedProgramId: String?, expectedCluster: String?)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(
         FfiConverterString.lower(encoded),
         FfiConverterData.lower(leafPageData),
+        FfiConverterData.lower(assetVaultData),
         FfiConverterOptionString.lower(expectedProgramId),
         FfiConverterOptionString.lower(expectedCluster),uniffiCallStatus
     )
@@ -6327,19 +6656,25 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_derive() != 60628) {
+    if (uniffi_audren_ffi_checksum_func_audren_asset_vault_holds_mint() != 19229) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() != 60866) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_derive() != 63763) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() != 57422) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim() != 4020) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_swap() != 8651) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() != 31189) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_tap() != 42718) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() != 47122) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_swap() != 46565) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_tap() != 41076) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_card_verify_reclaim() != 19422) {
@@ -6360,7 +6695,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() != 18800) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() != 23644) {
+    if (uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() != 16549) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_decode_bearer_link() != 2006) {
@@ -6411,10 +6746,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_export_spend_key() != 46288) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() != 45831) {
+    if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() != 42636) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet_for_program() != 11989) {
+    if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet_for_program() != 48990) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_hash_merkle_4ary() != 33578) {
@@ -6432,7 +6767,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_hash_router_spec() != 29437) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_match_card_account() != 13313) {
+    if (uniffi_audren_ffi_checksum_func_audren_inv_ref_text() != 51500) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_match_card_account() != 51939) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_match_defi_tickets() != 6622) {
@@ -6516,25 +6854,28 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_scan_sender_bearer_links() != 26948) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_audren_seal_bearer_funding_memo() != 32917) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_audren_self_backup_open() != 21653) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_self_backup_seal() != 20907) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_mode3_presentation() != 18304) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_mode3_presentation() != 8539) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt() != 62635) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt() != 22341) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle() != 35013) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle() != 50729) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_verify_spend() != 28599) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() != 53728) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() != 46774) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() != 30199) {

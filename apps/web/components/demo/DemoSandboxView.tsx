@@ -2,17 +2,18 @@
 
 import { useState } from "react";
 import { CreditCard, KeyRound, Loader2 } from "lucide-react";
+import type { CardDemoResult } from "@/lib/card-demo";
 import { SandboxPayment } from "./SandboxPayment";
 
 export function DemoSandboxView(props: {
-  onRunCardTap: () => Promise<{ ok: boolean; tapNumber: number; detail: string; ms: number }>;
+  onRunCardTap: () => Promise<CardDemoResult>;
   onRunContactChannel: () => Promise<{ ok: boolean; detail: string; ms: number }>;
   cardDemoCount: number;
 }) {
   const { onRunCardTap, onRunContactChannel, cardDemoCount } = props;
 
   const [cardBusy, setCardBusy] = useState(false);
-  const [cardRes, setCardRes] = useState<{ ok: boolean; tapNumber: number; detail: string; ms: number } | null>(null);
+  const [cardRes, setCardRes] = useState<CardDemoResult | null>(null);
   const [cardErr, setCardErr] = useState<string | null>(null);
 
   const [chanBusy, setChanBusy] = useState(false);

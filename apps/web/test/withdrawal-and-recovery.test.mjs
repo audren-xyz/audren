@@ -1,4 +1,4 @@
-import { loadLib } from "./helpers/load-lib.mjs";
+import { loadLib, readSource } from "./helpers/load-lib.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -39,6 +39,7 @@ import {
   buildCreateAtaIdempotentIx,
   cardAtaPda,
   cardPda,
+  clusterCardNonceOffset,
   computeCardConfigHash,
   deriveAssetId,
   deriveCardId,
@@ -66,6 +67,7 @@ const {
   reclaimDirectBurnerOnChain,
   recoverDirectBurner,
   removeDirectBurnerIfMatches,
+  reviveKeptDirectBurner,
   safelyClearEmptyDirectBurner,
 } = await loadLib("direct-recovery");
 const {
@@ -73,9 +75,9 @@ const {
   CARD_TAP_FLOOR_PREFIX,
   WALLET_RESTORE_GEN_KEY,
   advanceWalletRestoreGeneration,
+  startWalletRestore,
   canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
-  clusterCardNonceOffset,
   evaluateCardTapEligibility,
   exportCardTapFloorsStrict,
   formatTransferFeeKey,
@@ -356,6 +358,69 @@ test("Direct Self-Pay: a node that lags behind the funding never makes the walle
     assert.ok(stuck.kept());
     assert.equal(b.chain.sent, 0);
   }
+});
+
+test("Direct Self-Pay: one RPC answer that shows a funded signer empty never costs its key", async () => {
+  const session = storedSession({ fundedSlot: 4_000 });
+  const { chain, rpc } = sessionChain({ funding: "landed" });
+  const look = () => reviveKeptDirectBurner({ rpc, storage: session.storage, cluster: "devnet", programId: PROGRAM_ID, nowMs: session.t0 });
+  assert.equal(await look(), null, "an active session is not looked at twice");
+
+  // The provider says the signer is empty although it holds SOL. The session stops blocking payments; its key stays.
+  const cleared = await safelyClearEmptyDirectBurner({ rpc, entry: session.kept(), storage: session.storage, programId: PROGRAM_ID, nowMs: session.t0 });
+  assert.equal(cleared.status, "cleared");
+  assert.equal(session.kept(), null);
+  assert.equal(await look(), null, "still shown empty");
+  assert.equal(session.kept(), null);
+
+  // A later answer shows the SOL: the session is offered for recovery again, and the SOL goes back.
+  chain.held = { lamports: 70_000_000n };
+  assert.equal(await reviveKeptDirectBurner({ rpc, storage: session.storage, cluster: "mainnet-beta", programId: PROGRAM_ID }), null, "sessions belong to one network");
+  const revived = await look();
+  assert.deepEqual([revived.pubkey, revived.secretHex, revived.held.lamports], [session.record.pubkey, session.record.secretHex, 70_000_000n]);
+  assert.equal(session.kept().pubkey, session.record.pubkey);
+  const got = await recoverDirectBurner({ rpc, entry: session.kept(), burnerSigner: session.signer, storage: session.storage, programId: PROGRAM_ID, nowMs: session.t0 });
+  assert.deepEqual([got.sweptLamports, got.cleared.status], [69_995_000n, "cleared"]);
+
+  // A browser that cannot store the copy keeps the session listed.
+  const full = storedSession({ fundedSlot: 4_000 });
+  const write = full.storage.setItem;
+  full.storage.setItem = (k, v) => { if (k.includes("_kept:")) throw new Error("QuotaExceededError"); return write(k, v); };
+  assert.equal((await safelyClearEmptyDirectBurner({ rpc: sessionChain().rpc, entry: full.kept(), storage: full.storage, programId: PROGRAM_ID, nowMs: full.t0 })).status, "rpc_error");
+  assert.ok(full.kept());
+});
+
+test("Direct Self-Pay: past temporary signers are looked at a few at a time, and no request names two of them", async () => {
+  const t0 = 1_700_000_000_000;
+  const sessions = Array.from({ length: 8 }, (_, i) => storedSession({ fundedSlot: 4_000, proofStateAddress: generateEd25519Signer().signer.publicKey }, t0 - i * 1_000));
+  const storage = makeMemoryStorage(Object.fromEntries(sessions.map(({ record }) => [`audren_demo_direct_burner_v2_kept:${record.pubkey}`, JSON.stringify(record)])));
+  const holding = new Set();
+  const requests = [];
+  const rpc = {
+    getMultipleAccountsWithContext: async (keys, _commitment, { minContextSlot } = {}) => {
+      requests.push({ keys, minContextSlot });
+      if (keys[0] === sessions[0].record.pubkey) throw new Error("RPC busy");
+      return { slot: 5_000, accounts: keys.map((k) => (holding.has(k) ? { lamports: 70_000_000n, owner: "11111111111111111111111111111111", executable: false, data: new Uint8Array(0) } : null)) };
+    },
+  };
+  const look = (random) => reviveKeptDirectBurner({ rpc, storage, cluster: "devnet", programId: PROGRAM_ID, nowMs: t0, random: () => random });
+  assert.equal(await look(0.5), null);
+  const named = requests.map(({ keys }) => sessions.filter(({ record }) => [record.pubkey, record.bufferAddress, record.proofStateAddress].some((k) => keys.includes(k))));
+  assert.deepEqual(named.map((s) => s.length), [1, 1, 1], "one session in each request, three at most");
+  assert.equal(named[0][0], sessions[0], "the newest one every time");
+  assert.ok(requests.every((r) => r.minContextSlot === 4_000), "a node that has not seen the funding does not answer");
+
+  // Every older one has its turn, and an unreadable one does not hide the others.
+  const seen = new Set();
+  for (let i = 0; i < 7; i++) {
+    requests.length = 0;
+    await look(i / 7);
+    for (const { keys } of requests) seen.add(keys[0]);
+  }
+  assert.equal(seen.size, 8);
+  holding.add(sessions[7].record.pubkey);
+  assert.equal((await look(6 / 7))?.pubkey, sessions[7].record.pubkey);
+  assert.match(readSource("app/privacy/page.tsx"), /keys of past temporary signers[\s\S]*RPC can guess that these payments came from the same browser/);
 });
 
 test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent ALL multi-tab key loss", async () => {
@@ -2563,6 +2628,12 @@ test("verifyDiscoveredCardOwnership accepts canonical Native SOL card while reje
 
   // Look-alike spoofed wotsRoot MUST still be rejected!
   const spoofedRoot = new Uint8Array(32).fill(0xee);
+  assert.throws(
+    () => verified.signer.signReclaim(base58Encode(new Uint8Array(32).fill(1)), owner),
+    /Nothing was signed/,
+    "the signer belongs to this Card only: the recovery key may sign one message",
+  );
+
   const spoofCfgHash = computeCardConfigHash({
     assetKind: ASSET_KIND.NATIVE_SOL,
     mintKey: new Uint8Array(32),
@@ -2632,4 +2703,19 @@ test("Withdrawal totals include untouched notes, change, issuer fees and gateway
   assert.equal(withdrawalAmounts(plan, 10n), null);
   assert.equal(withdrawalAmounts({ ...plan, recipientNet: 0n }, plan.pubOut), null);
   assert.equal(withdrawalAmounts({ ...plan, feeAmt: 1n }, plan.pubOut), null);
+});
+
+test("A restore stops when this browser cannot store the new restore generation", () => {
+  const stored = makeMemoryStorage();
+  startWalletRestore(stored);
+  assert.equal(readWalletRestoreGeneration(stored).generation, 1);
+  const full = { ...makeMemoryStorage(), setItem() { throw new Error("QuotaExceededError"); } };
+  assert.throws(() => startWalletRestore(full), /Nothing was restored.*Your funds are safe/s);
+  const silent = { ...makeMemoryStorage(), setItem() {} };
+  assert.throws(() => startWalletRestore(silent), /Nothing was restored/, "a write that is not read back does not count");
+  assert.doesNotThrow(() => startWalletRestore(null), "without storage no Card is payable, so nothing needs to be invalidated");
+
+  const src = fs.readFileSync(new URL("../components/DemoExperience.tsx", import.meta.url), "utf8");
+  assert.equal(src.match(/startWalletRestore\(scoped\)/g)?.length, 2, "both the seed and the backup restore start here");
+  assert.doesNotMatch(src, /advanceWalletRestoreGeneration/, "no caller may ignore a failed generation");
 });

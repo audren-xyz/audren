@@ -7,10 +7,12 @@
  * Matches `crates/audren-stark-core/src/wallet.rs` and `crates/audren-client/src/trees.rs` byte-for-byte.
  */
 
+import { sha256 } from "@noble/hashes/sha2.js";
 import {
   ACTIVE_CKPT_SIZE,
   ACTIVE_SLOTS,
   ACTIVE_SLOT_BASE,
+  ASSET_KIND,
   ASSET_VAULT_SIZE,
   CARD_ACCOUNT_SIZE,
   CARD_TOMBSTONE_SIZE,
@@ -62,6 +64,7 @@ import {
   STEALTH_DIR_HDR,
   STEALTH_DIR_SIZE,
   STEALTH_XWING_MAIL_LEN,
+  SYSTEM_PROGRAM_ID,
   UNOCCUPIED_BASE_POS,
   VIEW_TAG_LEN,
   XWING_CT_LEN,
@@ -70,13 +73,16 @@ import {
 import { encodeCompactAddress, encodeFullAddress } from "./address.js";
 import { PqSpendingCard, deriveCardId, deriveCardSeedsFromMaster, matchesDerivedCardId } from "./card.js";
 import {
+  assetVaultPda,
   base58Encode,
   bytesCompare,
   bytesEqual,
   bytesToHex,
   checkpointRingPda,
   ctPagePda,
+  deriveAssetId,
   imtShardPda,
+  isByteArray,
   kemIdFromPk,
   leafPagePda,
   maspPoolPda,
@@ -103,8 +109,11 @@ import {
   AudrenIdentity,
   CH_DIR_INIT_TO_RESP,
   ContactChannel,
+  DEFAULT_MAX_CHANNEL_CHECKS,
   FullViewingKey,
   IncomingViewingKey,
+  DEFAULT_CHANNEL_ROTATION_GAP,
+  MAX_CHANNEL_ROTATIONS,
   openDefiDynMemo,
   openSelfBackupWithKey,
   type DecryptedNote,
@@ -367,9 +376,10 @@ export function verifyImtNonMembershipBytes(
   nf32: Uint8Array,
   witnessBytes: Uint8Array,
 ): boolean {
-  if (nextIdx <= 0 || shardRoot32.length !== 32 || nf32.length !== 32) return false;
+  if (!Number.isInteger(nextIdx) || nextIdx <= 0 || nextIdx > IMT_MAX_LEAVES_PER_SHARD) return false;
+  if (!isByteArray(shardRoot32, 32) || !isByteArray(nf32, 32)) return false;
   const actD = imtActiveDepth(nextIdx);
-  if (witnessBytes.length !== 72 + actD * 32) return false;
+  if (!isByteArray(witnessBytes, 72 + actD * 32)) return false;
   const lowVal = witnessBytes.subarray(0, 32);
   const lowNextVal = witnessBytes.subarray(32, 64);
   const dv = new DataView(witnessBytes.buffer, witnessBytes.byteOffset, 72);
@@ -392,10 +402,17 @@ export interface ImtLeaf {
   nextIdx: number;
 }
 
+const IMT_MAX_VALUE: Uint8Array = new Uint8Array(32).fill(0xff);
+
 export class ImtShardClient {
   readonly leaves: ImtLeaf[];
   private readonly byHex = new Map<string, number>();
   private readonly nodes: Array<Map<number, Uint8Array>>;
+  /**
+   * Leaf indexes in ascending order of value, so a predecessor is found by binary search. Anyone can choose which
+   * shard their nullifiers land in, so no step may cost more because one shard holds many of them.
+   */
+  private order: number[] = [0];
 
   constructor() {
     this.leaves = [{ val: new Uint8Array(32), nextVal: new Uint8Array(32).fill(0xff), nextIdx: 0 }];
@@ -407,6 +424,43 @@ export class ImtShardClient {
       cur = hashImtNode(k, cur, EMPTY_IMT_NODES[k]);
       this.nodes[k + 1].set(0, cur);
     }
+  }
+
+  /**
+   * Builds a shard from all of its nullifiers, given in the order they were spent. The tree is the one that calling
+   * `insert` for each of them gives, but every leaf is linked and every node is hashed once.
+   */
+  static fromNullifiers(nullifiers: readonly Uint8Array[]): ImtShardClient {
+    const shard = new ImtShardClient();
+    if (nullifiers.length === 0) return shard;
+    if (nullifiers.length >= IMT_MAX_LEAVES_PER_SHARD) throw new Error("IMT shard capacity reached");
+    const { leaves, byHex, nodes } = shard;
+    for (const nf of nullifiers) {
+      if (nf.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf.length})`);
+      const hex = bytesToHex(nf);
+      if (byHex.has(hex)) throw new Error("Nullifier already present in IMT shard");
+      byHex.set(hex, leaves.length);
+      leaves.push({ val: nf.slice(), nextVal: IMT_MAX_VALUE.slice(), nextIdx: 0 });
+    }
+    const order = leaves.map((_, i) => i).sort((a, b) => bytesCompare(leaves[a].val, leaves[b].val));
+    if (bytesEqual(leaves[order[order.length - 1]].val, IMT_MAX_VALUE)) {
+      throw new Error("Invalid IMT non-membership interval");
+    }
+    for (let i = 0; i + 1 < order.length; i++) {
+      const leaf = leaves[order[i]];
+      leaf.nextVal = leaves[order[i + 1]].val.slice();
+      leaf.nextIdx = order[i + 1];
+    }
+    // The first leaf in order is always the zero sentinel; the last one keeps the closing link set above.
+    shard.order = order;
+    leaves.forEach((leaf, i) => nodes[0].set(i, hashImtLeaf(leaf.val, leaf.nextVal, leaf.nextIdx)));
+    for (let k = 0, width = leaves.length; k < IMT_DEPTH; k++) {
+      width = Math.ceil(width / 2);
+      for (let pos = 0; pos < width; pos++) {
+        nodes[k + 1].set(pos, hashImtNode(k, shard.nodeAt(k, pos * 2), shard.nodeAt(k, pos * 2 + 1)));
+      }
+    }
+    return shard;
   }
 
   root(): Uint8Array {
@@ -437,34 +491,30 @@ export class ImtShardClient {
     }
   }
 
-  private findLowIdx(nf32: Uint8Array): number {
+  /** Position in `order` of the greatest value below `nf32`. Throws when `nf32` is present or is not a valid nullifier. */
+  private findLowOrder(nf32: Uint8Array): number {
     if (nf32.length !== 32) {
       throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf32.length})`);
     }
     if (this.contains(nf32)) throw new Error("Nullifier already present in IMT shard");
-    let bestIdx = -1;
-    let bestVal: Uint8Array | null = null;
-    for (let i = 0; i < this.leaves.length; i++) {
-      const v = this.leaves[i].val;
-      if (bytesCompare(v, nf32) < 0 && (bestVal === null || bytesCompare(v, bestVal) > 0)) {
-        bestVal = v;
-        bestIdx = i;
-      }
+    let lo = 0;
+    let hi = this.order.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (bytesCompare(this.leaves[this.order[mid]].val, nf32) < 0) lo = mid + 1;
+      else hi = mid;
     }
-    if (bestIdx < 0) throw new Error("No predecessor leaf in IMT shard");
-    const leaf = this.leaves[bestIdx];
+    if (lo === 0) throw new Error("No predecessor leaf in IMT shard");
+    const leaf = this.leaves[this.order[lo - 1]];
     if (!(bytesCompare(leaf.val, nf32) < 0 && bytesCompare(nf32, leaf.nextVal) < 0)) {
       throw new Error("Invalid IMT non-membership interval");
     }
-    return bestIdx;
+    return lo - 1;
   }
 
   buildWitness(nf32: Uint8Array): Uint8Array {
-    const lowIdx = this.findLowIdx(nf32);
+    const lowIdx = this.order[this.findLowOrder(nf32)];
     const leaf = this.leaves[lowIdx];
-    if (!(bytesCompare(leaf.val, nf32) < 0 && bytesCompare(nf32, leaf.nextVal) < 0)) {
-      throw new Error("Invalid IMT non-membership interval");
-    }
     const actD = imtActiveDepth(this.nextIdx());
     const out = new Uint8Array(72 + actD * 32);
     const dv = new DataView(out.buffer);
@@ -483,7 +533,8 @@ export class ImtShardClient {
   insert(nf32: Uint8Array): number {
     const n = this.leaves.length;
     if (n >= IMT_MAX_LEAVES_PER_SHARD) throw new Error("IMT shard capacity reached");
-    const lowIdx = this.findLowIdx(nf32);
+    const lowOrder = this.findLowOrder(nf32);
+    const lowIdx = this.order[lowOrder];
     const leaf = this.leaves[lowIdx];
     const oldNextVal = leaf.nextVal.slice();
     const oldNextIdx = leaf.nextIdx;
@@ -493,6 +544,7 @@ export class ImtShardClient {
 
     this.leaves.push({ val: nf32.slice(), nextVal: oldNextVal, nextIdx: oldNextIdx });
     this.byHex.set(bytesToHex(nf32), n);
+    this.order.splice(lowOrder + 1, 0, n);
     this.setLeafHash(n, hashImtLeaf(nf32, oldNextVal, oldNextIdx));
     return n;
   }
@@ -509,6 +561,20 @@ export class ImtClient {
 
   constructor() {
     this.shards = Array.from({ length: IMT_SHARDS }, () => new ImtShardClient());
+  }
+
+  /** The tree that holds these nullifiers, given in the order they were spent. */
+  static fromNullifiers(nullifiers: readonly Uint8Array[]): ImtClient {
+    const byShard = new Map<number, Uint8Array[]>();
+    for (const nf of nullifiers) {
+      if (nf.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf.length})`);
+      const group = byShard.get(nf[0]);
+      if (group) group.push(nf);
+      else byShard.set(nf[0], [nf]);
+    }
+    const imt = new ImtClient();
+    for (const [shardId, group] of byShard) imt.shards[shardId] = ImtShardClient.fromNullifiers(group);
+    return imt;
   }
 
   static shardId(nf32: Uint8Array): number {
@@ -901,6 +967,77 @@ export function parseAssetVault(data: Uint8Array): ParsedAssetVault {
   };
 }
 
+/** What an on-chain `AssetVault` says about the token behind an asset id. */
+export type AssetVaultMint = Pick<ParsedAssetVault, "epoch" | "assetId" | "assetKind" | "mintKey">;
+
+/**
+ * Why notes with the asset id of `mint` (`SYSTEM_PROGRAM_ID` for native SOL) cannot be taken for `mint` in `epoch`, or
+ * `null` when they can.
+ *
+ * A note names its token by a 62-bit hash of the mint, short enough that somebody with a lot of hardware can make a
+ * worthless mint with the same id. The program keeps one vault per id and epoch, and the vault stores the full mint, so
+ * only the vault tells which of the two the notes hold.
+ */
+export function assetMintProblem(
+  vaults: readonly AssetVaultMint[] | undefined,
+  epoch: number,
+  mint: string,
+): string | null {
+  if (!vaults) {
+    return `Token ${mint} is not confirmed: pass its on-chain AssetVault (readAssetVaults), because an asset id alone does not identify a mint`;
+  }
+  const assetId = deriveAssetId(mint);
+  const vault = vaults.find((v) => v.epoch === epoch && v.assetId[0] === assetId[0] && v.assetId[1] === assetId[1]);
+  if (!vault) return `Token ${mint} is not confirmed: no AssetVault for it was found in epoch ${epoch}`;
+  const isNativeSol = mint === SYSTEM_PROGRAM_ID;
+  if (vault.mintKey === mint && (vault.assetKind === ASSET_KIND.NATIVE_SOL) === isNativeSol) return null;
+  return `This is a different token: the on-chain AssetVault behind this asset id holds mint ${vault.mintKey}, not ${mint}`;
+}
+
+/** @internal Addresses of the `AssetVault` accounts that belong to the asset ids of `mints`. */
+export function assetVaultAddresses(programId: string, epoch: number, mints: readonly string[]): string[] {
+  return [...new Set(mints)].map((mint) => assetVaultPda(programId, epoch, deriveAssetId(mint)).address);
+}
+
+/** @internal The vaults among `accounts`; anything that is missing, not the program's or not a vault is left out. */
+export function parseAssetVaultAccounts(
+  accounts: ReadonlyArray<{ data: Uint8Array; owner?: string } | null>,
+  programId: string,
+): ParsedAssetVault[] {
+  return accounts.flatMap((acc) => {
+    if (!acc || acc.owner !== programId) return [];
+    try {
+      return [parseAssetVault(acc.data)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * Reads the `AssetVault` accounts that belong to the asset ids of `mints` (`SYSTEM_PROGRAM_ID` for native SOL), for
+ * `assetMintProblem` and the verifiers. Ids without a vault are left out. Ask for a fixed list of tokens, not for the
+ * ones a wallet holds: the RPC sees which vaults are read.
+ */
+export async function readAssetVaults(
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo" | "getMultipleAccountsRich">,
+  opts: { mints: readonly string[]; programId?: string; epoch?: number; commitment?: string },
+): Promise<ParsedAssetVault[]> {
+  const programId = opts.programId ?? DEFAULT_PROGRAM_ID;
+  const addresses = assetVaultAddresses(programId, opts.epoch ?? 0, opts.mints);
+  const accounts: Array<{ data: Uint8Array; owner?: string } | null> = [];
+  if (typeof rpc.getMultipleAccountsRich === "function") {
+    for (let i = 0; i < addresses.length; i += 100) {
+      accounts.push(...(await rpc.getMultipleAccountsRich(addresses.slice(i, i + 100), opts.commitment)));
+    }
+  } else {
+    for (let i = 0; i < addresses.length; i += 20) {
+      accounts.push(...(await Promise.all(addresses.slice(i, i + 20).map((a) => rpc.getAccountInfo(a, opts.commitment)))));
+    }
+  }
+  return parseAssetVaultAccounts(accounts, programId);
+}
+
 export interface ParsedStealthDir {
   owner: string;
   ownerPk: DigestKb;
@@ -1058,7 +1195,8 @@ export interface GmaRpcAccountReader {
  */
 export const DEFAULT_MAX_SYNC_PAGES = 32_768;
 
-function assertSyncPageBudget(pool: ParsedMaspPool, config: ParsedPoolConfig, maxPages?: number): void {
+/** @internal Refuses a pool whose page counts exceed what one sync may read. */
+export function assertSyncPageBudget(pool: ParsedMaspPool, config: ParsedPoolConfig, maxPages?: number): void {
   const budget = maxPages ?? DEFAULT_MAX_SYNC_PAGES;
   const total = pool.leafPageCount + pool.nfPageCount + (config.activeMemoPage + 1) + (config.activeCtPage + 1);
   if (total > budget) {
@@ -1115,6 +1253,67 @@ function assertLedgerNotBehind(pool: ParsedMaspPool, config: ParsedPoolConfig | 
     check("activeMemoPage", config.activeMemoPage, floors.minActiveMemoPage);
     check("activeCtPage", config.activeCtPage, floors.minActiveCtPage);
   }
+}
+
+/**
+ * A sync reads the `MaspPool` and `PoolConfig` first and the pages after, and anyone can append to the shared pool in
+ * between. Ledger pages only grow, so the entries past what that header counts are simply later ones: this returns the
+ * last page without them, which is the page as it was when the header was read. Everything the header covers is still
+ * verified in full. A page that is malformed or behind the header is returned as it is, for verification to reject.
+ */
+function pageAsOfHeader(
+  kind: LedgerPageKind,
+  pageId: number,
+  page: Uint8Array,
+  pool: ParsedMaspPool,
+  config: ParsedPoolConfig,
+): Uint8Array {
+  const dv = new DataView(page.buffer, page.byteOffset, page.byteLength);
+  const withCount = (countOff: number, count: number): Uint8Array => {
+    const copy = new Uint8Array(page);
+    new DataView(copy.buffer).setUint16(countOff, count, true);
+    return copy;
+  };
+  if (kind === "leaf" || kind === "nf") {
+    if (page.length !== (kind === "leaf" ? LEAF_PAGE_SIZE : NF_PAGE_SIZE)) return page;
+    const expected = kind === "leaf" ? pool.nextSeq - pageId * LEAF_PAGE_CAP : pool.nfCount - pageId * NF_PAGE_CAP;
+    return dv.getUint16(16, true) > expected ? withCount(16, expected) : page;
+  }
+  // `PoolConfig` counts pages, not entries. A memo or mail is written with its note, so one that is newer than the
+  // header points at or past `nextSeq`; entries the authenticated history covers are never newer.
+  const memo = kind === "memo";
+  if (page.length !== (memo ? COMPACT_MEMO_PAGE_SIZE : CT_PAGE_SIZE)) return page;
+  const countOff = memo ? 16 : 18;
+  const cap = memo ? COMPACT_MEMO_CAP : CT_PAGE_CAP;
+  const covered = memo ? config.authMemoCount : config.authCtCount;
+  const count = dv.getUint16(countOff, true);
+  if (count > cap) return page;
+  const posOff = (i: number): number =>
+    memo ? COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY + 1 : CT_PAGE_HDR + i * CT_REC_TOTAL + 4;
+  let keep = count;
+  while (keep > 0 && pageId * cap + keep > covered && dv.getUint32(posOff(keep - 1), true) >= pool.nextSeq) keep--;
+  if (keep === count) return page;
+  const out = withCount(countOff, keep);
+  if (!memo) new DataView(out.buffer).setUint16(16, CT_PAGE_HDR + keep * CT_REC_TOTAL, true);
+  return out;
+}
+
+/** Nullifiers written after the first `nfCount`, read from consecutive pages starting with the one that holds entry `nfCount`. */
+function nullifiersAfter(nfCount: number, epoch: number, tailPages: ReadonlyArray<Uint8Array | null>): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  const firstPage = Math.floor(nfCount / NF_PAGE_CAP);
+  for (let i = 0; i < tailPages.length; i++) {
+    const d = tailPages[i];
+    if (!d || d.length !== NF_PAGE_SIZE || !magicMatches(d, MAGIC.NF_PAGE)) break;
+    const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    const count = dv.getUint16(16, true);
+    if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== firstPage + i || count > NF_PAGE_CAP) break;
+    for (let slot = i === 0 ? nfCount - firstPage * NF_PAGE_CAP : 0; slot < count; slot++) {
+      out.push(d.slice(NF_PAGE_HDR + slot * 32, NF_PAGE_HDR + (slot + 1) * 32));
+    }
+    if (count < NF_PAGE_CAP) break;
+  }
+  return out;
 }
 
 export type LedgerPageKind = "leaf" | "nf" | "memo" | "ct";
@@ -1232,6 +1431,21 @@ export class VerifiedLedgerPageCache {
       maxBytes: this.maxBytes,
     };
   }
+}
+
+/** What one attempt of a ledger sync started from and reused, so a failure can be told from a pool that moved. */
+interface LedgerSyncAttempt {
+  poolData: Uint8Array | null;
+  cfgData: Uint8Array | null;
+  /** Read and fill the session page cache. */
+  useSessionCache: boolean;
+  /** Reuse pages kept from earlier syncs or attempts. */
+  reuse: boolean;
+  /** Completed pages read by earlier attempts of this sync, not verified yet. */
+  fetched: Map<string, Uint8Array>;
+  reusedPages: boolean;
+  /** An RPC call failed, which says nothing about the pages. */
+  readFailed: boolean;
 }
 
 const defaultLedgerPageCache = new VerifiedLedgerPageCache();
@@ -1593,7 +1807,6 @@ export class AudrenLedgerState {
       }
     }
 
-    const imt = new ImtClient();
     const spentNullifiers: Uint8Array[] = [];
     const nfPages = params.nfPages ?? [];
     if (pool.nfPageCount > 0 || nfPages.length > 0) {
@@ -1615,15 +1828,14 @@ export class AudrenLedgerState {
           throw new Error(`Non-full interior NullifierPage #${pageId}`);
         }
         for (let s = 0; s < count; s++) {
-          const nf = d.slice(NF_PAGE_HDR + s * 32, NF_PAGE_HDR + (s + 1) * 32);
-          imt.insert(nf);
-          spentNullifiers.push(nf);
+          spentNullifiers.push(d.slice(NF_PAGE_HDR + s * 32, NF_PAGE_HDR + (s + 1) * 32));
         }
       }
       if (spentNullifiers.length !== pool.nfCount) {
         throw new Error(`Nullifier count (${spentNullifiers.length}) != MaspPool.nfCount (${pool.nfCount})`);
       }
     }
+    const imt = ImtClient.fromNullifiers(spentNullifiers);
 
     const state = new AudrenLedgerState(
       epoch,
@@ -1670,11 +1882,11 @@ export class AudrenLedgerState {
       /** Ceiling on the ledger pages one sync will derive and fetch (default `DEFAULT_MAX_SYNC_PAGES`). */
       maxPages?: number;
       /**
-       * A ledger is read in several RPC calls, and every piece must describe the same chain state.
-       * When verification fails and either `MaspPool` or `PoolConfig` has moved since this sync read
-       * them (or a cached completed page fails verification, triggering cache eviction), the read is
-       * repeated, up to this many attempts in total (default 4). A cold failure with unchanged
-       * `MaspPool` and `PoolConfig` is not retried.
+       * A ledger is read in several RPC calls. Notes and spends that land while it is read do not disturb it: the
+       * result is the ledger as of the `MaspPool` and `PoolConfig` read first. When the pieces still do not fit, for
+       * example because one RPC node lags behind another, the read is repeated if `MaspPool` or `PoolConfig` has moved
+       * meanwhile, up to this many attempts in total (default 4). Pages kept from earlier reads are dropped only when
+       * they fail against accounts that have not moved. A fresh read that fails against unmoved accounts is not repeated.
        */
       maxAttempts?: number;
       /** Optional explicit session cache scope key (defaults to a per-RPC-instance token). */
@@ -1692,47 +1904,63 @@ export class AudrenLedgerState {
     const poolKey = maspPoolPda(pid, epoch).address;
     const cfgKey = poolConfigPda(pid, epoch).address;
     const scope = opts?.cacheScope ?? resolveRpcCacheScope(rpc);
-    let allowCache = opts?.usePageCache !== false;
-    const seen: { poolData: Uint8Array | null; cfgData: Uint8Array | null; usedCache: boolean } = {
+    const attemptState: LedgerSyncAttempt = {
       poolData: null,
       cfgData: null,
-      usedCache: false,
+      useSessionCache: opts?.usePageCache !== false,
+      reuse: true,
+      fetched: new Map(),
+      reusedPages: false,
+      readFailed: false,
+    };
+    /** Whether the accounts this attempt started from have moved since; `null` when that cannot be read. */
+    const headerMoved = async (): Promise<boolean | null> => {
+      const { poolData, cfgData } = attemptState;
+      if (!poolData || !cfgData) return null;
+      try {
+        let nowPool: Uint8Array | null;
+        let nowCfg: Uint8Array | null;
+        if (rpc.getMultipleAccountsRich) {
+          const [pAcc, cAcc] = await rpc.getMultipleAccountsRich([poolKey, cfgKey], commitment);
+          nowPool = pAcc && pAcc.owner === pid ? pAcc.data : null;
+          nowCfg = cAcc && cAcc.owner === pid ? cAcc.data : null;
+        } else {
+          const [pAcc, cAcc] = await Promise.all([
+            rpc.getAccountInfo(poolKey, commitment),
+            rpc.getAccountInfo(cfgKey, commitment),
+          ]);
+          nowPool = pAcc && (pAcc.owner === pid || pAcc.owner === "") ? pAcc.data : null;
+          nowCfg = cAcc && (cAcc.owner === pid || cAcc.owner === "") ? cAcc.data : null;
+        }
+        if (!nowPool || !nowCfg) return null;
+        return !bytesEqual(nowPool, poolData) || !bytesEqual(nowCfg, cfgData);
+      } catch {
+        return null;
+      }
     };
     for (let attempt = 1; ; attempt++) {
-      seen.poolData = null;
-      seen.cfgData = null;
-      seen.usedCache = false;
+      attemptState.poolData = null;
+      attemptState.cfgData = null;
+      attemptState.reusedPages = false;
+      attemptState.readFailed = false;
+      const last = attempt >= maxAttempts;
       try {
-        return await AudrenLedgerState.syncFromRpcOnce(rpc, opts, scope, allowCache, seen);
+        return await AudrenLedgerState.syncFromRpcOnce(rpc, opts, scope, attemptState);
       } catch (err) {
-        if (seen.usedCache) {
+        // Reused pages are at fault only when every read worked and the accounts they were checked against still stand.
+        const reusedAndRead = attemptState.reusedPages && !attemptState.readFailed;
+        if (last && !reusedAndRead) throw err;
+        const moved = await headerMoved();
+        if (reusedAndRead && moved === false) {
           defaultLedgerPageCache.evictEpoch(scope, pid, epoch);
-          allowCache = false;
-          if (attempt >= maxAttempts) throw err;
+          attemptState.fetched.clear();
+          attemptState.reuse = false;
+          if (last) throw err;
           continue;
         }
-        if (attempt >= maxAttempts) throw err;
-        if (!seen.poolData || !seen.cfgData) throw err;
-        let nowPool: Uint8Array | null = null;
-        let nowCfg: Uint8Array | null = null;
-        try {
-          if (rpc.getMultipleAccountsRich) {
-            const [pAcc, cAcc] = await rpc.getMultipleAccountsRich([poolKey, cfgKey], commitment);
-            nowPool = pAcc && pAcc.owner === pid ? pAcc.data : null;
-            nowCfg = cAcc && cAcc.owner === pid ? cAcc.data : null;
-          } else {
-            const [pAcc, cAcc] = await Promise.all([
-              rpc.getAccountInfo(poolKey, commitment),
-              rpc.getAccountInfo(cfgKey, commitment),
-            ]);
-            nowPool = pAcc && (pAcc.owner === pid || pAcc.owner === "") ? pAcc.data : null;
-            nowCfg = cAcc && (cAcc.owner === pid || cAcc.owner === "") ? cAcc.data : null;
-          }
-        } catch {
-          throw err;
-        }
-        if (!nowPool || !nowCfg) throw err;
-        if (bytesEqual(nowPool, seen.poolData) && bytesEqual(nowCfg, seen.cfgData)) throw err;
+        if (last || moved !== true) throw err;
+        // The last attempt trusts nothing kept from earlier, in case a kept page is what keeps failing.
+        if (attempt + 1 >= maxAttempts) attemptState.reuse = false;
       }
     }
   }
@@ -1750,8 +1978,7 @@ export class AudrenLedgerState {
         }
       | undefined,
     cacheScope: string,
-    allowCache: boolean,
-    seen: { poolData: Uint8Array | null; cfgData: Uint8Array | null; usedCache: boolean },
+    attempt: LedgerSyncAttempt,
   ): Promise<AudrenLedgerState> {
     const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
     const epoch = opts?.epoch ?? 0;
@@ -1761,6 +1988,16 @@ export class AudrenLedgerState {
     const ckptKey = checkpointRingPda(pid, epoch).address;
 
     const readManyVerified = async (
+      keys: string[],
+    ): Promise<{ data: Array<Uint8Array | null>; ownerVerified: boolean }> => {
+      try {
+        return await readMany(keys);
+      } catch (err) {
+        attempt.readFailed = true;
+        throw err;
+      }
+    };
+    const readMany = async (
       keys: string[],
     ): Promise<{ data: Array<Uint8Array | null>; ownerVerified: boolean }> => {
       if (keys.length === 0) return { data: [], ownerVerified: true };
@@ -1798,16 +2035,27 @@ export class AudrenLedgerState {
     if (!poolData || !cfgData) {
       throw new Error(`Audren epoch #${epoch} is not initialized on RPC (missing MaspPool or PoolConfig)`);
     }
-    seen.poolData = poolData;
-    seen.cfgData = cfgData;
+    attempt.poolData = poolData;
+    attempt.cfgData = cfgData;
     const pool = parseMaspPool(poolData);
     const config = parsePoolConfig(cfgData);
     if (pool.epoch !== epoch || config.epoch !== epoch) throw new Error(`Audren epoch #${epoch} accounts report a different epoch`);
     assertLedgerNotBehind(pool, config, opts?.floors);
     assertSyncPageBudget(pool, config, opts?.maxPages);
 
-    const canUseCache = allowCache && hdrRead.ownerVerified;
+    const canUseCache = attempt.useSessionCache && hdrRead.ownerVerified;
     const verifyShards = opts?.verifyTouchedShards !== false;
+    /** A completed page kept from an earlier sync, or from an earlier attempt of this one. Completed pages never change. */
+    const kept = (kind: LedgerPageKind, pageId: number): CachedVerifiedLedgerPage | null => {
+      if (!attempt.reuse) return null;
+      const cached =
+        canUseCache && (kind !== "nf" || verifyShards)
+          ? defaultLedgerPageCache.get(cacheScope, pid, epoch, kind, pageId)
+          : null;
+      if (cached && ((kind !== "memo" && kind !== "ct") || (cached.startHead && cached.endHead))) return cached;
+      const data = attempt.fetched.get(`${kind}|${pageId}`);
+      return data ? { data } : null;
+    };
 
     const leafPagesRaw: Array<Uint8Array | null> = new Array(pool.leafPageCount).fill(null);
     const nfPagesRaw: Array<Uint8Array | null> = new Array(pool.nfPageCount).fill(null);
@@ -1824,10 +2072,10 @@ export class AudrenLedgerState {
 
     for (let i = 0; i < pool.leafPageCount; i++) {
       const completed = i + 1 < pool.leafPageCount;
-      const cached = canUseCache && completed ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "leaf", i) : null;
+      const cached = completed ? kept("leaf", i) : null;
       if (cached) {
         leafPagesRaw[i] = cached.data;
-        seen.usedCache = true;
+        attempt.reusedPages = true;
       } else {
         missingKeys.push(leafPagePda(pid, epoch, i).address);
         missingTargets.push({ kind: "leaf", pageId: i });
@@ -1835,13 +2083,10 @@ export class AudrenLedgerState {
     }
     for (let i = 0; i < pool.nfPageCount; i++) {
       const completed = i + 1 < pool.nfPageCount;
-      const cached =
-        canUseCache && completed && verifyShards
-          ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "nf", i)
-          : null;
+      const cached = completed ? kept("nf", i) : null;
       if (cached) {
         nfPagesRaw[i] = cached.data;
-        seen.usedCache = true;
+        attempt.reusedPages = true;
       } else {
         missingKeys.push(nfPagePda(pid, epoch, i).address);
         missingTargets.push({ kind: "nf", pageId: i });
@@ -1852,12 +2097,13 @@ export class AudrenLedgerState {
         config.authVersion === POOL_CFG_AUTH_VERSION_V1 &&
         i < config.activeMemoPage &&
         (i + 1) * COMPACT_MEMO_CAP <= config.authMemoCount;
-      const cached =
-        canUseCache && completedAuth ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "memo", i) : null;
-      if (cached && cached.startHead && cached.endHead) {
+      const cached = completedAuth ? kept("memo", i) : null;
+      if (cached) {
         memoPages[i] = cached.data;
-        verifiedBoundaryHeads.memo.set(i, { startHead: cached.startHead, endHead: cached.endHead });
-        seen.usedCache = true;
+        if (cached.startHead && cached.endHead) {
+          verifiedBoundaryHeads.memo.set(i, { startHead: cached.startHead, endHead: cached.endHead });
+        }
+        attempt.reusedPages = true;
       } else {
         missingKeys.push(memoPagePda(pid, epoch, i).address);
         missingTargets.push({ kind: "memo", pageId: i });
@@ -1868,22 +2114,38 @@ export class AudrenLedgerState {
         config.authVersion === POOL_CFG_AUTH_VERSION_V1 &&
         i < config.activeCtPage &&
         (i + 1) * CT_PAGE_CAP <= config.authCtCount;
-      const cached =
-        canUseCache && completedAuth ? defaultLedgerPageCache.get(cacheScope, pid, epoch, "ct", i) : null;
-      if (cached && cached.startHead && cached.endHead) {
+      const cached = completedAuth ? kept("ct", i) : null;
+      if (cached) {
         ctPages[i] = cached.data;
-        verifiedBoundaryHeads.ct.set(i, { startHead: cached.startHead, endHead: cached.endHead });
-        seen.usedCache = true;
+        if (cached.startHead && cached.endHead) {
+          verifiedBoundaryHeads.ct.set(i, { startHead: cached.startHead, endHead: cached.endHead });
+        }
+        attempt.reusedPages = true;
       } else {
         missingKeys.push(ctPagePda(pid, epoch, i).address);
         missingTargets.push({ kind: "ct", pageId: i });
       }
     }
 
+    const lastPageId: Record<LedgerPageKind, number> = {
+      leaf: pool.leafPageCount - 1,
+      nf: pool.nfPageCount - 1,
+      memo: config.activeMemoPage,
+      ct: config.activeCtPage,
+    };
+    const isFull = (kind: LedgerPageKind, page: Uint8Array): boolean => {
+      if (page.length < 20) return false;
+      const count = new DataView(page.buffer, page.byteOffset, page.byteLength).getUint16(kind === "ct" ? 18 : 16, true);
+      return count === { leaf: LEAF_PAGE_CAP, nf: NF_PAGE_CAP, memo: COMPACT_MEMO_CAP, ct: CT_PAGE_CAP }[kind];
+    };
     const pagesRead = await readManyVerified(missingKeys);
     for (let idx = 0; idx < missingTargets.length; idx++) {
       const { kind, pageId } = missingTargets[idx];
-      const d = pagesRead.data[idx];
+      const read = pagesRead.data[idx];
+      if (read && pagesRead.ownerVerified && pageId < lastPageId[kind] && isFull(kind, read)) {
+        attempt.fetched.set(`${kind}|${pageId}`, read);
+      }
+      const d = read && pageId === lastPageId[kind] ? pageAsOfHeader(kind, pageId, read, pool, config) : read;
       if (kind === "leaf") leafPagesRaw[pageId] = d;
       else if (kind === "nf") nfPagesRaw[pageId] = d;
       else if (kind === "memo") memoPages[pageId] = d;
@@ -1915,22 +2177,38 @@ export class AudrenLedgerState {
     let shardsOwnerVerified = true;
     if (verifyShards && state.spentNullifiers.length > 0) {
       const touched = Array.from(new Set(state.spentNullifiers.map((nf) => nf[0])));
-      const shardKeys = touched.map((s) => imtShardPda(pid, epoch, s).address);
-      const shardRead = await readManyVerified(shardKeys);
-      shardsOwnerVerified = shardRead.ownerVerified;
-      for (let i = 0; i < touched.length; i++) {
-        const s = touched[i];
-        const d = shardRead.data[i];
-        if (!d) throw new Error(`ImtShard #${s} missing on RPC`);
-        const parsed = parseImtShard(d);
-        if (parsed.epoch !== epoch || parsed.shard !== s) {
-          throw new Error(`ImtShard #${s} epoch/id mismatch`);
-        }
-        const local = state.imt.shards[s];
-        if (parsed.nextIdx !== local.nextIdx() || !bytesEqual(parsed.root, local.root())) {
-          throw new Error(`ImtShard #${s} on-chain verification mismatch`);
-        }
-        state.imtShards.set(s, parsed);
+      // Notes may have been spent since the header was read. Each batch also reads the nullifier pages being written
+      // to, so a shard that has grown is checked with the spends that made it grow: its root covers the earlier ones.
+      const tailPage = Math.floor(pool.nfCount / NF_PAGE_CAP);
+      const tailKeys = [tailPage, tailPage + 1].map((i) => nfPagePda(pid, epoch, i).address);
+      const batchSize = 100 - tailKeys.length;
+      for (let start = 0; start < touched.length; start += batchSize) {
+        const batch = touched.slice(start, start + batchSize);
+        const read = await readManyVerified([...tailKeys, ...batch.map((s) => imtShardPda(pid, epoch, s).address)]);
+        shardsOwnerVerified = shardsOwnerVerified && read.ownerVerified;
+        const laterSpends = nullifiersAfter(pool.nfCount, epoch, read.data.slice(0, tailKeys.length));
+        batch.forEach((s, i) => {
+          const d = read.data[tailKeys.length + i];
+          if (!d) throw new Error(`ImtShard #${s} missing on RPC`);
+          const parsed = parseImtShard(d);
+          if (parsed.epoch !== epoch || parsed.shard !== s) {
+            throw new Error(`ImtShard #${s} epoch/id mismatch`);
+          }
+          const local = state.imt.shards[s];
+          const root = local.root();
+          const grownBy = parsed.nextIdx - local.nextIdx();
+          const added = grownBy > 0 ? laterSpends.filter((nf) => nf[0] === s).slice(0, grownBy) : [];
+          const rootNow =
+            added.length === 0
+              ? root
+              : ImtShardClient.fromNullifiers([...local.leaves.slice(1).map((leaf) => leaf.val), ...added]).root();
+          if (added.length !== grownBy || !bytesEqual(parsed.root, rootNow)) {
+            throw new Error(`ImtShard #${s} on-chain verification mismatch`);
+          }
+          // A shard that has grown is recorded as of this ledger's own nullifiers, like the rest of the state. Its
+          // frontier belongs to the later tree, so it is left out.
+          state.imtShards.set(s, grownBy > 0 ? { ...parsed, nextIdx: local.nextIdx(), root, frontier: [] } : parsed);
+        });
       }
     }
 
@@ -2203,76 +2481,172 @@ export async function findLeafCommitmentsOnChain(
 // 4. Recovered Note & High-Level Wallet Cold-Recovery Facade
 // =============================================================================
 
-/**
- * Fixed-point ContactChannel memo scanner:
- * - Preserves earlier epoch states (`baseEpoch..maxMatchedEpoch`) so out-of-order lower-epoch memos (`1 -> 0`) ALWAYS recover.
- * - Dynamically expands the forward search window (`maxMatchedEpoch + maxRot`) as payments are discovered so sequential
- *   rotations beyond `maxRot` (e.g., 68+, 200+, or reverse-ordered chains) NEVER get dropped!
- * - Caches derived per-epoch channel clones so each epoch is rotated at most once.
- */
-function scanContactChannelMemos(
-  incomingChannels: ContactChannel[],
+/** What a recovery scan covered of the repeat payments people sent over contact channels. */
+export interface ContactChannelScanStatus {
+  /**
+   * `false` when the scan stopped at `maxChannelChecks`, so payments can be missing from this result. They are safe on
+   * chain: scan again with the same wallet or viewing-key object and the scan continues where it stopped.
+   */
+  complete: boolean;
+  /** Checks known to be left when `complete` is `false`. */
+  remainingChecks: number;
+  /**
+   * How many senders have rotated their channel so far that a later payment from them could lie past
+   * `MAX_CHANNEL_ROTATIONS`, where this scan does not look. Pass a higher `maxChannelRotations` to look further.
+   */
+  channelsAtRotationLimit: number;
+}
+
+/** What each channel has already been checked against, for one viewing key and one ledger epoch. */
+interface ChannelScanProgress {
+  /** The repeat-payment memos seen so far, and a hash of them with their notes. They only ever get more. */
+  memoCount: number;
+  memoHash: string;
+  /** Per channel: how many of the memos were checked at each rotation, and which ones matched there. */
+  channels: Map<string, { checked: number[]; hits: Map<number, number[]> }>;
+}
+
+/** Lives exactly as long as the viewing key it belongs to, and holds no key: channels are identified by a hash. */
+const channelScanProgress = new WeakMap<object, Map<number, ChannelScanProgress>>();
+
+function channelId(ch: ContactChannel): string {
+  return bytesToHex(sha256Slices(utf8("AUDR-CH-SCAN-ID|"), digestToBytes(ch.peerOwnerPk), u32le(ch.rotEpoch), ch.exportChannelKey()));
+}
+
+/** Loads the progress that still applies to `memos`; starts over when the memos seen before are not a prefix of them. */
+function loadChannelScanProgress(
+  owner: object,
+  epoch: number,
   memos: readonly CompactMemoEntry[],
   leaves: readonly DigestKb[],
-  maxRot: number,
-  alreadySeen: ReadonlySet<number>,
-): Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }> {
-  if (incomingChannels.length === 0) return [];
-  const chStates = incomingChannels.map((ch) => ({
-    ch,
-    baseEpoch: ch.rotEpoch,
-    maxMatchedEpoch: -1,
-    byOffset: [ch.clone()] as ContactChannel[],
-  }));
-  const getAtOffset = (st: (typeof chStates)[number], offset: number): ContactChannel => {
-    while (st.byOffset.length <= offset) {
-      const next = st.byOffset[st.byOffset.length - 1].clone();
-      next.rotate();
-      st.byOffset.push(next);
-    }
-    return st.byOffset[offset];
+): ChannelScanProgress {
+  let byEpoch = channelScanProgress.get(owner);
+  if (!byEpoch) channelScanProgress.set(owner, (byEpoch = new Map()));
+  const prev = byEpoch.get(epoch);
+  const hasher = sha256.create();
+  const record = new Uint8Array(4 + VIEW_TAG_LEN + SELF_BACKUP_LEN + 32);
+  const recordView = new DataView(record.buffer);
+  let prefixHash = "";
+  for (let i = 0; i <= memos.length; i++) {
+    if (prev && i === prev.memoCount) prefixHash = bytesToHex(hasher.clone().digest());
+    if (i === memos.length) break;
+    const m = memos[i];
+    recordView.setUint32(0, m.globalPos, true);
+    record.set(m.viewTag, 4);
+    record.set(m.payload, 4 + VIEW_TAG_LEN);
+    record.set(digestToBytes(leaves[m.globalPos]), 4 + VIEW_TAG_LEN + SELF_BACKUP_LEN);
+    hasher.update(record);
+  }
+  const progress: ChannelScanProgress = {
+    memoCount: memos.length,
+    memoHash: bytesToHex(hasher.digest()),
+    channels: prev && prev.memoHash === prefixHash ? prev.channels : new Map(),
   };
-  const remaining = memos.filter(
-    (m) => m.flags === MEMO_FLAG.CONTACT_CH && m.globalPos < leaves.length && !alreadySeen.has(m.globalPos),
-  );
-  const hits: Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }> = [];
-  const matchedPos = new Set<number>();
-  let progressed = true;
-  while (progressed && remaining.length > 0) {
-    progressed = false;
-    for (const m of remaining) {
-      if (matchedPos.has(m.globalPos)) continue;
-      const expectedCm = leaves[m.globalPos];
-      for (const st of chStates) {
-        const maxOffset =
-          st.maxMatchedEpoch >= st.baseEpoch ? st.maxMatchedEpoch - st.baseEpoch + maxRot : maxRot;
-        let found: { rotEpoch: number; note: DecryptedNote } | null = null;
-        for (let off = 0; off <= maxOffset; off++) {
-          const cand = getAtOffset(st, off);
-          const note = cand.openPayment(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, expectedCm);
-          if (note) {
-            found = { rotEpoch: cand.rotEpoch, note };
-            break;
-          }
+  byEpoch.set(epoch, progress);
+  return progress;
+}
+
+/**
+ * Finds the repeat payments sent over `channels`.
+ *
+ * Rotations are searched in ascending order, every channel at one rotation before any channel at the next, each memo
+ * once per channel and rotation. The search goes `maxRotations` past the highest rotation that held a payment, so an
+ * earlier rotation that arrives late and a long run of rotations are both found. What a sender can cost the recipient is
+ * bounded three ways: the rotations of one channel (`MAX_CHANNEL_ROTATIONS`), the checks of one call (`maxChecks`), and
+ * the repeats: `owner` (the viewing key) remembers what was checked, so the next scan only looks at new memos and at what
+ * this one left. Because all channels advance together, one sender's channel cannot use up the checks of the others.
+ */
+function scanContactChannelMemos(
+  owner: object,
+  ledger: Pick<AudrenLedgerState, "epoch" | "memos" | "leaves">,
+  incomingChannels: readonly ContactChannel[],
+  alreadySeen: ReadonlySet<number>,
+  opts: { maxRotations?: number; maxChecks?: number },
+): {
+  hits: Array<{ globalPos: number; note: DecryptedNote }>;
+  channels: ContactChannel[];
+  status: ContactChannelScanStatus;
+} {
+  const maxRotations = opts.maxRotations ?? DEFAULT_CHANNEL_ROTATION_GAP;
+  const maxChecks = opts.maxChecks ?? DEFAULT_MAX_CHANNEL_CHECKS;
+  if (!Number.isSafeInteger(maxRotations) || maxRotations < 0) {
+    throw new RangeError("maxChannelRotations must be a non-negative integer");
+  }
+  if (maxChecks !== Infinity && (!Number.isSafeInteger(maxChecks) || maxChecks < 0)) {
+    throw new RangeError("maxChannelChecks must be a non-negative integer or Infinity");
+  }
+
+  // The same first message can be on chain more than once. It is one channel.
+  const byId = new Map<string, ContactChannel>();
+  for (const ch of incomingChannels) {
+    const id = channelId(ch);
+    if (!byId.has(id)) byId.set(id, ch);
+  }
+  const channels = [...byId.values()];
+  const status: ContactChannelScanStatus = { complete: true, remainingChecks: 0, channelsAtRotationLimit: 0 };
+  if (channels.length === 0) return { hits: [], channels, status };
+
+  const { leaves } = ledger;
+  const memos = ledger.memos.filter((m) => m.flags === MEMO_FLAG.CONTACT_CH && m.globalPos < leaves.length);
+  const progress = loadChannelScanProgress(owner, ledger.epoch, memos, leaves);
+  const known = progress.channels;
+  progress.channels = new Map();
+  const states = [...byId].map(([id, ch]) => {
+    const seen = known.get(id) ?? { checked: [], hits: new Map<number, number[]>() };
+    progress.channels.set(id, seen);
+    return { ch, baseEpoch: ch.rotEpoch, probe: ch.clone(), seen, highest: Math.max(-1, ...seen.hits.keys()) };
+  });
+
+  const ceiling = Math.max(MAX_CHANNEL_ROTATIONS, maxRotations);
+  const lastRotation = (highest: number): number =>
+    highest < 0 ? maxRotations : Math.max(highest, Math.min(ceiling, highest + maxRotations));
+  const hits: Array<{ globalPos: number; note: DecryptedNote }> = [];
+  const done = new Uint8Array(memos.length);
+  memos.forEach((m, i) => {
+    if (alreadySeen.has(m.globalPos)) done[i] = 1;
+  });
+
+  let checksLeft = maxChecks;
+  for (let rot = 0, searching = true; searching; rot++) {
+    searching = false;
+    for (const st of states) {
+      if (rot > lastRotation(st.highest)) continue;
+      searching = true;
+      if (rot > 0) st.probe.rotate();
+      const open = (i: number): boolean => {
+        const m = memos[i];
+        const note = st.probe.openPayment(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, leaves[m.globalPos]);
+        if (!note) return false;
+        if (!done[i]) hits.push({ globalPos: m.globalPos, note });
+        done[i] = 1;
+        return true;
+      };
+      const earlier = st.seen.hits.get(rot) ?? [];
+      for (const i of earlier) open(i);
+      const from = st.seen.checked[rot] ?? 0;
+      const to = Math.min(memos.length, from + checksLeft);
+      if (to > from) {
+        const tagMatches = st.probe.viewTagMatcher(CH_DIR_INIT_TO_RESP);
+        const found: number[] = [];
+        for (let i = from; i < to; i++) {
+          if (!done[i] && tagMatches(memos[i].viewTag, memos[i].payload) && open(i)) found.push(i);
         }
-        if (found) {
-          matchedPos.add(m.globalPos);
-          if (found.rotEpoch > st.maxMatchedEpoch) {
-            st.maxMatchedEpoch = found.rotEpoch;
-          }
-          hits.push({ globalPos: m.globalPos, rotEpoch: found.rotEpoch, note: found.note });
-          progressed = true;
-          break;
+        checksLeft -= to - from;
+        st.seen.checked[rot] = to;
+        if (found.length > 0) {
+          st.seen.hits.set(rot, [...earlier, ...found]);
+          st.highest = Math.max(st.highest, rot);
         }
       }
+      status.remainingChecks += memos.length - Math.max(from, to);
     }
   }
-  for (const st of chStates) {
-    if (st.maxMatchedEpoch > st.ch.rotEpoch) {
-      while (st.ch.rotEpoch < st.maxMatchedEpoch) st.ch.rotate();
-    }
+  status.complete = status.remainingChecks === 0;
+  for (const st of states) {
+    if (st.highest >= 0 && st.highest + maxRotations > ceiling) status.channelsAtRotationLimit += 1;
+    while (st.ch.rotEpoch < st.baseEpoch + st.highest) st.ch.rotate();
   }
-  return hits;
+  return { hits, channels, status };
 }
 
 export interface RecoveredNote {
@@ -2303,6 +2677,8 @@ export interface WalletRecoveryResult {
   notes: RecoveredNote[];
   unspent: RecoveredNote[];
   incomingChannels: ContactChannel[];
+  /** What the scan covered of repeat payments. When `channelScan.complete` is `false`, scan again to find the rest. */
+  channelScan: ContactChannelScanStatus;
 }
 
 export class AudrenWallet {
@@ -2382,8 +2758,15 @@ export class AudrenWallet {
     return this.identity.exportIvk();
   }
 
-  /** Derive deterministic 1,024-tap WOTS+ Spending Card (`cardNonce`) matching Rust `AudrenWallet::derive_spending_card`. */
+  /**
+   * Derive deterministic 1,024-tap WOTS+ Spending Card (`cardNonce`) matching Rust `AudrenWallet::derive_spending_card`.
+   * The returned signer signs only for the card address these terms derive under `programId`. On devnet, number cards
+   * from `clusterCardNonceOffset("devnet")` up, and on a local validator from `clusterCardNonceOffset("localnet")` up: a
+   * signature made there would otherwise be valid for the mainnet card.
+   */
   deriveSpendingCard(params: {
+    /** Defaults to `DEFAULT_PROGRAM_ID`. */
+    programId?: string;
     cardNonce: bigint | number;
     assetKind: number;
     mintKey: string | Uint8Array;
@@ -2418,7 +2801,9 @@ export class AudrenWallet {
     if (!cardId) {
       throw new Error("expectedCardId does not match canonical derived Spending Card ID.");
     }
-    return PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, params.persistedNextTap ?? 0);
+    const card = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, params.persistedNextTap ?? 0);
+    card.bindToCard(params);
+    return card;
   }
 
   /**
@@ -2426,7 +2811,9 @@ export class AudrenWallet {
    * Recovers:
    * - All `55 B` SelfBackup deposits & changes (`flags 0, 1`, incl. 88-bit `invRef`),
    * - All `1,166 B` first-contact Hybrid X-Wing stealth mails (automatically instantiating incoming Contact Channels!),
-   * - All `55 B` repeat Contact Channel payments across rotated epochs (`flags 4`, scanning `0..=maxChannelRotations`),
+   * - All `55 B` repeat Contact Channel payments across rotated epochs (`flags 4`), up to `maxChannelRotations` (default
+   *   64) past the last one that arrived. One call runs at most `maxChannelChecks` checks; `channelScan` in the result
+   *   says whether that covered everything, and calling again on the same wallet object continues,
    * - All Ephemeral DeFi swap outputs & partial-fill/timeout refunds (`flags 2, 3`, with `ephemSpendSk` + `ephemNk`!).
    */
   recoverFromLedger(
@@ -2434,10 +2821,11 @@ export class AudrenWallet {
     opts?: {
       spentNullifiers?: ReadonlySet<string> | ImtClient;
       maxChannelRotations?: number;
+      /** Defaults to `DEFAULT_MAX_CHANNEL_CHECKS`; `Infinity` never stops early. */
+      maxChannelChecks?: number;
       extraChannels?: readonly ContactChannel[];
     },
   ): WalletRecoveryResult {
-    const maxRot = opts?.maxChannelRotations ?? 64;
     const notes: RecoveredNote[] = [];
     const incomingChannels: ContactChannel[] = (opts?.extraChannels ?? []).map((c) => c.clone());
     const seenPos = new Set<number>();
@@ -2501,13 +2889,15 @@ export class AudrenWallet {
         }
       }
     }
-    for (const hit of scanContactChannelMemos(incomingChannels, ledger.memos, ledger.leaves, maxRot, seenPos)) {
-      pushNote(hit.globalPos, hit.note, "contact_channel");
-    }
+    const channelScan = scanContactChannelMemos(this.ivk, ledger, incomingChannels, seenPos, {
+      maxRotations: opts?.maxChannelRotations,
+      maxChecks: opts?.maxChannelChecks,
+    });
+    for (const hit of channelScan.hits) pushNote(hit.globalPos, hit.note, "contact_channel");
 
     notes.sort((a, b) => a.globalPos - b.globalPos);
     const unspent = notes.filter((n) => !n.nullifierBytes || !isSpent(n.nullifierBytes));
-    return { notes, unspent, incomingChannels };
+    return { notes, unspent, incomingChannels: channelScan.channels, channelScan: channelScan.status };
   }
 }
 
@@ -2522,10 +2912,11 @@ export function scanLedgerWithFvk(
   opts?: {
     spentNullifiers?: ReadonlySet<string> | ImtClient;
     maxChannelRotations?: number;
+    /** Defaults to `DEFAULT_MAX_CHANNEL_CHECKS`; `Infinity` never stops early. */
+    maxChannelChecks?: number;
     extraChannels?: readonly ContactChannel[];
   },
 ): WalletRecoveryResult {
-  const maxRot = opts?.maxChannelRotations ?? 64;
   const notes: RecoveredNote[] = [];
   const incomingChannels: ContactChannel[] = (opts?.extraChannels ?? []).map((c) => c.clone());
   const seenPos = new Set<number>();
@@ -2585,16 +2976,18 @@ export function scanLedgerWithFvk(
       }
     }
   }
-  for (const hit of scanContactChannelMemos(incomingChannels, ledger.memos, ledger.leaves, maxRot, seenPos)) {
-    pushNote(hit.globalPos, hit.note, "contact_channel");
-  }
+  const channelScan = scanContactChannelMemos(fvk.ivk, ledger, incomingChannels, seenPos, {
+    maxRotations: opts?.maxChannelRotations,
+    maxChecks: opts?.maxChannelChecks,
+  });
+  for (const hit of channelScan.hits) pushNote(hit.globalPos, hit.note, "contact_channel");
 
   notes.sort((a, b) => a.globalPos - b.globalPos);
   // Counted as unspent only when the amount is commitment-checked and the nullifier is known to be absent.
   const unspent = notes.filter(
     (n) => n.commitmentAuthenticated && n.nullifierBytes !== undefined && !isSpent(n.nullifierBytes),
   );
-  return { notes, unspent, incomingChannels };
+  return { notes, unspent, incomingChannels: channelScan.channels, channelScan: channelScan.status };
 }
 
 /** Merchant `IncomingViewingKey` Scanner (ZERO `spendSk`, ZERO `nk`): detects incoming X-Wing + ContactChannel payments & 88-bit `invRef`! */
@@ -2602,7 +2995,11 @@ export function scanLedgerWithIvk(
   ivk: IncomingViewingKey,
   ledger: AudrenLedgerState,
   maxChannelRotations = 64,
-): { notes: RecoveredNote[]; incomingChannels: ContactChannel[] } {
+  opts?: {
+    /** Defaults to `DEFAULT_MAX_CHANNEL_CHECKS`; `Infinity` never stops early. */
+    maxChannelChecks?: number;
+  },
+): { notes: RecoveredNote[]; incomingChannels: ContactChannel[]; channelScan: ContactChannelScanStatus } {
   const notes: RecoveredNote[] = [];
   const incomingChannels: ContactChannel[] = [];
   const seenPos = new Set<number>();
@@ -2630,13 +3027,11 @@ export function scanLedgerWithIvk(
     }
   }
 
-  for (const hit of scanContactChannelMemos(
-    incomingChannels,
-    ledger.memos,
-    ledger.leaves,
-    maxChannelRotations,
-    seenPos,
-  )) {
+  const channelScan = scanContactChannelMemos(ivk, ledger, incomingChannels, seenPos, {
+    maxRotations: maxChannelRotations,
+    maxChecks: opts?.maxChannelChecks,
+  });
+  for (const hit of channelScan.hits) {
     if (seenPos.has(hit.globalPos)) continue;
     seenPos.add(hit.globalPos);
     notes.push({
@@ -2651,5 +3046,5 @@ export function scanLedgerWithIvk(
     });
   }
   notes.sort((a, b) => a.globalPos - b.globalPos);
-  return { notes, incomingChannels };
+  return { notes, incomingChannels: channelScan.channels, channelScan: channelScan.status };
 }

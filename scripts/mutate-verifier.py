@@ -36,10 +36,29 @@ STARK_CORE_FILES = [
     "crates/audren-stark-core/src/wallet.rs",
 ]
 
-PROGRAM_FILES = [
-    "program/src/lib.rs",
-    "program/src/helpers.rs",
-]
+# Functions whose checks `--target program` disables. Selected by name, so that edits elsewhere in a file cannot move
+# them out of reach; a name that no longer exists stops the run.
+PROGRAM_FUNCTIONS = {
+    "program/src/lib.rs": [
+        "ix_deposit_masp",
+        "ix_register_stealth_dir",
+        "ix_init_ciphertext_page",
+        "ix_catch_up_ciphertext_page",
+        "ix_init_compact_memo_page",
+        "ix_catch_up_compact_memo_page",
+        "ix_init_leaf_page",
+        "validate_xwing_pk_onchain",
+    ],
+    "program/src/helpers.rs": [
+        "validate_pool_config_history",
+        "append_compact_memo",
+        "append_defi_dyn_memo",
+        "append_ciphertext_mail",
+    ],
+}
+# `--target program-unit` covers the checks that the program's own unit tests reach.
+PROGRAM_UNIT_FUNCTIONS = {"program/src/lib.rs": ["validate_xwing_pk_onchain"]}
+FN_RE = re.compile(r"^(?:pub(?:\([a-z]+\))? )?fn (\w+)")
 
 # Patterns matching single-line check-disabling refusal sites in verifier code.
 # We replace `if <cond> {` directly before `return Err(...)` with `if false {`
@@ -69,14 +88,20 @@ def strip_test_tail(lines: list[str]) -> list[str]:
 
 
 def discover_mutants(target: str) -> list[Mutant]:
-    files = STARK_CORE_FILES if target == "stark-core" else PROGRAM_FILES
+    functions = {"program": PROGRAM_FUNCTIONS, "program-unit": PROGRAM_UNIT_FUNCTIONS}.get(target, {})
+    files = STARK_CORE_FILES if target == "stark-core" else list(functions)
     mutants: list[Mutant] = []
     for rel in files:
         path = ROOT / rel
         lines = strip_test_tail(path.read_text(encoding="utf-8").splitlines())
         in_card_pq = (rel != "crates/audren-stark-core/src/wallet.rs")
         in_prover_mod = False
-        in_xwing_check = False
+        current_fn = None
+        if rel in functions:
+            defined = {m.group(1) for m in map(FN_RE.match, lines) if m}
+            missing = [f for f in functions[rel] if f not in defined]
+            if missing:
+                sys.exit(f"ERROR: {rel} no longer defines {', '.join(missing)}; update the function lists in this script.")
         per_err_counter: dict[str, int] = {}
 
         for i, line in enumerate(lines):
@@ -102,23 +127,10 @@ def discover_mutants(target: str) -> list[Mutant]:
                 # Scope strictly to verifier PoW refusal sites (lines ~110..160)
                 if i + 1 < 105 or i + 1 > 165:
                     continue
-            if rel == "program/src/lib.rs":
-                # Scope to `validate_xwing_pk_onchain` (FIPS 203 check) + 0x07/0x08 catch-up maintenance checks
-                if stripped.startswith("fn validate_xwing_pk_onchain("):
-                    in_xwing_check = True
-                elif in_xwing_check and line == "}":
-                    in_xwing_check = False
-                    continue
-                if target == "program-unit":
-                    if not in_xwing_check:
-                        continue
-                elif not ((640 <= i + 1 <= 1060) or in_xwing_check):
-                    continue
-            if rel == "program/src/helpers.rs":
-                if target == "program-unit":
-                    continue
-                # Scope to rolling-chain append/catch-up validation helpers
-                if not (1685 <= i + 1 <= 1988):
+            if rel in functions:
+                if m_fn := FN_RE.match(line):
+                    current_fn = m_fn.group(1)
+                if current_fn not in functions[rel]:
                     continue
 
             m_inline = INLINE_CHECK_RE.match(line)

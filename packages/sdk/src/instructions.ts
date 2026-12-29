@@ -505,6 +505,17 @@ export function ixDepositMasp(params: {
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
+/**
+ * An attested destination vault (`AssetVault.depositAttester`) co-signs every swap that pays into it, after all other
+ * accounts. An attested source vault co-signs a leftover note, as the account after that; one signature serves both when
+ * it is the same key. The all-zero key means the vault has no attester.
+ */
+function pushDepositAttesters(keys: AccountMeta[], dstAttester: string | undefined, srcAttester?: string): void {
+  for (const attester of new Set([dstAttester, srcAttester])) {
+    if (attester && attester !== SYSTEM_PROGRAM_ID) keys.push({ pubkey: attester, isSigner: true, isWritable: false });
+  }
+}
+
 function assertValidLiveNfCount(liveNfCount: number, ixName: string): number {
   if (!Number.isInteger(liveNfCount) || liveNfCount < 0 || liveNfCount > 0xffff_ffff) {
     throw new RangeError(
@@ -706,6 +717,10 @@ export function ixExecViaEscrowMasp(p: {
   proofInline: Uint8Array;
   boundRelayer?: string;
   validUntilSlot?: bigint;
+  /** `depositAttester` of the destination vault. Required, with its signature, when that vault has one (else `7148`). */
+  dstDepositAttester?: string;
+  /** `depositAttester` of the source vault. Needed, with its signature, only when that vault has one and the swap may leave input over (else `7148`). */
+  srcDepositAttester?: string;
 }): SolanaInstruction {
   if (p.suiteId !== SUITE_1IN_UNION) {
     throw new Error(`0x05 ExecViaEscrowMasp only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
@@ -792,6 +807,7 @@ export function ixExecViaEscrowMasp(p: {
   if (p.proofBuf) {
     keys.push({ pubkey: p.proofBuf.address, isSigner: false, isWritable: p.proofBuf.autoClose });
   }
+  pushDepositAttesters(keys, p.dstDepositAttester, p.srcDepositAttester);
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
@@ -1088,6 +1104,8 @@ export function ixOpenDefiEscrow(p: {
   proofBuf?: { address: string; autoClose: boolean };
   proofInline: Uint8Array;
   boundRelayer?: string;
+  /** `depositAttester` of the destination vault. Required, with its signature, when that vault has one (else `7148`). */
+  dstDepositAttester?: string;
 }): SolanaInstruction {
   if (p.suiteId !== SUITE_1IN_UNION) {
     throw new Error(`0x0D OpenDefiEscrow only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
@@ -1168,6 +1186,7 @@ export function ixOpenDefiEscrow(p: {
   if (p.proofBuf) {
     keys.push({ pubkey: p.proofBuf.address, isSigner: false, isWritable: p.proofBuf.autoClose });
   }
+  pushDepositAttesters(keys, p.dstDepositAttester);
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
@@ -1192,6 +1211,10 @@ export function ixSettleDefiEscrow(p: {
   memoPage1: number;
   memoPage2?: number;
   executeRouter?: { routerProg: string; routerAccs: readonly AccountMeta[]; routerIxData: Uint8Array };
+  /** `depositAttester` of the destination vault. Execute mode needs its signature (else `7148`); the timeout refund never does. */
+  dstDepositAttester?: string;
+  /** `depositAttester` of the source vault. Execute mode needs its signature only when that vault has one and the swap may leave input over (else `7148`). */
+  srcDepositAttester?: string;
 }): SolanaInstruction {
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const lp1 = p.liveNextSeq >>> 8;
@@ -1227,6 +1250,7 @@ export function ixSettleDefiEscrow(p: {
       { pubkey: p.executeRouter.routerProg, isSigner: false, isWritable: false },
       ...p.executeRouter.routerAccs,
     );
+    pushDepositAttesters(keys, p.dstDepositAttester, p.srcDepositAttester);
     return {
       programId: pid,
       keys,
@@ -1309,7 +1333,7 @@ export function ixAdminControl(p: {
   };
 }
 
-/** `0x11 CardReclaim` (`mode=0`: `578 B` stateless deterministic cold-seed reclaim; `mode=1`: `2 B` inactivity timeout) */
+/** `0x11 CardReclaim` (`mode=0`: `578 B` stateless deterministic cold-seed reclaim; `mode=1`: `2 B` inactivity timeout; see {@link ixCardSweepClosed} for `mode=2`) */
 export function ixCardReclaim(p: {
   programId?: string;
   payer: string;
@@ -1342,6 +1366,47 @@ export function ixCardReclaim(p: {
     ? concatBytes(new Uint8Array([IX_TAG.CardReclaim, 0]), p.coldSig)
     : new Uint8Array([IX_TAG.CardReclaim, 1]);
   return { programId: pid, keys, data };
+}
+
+/**
+ * `0x11 CardReclaim` (`mode=2`, `140 B`): sends SOL that reached a Card after it was closed to the Card's `reclaimDest`.
+ *
+ * Anyone may submit it. The Card's address commits to every parameter, so the program accepts only the Card's own
+ * `reclaimDest`. Omit `mint` for a native SOL Card. Programs up to `v1.2.0` answer `7101`.
+ */
+export function ixCardSweepClosed(p: {
+  programId?: string;
+  payer: string;
+  assetKind: number;
+  mint?: string;
+  cardId: Uint8Array;
+  wotsRoot: Uint8Array;
+  recoveryRoot: Uint8Array;
+  reclaimDest: string;
+  inactivitySlots: bigint;
+}): SolanaInstruction {
+  if (p.cardId.length !== 32 || p.wotsRoot.length !== 32 || p.recoveryRoot.length !== 32) {
+    throw new RangeError("ixCardSweepClosed requires 32-byte cardId, wotsRoot and recoveryRoot");
+  }
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const mintKey = p.assetKind === ASSET_KIND.NATIVE_SOL ? ZERO32 : pubkeyBytes(p.mint!);
+  const card = cardPda(pid, p.cardId, computeCardConfigHash({ ...p, mintKey }));
+  return {
+    programId: pid,
+    keys: [
+      { pubkey: p.payer, isSigner: true, isWritable: true },
+      { pubkey: card.address, isSigner: false, isWritable: true },
+      { pubkey: p.reclaimDest, isSigner: false, isWritable: true },
+    ],
+    data: concatBytes(
+      new Uint8Array([IX_TAG.CardReclaim, 2, card.bump, p.assetKind & 0xff]),
+      p.cardId,
+      mintKey,
+      p.wotsRoot,
+      p.recoveryRoot,
+      u64le(p.inactivitySlots),
+    ),
+  };
 }
 
 /** `0x12 CardSwap` (`926 + routerIxData.length [+ 100 if reShield]` B) */

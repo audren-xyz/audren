@@ -1,15 +1,16 @@
 import {
-  AudrenWallet, ImtClient, PERMISSION_MAX_SLOTS_PER_SEC, PermissionProofVerifier,
-  RedundantForestClient, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT, WalletPermissionController,
+  AudrenWallet, DEFAULT_MAX_SNAPSHOT_AGE_SLOTS, ImtClient, MAX_PERMISSION_PURPOSE_BYTES, PERMISSION_MAX_SLOTS_PER_SEC, PermissionProofVerifier,
+  RedundantForestClient, SYSTEM_PROGRAM_ID, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT, WalletPermissionController,
   computeForestSnapshotHash, deriveAssetId, digestFromSeed, digestToBytes, formatTokenAmount,
   hashNoteU64, hashNullifier, lookupWellKnownToken, sha256Slices,
-  type AssetIdKb, type AudrenInputWitness, type DigestKb, type PermissionSnapshot,
+  type AssetIdKb, type AssetVaultMint, type AudrenInputWitness, type DigestKb, type PermissionSnapshot,
   type PermissionedHoldingsProof, type ProofPermissionGrant,
 } from "@audren-xyz/sdk";
 import type { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import type { ClusterId } from "@/components/demo/demo-types";
 import { BALANCE_EXAMPLES, type BalanceExample } from "./balance-example";
 import { AUDREN } from "./protocol";
+import { sampleAssetVaults, vaultMint } from "./asset-discovery";
 
 export type DurationPreset = "once" | "24h" | "7d" | "30d" | "scheduled" | "until_revoked";
 export type CadencePreset = "once" | "daily" | "max3";
@@ -51,7 +52,7 @@ export const SAMPLE_PRESETS: Record<
   { recipient: string; purpose: string; threshold: string; preferAsset: "sol" | "usdc"; duration?: DurationPreset; cadence?: CadencePreset }
 > = {
   "vip-sol": {
-    recipient: "Gated Community",
+    recipient: BALANCE_EXAMPLES["vip-sol"].audience,
     purpose: "20 SOL minimum membership check",
     threshold: BALANCE_EXAMPLES["vip-sol"].threshold,
     preferAsset: "sol",
@@ -59,7 +60,7 @@ export const SAMPLE_PRESETS: Record<
     cadence: "once",
   },
   "otc-usdc": {
-    recipient: "Institutional Desk",
+    recipient: BALANCE_EXAMPLES["otc-usdc"].audience,
     purpose: "Trading eligibility (10,000 USDC minimum)",
     threshold: BALANCE_EXAMPLES["otc-usdc"].threshold,
     preferAsset: "usdc",
@@ -116,10 +117,41 @@ export function sampleMinimumInput(decimals: number): string {
   return 100n * 10n ** BigInt(decimals) <= U64_MAX ? "100" : "1";
 }
 
+/** Refusals of a proof that need more than the SDK's own words. */
+const PLAIN_REFUSALS: Record<string, string> = {
+  snapshot_too_old:
+    "This proof is about an older state of the pool, and the funds may have been spent since. The verifier asks for a new proof.",
+};
+
+function refusalText(verdict: { code?: string; reason?: string }): string {
+  return PLAIN_REFUSALS[verdict.code ?? ""] ?? `Rejected (${verdict.code}): ${verdict.reason ?? ""}`;
+}
+
+/**
+ * The part of a purpose that fits into a permission. `suffix` is what the app adds to it. The cut falls between two
+ * characters, never inside one.
+ */
+export function fitPurpose(text: string, suffix = ""): string {
+  const size = (s: string) => new TextEncoder().encode(s).length;
+  let room = MAX_PERMISSION_PURPOSE_BYTES - size(suffix);
+  if (size(text) <= room) return text;
+  let kept = "";
+  for (const char of text) {
+    room -= size(char);
+    if (room < 0) break;
+    kept += char;
+  }
+  return kept;
+}
+
 type ProofAsset = { mint: string; symbol: string; decimals: number; isNativeSol: boolean };
 export type PermissionSource = Pick<ActivePermissionDemo,
   "sourceLabel" | "sourceDetail" | "forestRoots" | "forestBasePos" | "imt" | "in1" | "in2" | "slot"
-> & { forestSeq: number };
+> & {
+  forestSeq: number;
+  /** The pool's vaults as read from Solana, or the sample's own. They say which mint is behind the notes' asset id. */
+  assetVaults: readonly AssetVaultMint[];
+};
 
 export function sampleSource(targetAsset: ProofAsset, minAmount: bigint, aid: AssetIdKb): PermissionSource {
   // Explicit offline synthetic fixture (never confused with real wallet funds!)
@@ -137,6 +169,7 @@ export function sampleSource(targetAsset: ProofAsset, minAmount: bigint, aid: As
     imt: new ImtClient(),
     in1: f.witnessFor(syntheticWallet.spendSk, syntheticWallet.nk, rho, syntheticAmt, aid, pos),
     slot: 1n,
+    assetVaults: sampleAssetVaults([vaultMint(targetAsset)]),
     sourceLabel: "synthetic_fixture",
     sourceDetail: `This example uses ${formatThresholdDisplay(syntheticAmt, targetAsset.decimals, targetAsset.symbol)} in sample funds. It does not check your live balance.`,
   };
@@ -160,7 +193,7 @@ type PermissionOptions = {
 function checkPermission(options: PermissionOptions, source: PermissionSource): ActivePermissionDemo {
   const { prover, cluster, targetAsset, minAmount, rec, purp, nowSec,
     durationPreset, effectiveCadencePreset, ttlPreset, snapshotKind } = options;
-  const { forestRoots, forestBasePos, forestSeq, imt, in1, in2, slot, sourceLabel, sourceDetail } = source;
+  const { forestRoots, forestBasePos, forestSeq, imt, in1, in2, slot, assetVaults, sourceLabel, sourceDetail } = source;
   const validFromSec = durationPreset === "scheduled" ? nowSec + 86_400 : nowSec - 10;
   const validUntilSec =
     durationPreset === "once"
@@ -198,7 +231,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
   });
 
   const snapshot = makeSnapshot(imt, slot);
-  const grantMintParam = targetAsset.isNativeSol ? "11111111111111111111111111111111" : targetAsset.mint;
+  const grantMintParam = vaultMint(targetAsset);
   const controller = new WalletPermissionController();
   const verifier = new PermissionProofVerifier();
 
@@ -273,7 +306,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     expectedRecipient: rec,
     expectedPurpose: purp,
     nowSec: evalNowSec,
-    trustedSnapshot: snapshot, latestSlot: snapshot.slot,
+    trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults,
   });
   checks.push({
     label:
@@ -281,7 +314,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
         ? "Scheduled balance proof accepted (simulated future time: tomorrow + 1 min)"
         : "Valid balance proof accepted",
     passed: okVerdict.ok,
-    detail: okVerdict.ok ? "Proof, threshold, unspent state, recipient & purpose verified." : `${okVerdict.code}: ${okVerdict.reason}`,
+    detail: okVerdict.ok ? "Proof, threshold, unspent state, recipient & purpose verified." : refusalText(okVerdict),
   });
 
   // 2. Single-use replay rejected
@@ -293,12 +326,12 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     expectedRecipient: rec,
     expectedPurpose: purp,
     nowSec: evalNowSec,
-    trustedSnapshot: snapshot, latestSlot: snapshot.slot,
+    trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults,
   });
   checks.push({
     label: "Reusing the same proof is blocked",
     passed: !replayVerdict.ok && replayVerdict.code === "already_used",
-    detail: `Rejected (${replayVerdict.code}): ${replayVerdict.reason ?? ""}`,
+    detail: refusalText(replayVerdict),
   });
 
   // 3. Wrong recipient rejected (fresh verifier instance)
@@ -313,12 +346,12 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     expectedRecipient: `${rec} (Unauthorized Third Party)`,
     expectedPurpose: purp,
     nowSec: evalNowSec,
-    trustedSnapshot: snapshot, latestSlot: snapshot.slot,
+    trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults,
   });
   checks.push({
     label: "Wrong recipient rejected",
     passed: !wrongRec.ok && wrongRec.code === "recipient_mismatch",
-    detail: `Rejected (${wrongRec.code}): ${wrongRec.reason ?? ""}`,
+    detail: refusalText(wrongRec),
   });
 
   // 4. Expired proof rejected
@@ -330,12 +363,12 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     expectedRecipient: rec,
     expectedPurpose: purp,
     nowSec: req.expiresAtSec + 5,
-    trustedSnapshot: snapshot, latestSlot: snapshot.slot,
+    trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults,
   });
   checks.push({
     label: "Expired proof rejected",
     passed: !expiredVerdict.ok,
-    detail: `Rejected (${expiredVerdict.code}): ${expiredVerdict.reason ?? ""}`,
+    detail: refusalText(expiredVerdict),
   });
 
   // 5. Post-spend state check (simulate spending note #1 into IMT shard!)
@@ -356,12 +389,27 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
       expectedRecipient: rec,
       expectedPurpose: purp,
       nowSec: evalNowSec,
-      trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot,
+      trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot, assetVaults,
     });
     checks.push({
       label: "Post-spend replay rejected",
       passed: !postSpendVerdict.ok,
-      detail: `Rejected (${postSpendVerdict.code}): ${postSpendVerdict.reason ?? ""}`,
+      detail: refusalText(postSpendVerdict),
+    });
+    const staleVerdict = freshVerifier.verifyPresentation({
+      presentation: pres,
+      prover,
+      forestRoots,
+      forestBasePos,
+      expectedRecipient: rec,
+      expectedPurpose: purp,
+      nowSec: evalNowSec,
+      trustedSnapshot: snapshot, latestSlot: snapshot.slot + DEFAULT_MAX_SNAPSHOT_AGE_SLOTS + 1n, assetVaults,
+    });
+    checks.push({
+      label: "Proof about an old state of the pool rejected",
+      passed: !staleVerdict.ok && staleVerdict.code === "snapshot_too_old",
+      detail: refusalText(staleVerdict),
     });
   } else {
     // Historical mode: MUST still verify against its pinned historical snapshot AND fail against post-spend live IMT!
@@ -376,7 +424,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
       expectedRecipient: rec,
       expectedPurpose: purp,
       nowSec: evalNowSec,
-      trustedSnapshot: snapshot, latestSlot: snapshot.slot,
+      trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults,
     });
     const liveVerifierAfterSpend = new PermissionProofVerifier();
     liveVerifierAfterSpend.registerGrant({ ...grant, snapshotKind: "live", historicalSnapshot: undefined }, liveTerms);
@@ -389,7 +437,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
       expectedRecipient: rec,
       expectedPurpose: purp,
       nowSec: evalNowSec,
-      trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot,
+      trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot, assetVaults,
     });
     checks.push({
       label: "Historical snapshot pinned independently of later spends",
@@ -600,6 +648,7 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
   const demoW = AudrenWallet.fromSeed(randomBytes(32));
   const solAid = deriveAssetId(new Uint8Array(32));
   const usdcAid = deriveAssetId(usdcMint);
+  const assetVaults = sampleAssetVaults([SYSTEM_PROGRAM_ID, usdcMint]);
   const solAmt = 42_800_000_000n; // 42.8 SOL
   const usdcAmt = 18_400_000_000n; // 18,400 USDC
   const rhoSol = digestFromSeed("AUDR-DUAL-SOL|", randomBytes(32));
@@ -629,8 +678,8 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
   const solNonce = sha256Slices(sessionChallenge, new TextEncoder().encode("|sol"));
   const usdcNonce = sha256Slices(sessionChallenge, new TextEncoder().encode("|usdc"));
   const rec = recipient.trim() || "Prime Venue";
-  const solPurp = `${purpose.trim() || "Dual-asset reserve eligibility"} (SOL leg)`;
-  const usdcPurp = `${purpose.trim() || "Dual-asset reserve eligibility"} (USDC leg)`;
+  const solPurp = `${fitPurpose(purpose.trim(), " (SOL leg)") || "Dual-asset reserve eligibility"} (SOL leg)`;
+  const usdcPurp = `${fitPurpose(purpose.trim(), " (USDC leg)") || "Dual-asset reserve eligibility"} (USDC leg)`;
   const controller = new WalletPermissionController();
   const verifier = new PermissionProofVerifier();
   const grantSol = controller.approveGrant({
@@ -639,7 +688,7 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
     epoch: 0,
     recipient: rec,
     purpose: solPurp,
-    mint: "11111111111111111111111111111111",
+    mint: SYSTEM_PROGRAM_ID,
     minAmount: 20_000_000_000n,
     validFromSec: nowSec - 10,
     validUntilSec: nowSec + 7 * 86_400,
@@ -668,7 +717,7 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
   const dualTerms = { cluster, programId: AUDREN.programId, epoch: 0, recipient: rec };
   verifier.registerGrant(grantSol, {
     ...dualTerms,
-    mint: "11111111111111111111111111111111",
+    mint: SYSTEM_PROGRAM_ID,
     minAmount: 20_000_000_000n,
     purpose: solPurp,
   });
@@ -689,12 +738,12 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
   const vSol = verifier.verifyPresentation({
     prover, presentation: ansSol.presentation, forestRoots, forestBasePos,
     expectedRecipient: rec, expectedPurpose: solPurp,
-    trustedSnapshot: snapshot, latestSlot: snapshot.slot, nowSec,
+    trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults, nowSec,
   });
   const vUsdc = verifier.verifyPresentation({
     prover, presentation: ansUsdc.presentation, forestRoots, forestBasePos,
     expectedRecipient: rec, expectedPurpose: usdcPurp,
-    trustedSnapshot: snapshot, latestSlot: snapshot.slot, nowSec,
+    trustedSnapshot: snapshot, latestSlot: snapshot.slot, assetVaults, nowSec,
   });
   const totalBytes = ansSol.presentation.proof.proofBytes.length + ansUsdc.presentation.proof.proofBytes.length;
   const totalMs = (ansSol.presentation.proof.proveMs ?? 0) + (ansUsdc.presentation.proof.proveMs ?? 0);

@@ -32,7 +32,7 @@ use std::fmt;
 
 use audren_client::disclosure::{
     canonical_cluster_name, compute_permission_challenge, generate_mode3_threshold_proof,
-    permission_verifier_id, verify_mode3_threshold_proof, GrantExpectations, ImtNonMembershipProof,
+    permission_verifier_id, self_check_mode3_threshold_proof, GrantExpectations, ImtNonMembershipProof,
     ImtShardSnapshot, Mode3Expectations, PaymentReceipt, PermissionProofVerifier,
     PermissionSnapshot, ProofPermissionGrant, ProofPermissionRequest, SelectiveDisclosureBundle,
     SnapshotKind, ThresholdBalanceProof, DEFAULT_PERMISSION_SCOPE_ID,
@@ -43,13 +43,14 @@ use audren_client::ix::{
 };
 use audren_client::pda;
 use audren_client::trees::{
-    compute_forest_snapshot_hash, verify_leaf_pages, AudrenLedgerState, ParsedCardState,
-    LedgerError, ParsedDefiTicket, ParsedImtShard, ParsedMaspPool, ParsedPoolConfig, SnapshotFloors,
+    asset_vaults_hold_mint, compute_forest_snapshot_hash, verify_leaf_pages, AudrenLedgerState, LedgerError,
+    ParsedAssetVault, ParsedCardAccount, ParsedCardState, ParsedDefiTicket, ParsedImtShard,
+    ParsedMaspPool, ParsedPoolConfig, SnapshotFloors,
 };
 use audren_client::{
-    derive_sender_bearer_seed as client_derive_sender_bearer_seed, match_card_account_to_seed,
-    match_defi_tickets, sign_card_cold_reclaim_fast, sign_card_swap, sign_card_tap, AudrenWallet,
-    RecoveredNote,
+    cluster_card_nonces, derive_sender_bearer_seed as client_derive_sender_bearer_seed, inv_ref_text,
+    match_card_account_to_seed, match_defi_tickets, sign_card_swap, sign_card_tap, AudrenWallet,
+    ChannelScanLimits, MatchedCardAccount, RecoveredNote, DEFAULT_MAX_CHANNEL_TRIALS,
 };
 use audren_core::{
     CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CHANNEL_MEMO_LEN, EPOCH_CAPACITY,
@@ -324,7 +325,11 @@ pub struct FfiBearerLink {
     /// Bearer spend authority over the linked note.
     pub bearer_seed: Vec<u8>,
     pub asset_hint: Vec<u8>,
+    /// Owner key of the link's notes. To fund the link, pay it with the `rho` and memo from
+    /// `audren_seal_bearer_funding_memo`.
     pub owner_pk: Vec<u8>,
+    /// **Do not fund the link with this value.** It comes without a memo, and nobody finds a note that
+    /// has none: not the sender's scan, not the person who opens the link.
     pub rho: Vec<u8>,
 }
 
@@ -381,7 +386,8 @@ pub struct FfiDecryptedNote {
     pub asset_id: Vec<u8>,
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
-    /// 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD).
+    /// 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD). Show it with
+    /// `audren_inv_ref_text`.
     pub inv_ref: Vec<u8>,
 }
 
@@ -425,14 +431,19 @@ impl fmt::Debug for FfiDefiEphemeralResult {
 pub struct FfiRecoveredNote {
     pub global_pos: u32,
     pub amount: u64,
+    /// 62-bit token id. A second mint with the id of a well-known one can be made on purpose, so
+    /// call `audren_asset_vault_holds_mint` before showing the amount under a token's name.
     pub asset_id: Vec<u8>,
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
+    /// Bytes the payer chose. Show them with `audren_inv_ref_text`.
     pub inv_ref: Vec<u8>,
     pub nullifier: Option<Vec<u8>>,
     /// Spend key of an Ephemeral DeFi output/refund note (secret).
     pub ephem_spend_sk: Option<Vec<u8>>,
     pub ephem_nk: Option<Vec<u8>>,
+    /// Where the note was found. `ContactChannel` entries can have been made by either side, because
+    /// sender and recipient hold the same channel key: they do not prove who paid.
     pub source_kind: String,
 }
 
@@ -604,8 +615,20 @@ pub struct FfiGmaScanResult {
     pub floors: FfiSnapshotFloors,
     pub forest_snapshot_hash: Vec<u8>,
     pub discovered_channels: u32,
+    /// `false` = the search for repeat payments stopped at `max_channel_trials`, so payments may be
+    /// missing from both note lists. They are safe on chain. Show the balance as incomplete and call
+    /// again with `max_channel_trials` of at least `channel_trials_needed`.
+    /// `true` covers the search as asked for: a payment made after more than `max_channel_rotations`
+    /// unused rotations in a row is found only with a larger `max_channel_rotations`.
+    pub channel_scan_complete: bool,
+    /// Trials the whole search takes as far as this call could tell.
+    pub channel_trials_needed: u64,
+    /// Channels paid on so close to rotation 1,024 (or `max_channel_rotations`, when that is larger), the
+    /// last one searched, that this call could not look `max_channel_rotations` past the last payment. If a payment from such a sender is missing,
+    /// it is safe on chain; ask the sender to pay again as a first contact from now on.
+    pub channels_at_rotation_limit: u32,
     /// Notes whose nullifier is absent from the spent set authenticated against the on-chain
-    /// `ImtShard` roots. This is the wallet balance.
+    /// `ImtShard` roots. This is the wallet balance once `channel_scan_complete` is `true`.
     pub unspent_notes: Vec<FfiRecoveredNote>,
     /// Notes whose nullifier is in the authenticated spent set (payment history; their
     /// nullifiers are the input of `audren_match_defi_tickets`).
@@ -662,8 +685,8 @@ pub struct FfiImtShardSnap {
 /// proved note(s).
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiPermissionSnapshot {
-    /// Slot at which the prover read the pool. Informational; a verifier only requires that it
-    /// is not in the future of its own chain clock.
+    /// Slot at which the prover read the pool. A verifier refuses one in the future of its own chain
+    /// clock, and for a live grant one more than `max_snapshot_age_slots` behind it.
     pub slot: u64,
     pub epoch: u32,
     pub forest_seq: u32,
@@ -803,15 +826,27 @@ pub struct FfiGrantExpectations {
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiPermissionVerdict {
     pub ok: bool,
+    /// What this acceptance used up; empty unless `ok`. Before granting anything, insert all of them in
+    /// one transaction into a table with a unique key. If one is already there, the use was spent
+    /// before or on another server: refuse.
+    ///
+    /// `nonce:<request nonce>` for a single-use grant, `period:<grant id>:<period index>` for one with a
+    /// cadence, `use:<grant id>:<n>` for one with `max_uses` (`n` = highest known use + 1). Nonce and
+    /// grant id are 64 lowercase hex digits. Every Audren SDK writes the same strings.
+    pub use_keys: Vec<String>,
+    /// The scope the proof is bound to; `nil` unless `ok`.
+    pub scope_id: Option<u32>,
     /// Stable rejection code; `nil` when `ok`.
     ///
     /// The grant is not what the relying party requires: `ProgramMismatch`, `ClusterMismatch`,
     /// `PoolMismatch`, `MintMismatch`, `MinAmountMismatch`, `HistoricalSnapshotUntrusted`,
     /// `RecipientMismatch`, `PurposeMismatch`, `TermsMismatch` (single-use setting or proof
     /// lifetime). The grant or request window: `Revoked`, `NotYetActive`, `GrantExpired`,
-    /// `NotYetValid`, `ProofExpired`, `LimitReached` (`max_uses` of `0`). The proof: `ChallengeMismatch`, `VerifierMismatch`,
-    /// `ScopeMismatch`, `TermsMismatch`, `CryptoFailed`. The chain state: `SnapshotMismatch`,
-    /// and `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
+    /// `NotYetValid`, `ProofExpired`. Used up according to `used_keys`: `AlreadyUsed`, `LimitReached`,
+    /// `PeriodAlreadyUsed`. The proof: `ChallengeMismatch`, `VerifierMismatch`, `ScopeMismatch`,
+    /// `TermsMismatch`, `CryptoFailed`. The chain state: `MintMismatch` (also when the vault passed in is
+    /// missing, of another epoch or holds another mint), `SnapshotMismatch`, `SnapshotTooOld`, and
+    /// `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
     /// account in `imt_shards`, so the note cannot be shown unspent.
     pub code: Option<String>,
 }
@@ -1289,6 +1324,14 @@ pub fn audren_derive_defi_ephemeral(
 // 1,024-Tap WOTS+ Spending Card (`0x0C` / `0x0F` / `0x11` / `0x12`)
 // =============================================================================
 
+/// Derive a Spending Card's public values from the seed.
+///
+/// `card_nonce` is the card's number, here and in every `audren_card_sign_*` call. **Use only the
+/// numbers of the cluster you are on: mainnet below 1,000,000, devnet 1,000,000 to 1,999,999, localnet
+/// 2,000,000 and up.** Card addresses and signatures carry no cluster id: with the same seed, a tap,
+/// swap or reclaim signed on devnet for a mainnet number is also valid for that card on mainnet. These
+/// calls do not know the cluster and cannot check it; `audren_match_card_account` finds a card only
+/// under its cluster's numbers.
 #[uniffi::export]
 pub fn audren_card_derive(
     program_id: String,
@@ -1345,6 +1388,10 @@ pub fn audren_card_derive(
 /// - Any change to recipient, relayer, amount, fee, flags or expiry is a different payment and
 ///   must use a higher `leaf_idx`. The earlier signature stays valid on-chain until its
 ///   `expiry_slot` passes or a higher leaf lands, so keep `expiry_slot` short.
+/// - The counter belongs to the card's keys, not to a network. The same `card_nonce` has the same
+///   one-time leaves on every cluster and for every `program_id`, so it needs **one** counter for all of
+///   them: with a counter per cluster, a tap on devnet and a tap on mainnet sign two payments with one
+///   leaf. Use only the cluster's own numbers (see `audren_card_derive`), which keeps the two apart.
 ///
 /// Signing is deterministic (its `rand16` derives from the card secret, `leaf_idx` and the exact
 /// payment). That is a second line of defence, not a substitute for the counter: a host that
@@ -1373,16 +1420,13 @@ pub fn audren_card_sign_tap(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
-    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
     let recip = parse_addr(&recipient, "recipient")?;
     let rel = opt_addr(relayer, "relayer")?.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
-    let mut card =
-        w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, persisted_next_tap);
-    let cfg_h = compute_card_config_hash(
-        HostSha256, asset_kind, &canon_mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
-    );
-    let (cpda, _) = pda::card_pda(&pid, &card.card_id, &cfg_h);
+    let mut card = w
+        .derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, persisted_next_tap)
+        .for_program(&pid);
+    let cpda = card.address();
     let pf = sign_card_tap(
         &mut card, cpda.as_array(), leaf_idx, recip.as_array(), &rel,
         amount, fee, flags, expiry_slot, |_| Ok::<_, ()>(()),
@@ -1427,7 +1471,9 @@ pub fn audren_card_verify_tap(
 /// Sign a `0x12 CardSwap` (`896 B` WOTS+ proof). The one-payment-per-`leaf_idx` rule,
 /// `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
 /// unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
-/// is a different message and must use a higher `leaf_idx`.
+/// is a different message and must use a higher `leaf_idx`. Swaps and taps use up the same leaves: a
+/// `card_nonce` has **one** counter for both, and for every cluster. Use only the cluster's own numbers
+/// (see `audren_card_derive`).
 ///
 /// Take `router_ix_hash` / `router_accs_hash` from `audren_hash_router_spec` (authority = the
 /// card PDA) and build the transaction with the accounts it returns: the program hashes the
@@ -1458,15 +1504,12 @@ pub fn audren_card_sign_swap(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
-    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
     let bp = opt_addr(bound_payer, "bound_payer")?.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
-    let mut card =
-        w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, persisted_next_tap);
-    let cfg_h = compute_card_config_hash(
-        HostSha256, asset_kind, &canon_mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
-    );
-    let (cpda, _) = pda::card_pda(&pid, &card.card_id, &cfg_h);
+    let mut card = w
+        .derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, persisted_next_tap)
+        .for_program(&pid);
+    let cpda = card.address();
     let pf = sign_card_swap(
         &mut card,
         cpda.as_array(),
@@ -1525,6 +1568,9 @@ pub fn audren_card_verify_swap(
     .is_ok())
 }
 
+/// Sign the cold reclaim (`0x11 CardReclaim mode=0`) of the card these values derive, for its own
+/// address. See `audren_card_derive` for the `card_nonce` to use on each cluster. To reclaim a card found on
+/// chain, use `audren_card_sign_cold_reclaim`, which needs no card number.
 #[uniffi::export]
 pub fn audren_card_sign_reclaim(
     program_id: String,
@@ -1539,14 +1585,11 @@ pub fn audren_card_sign_reclaim(
     let pid = parse_addr(&program_id, "program_id")?;
     let w = wallet_from(&master_seed, "master_seed")?;
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
-    let canon_mint = if asset_kind == 0 { [0u8; 32] } else { mint };
     let rdest = parse_addr(&reclaim_dest, "reclaim_dest")?;
-    let card = w.derive_spending_card(card_nonce, asset_kind, &canon_mint, rdest.as_array(), inactivity_slots, 0);
-    let cfg_h = compute_card_config_hash(
-        HostSha256, asset_kind, &canon_mint, &card.root, &card.recovery_root, rdest.as_array(), inactivity_slots,
-    );
-    let (cpda, _) = pda::card_pda(&pid, &card.card_id, &cfg_h);
-    Ok(card.sign_reclaim(HostSha256, cpda.as_array(), rdest.as_array()).to_vec())
+    let card = w
+        .derive_spending_card(card_nonce, asset_kind, &mint, rdest.as_array(), inactivity_slots, 0)
+        .for_program(&pid);
+    Ok(card.sign_reclaim(HostSha256, card.address().as_array(), rdest.as_array()).map_err(err_crypto)?.to_vec())
 }
 
 #[uniffi::export]
@@ -1724,52 +1767,63 @@ pub fn audren_plan_ledger_fetch(
 ///
 /// On success, store `floors` from the result in place of the previous value for this epoch.
 ///
-/// `max_channel_rotations` bounds how many forward rotations of each Contact Channel are tried
-/// per repeat-payment memo (values above 1,024 are treated as 1,024).
-#[uniffi::export]
+/// `max_channel_rotations` is how many rotations of each Contact Channel are searched after its last
+/// payment (values above 1,024 are treated as 1,024). Anyone who knows the wallet's address can open
+/// channels to it, so the search has a budget: `max_channel_trials` trials of one memo against one
+/// rotation, `nil`/`null` = 8,388,608. Channels in use are searched first. When the budget runs out
+/// the result says so in `channel_scan_complete`.
+#[uniffi::export(default(max_channel_trials = None))]
 pub fn audren_gma_recover_wallet(
     master_seed: Vec<u8>,
     ledger: FfiLedgerAccounts,
     max_channel_rotations: u32,
+    max_channel_trials: Option<u64>,
 ) -> Result<FfiGmaScanResult, AudrenFfiError> {
     wipe_on_drop!(master_seed);
     let w = wallet_from(&master_seed, "master_seed")?;
-    let v = verify_ledger(&ledger)?;
-    let (notes, chans) = w.recover_all_from_gma(&v.ledger, None, max_channel_rotations);
-    let (unspent_notes, spent_notes) = partition_by_spentness(notes, &v.spent);
-    Ok(FfiGmaScanResult {
-        epoch: v.ledger.epoch,
-        floors: floors_to_ffi(v.ledger.floors()),
-        forest_snapshot_hash: v.ledger.forest_snapshot_hash().to_vec(),
-        discovered_channels: chans.len() as u32,
-        unspent_notes,
-        spent_notes,
-    })
+    Ok(recover_wallet(&w, verify_ledger(&ledger)?, max_channel_rotations, max_channel_trials))
 }
 
 /// Program-aware variant of `audren_gma_recover_wallet` for custom deployments whose rolling
 /// SHA-256 memo/mail history chains are bound to `program_id`.
-#[uniffi::export]
+#[uniffi::export(default(max_channel_trials = None))]
 pub fn audren_gma_recover_wallet_for_program(
     master_seed: Vec<u8>,
     program_id: String,
     ledger: FfiLedgerAccounts,
     max_channel_rotations: u32,
+    max_channel_trials: Option<u64>,
 ) -> Result<FfiGmaScanResult, AudrenFfiError> {
     wipe_on_drop!(master_seed);
     let w = wallet_from(&master_seed, "master_seed")?;
     let pid = parse_addr(&program_id, "program_id")?;
     let v = verify_ledger_for_program(&ledger, pid.as_array())?;
-    let (notes, chans) = w.recover_all_from_gma(&v.ledger, None, max_channel_rotations);
+    Ok(recover_wallet(&w, v, max_channel_rotations, max_channel_trials))
+}
+
+fn recover_wallet(
+    w: &AudrenWallet,
+    v: VerifiedLedger,
+    max_rotations: u32,
+    max_channel_trials: Option<u64>,
+) -> FfiGmaScanResult {
+    let limits = ChannelScanLimits {
+        max_rotations,
+        max_trials: max_channel_trials.unwrap_or(DEFAULT_MAX_CHANNEL_TRIALS),
+    };
+    let (notes, channels) = w.recover_all_from_gma(&v.ledger, None, limits);
     let (unspent_notes, spent_notes) = partition_by_spentness(notes, &v.spent);
-    Ok(FfiGmaScanResult {
+    FfiGmaScanResult {
         epoch: v.ledger.epoch,
         floors: floors_to_ffi(v.ledger.floors()),
         forest_snapshot_hash: v.ledger.forest_snapshot_hash().to_vec(),
-        discovered_channels: chans.len() as u32,
+        discovered_channels: channels.len() as u32,
+        channel_scan_complete: channels.complete,
+        channel_trials_needed: channels.trials_needed,
+        channels_at_rotation_limit: channels.channels_at_rotation_limit,
         unspent_notes,
         spent_notes,
-    })
+    }
 }
 
 // =============================================================================
@@ -1965,19 +2019,24 @@ pub struct FfiSelectiveDisclosureVerification {
     pub floors: FfiSnapshotFloors,
 }
 
-fn receipt_from_ffi(r: &FfiPaymentReceiptInput) -> Result<PaymentReceipt, AudrenFfiError> {
+/// An 88-bit `inv_ref`, or zeros (none) when it is empty.
+fn inv_ref_or_zero(v: &[u8]) -> Result<[u8; INV_REF_LEN], AudrenFfiError> {
+    if v.is_empty() {
+        return Ok([0u8; INV_REF_LEN]);
+    }
+    to_arr::<INV_REF_LEN>(v, "inv_ref_11")
+}
+
+fn receipt_from_ffi(r: FfiPaymentReceiptInput) -> Result<PaymentReceipt, AudrenFfiError> {
+    let rho = Zeroizing::new(r.rho);
     Ok(PaymentReceipt {
         epoch: r.epoch,
         global_pos: r.global_pos,
         owner_pk: to_arr::<32>(&r.owner_pk, "owner_pk")?,
-        rho: to_arr::<32>(&r.rho, "rho")?,
+        rho: to_arr::<32>(&rho, "rho")?,
         amount: r.amount,
         mint: to_arr::<32>(&r.mint_bytes, "mint_bytes")?,
-        inv_ref: if r.inv_ref_11.is_empty() {
-            [0u8; INV_REF_LEN]
-        } else {
-            to_arr::<INV_REF_LEN>(&r.inv_ref_11, "inv_ref_11")?
-        },
+        inv_ref: inv_ref_or_zero(&r.inv_ref_11)?,
         commitment: to_arr::<32>(&r.commitment, "commitment")?,
     })
 }
@@ -1985,16 +2044,57 @@ fn receipt_from_ffi(r: &FfiPaymentReceiptInput) -> Result<PaymentReceipt, Audren
 fn bundle_from_ffi(
     version: String,
     label: String,
-    receipts: &[FfiPaymentReceiptInput],
+    receipts: Vec<FfiPaymentReceiptInput>,
 ) -> Result<SelectiveDisclosureBundle, AudrenFfiError> {
-    let parsed = receipts.iter().map(receipt_from_ffi).collect::<Result<Vec<_>, _>>()?;
+    let parsed = receipts.into_iter().map(receipt_from_ffi).collect::<Result<Vec<_>, _>>()?;
     Ok(SelectiveDisclosureBundle::from_received(version, label, parsed, 0))
+}
+
+/// Vault accounts as the caller read them; empty data is an account that does not exist.
+fn vaults_from_ffi<'a>(data: impl IntoIterator<Item = &'a Vec<u8>>) -> Result<Vec<ParsedAssetVault>, AudrenFfiError> {
+    data.into_iter()
+        .filter(|vault| !vault.is_empty())
+        .map(|vault| ParsedAssetVault::parse(vault).map_err(err_malformed))
+        .collect()
+}
+
+/// An `inv_ref` as text to show (empty when all zero). The payer chose the bytes, so control, zero-width
+/// and text-direction characters are left out. Two different references can therefore read the same:
+/// compare the bytes, not this text, to tell which invoice was paid.
+#[uniffi::export]
+pub fn audren_inv_ref_text(inv_ref: Vec<u8>) -> String {
+    inv_ref_text(&inv_ref)
+}
+
+/// `true` when the pool's vault for a token in `epoch` holds exactly `mint_bytes` (32 zero bytes for
+/// native SOL).
+///
+/// Notes, receipts and proofs name a token only by its 62-bit `asset_id`, and someone can make a
+/// worthless mint with the id of a well-known one and register it first in an epoch. Call this once
+/// per token and epoch before showing an amount under the token's name; when it is `false`, show the
+/// token as unknown. The verifiers of receipts, bundles and threshold proofs make this check
+/// themselves and need the same account.
+///
+/// `asset_vault_data` is the raw data of the program-owned account at
+/// `audren_pda_asset_vault(program_id, epoch, audren_derive_asset_id(mint_bytes))`, or empty when
+/// there is no such account (`false`).
+#[uniffi::export]
+pub fn audren_asset_vault_holds_mint(
+    asset_vault_data: Vec<u8>,
+    epoch: u32,
+    mint_bytes: Vec<u8>,
+) -> Result<bool, AudrenFfiError> {
+    let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    Ok(asset_vaults_hold_mint(&vaults_from_ffi([&asset_vault_data])?, epoch, &mint))
 }
 
 fn sorted_totals(totals: std::collections::HashMap<[u8; 32], u128>) -> Vec<FfiMintTotal> {
     let mut out: Vec<FfiMintTotal> = totals
         .into_iter()
-        .map(|(mint, tot)| FfiMintTotal { mint_bytes: mint.to_vec(), total_atomic: tot.to_string() })
+        .map(|(mint, tot)| FfiMintTotal {
+            mint_bytes: mint.to_vec(),
+            total_atomic: tot.to_string(),
+        })
         .collect();
     out.sort_by(|a, b| a.mint_bytes.cmp(&b.mint_bytes));
     out
@@ -2009,7 +2109,7 @@ fn sorted_totals(totals: std::collections::HashMap<[u8; 32], u128>) -> Vec<FfiMi
 pub fn audren_payment_receipt_is_preimage_consistent(
     receipt: FfiPaymentReceiptInput,
 ) -> Result<bool, AudrenFfiError> {
-    Ok(receipt_from_ffi(&receipt)?.is_preimage_consistent())
+    Ok(receipt_from_ffi(receipt)?.is_preimage_consistent())
 }
 
 /// Verify a payment receipt against the on-chain `LeafPage` that covers its position.
@@ -2017,18 +2117,25 @@ pub fn audren_payment_receipt_is_preimage_consistent(
 /// `leaf_page_data` is the raw data of the account at
 /// `audren_pda_leaf_page(program_id, receipt.epoch, receipt.global_pos / 256)`, **owned by the
 /// Audren program**, read from the cluster the payment is claimed on. Returns `true` only if the
-/// page is for that epoch and page id, holds a leaf at `global_pos`, and that leaf equals the
-/// commitment recomputed from the receipt's opening.
+/// page is for that epoch and page id, holds a leaf at `global_pos`, that leaf equals the commitment
+/// recomputed from the receipt's opening, and the amount is more than 0.
 ///
 /// A single page is not authenticated against the pool roots, so the result is as trustworthy
 /// as the RPC endpoint that served it; `audren_verify_selective_disclosure_bundle` authenticates
-/// the leaves against `MaspPool`. `inv_ref_11` is never verified.
+/// the leaves against `MaspPool`. `inv_ref_11` is never verified. `true` does not say who was paid:
+/// compare `receipt.owner_pk` with the recipient you expect.
+///
+/// `asset_vault_data`: the vault of `receipt.mint_bytes` in `receipt.epoch`, described on
+/// `audren_asset_vault_holds_mint`. The leaf names the token only by a 62-bit id, so without the vault
+/// (empty data), or when it holds another mint, the result is `false`.
 #[uniffi::export]
 pub fn audren_verify_payment_receipt(
     receipt: FfiPaymentReceiptInput,
     leaf_page_data: Vec<u8>,
+    asset_vault_data: Vec<u8>,
 ) -> Result<bool, AudrenFfiError> {
-    Ok(receipt_from_ffi(&receipt)?.verify_against_leaf_page(&leaf_page_data))
+    let vaults = vaults_from_ffi([&asset_vault_data])?;
+    Ok(receipt_from_ffi(receipt)?.verify_against_leaf_page(&leaf_page_data, &vaults))
 }
 
 /// Structural and preimage-consistency check of a received bundle (supported `version`, label
@@ -2040,7 +2147,7 @@ pub fn audren_check_selective_disclosure_bundle_preimages(
     label: String,
     receipts: Vec<FfiPaymentReceiptInput>,
 ) -> Result<FfiSelectiveDisclosureCheck, AudrenFfiError> {
-    let bundle = bundle_from_ffi(version, label, &receipts)?;
+    let bundle = bundle_from_ffi(version, label, receipts)?;
     Ok(match bundle.check_preimage_consistency() {
         Ok(totals) => FfiSelectiveDisclosureCheck {
             consistent: true,
@@ -2064,6 +2171,9 @@ pub fn audren_check_selective_disclosure_bundle_preimages(
 /// - `pool_data`: raw data of the program-owned `MaspPool` PDA of `epoch`.
 /// - `leaf_pages`: raw data of the program-owned `LeafPage` PDAs `0, 1, 2, …` in order, exactly
 ///   `ceil(next_seq / 256)` pages. They are authenticated bit-for-bit against the pool roots.
+/// - `asset_vaults`: raw data of the vault of every token in the bundle, in any order (see
+///   `audren_asset_vault_holds_mint` for the address). A receipt whose mint has no matching vault
+///   fails the bundle.
 /// - `epoch`: the epoch those addresses were derived for (default `0`). A pool that reports
 ///   another epoch is `MalformedAccount`; receipts of another epoch do not verify.
 /// - `floors`: the `floors` a previous verification (or wallet recovery) returned for this
@@ -2074,6 +2184,7 @@ pub fn audren_check_selective_disclosure_bundle_preimages(
 /// sums. Accounts that are malformed, inconsistent with each other or stale are an error (the
 /// same three variants and retry rule as `FfiLedgerAccounts`); a bundle that fails verification
 /// is `ok == false`.
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export(default(epoch = 0, floors = None))]
 pub fn audren_verify_selective_disclosure_bundle(
     version: String,
@@ -2081,14 +2192,15 @@ pub fn audren_verify_selective_disclosure_bundle(
     receipts: Vec<FfiPaymentReceiptInput>,
     pool_data: Vec<u8>,
     leaf_pages: Vec<Vec<u8>>,
+    asset_vaults: Vec<Vec<u8>>,
     epoch: u32,
     floors: Option<FfiSnapshotFloors>,
 ) -> Result<FfiSelectiveDisclosureVerification, AudrenFfiError> {
-    let bundle = bundle_from_ffi(version, label, &receipts)?;
+    let bundle = bundle_from_ffi(version, label, receipts)?;
     let pages: Vec<&[u8]> = leaf_pages.iter().map(|v| v.as_slice()).collect();
     let floors = floors_from_ffi(floors.as_ref());
     let (pool, _, leaves) = verify_leaf_pages(epoch, &pool_data, &pages, floors)?;
-    let res = bundle.verify_on_chain(pool.epoch, &leaves);
+    let res = bundle.verify_on_chain(pool.epoch, &leaves, &vaults_from_ffi(&asset_vaults)?);
     Ok(FfiSelectiveDisclosureVerification {
         ok: res.ok,
         verified_count: res.verified_count as u32,
@@ -2358,7 +2470,7 @@ pub fn audren_prove_mode3_threshold(
     let expected = Mode3Expectations {
         program_id: g.program_id,
         epoch: g.epoch,
-        asset_id,
+        mint: g.mint,
         min_threshold: g.min_amount,
         verifier_id,
         scope_id: scope,
@@ -2366,7 +2478,7 @@ pub fn audren_prove_mode3_threshold(
         current_slot: snapshot_slot,
         max_expires_at_slot: expires_at_slot,
     };
-    verify_mode3_threshold_proof(&tbp, &expected, &roots, &base_pos, &req.snapshot)
+    self_check_mode3_threshold_proof(&tbp, &expected, &roots, &base_pos, &req.snapshot)
         .map_err(|e| err_crypto(format!("generated Mode 3 proof failed self-verification: {e:?}")))?;
     Ok(FfiMode3Presentation {
         request: FfiPermissionRequest {
@@ -2409,7 +2521,7 @@ fn grant_expectations_from_ffi(e: &FfiGrantExpectations) -> Result<GrantExpectat
 }
 
 fn rejected(code: impl Into<String>) -> FfiPermissionVerdict {
-    FfiPermissionVerdict { ok: false, code: Some(code.into()) }
+    FfiPermissionVerdict { ok: false, use_keys: Vec::new(), scope_id: None, code: Some(code.into()) }
 }
 
 /// Relying-party side: verify a Mode 3 presentation against the party's own terms and its own
@@ -2447,10 +2559,21 @@ fn rejected(code: impl Into<String>) -> FfiPermissionVerdict {
 ///   party archived, and `pool_data` / `imt_shards` are the account data it archived with it;
 ///   they must reproduce that snapshot exactly. The pinned snapshot is never taken from the
 ///   grant or the presentation alone.
-/// - `scope_id`: scope the relying party requires; `nil`/`null` = the default scope `1`.
+/// - `asset_vault_data`: the vault of `expectations.mint_bytes`, described on
+///   `audren_asset_vault_holds_mint`. The proof names its token only by a 62-bit id, so without the
+///   vault (empty data), or when it holds another mint, the presentation is `MintMismatch`.
+/// - `scope_id`: scope the relying party requires. The wallet chooses the scope and the request does not
+///   name one, so pass it if you use scopes; `nil`/`null` accepts any, and the verdict says which.
 /// - `now_sec`, `current_slot`: the relying party's own reading of the chain clock
 ///   (`Clock` sysvar / `getSlot` + block time). Both are required; there is no fallback to a
 ///   slot or time named by the presenter.
+/// - `used_keys`: the stored `FfiPermissionVerdict.use_keys` of earlier acceptances under this grant
+///   (all of them, or at least those with this request's nonce, this period and the highest `use:`
+///   number). A string that is not a use key is `InvalidInput`.
+/// - `max_snapshot_age_slots`: most slots a live snapshot may lie behind `current_slot`; `nil`/`null` =
+///   3,000 (`SnapshotTooOld` beyond that). A proof says nothing about the time since its snapshot. Accounts
+///   read together with the clock, as above, are current whatever slot the snapshot names: pass
+///   `current_slot` then.
 ///
 /// Checked, all fail-closed: the grant against `expectations`, grant validity window and
 /// revocation, request window, challenge recomputed from `(grant, issued_terms, snapshot)`,
@@ -2460,10 +2583,11 @@ fn rejected(code: impl Into<String>) -> FfiPermissionVerdict {
 /// the snapshot, the zero-knowledge proof itself, and non-membership of the proved note's
 /// nullifier.
 ///
-/// This call keeps no state: issue a fresh random `request_nonce` per session, mark it consumed
-/// once a presentation for it is accepted, and enforce `max_uses` / cadence across calls.
+/// This call keeps no state. Issue a fresh random `request_nonce` per session, and record the verdict's
+/// `use_keys` as described there **before** granting anything: that insert, not `used_keys`, is what
+/// stops two servers from accepting the same proof at the same moment.
 #[allow(clippy::too_many_arguments)]
-#[uniffi::export]
+#[uniffi::export(default(used_keys = [], max_snapshot_age_slots = None))]
 pub fn audren_verify_mode3_presentation(
     expectations: FfiGrantExpectations,
     grant: FfiPermissionGrant,
@@ -2471,13 +2595,21 @@ pub fn audren_verify_mode3_presentation(
     presentation: FfiMode3Presentation,
     pool_data: Vec<u8>,
     imt_shards: Vec<FfiImtShardAccount>,
+    asset_vault_data: Vec<u8>,
     scope_id: Option<u32>,
     now_sec: u64,
     current_slot: u64,
+    used_keys: Vec<String>,
+    max_snapshot_age_slots: Option<u64>,
 ) -> Result<FfiPermissionVerdict, AudrenFfiError> {
     let expected = grant_expectations_from_ffi(&expectations)?;
     let g = grant_from_ffi(&grant)?;
+    let vaults = vaults_from_ffi([&asset_vault_data])?;
     let mut verifier = PermissionProofVerifier::new();
+    if let Some(slots) = max_snapshot_age_slots {
+        verifier.max_snapshot_age_slots = slots;
+    }
+    verifier.register_used(&used_keys).map_err(|e| err_in(format!("used_keys: {e}")))?;
     if let Err(r) = verifier.register_grant(g.clone(), &expected) {
         return Ok(rejected(format!("{r:?}")));
     }
@@ -2538,13 +2670,14 @@ pub fn audren_verify_mode3_presentation(
         &proof,
         &roots,
         &base_pos,
-        scope_id.unwrap_or(DEFAULT_PERMISSION_SCOPE_ID),
+        scope_id,
         now_sec,
         current_slot,
         &trusted,
+        &vaults,
     );
     Ok(match verdict {
-        Ok(()) => FfiPermissionVerdict { ok: true, code: None },
+        Ok(v) => FfiPermissionVerdict { ok: true, use_keys: v.use_keys, scope_id: Some(v.scope_id), code: None },
         Err(r) => rejected(format!("{r:?}")),
     })
 }
@@ -2704,7 +2837,12 @@ pub struct FfiSenderBearerLink {
     pub link_index: u64,
     pub link: String,
     pub bearer_seed: Vec<u8>,
+    /// Owner key of the link's notes. To fund the link, pay it with the `rho` and memo from
+    /// `audren_seal_bearer_funding_memo`.
     pub owner_pk: Vec<u8>,
+    /// **Do not fund the link with this value.** It comes without a memo, and nobody finds a note that
+    /// has none: not the person who opens the link, and not `audren_scan_sender_bearer_links`, which
+    /// then hands out the same `link_index` again. Two people would hold one link.
     pub rho: Vec<u8>,
 }
 
@@ -2738,6 +2876,11 @@ pub fn audren_derive_sender_bearer_seed(
     Ok(bearer.to_vec())
 }
 
+/// Create the wallet's `link_index`-th outbound claim link, scoped to `(program_id, cluster, epoch)`.
+///
+/// Nothing is funded yet. Call `audren_seal_bearer_funding_memo` with the returned `bearer_seed`, and pay
+/// the note it describes to `owner_pk`. Take `link_index` from `next_unused_index` of
+/// `audren_scan_sender_bearer_links`, and keep it above every index this wallet has used before.
 #[uniffi::export]
 pub fn audren_create_sender_bearer_link(
     master_seed: Vec<u8>,
@@ -2761,6 +2904,41 @@ pub fn audren_create_sender_bearer_link(
         bearer_seed: bearer_seed.to_vec(),
         owner_pk: digest_to_bytes(&owner_pk).to_vec(),
         rho: digest_to_bytes(&rho).to_vec(),
+    })
+}
+
+/// Seal the note that funds a Bearer Claim Link, with the `55 B` memo by which both the sender's scan and
+/// the person who opens the link find it. This is the way to fund a link.
+///
+/// Pay `amount` of `asset_id` to the link's `owner_pk` with the returned `rho`, and attach `view_tag` and
+/// `memo_55` to that output of the deposit or private spend. Without them the money is on chain but
+/// neither side finds it, and the sender's scan hands out the same link again.
+///
+/// - `bearer_seed`: from `audren_create_sender_bearer_link` or `audren_decode_bearer_link`.
+/// - `amount`: atomic units, more than 0.
+/// - `inv_ref_11`: encrypted reference; `nil`/`null` = none.
+/// - `nonce_12`: `nil`/`null` = 12 fresh OS-CSPRNG bytes. Only supply one to reproduce a test vector: a
+///   second note with the same nonce gets the same `rho` and encryption key.
+#[uniffi::export(default(inv_ref_11 = None, nonce_12 = None))]
+pub fn audren_seal_bearer_funding_memo(
+    bearer_seed: Vec<u8>,
+    amount: u64,
+    asset_id: Vec<u8>,
+    inv_ref_11: Option<Vec<u8>>,
+    nonce_12: Option<Vec<u8>>,
+) -> Result<FfiSelfBackupResult, AudrenFfiError> {
+    wipe_on_drop!(bearer_seed, nonce_12);
+    let seed = secret_arr::<32>(&bearer_seed, "bearer_seed")?;
+    let asset = to_asset_id(&asset_id, "asset_id")?;
+    let nonce = secret_or_random::<12>(nonce_12.as_deref(), "nonce_12")?;
+    let inv_ref = inv_ref_or_zero(inv_ref_11.as_deref().unwrap_or_default())?;
+    let (rho, cm, vt, memo) =
+        AudrenWallet::seal_bearer_funding_memo(&seed, amount, asset, inv_ref, Some(*nonce)).map_err(err_in)?;
+    Ok(FfiSelfBackupResult {
+        rho: digest_to_bytes(&rho).to_vec(),
+        commitment: digest_to_bytes(&cm).to_vec(),
+        view_tag: vt.to_vec(),
+        memo_55: memo.to_vec(),
     })
 }
 
@@ -2795,6 +2973,8 @@ pub struct FfiSenderBearerScanResult {
     /// prefixes authenticate against `PoolConfig.memo_chain_head` when `auth_version == 1`, while
     /// uncovered active entries or a dishonest/stale RPC can still omit links): persist the
     /// highest index you have used and never create a link below `max(next_unused_index, persisted)`.
+    /// A link that was funded without `audren_seal_bearer_funding_memo` is not found, and its index
+    /// still looks unused.
     pub next_unused_index: u64,
     pub truncated: bool,
 }
@@ -2846,13 +3026,13 @@ pub fn audren_scan_sender_bearer_links(
 
 /// An on-chain `CardAccount` matched to the wallet seed.
 ///
-/// Authenticated by the match: `card_id`, `recovery_root`, `asset_kind`, `mint_bytes`,
-/// `reclaim_dest`, `inactivity_slots` (the seed derives `card_id` and `recovery_root` for exactly
-/// these values) and `config_hash` (recomputed from the account's own fields).
+/// Authenticated by the match: `card_id`, `wots_root`, `recovery_root`, `asset_kind`, `mint_bytes`,
+/// `reclaim_dest`, `inactivity_slots` and `config_hash` are what the seed derives, and `card_pda` and
+/// `card_ata` are the addresses that follow from them. Load, pay and reclaim only `card_pda`.
 ///
 /// **Not** authenticated, copied from the supplied account data and only as trustworthy as the
 /// RPC endpoint that served it: `account_next_tap`, `account_remaining_taps`, `decimals`,
-/// `token_program_bytes`, `card_ata`, `reclaim_after_slot`.
+/// `token_program_bytes`, `reclaim_after_slot`.
 #[derive(Clone, uniffi::Record)]
 #[uniffi::export(Debug, Display)]
 pub struct FfiMatchedCardAccount {
@@ -2879,11 +3059,14 @@ pub struct FfiMatchedCardAccount {
     pub reclaim_dest: String,
     pub inactivity_slots: u64,
     pub reclaim_after_slot: u64,
+    /// The card's one address under `program_id`.
+    pub card_pda: String,
     pub card_ata: String,
     pub card_id: Vec<u8>,
     pub config_hash: Vec<u8>,
+    pub wots_root: Vec<u8>,
     pub recovery_root: Vec<u8>,
-    /// Secret: signs the card's one cold-reclaim message (`audren_card_sign_cold_reclaim_fast`).
+    /// Secret: the card's one-time recovery key. `audren_card_sign_cold_reclaim` signs with it.
     pub recovery_seed: Vec<u8>,
 }
 
@@ -2898,24 +3081,79 @@ impl fmt::Debug for FfiMatchedCardAccount {
     }
 }
 
-/// Decide whether a `CardAccount` (`AUDRCRD1`, raw data of a program-owned account) belongs to
-/// this seed, without building the 1,024-leaf WOTS+ tree. See `FfiMatchedCardAccount` for
-/// exactly which fields a match authenticates. Returns `nil`/`null` for a foreign or closed card.
-#[uniffi::export]
+/// Match raw `CardAccount` data to the seed. `None` = closed, or not this wallet's card on `cluster`.
+fn match_own_card(
+    master_seed: &[u8],
+    card_account_data: &[u8],
+    cluster: &str,
+    max_nonce: u64,
+    nonce_offsets: Option<&[u64]>,
+    card_address: Option<&str>,
+    program_id: &Address,
+) -> Result<Option<(MatchedCardAccount, Box<ParsedCardAccount>)>, AudrenFfiError> {
+    let numbers =
+        cluster_card_nonces(cluster).ok_or_else(|| err_in("cluster must be mainnet-beta, devnet or localnet"))?;
+    if let Some(offset) = nonce_offsets.unwrap_or_default().iter().find(|offset| !numbers.contains(offset)) {
+        return Err(err_in(format!(
+            "nonce_offsets: card number {offset} does not belong to {cluster}. Mainnet cards are numbered below 1000000, \
+             devnet cards from there to 1999999 and localnet cards from 2000000 up, because a signature made for one \
+             cluster is valid for a copy of the card on another. Leave nonce_offsets out to use this cluster's numbers",
+        )));
+    }
+    let seed = secret_arr::<32>(master_seed, "master_seed")?;
+    let address = card_address.map(|a| parse_addr(a, "card_address")).transpose()?;
+    let ParsedCardState::Active(parsed) = ParsedCardState::parse(card_account_data).map_err(err_state)? else {
+        return Ok(None);
+    };
+    let Some(m) = match_card_account_to_seed(&seed, &parsed, cluster, max_nonce, nonce_offsets) else {
+        return Ok(None);
+    };
+    let card_pda = m.card_pda(program_id);
+    let ata_ok = parsed.asset_kind == audren_core::ASSET_NATIVE_SOL
+        || parsed.card_ata_key == *pda::card_ata_pda(program_id, &card_pda).0.as_array();
+    if !ata_ok || address.is_some_and(|a| a != card_pda) {
+        return Ok(None);
+    }
+    Ok(Some((m, parsed)))
+}
+
+fn program_or_default(program_id: Option<String>) -> Result<Address, AudrenFfiError> {
+    Ok(opt_addr(program_id, "program_id")?.unwrap_or(Address::new_from_array(audren_core::DEFAULT_PROGRAM_ID)))
+}
+
+/// Decide whether a `CardAccount` (`AUDRCRD1`, raw data of a program-owned account) is this seed's
+/// own card. Returns `nil`/`null` for a foreign or closed card.
+///
+/// Anyone can create an account that copies a card's public `card_id`, recovery root and destination
+/// but carries their own tap key, so a match covers the whole configuration; `FfiMatchedCardAccount`
+/// lists exactly which fields. A foreign card costs four hashes per number tried. The first match of a
+/// card takes about 0.1 s, because it derives the card's 1,024 tap keys.
+///
+/// - `cluster`: `"mainnet-beta"`, `"devnet"` or `"localnet"`; anything else is `InvalidInput`.
+/// - `max_nonce`: card numbers tried per offset, at most 4,096.
+/// - `nonce_offsets`: `nil`/`null` = the first number of the cluster's range (see
+///   `audren_card_derive`). An offset outside that range is `InvalidInput`, and a number outside it
+///   never matches.
+/// - `card_address`: the address the account was read from. When it is passed, an account served
+///   under any address but the card's own is not a match.
+/// - `program_id`: `nil`/`null` = the canonical Audren program. A custom deployment must pass its own,
+///   or its token cards do not match and `card_pda` is an address of another program.
+#[uniffi::export(default(nonce_offsets = None, card_address = None, program_id = None))]
 pub fn audren_match_card_account(
     master_seed: Vec<u8>,
     card_account_data: Vec<u8>,
     cluster: String,
     max_nonce: u64,
     nonce_offsets: Option<Vec<u64>>,
+    card_address: Option<String>,
+    program_id: Option<String>,
 ) -> Result<Option<FfiMatchedCardAccount>, AudrenFfiError> {
     wipe_on_drop!(master_seed);
-    let seed = secret_arr::<32>(&master_seed, "master_seed")?;
-    let state = ParsedCardState::parse(&card_account_data).map_err(err_state)?;
-    let ParsedCardState::Active(parsed) = state else {
-        return Ok(None);
-    };
-    let Some(m) = match_card_account_to_seed(&seed, &parsed, &cluster, max_nonce, nonce_offsets.as_deref()) else {
+    let pid = program_or_default(program_id)?;
+    let Some((m, parsed)) = match_own_card(
+        &master_seed, &card_account_data, &cluster, max_nonce, nonce_offsets.as_deref(), card_address.as_deref(), &pid,
+    )?
+    else {
         return Ok(None);
     };
     Ok(Some(FfiMatchedCardAccount {
@@ -2931,19 +3169,61 @@ pub fn audren_match_card_account(
         reclaim_dest: Address::new_from_array(parsed.reclaim_dest).to_string(),
         inactivity_slots: parsed.inactivity_slots,
         reclaim_after_slot: parsed.reclaim_after_slot,
+        card_pda: m.card_pda(&pid).to_string(),
         card_ata: Address::new_from_array(parsed.card_ata_key).to_string(),
         card_id: parsed.card_id.to_vec(),
         config_hash: parsed.config_hash.to_vec(),
+        wots_root: parsed.wots_root.to_vec(),
         recovery_root: parsed.recovery_root.to_vec(),
         recovery_seed: m.recovery_seed.to_vec(),
     }))
 }
 
-/// Deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
-/// without building the 1,024-leaf WOTS+ tree.
+/// Cold-Seed Lost-Phone Recovery signature (`576 B`, `0x11 CardReclaim mode=0`) for a card found on
+/// chain, from the seed alone.
 ///
-/// The recovery key is one-time: sign only for the card's own canonical `card_pda`
-/// (`audren_pda_card(program_id, card_id, config_hash)`) and its configured `reclaim_dest`.
+/// The recovery key is one-time, and its signature names a card address but no cluster. This call
+/// therefore decides itself what it signs: it matches the account to the seed as
+/// `audren_match_card_account` does, derives the card's address, and signs only when that is
+/// `card_address`. Anything else is an error and nothing is signed. The signature is deterministic, so
+/// calling again for the same card returns the same bytes.
+///
+/// `card_account_data` is the raw data of the program-owned account at `card_address`. The other
+/// parameters are those of `audren_match_card_account`, but without `nonce_offsets` the first million
+/// numbers of the cluster are tried, which is all of them on mainnet and devnet. The usual card, with a
+/// low number, is found at once; an account that is not this wallet's takes a second or more.
+#[uniffi::export(default(nonce_offsets = None, program_id = None))]
+pub fn audren_card_sign_cold_reclaim(
+    master_seed: Vec<u8>,
+    card_account_data: Vec<u8>,
+    card_address: String,
+    cluster: String,
+    nonce_offsets: Option<Vec<u64>>,
+    program_id: Option<String>,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    wipe_on_drop!(master_seed);
+    let pid = program_or_default(program_id)?;
+    let numbers = nonce_offsets.or_else(|| {
+        let first = *cluster_card_nonces(&cluster)?.start();
+        Some((first..first + 1_000_000).step_by(4_096).collect())
+    });
+    let own = match_own_card(
+        &master_seed, &card_account_data, &cluster, u64::MAX, numbers.as_deref(), Some(&card_address), &pid,
+    )?;
+    match own {
+        Some((m, _)) => Ok(m.sign_cold_reclaim(&pid).to_vec()),
+        None => Err(err_state(
+            "this is not an open card of this wallet on this cluster: it is closed, or its keys, settings or \
+             address differ from what the seed derives. Nothing was signed and no funds moved. Read the \
+             account again, from another RPC endpoint if possible, and check cluster and card_address",
+        )),
+    }
+}
+
+/// Refuses every call; use `audren_card_sign_cold_reclaim`.
+///
+/// This function signed for any `card_pda` it was given. It cannot tell whether that is the wallet's
+/// own card, and a signature for another address breaks the card's one-time recovery key.
 #[uniffi::export]
 pub fn audren_card_sign_cold_reclaim_fast(
     recovery_seed: Vec<u8>,
@@ -2952,11 +3232,12 @@ pub fn audren_card_sign_cold_reclaim_fast(
     reclaim_dest: String,
 ) -> Result<Vec<u8>, AudrenFfiError> {
     wipe_on_drop!(recovery_seed);
-    let rec_seed = secret_arr::<32>(&recovery_seed, "recovery_seed")?;
-    let cid = to_arr::<32>(&card_id, "card_id")?;
-    let cpda = parse_addr(&card_pda, "card_pda")?;
-    let dest = parse_addr(&reclaim_dest, "reclaim_dest")?;
-    Ok(sign_card_cold_reclaim_fast(&rec_seed, &cid, cpda.as_array(), dest.as_array()).to_vec())
+    let _ = (recovery_seed, card_id, card_pda, reclaim_dest);
+    Err(err_in(
+        "audren_card_sign_cold_reclaim_fast no longer signs, because it cannot check that card_pda is this \
+         wallet's own card. Nothing was signed and no funds moved. Call audren_card_sign_cold_reclaim with \
+         the seed, the card account's data and its address",
+    ))
 }
 
 // =============================================================================
@@ -3082,6 +3363,7 @@ pub struct FfiTxViewKey {
     pub owner_pk: Vec<u8>,
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
+    /// Bytes the presenter chose. Show them with `audren_inv_ref_text`.
     pub inv_ref: Vec<u8>,
     pub tx_signature: Option<Vec<u8>>,
 }
@@ -3145,6 +3427,7 @@ pub fn audren_encode_tx_view_key(
 /// not verified). Use `audren_verify_tx_view_key_leaf_page` to check it against the chain.
 #[uniffi::export]
 pub fn audren_decode_tx_view_key(encoded: String) -> Result<FfiTxViewKey, AudrenFfiError> {
+    wipe_on_drop!(encoded);
     let dec = PaymentReceipt::decode_tx_view_key(&encoded)
         .ok_or_else(|| err_in("invalid audtx1 scoped transaction view key"))?;
     Ok(FfiTxViewKey {
@@ -3176,13 +3459,19 @@ pub fn audren_decode_tx_view_key(encoded: String) -> Result<FfiTxViewKey, Audren
 ///
 /// A single page is not authenticated against the pool roots: the result is as trustworthy as
 /// the RPC endpoint that served the page. The key's `inv_ref` and `tx_signature` are never verified.
+/// `true` does not say who was paid: compare the decoded `owner_pk` with the recipient you expect.
+///
+/// `asset_vault_data`: the vault of the decoded `mint_bytes`, as on `audren_verify_payment_receipt`.
+/// Without it the result is `false`.
 #[uniffi::export]
 pub fn audren_verify_tx_view_key_leaf_page(
     encoded: String,
     leaf_page_data: Vec<u8>,
+    asset_vault_data: Vec<u8>,
     expected_program_id: Option<String>,
     expected_cluster: Option<String>,
 ) -> Result<bool, AudrenFfiError> {
+    wipe_on_drop!(encoded);
     let expected_pid = match expected_program_id {
         Some(ref s) => *parse_addr(s, "expected_program_id")?.as_array(),
         None => audren_core::DEFAULT_PROGRAM_ID,
@@ -3195,7 +3484,7 @@ pub fn audren_verify_tx_view_key_leaf_page(
     if dec.program_id != expected_pid || dec.cluster != expected_cluster {
         return Ok(false);
     }
-    Ok(dec.receipt.verify_against_leaf_page(&leaf_page_data))
+    Ok(dec.receipt.verify_against_leaf_page(&leaf_page_data, &vaults_from_ffi([&asset_vault_data])?))
 }
 
 redacted_display!(

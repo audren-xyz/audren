@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Plus } from "lucide-react";
+import { answerFor, heldFor, type Held } from "@/lib/operation-scope";
 import { isValidSolanaPubkey } from "./demo-types";
 
 /**
- * Amounts belong to the wallet, network, asset and (where applicable) Card shown
- * beside the field. Drop a draft before painting a different unit, including when
- * the selected asset disappears during sync. An old async callback cannot restore it.
+ * State that belongs to a scope: the wallet, network, account, asset, Card or claim link shown beside it (see
+ * `lib/operation-scope.ts`). It is dropped before another scope is painted, including when the selected asset
+ * disappears during sync. A setter answers only for the scope it was created under, so a callback that finishes
+ * late cannot bring an old value back.
  */
-export function useScopedDraft<T extends string | null>(scope: string, initial: T) {
-  const [draft, setDraft] = useState({ scope, value: initial });
-  const setValue = useCallback((value: T) => {
-    setDraft((current) => current.scope === scope ? { scope, value } : current);
+export function useScopedState<T>(scope: string, initial: T) {
+  const [held, setHeld] = useState<Held<T>>({ scope, value: initial });
+  const setValue = useCallback((next: T | ((previous: T) => T)) => {
+    setHeld((current) => answerFor(current, scope, next));
   }, [scope]);
-  if (draft.scope !== scope) setDraft({ scope, value: initial });
-  return [draft.scope === scope ? draft.value : initial, setValue] as const;
+  if (held.scope !== scope) setHeld({ scope, value: initial });
+  return [heldFor(held, scope, initial), setValue] as const;
 }
 
 export function fieldFeedback(name: string, error: string | null) {

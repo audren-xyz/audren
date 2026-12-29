@@ -68,6 +68,7 @@ import {
   buildSystemTransferIx,
   bytesToBase64,
   bytesToHex,
+  clusterCardNonceOffset,
   computeForestSnapshotHash,
   computeSpendCtx,
   computeTicketOpenCtx,
@@ -108,6 +109,7 @@ import {
   parseDefiTicket,
   proofBufPda,
   proofStatePda,
+  readAssetVaults,
   scanLedgerWithFvk,
   scanLedgerWithIvk,
   scanSenderBearerLinks,
@@ -356,7 +358,7 @@ async function withdrawNote(wallet, note, ledger) {
 /** The run's one Spending Card, which can always be reclaimed to the payer. */
 function runCard() {
   const terms = { assetKind: ASSET_KIND.NATIVE_SOL, reclaimDest: payer.publicKey, inactivitySlots: 216_000n };
-  const card = alice.deriveSpendingCard({ cardNonce: 0, mintKey: new Uint8Array(32), ...terms });
+  const card = alice.deriveSpendingCard({ programId, cardNonce: clusterCardNonceOffset(cluster), mintKey: new Uint8Array(32), ...terms });
   const { instruction, cardAddress } = ixInitSpendingCard({
     programId,
     payer: payer.publicKey,
@@ -1058,8 +1060,9 @@ if (withJupiterSwap || onlyJupiterSwap) {
   // The escrow holds the two sides of the swap only, so a route through a third token is not taken. This is
   // settled before the proof is made and before anything is locked, as the wallet does.
   const swapRouter = new AudrenSwapRouter(programId, { jupiter: { apiKey: process.env.JUPITER_API_KEY } });
-  const { plan: route } = await swapRouter.planPrivateSwap({
+  const { plan: route, outputCheck } = await swapRouter.planPrivateSwap({
     provider: "jupiter",
+    rpc,
     epoch,
     nf1: aliceUsdc.nullifierBytes,
     inputMint: usdcMint,
@@ -1070,6 +1073,7 @@ if (withJupiterSwap || onlyJupiterSwap) {
     requireNoIntermediateEscrowAtas: true,
     verifySettlementTxFit: true,
   });
+  assert.ok(outputCheck.tested, `The route must be test-run before anything is locked: ${outputCheck.reason ?? ""}`);
   // `route.remainingAccounts` already carries run-time writable flags; normalising again is a no-op that
   // keeps this script correct for any hand-built route too.
   const normAccs = normalizeRouterAccountsForHash(route.remainingAccounts, { demoteEscrowAuth: escAuth });
@@ -1231,6 +1235,8 @@ const snapAfter = {
   ],
 };
 const nowSec = Math.floor(Date.now() / 1000);
+// A proof or receipt names its token only by a 62-bit id; the on-chain vaults say which mint that is.
+const assetVaults = await readAssetVaults(rpc, { programId, epoch, mints: [SYSTEM_PROGRAM_ID, usdcMint] });
 const permCtrl = new WalletPermissionController();
 const permVerBefore = new PermissionProofVerifier();
 const permVerAfter = new PermissionProofVerifier();
@@ -1292,7 +1298,7 @@ const preSpendCheck = permVerBefore.verifyPresentation({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   expectedRecipient: "Audren Live E2E Verifier",
   expectedPurpose: "Live Cluster Proof Permission Audit",
-  trustedSnapshot: snapBefore, latestSlot: snapBefore.slot,
+  trustedSnapshot: snapBefore, latestSlot: snapBefore.slot, assetVaults,
   nowSec,
 });
 assert.equal(preSpendCheck.ok, true, `Pre-spend Mode 3 permission MUST verify cleanly against unspent snapshot: ${preSpendCheck.reason ?? ""}`);
@@ -1303,7 +1309,7 @@ const livePostSpendCheck = permVerAfter.verifyPresentation({
   forestBasePos: finalLedger.forest.forestBasePos(),
   expectedRecipient: "Audren Live E2E Verifier",
   expectedPurpose: "Live Cluster Proof Permission Audit",
-  trustedSnapshot: snapAfter, latestSlot: snapAfter.slot,
+  trustedSnapshot: snapAfter, latestSlot: snapAfter.slot, assetVaults,
   nowSec,
 });
 assert.equal(livePostSpendCheck.ok, false, "Post-spend Mode 3 permission MUST reject against live spent snapshot!");
@@ -1327,6 +1333,7 @@ const directPostSpendCrypto = verifyMode3ThresholdProof({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   snapshot: snapPostSpendImtOnly,
   currentSlot: snapPostSpendImtOnly.slot,
+  assetVaults,
   expected: {
     programId,
     mint: grant.mint,
@@ -1357,13 +1364,13 @@ if (!onlyJupiterSwap && bobBundleNotes.length >= 2) {
     amount: b1.amount, ownerPk: bob.ownerPk, rho: b1.rho, invRef: b1.invRef,
   });
   const bundle = createSelectiveDisclosureBundle({ label: "Live Cluster Multi-TX Audit", receipts: [rcpt0, rcpt1] });
-  const vOk = verifySelectiveDisclosureBundle(bundle, { ledger: finalLedger, expectedCluster: cluster, expectedProgramId: programId });
+  const vOk = verifySelectiveDisclosureBundle(bundle, { ledger: finalLedger, assetVaults, expectedCluster: cluster, expectedProgramId: programId });
   assert.equal(vOk.ok, true, `Live SelectiveDisclosureBundle MUST verify: ${vOk.reason ?? ""}`);
   assert.equal(vOk.verifiedCount, 2);
   assert.equal(vOk.totalsByMint[SYSTEM_PROGRAM_ID], b0.amount + b1.amount);
   const vDup = verifySelectiveDisclosureBundle(
     createSelectiveDisclosureBundle({ label: "Dup Reject", receipts: [rcpt0, rcpt0] }),
-    { ledger: finalLedger },
+    { ledger: finalLedger, assetVaults },
   );
   assert.equal(vDup.ok, false, "Duplicate receipt MUST be rejected in live bundle");
 

@@ -5,6 +5,7 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/upgrade-program.sh build-verifiable [--commit <sha>]
+#   ./scripts/upgrade-program.sh continuity
 #   ./scripts/upgrade-program.sh devnet [--commit <sha>]
 #   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
 #   ./scripts/upgrade-program.sh metadata <devnet|mainnet> [--commit <sha>]
@@ -26,6 +27,8 @@ set -euo pipefail
 #   AUDREN_SUBMIT_REMOTE=1     Also submit devnet builds to verify.osec.io; without it `verify devnet --wait` has nothing to wait for
 #   AUDREN_WAIT_VERIFY=0       Do not wait for verify.osec.io after a mainnet deploy (default: 1)
 #   AUDREN_VERIFY_POLL_ATTEMPTS Number of 15 s polls of verify.osec.io before giving up (default: 60)
+#   AUDREN_BASELINE_V1_0_0_ELF, AUDREN_BASELINE_V1_2_0_ELF
+#                              Local copies of those released ELFs for `continuity` (default: downloaded; their hashes are pinned)
 #   AUDREN_CONTINUITY_RECEIPT  Path to continuity test receipt JSON (default: program/target/deploy/audren.continuity.json)
 #
 # NEVER commit operator keypairs, private RPC URLs, or secrets to git!
@@ -51,6 +54,9 @@ PROGRAM_METADATA_PKG="@solana-program/program-metadata@0.11.0"
 REPO_OWNER_NAME="audren-xyz/audren"
 REPO_URL="https://github.com/${REPO_OWNER_NAME}"
 PROGRAM_LIB_NAME="audren"
+# Released ELFs whose accounts must still work after an upgrade: the first release, and the one that is live now.
+BASELINE_V1_0_0_SHA256="395c541bfcc6556c253b2e90ff8e7535f0597230593d820b617b0e44618b5f99"
+BASELINE_V1_2_0_SHA256="1e792b05eb2631929ab161bf1b61c1baa24b13d7a77c0b3e06dfa5e92eea8dd0"
 PROGRAM_WORKSPACE_PATH="program"
 
 PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt}"
@@ -79,6 +85,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   ./scripts/upgrade-program.sh build-verifiable [--commit <sha>]
+  ./scripts/upgrade-program.sh continuity
   ./scripts/upgrade-program.sh devnet [--commit <sha>]
   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
   ./scripts/upgrade-program.sh metadata <devnet|mainnet> [--commit <sha>]
@@ -99,6 +106,38 @@ resolve_commit() {
     exit 1
   fi
   echo "$full"
+}
+
+# An RPC URL often contains an API key, and every user of the machine can read command lines. So the CLIs get it from a
+# private config file (`printf` is a shell builtin, so writing it starts no process).
+RPC_HOME=""
+RPC_CONFIG=""
+use_rpc() {
+  local rpc_url="$1" signer="$KEYPAIR"
+  if [[ -z "$RPC_HOME" ]]; then
+    RPC_HOME="$(mktemp -d "${TMPDIR:-/tmp}/audren-rpc-XXXXXX")" # mode 0700
+    _CLEANUP_PATHS+=("$RPC_HOME")
+    RPC_CONFIG="$RPC_HOME/.config/solana/cli/config.yml"
+    mkdir -p "$(dirname "$RPC_CONFIG")"
+  fi
+  if [[ -z "$signer" ]]; then
+    # solana-verify wants a keypair in the config even for reads; an unfunded one does.
+    signer="$RPC_HOME/read-only.json"
+    [[ -f "$signer" ]] || solana-keygen new --no-bip39-passphrase --silent --force -o "$signer" >/dev/null
+  fi
+  printf -- '---\njson_rpc_url: "%s"\nwebsocket_url: ""\nkeypair_path: "%s"\naddress_labels: {}\ncommitment: "confirmed"\n' \
+    "$rpc_url" "$signer" >"$RPC_CONFIG"
+}
+
+# The Program Metadata CLI, which reads the same config file from the home directory.
+program_metadata() {
+  local cache="${npm_config_cache:-$HOME/.npm}" userconfig="${npm_config_userconfig:-$HOME/.npmrc}"
+  HOME="$RPC_HOME" npm_config_cache="$cache" npm_config_userconfig="$userconfig" \
+    npx --yes "$PROGRAM_METADATA_PKG" "$@"
+}
+
+program_hash() {
+  solana-verify --config "$RPC_CONFIG" get-program-hash "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]'
 }
 
 read_version_at_commit() {
@@ -162,9 +201,9 @@ verify_cluster_genesis() {
     *) usage ;;
   esac
   local actual_genesis
-  actual_genesis="$(python3 - "$rpc_url" "$cluster" <<'PY'
-import json, sys, urllib.request
-rpc_url, cluster = sys.argv[1], sys.argv[2]
+  actual_genesis="$(AUDREN_CHECK_RPC_URL="$rpc_url" python3 - "$cluster" <<'PY'
+import json, os, sys, urllib.request
+rpc_url, cluster = os.environ["AUDREN_CHECK_RPC_URL"], sys.argv[1]
 req = urllib.request.Request(
     rpc_url,
     data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getGenesisHash", "params": []}).encode(),
@@ -308,6 +347,63 @@ print(
 PY
 }
 
+# Prints the path of a released ELF: the given local copy or a download, refused unless it has the pinned hash.
+baseline_elf() {
+  local version="$1" sha256="$2" path="$3" dir="$4"
+  if [[ -z "$path" ]]; then
+    path="$dir/audren-${version}.so"
+    curl -fsSL "${REPO_URL}/releases/download/${version}/audren.so" -o "$path" || return 1
+  fi
+  if [[ "$(sha256_file "$path")" != "$sha256" ]]; then
+    echo "Error: $path is not the released ${version} ELF (expected SHA-256 ${sha256})." >&2
+    return 1
+  fi
+  echo "$path"
+}
+
+# Runs both LiteSVM suites, complete, against the verifiable ELF. The upgrade tests in the first one start from accounts that
+# the released v1.0.0 and v1.2.0 programs created. The receipt that a deploy requires is written here, after both suites have
+# passed, and nowhere else.
+run_continuity() {
+  if [[ ! -f "$VERIFIABLE_SO_PATH" || ! -f "$VERIFIABLE_META_PATH" ]]; then
+    echo "Error: no verifiable ELF to test ($VERIFIABLE_SO_PATH). Run ./scripts/upgrade-program.sh build-verifiable first." >&2
+    exit 1
+  fi
+  rm -f "$CONTINUITY_RECEIPT_PATH"
+  local tmp_dir v1_0_0 v1_2_0
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/audren-baseline-XXXXXX")"
+  _CLEANUP_PATHS+=("$tmp_dir")
+  v1_0_0="$(baseline_elf v1.0.0 "$BASELINE_V1_0_0_SHA256" "${AUDREN_BASELINE_V1_0_0_ELF:-}" "$tmp_dir")"
+  v1_2_0="$(baseline_elf v1.2.0 "$BASELINE_V1_2_0_SHA256" "${AUDREN_BASELINE_V1_2_0_ELF:-}" "$tmp_dir")"
+
+  # The suites also load three mock programs, which are not part of the verifiable build.
+  local mock
+  for mock in mock-router mock-hook mock-cpi-caller; do
+    if [[ ! -f "$ROOT/target/deploy/audren_${mock//-/_}.so" ]]; then
+      python3 "$ROOT/scripts/build-sbf.py" --manifest-path "tests/$mock/Cargo.toml" --sbf-out-dir target/deploy
+    fi
+  done
+
+  export AUDREN_VERIFIABLE_ELF="$VERIFIABLE_SO_PATH" AUDREN_VERIFIABLE_MANIFEST="$VERIFIABLE_META_PATH"
+  export AUDREN_BASELINE_V1_0_0_ELF="$v1_0_0" AUDREN_BASELINE_V1_2_0_ELF="$v1_2_0"
+  cargo test --locked -p audren-client --release --test litesvm_e2e -- --nocapture
+  cargo test --locked -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+
+  python3 - "$VERIFIABLE_META_PATH" "$VERIFIABLE_SO_PATH" "$CONTINUITY_RECEIPT_PATH" "$BASELINE_V1_0_0_SHA256,$BASELINE_V1_2_0_SHA256" <<'PY'
+import hashlib, json, pathlib, sys
+meta_path, so_path, receipt_path, baselines = sys.argv[1:]
+meta = json.loads(pathlib.Path(meta_path).read_text(encoding="utf-8"))
+elf = pathlib.Path(so_path).read_bytes()
+if hashlib.sha256(elf).hexdigest() != meta["elf_sha256"]:
+    sys.exit("Error: the verifiable ELF changed while it was being tested. Run continuity again.")
+receipt = {k: meta[k] for k in ("head_commit", "elf_bytes", "elf_sha256", "executable_hash")}
+receipt["upgrade_baselines_sha256"] = baselines.split(",")
+receipt["suites"] = {"litesvm_e2e": "passed", "cross_sdk_litesvm": "passed"}
+pathlib.Path(receipt_path).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+print(f"Both suites passed on {meta['elf_sha256'][:16]}..., including upgrades from v1.0.0 and v1.2.0. Wrote {receipt_path}")
+PY
+}
+
 verify_verifiable_elf_freshness() {
   local expected_commit="$1" expected_version="$2"
   require_solana_verify
@@ -376,18 +472,19 @@ verify_release_assurance() {
   # 1. Require local or CI continuity receipt bound to this exact commit and ELF digests
   if [[ ! -f "$CONTINUITY_RECEIPT_PATH" ]]; then
     echo "Error: missing continuity receipt ($CONTINUITY_RECEIPT_PATH) proving live-state upgrade continuity on this exact verifiable ELF." >&2
-    echo "Run litesvm_e2e and cross_sdk_litesvm against $VERIFIABLE_SO_PATH to generate the continuity receipt first." >&2
+    echo "Run ./scripts/upgrade-program.sh continuity first." >&2
     exit 1
   fi
-  python3 - "$CONTINUITY_RECEIPT_PATH" "$commit" "$actual_bytes" "$actual_sha" "$actual_exec" <<'PY'
+  python3 - "$CONTINUITY_RECEIPT_PATH" "$commit" "$actual_bytes" "$actual_sha" "$actual_exec" "$BASELINE_V1_0_0_SHA256,$BASELINE_V1_2_0_SHA256" <<'PY'
 import json, pathlib, sys
-receipt_path, commit, exp_bytes, exp_sha, exp_exec = sys.argv[1:]
+receipt_path, commit, exp_bytes, exp_sha, exp_exec, exp_baselines = sys.argv[1:]
 d = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
 for k, exp in [
     ("head_commit", commit),
     ("elf_bytes", int(exp_bytes)),
     ("elf_sha256", exp_sha),
     ("executable_hash", exp_exec),
+    ("upgrade_baselines_sha256", exp_baselines.split(",")),
 ]:
     if d.get(k) != exp:
         sys.exit(f"Error: continuity receipt mismatch for {k}: got={d.get(k)!r} != expected={exp!r}")
@@ -442,7 +539,7 @@ PY
 }
 
 verify_cluster_ready_for_artifact() {
-  local cluster="$1" rpc_url="$2" commit="$3"
+  local cluster="$1" commit="$2"
   local version local_hash chain_hash
   version="$(read_version_at_commit "$commit")"
   verify_verifiable_elf_freshness "$commit" "$version"
@@ -452,7 +549,7 @@ verify_cluster_ready_for_artifact() {
   python3 "$ROOT/idl/verify-idl.py" --require-elf "$VERIFIABLE_SO_PATH" >/dev/null
 
   local_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
-  chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
+  chain_hash="$(program_hash)"
   if [[ "$local_hash" != "$chain_hash" ]]; then
     echo "Error: live $cluster executable hash ($chain_hash) != tested ELF executable hash ($local_hash) for commit ${commit}." >&2
     exit 1
@@ -461,16 +558,15 @@ verify_cluster_ready_for_artifact() {
 }
 
 verify_metadata_roundtrip() {
-  local seed="$1" expected_path="$2" rpc_url="$3"
+  local seed="$1" expected_path="$2"
   local tmp_dir fetched attempt
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/audren-meta-XXXXXX")"
   _CLEANUP_PATHS+=("$tmp_dir")
   fetched="${tmp_dir}/${seed}.txt"
 
   for attempt in 1 2 3 4; do
-    if npx --yes "$PROGRAM_METADATA_PKG" fetch "$seed" \
-      "$PROGRAM_ID" \
-      --rpc "$rpc_url" >"$fetched" 2>"${tmp_dir}/fetch.err" &&
+    if program_metadata fetch "$seed" \
+      "$PROGRAM_ID" >"$fetched" 2>"${tmp_dir}/fetch.err" &&
       python3 - "$expected_path" "$fetched" "$seed" <<'PY'
 import json, pathlib, sys
 expected = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -497,25 +593,24 @@ PY
 }
 
 publish_security() {
-  local cluster="$1" rpc_url="$2" commit="$3"
+  local cluster="$1" commit="$2"
   require_keypair
   commit="$(resolve_commit "$commit")"
-  verify_cluster_ready_for_artifact "$cluster" "$rpc_url" "$commit"
+  verify_cluster_ready_for_artifact "$cluster" "$commit"
   echo "Publishing canonical security metadata ($SECURITY_PATH) for $PROGRAM_ID on $cluster (commit ${commit:0:12})..."
-  npx --yes "$PROGRAM_METADATA_PKG" write security \
+  program_metadata write security \
     "$PROGRAM_ID" \
     "$SECURITY_PATH" \
     --format json \
-    --keypair "$KEYPAIR" \
-    --rpc "$rpc_url"
-  verify_metadata_roundtrip security "$SECURITY_PATH" "$rpc_url"
+    --keypair "$KEYPAIR"
+  verify_metadata_roundtrip security "$SECURITY_PATH"
 }
 
 publish_idl() {
-  local cluster="$1" rpc_url="$2" commit="$3"
+  local cluster="$1" commit="$2"
   require_keypair
   commit="$(resolve_commit "$commit")"
-  verify_cluster_ready_for_artifact "$cluster" "$rpc_url" "$commit"
+  verify_cluster_ready_for_artifact "$cluster" "$commit"
   local tmp_dir min_idl write_log
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/audren-idl-XXXXXX")"
   _CLEANUP_PATHS+=("$tmp_dir")
@@ -531,16 +626,15 @@ print(f"Minified Codama IDL: {len(out)} B")
 PY
 
   echo "Publishing canonical Codama IDL ($IDL_PATH) for $PROGRAM_ID on $cluster..."
-  if ! npx --yes "$PROGRAM_METADATA_PKG" write idl \
+  if ! program_metadata write idl \
     "$PROGRAM_ID" \
     "$min_idl" \
     --format json \
-    --keypair "$KEYPAIR" \
-    --rpc "$rpc_url" >"$write_log" 2>&1; then
+    --keypair "$KEYPAIR" >"$write_log" 2>&1; then
     cat "$write_log" >&2
     echo "Direct IDL upload failed; retrying via explicit buffer creation..." >&2
     local buf_out buf_addr
-    buf_out="$(npx --yes "$PROGRAM_METADATA_PKG" create-buffer "$min_idl" --format json --keypair "$KEYPAIR" --rpc "$rpc_url" 2>&1)"
+    buf_out="$(program_metadata create-buffer "$min_idl" --format json --keypair "$KEYPAIR" 2>&1)"
     echo "$buf_out"
     buf_addr="$(python3 - "$buf_out" <<'PY'
 import re, sys
@@ -550,34 +644,32 @@ if not m:
 print(m.group(1))
 PY
 )"
-    if ! npx --yes "$PROGRAM_METADATA_PKG" write idl \
+    if ! program_metadata write idl \
       "$PROGRAM_ID" \
       --buffer "$buf_addr" \
       --close-buffer \
-      --keypair "$KEYPAIR" \
-      --rpc "$rpc_url"; then
-      npx --yes "$PROGRAM_METADATA_PKG" close-buffer "$buf_addr" --keypair "$KEYPAIR" --rpc "$rpc_url" >/dev/null 2>&1 || true
+      --keypair "$KEYPAIR"; then
+      program_metadata close-buffer "$buf_addr" --keypair "$KEYPAIR" >/dev/null 2>&1 || true
       exit 1
     fi
   else
     cat "$write_log"
   fi
-  verify_metadata_roundtrip idl "$IDL_PATH" "$rpc_url"
+  verify_metadata_roundtrip idl "$IDL_PATH"
 }
 
 verify_onchain_build() {
-  local cluster="$1" rpc_url="$2" commit="$3" wait_remote="${4:-0}"
+  local cluster="$1" commit="$2" wait_remote="${3:-0}"
   require_solana_verify
   require_keypair
   commit="$(resolve_commit "$commit")"
-  verify_cluster_ready_for_artifact "$cluster" "$rpc_url" "$commit"
+  verify_cluster_ready_for_artifact "$cluster" "$commit"
 
   local uploader
   uploader="$(solana-keygen pubkey "$KEYPAIR")"
 
   echo "Verifying $PROGRAM_ID on $cluster against ${REPO_URL}@${commit} and writing Otter Verify PDA..."
-  solana-verify verify-from-repo \
-    --url "$rpc_url" \
+  solana-verify --config "$RPC_CONFIG" verify-from-repo \
     --keypair "$KEYPAIR" \
     --program-id "$PROGRAM_ID" \
     --commit-hash "$commit" \
@@ -593,7 +685,7 @@ verify_onchain_build() {
     echo "Submitting remote verification job to OtterSec (verify.osec.io) for uploader $uploader..."
     local attempt submitted=0
     for attempt in 1 2 3; do
-      if solana-verify --url "$rpc_url" remote submit-job \
+      if solana-verify --config "$RPC_CONFIG" remote submit-job \
         --program-id "$PROGRAM_ID" \
         --uploader "$uploader"; then
         submitted=1
@@ -660,6 +752,7 @@ deploy_cluster() {
   commit="$(resolve_commit "$commit")"
   local rpc_url version so_path
   rpc_url="$(resolve_rpc "$cluster" 0)"
+  use_rpc "$rpc_url"
   version="$(read_version_at_commit "$commit")"
   python3 "$ROOT/idl/verify-idl.py" --skip-elf-check
 
@@ -673,12 +766,11 @@ deploy_cluster() {
 
   local elf_bytes current_len extra_bytes
   elf_bytes="$(wc -c < "$so_path" | tr -d '[:space:]')"
-  current_len="$(solana program show --url "$rpc_url" "$PROGRAM_ID" 2>/dev/null | awk '/Data Length:/ {print $3}' || echo "0")"
+  current_len="$(solana --config "$RPC_CONFIG" program show "$PROGRAM_ID" 2>/dev/null | awk '/Data Length:/ {print $3}' || echo "0")"
   if [[ -n "$current_len" && "$current_len" -gt 0 && "$elf_bytes" -gt "$current_len" ]]; then
     extra_bytes=$((elf_bytes - current_len + 16384))
     echo "Extending ProgramData on $cluster by ${extra_bytes} bytes (current ${current_len} B < ELF ${elf_bytes} B)..."
-    solana program extend "$PROGRAM_ID" "$extra_bytes" \
-      --url "$rpc_url" \
+    solana --config "$RPC_CONFIG" program extend "$PROGRAM_ID" "$extra_bytes" \
       --keypair "$KEYPAIR" \
       --payer "$KEYPAIR" \
       --commitment confirmed
@@ -698,8 +790,7 @@ deploy_cluster() {
   echo "Step 1/4: Writing sBPFv3 ELF (${elf_bytes} B) to buffer ${buf_addr} on $cluster (priority fee ${PRIORITY_FEE} micro-lamports)..."
   local wb_ok=0 wb_attempt
   for wb_attempt in 1 2; do
-    if solana program write-buffer "$so_path" \
-      --url "$rpc_url" \
+    if solana --config "$RPC_CONFIG" program write-buffer "$so_path" \
       --keypair "$KEYPAIR" \
       --buffer "$buf_kp" \
       --buffer-authority "$KEYPAIR" \
@@ -717,13 +808,22 @@ deploy_cluster() {
   done
   if [[ "$wb_ok" != "1" ]]; then
     echo "write-buffer failed; closing buffer ${buf_addr} to reclaim SOL rent..." >&2
-    solana program close "$buf_addr" --url "$rpc_url" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
+    solana --config "$RPC_CONFIG" program close "$buf_addr" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
+    exit 1
+  fi
+
+  local local_hash buffer_hash
+  local_hash="$(solana-verify get-executable-hash "$so_path" | tail -n 1 | tr -d '[:space:]')"
+  # A read that fails leaves the hash empty, so that the buffer is closed below and its rent comes back.
+  buffer_hash="$(solana-verify --config "$RPC_CONFIG" get-buffer-hash "$buf_addr" | tail -n 1 | tr -d '[:space:]')" || buffer_hash=""
+  if [[ "$buffer_hash" != "$local_hash" ]]; then
+    echo "Error: the buffer's hash is ${buffer_hash:-unreadable}, and the tested ELF's is $local_hash. Nothing was deployed; closing the buffer..." >&2
+    solana --config "$RPC_CONFIG" program close "$buf_addr" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
     exit 1
   fi
 
   echo "Step 2/4: Deploying buffer $buf_addr to $PROGRAM_ID on $cluster..."
-  if ! solana program deploy \
-    --url "$rpc_url" \
+  if ! solana --config "$RPC_CONFIG" program deploy \
     --keypair "$KEYPAIR" \
     --buffer "$buf_addr" \
     --program-id "$prog_arg" \
@@ -733,13 +833,12 @@ deploy_cluster() {
     --use-rpc \
     --commitment confirmed; then
     echo "Deploy failed; closing temporary buffer $buf_addr to reclaim SOL rent..." >&2
-    solana program close "$buf_addr" --url "$rpc_url" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
+    solana --config "$RPC_CONFIG" program close "$buf_addr" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
     exit 1
   fi
 
-  local local_hash chain_hash
-  local_hash="$(solana-verify get-executable-hash "$so_path" | tail -n 1 | tr -d '[:space:]')"
-  chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
+  local chain_hash
+  chain_hash="$(program_hash)"
   if [[ "$local_hash" != "$chain_hash" ]]; then
     echo "Error: on-chain executable hash ($chain_hash) != local ELF hash ($local_hash)!" >&2
     exit 1
@@ -747,12 +846,12 @@ deploy_cluster() {
   echo "Confirmed live $cluster on-chain executable hash: $chain_hash"
 
   echo "Step 3/4: Publishing & verifying Solana Program Metadata (security + idl) on $cluster..."
-  publish_security "$cluster" "$rpc_url" "$commit"
-  publish_idl "$cluster" "$rpc_url" "$commit"
+  publish_security "$cluster" "$commit"
+  publish_idl "$cluster" "$commit"
 
   if [[ "$cluster" == "mainnet" || "${AUDREN_RUN_VERIFY:-0}" == "1" ]]; then
     echo "Step 4/4: Writing Otter Verify PDA & submitting OtterSec remote attestation..."
-    verify_onchain_build "$cluster" "$rpc_url" "$commit" "${AUDREN_WAIT_VERIFY:-1}"
+    verify_onchain_build "$cluster" "$commit" "${AUDREN_WAIT_VERIFY:-1}"
   else
     echo "Step 4/4: Skipping Mainnet OtterSec remote attestation on $cluster (set AUDREN_RUN_VERIFY=1 to run verify-from-repo)."
   fi
@@ -762,6 +861,7 @@ check_compliance() {
   local cluster="$1"
   local rpc_url
   rpc_url="$(resolve_rpc "$cluster" 1)"
+  use_rpc "$rpc_url"
 
   echo "=== Audren On-Chain Compliance Check ($cluster · $PROGRAM_ID) ==="
   python3 "$ROOT/idl/verify-idl.py" --skip-elf-check
@@ -769,7 +869,7 @@ check_compliance() {
   echo "1. Checking on-chain ProgramData executable hash..."
   require_solana_verify
   local chain_hash=""
-  chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
+  chain_hash="$(program_hash)"
   echo "   Live $cluster executable hash: $chain_hash"
   python3 - "$chain_hash" "$ROOT/apps/web/lib/protocol.ts" "$cluster" <<'PY'
 import pathlib, re, sys
@@ -784,8 +884,8 @@ print(f"   Live {cluster} executable hash matches pinned protocol.ts ({chain_has
 PY
 
   echo "2. Checking on-chain Solana Program Metadata (security + idl)..."
-  verify_metadata_roundtrip security "$SECURITY_PATH" "$rpc_url"
-  verify_metadata_roundtrip idl "$IDL_PATH" "$rpc_url"
+  verify_metadata_roundtrip security "$SECURITY_PATH"
+  verify_metadata_roundtrip idl "$IDL_PATH"
 
   if [[ "$cluster" == "mainnet" ]]; then
     echo "3. Checking OtterSec Verified Build (https://verify.osec.io/status/${PROGRAM_ID})..."
@@ -990,6 +1090,9 @@ case "$CMD" in
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     build_verifiable "$COMMIT_ARG"
     ;;
+  continuity)
+    run_continuity
+    ;;
   devnet|mainnet)
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     deploy_cluster "$CMD" "$COMMIT_ARG"
@@ -997,27 +1100,31 @@ case "$CMD" in
   metadata)
     [[ -n "$CLUSTER_ARG" ]] || usage
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
-    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    publish_security "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
-    publish_idl "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
+    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)" # on its own line, so that a failure ends the script
+    use_rpc "$RPC_URL"
+    publish_security "$CLUSTER_ARG" "$COMMIT_ARG"
+    publish_idl "$CLUSTER_ARG" "$COMMIT_ARG"
     ;;
   security)
     [[ -n "$CLUSTER_ARG" ]] || usage
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
-    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    publish_security "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
+    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)" # on its own line, so that a failure ends the script
+    use_rpc "$RPC_URL"
+    publish_security "$CLUSTER_ARG" "$COMMIT_ARG"
     ;;
   idl)
     [[ -n "$CLUSTER_ARG" ]] || usage
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
-    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    publish_idl "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG"
+    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)" # on its own line, so that a failure ends the script
+    use_rpc "$RPC_URL"
+    publish_idl "$CLUSTER_ARG" "$COMMIT_ARG"
     ;;
   verify)
     [[ -n "$CLUSTER_ARG" ]] || usage
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
-    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)"
-    verify_onchain_build "$CLUSTER_ARG" "$RPC_URL" "$COMMIT_ARG" "$WAIT_FLAG"
+    RPC_URL="$(resolve_rpc "$CLUSTER_ARG" 0)" # on its own line, so that a failure ends the script
+    use_rpc "$RPC_URL"
+    verify_onchain_build "$CLUSTER_ARG" "$COMMIT_ARG" "$WAIT_FLAG"
     ;;
   check)
     [[ -n "$CLUSTER_ARG" ]] || usage

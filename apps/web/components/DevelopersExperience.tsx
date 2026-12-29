@@ -173,6 +173,7 @@ use audren_cpi::cpi::cpi_deposit_token;
 use pinocchio::{account::AccountView, cpi::Signer, error::ProgramError, Address};
 
 // Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, 42k-74k CU)
+// The helper refuses any audren_program_id but Audren's own, so a caller cannot redirect the deposit.
 #[allow(clippy::too_many_arguments)]
 pub fn shield_from_program(
     audren_program_id: &Address,

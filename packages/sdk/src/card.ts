@@ -12,11 +12,23 @@ import {
   CARD_PROOF_LEN,
   CARD_RECLAIM_SIG_LEN,
   CARD_TREE_HEIGHT,
+  DEFAULT_PROGRAM_ID,
   WOTS_CHAINS,
   WOTS_N,
   WOTS_SIG_LEN,
 } from "./constants.js";
-import { bytesEqual, pubkeyBytes, sha256Slices, u16le, u32le, u64le, utf8 } from "./pda.js";
+import {
+  base58Encode,
+  bytesEqual,
+  bytesToHex,
+  cardPda as deriveCardPda,
+  pubkeyBytes,
+  sha256Slices,
+  u16le,
+  u32le,
+  u64le,
+  utf8,
+} from "./pda.js";
 
 const REC_LEAF_DOMAIN = 0xffff;
 const TAG_WOTS = utf8("AUDR-WOTS|");
@@ -374,9 +386,42 @@ function verifyWotsTreeProof(
   return bytesEqual(node, expectedRoot);
 }
 
-/** Canonical non-colliding `cardNonce` offset by cluster (`devnet` offsets by `1,000,000` so shared seeds never collide with Mainnet cards). */
+/** The first card number of each cluster, and the first one past its last. */
+const CLUSTER_CARD_NUMBERS = {
+  "mainnet-beta": [0, 1_000_000],
+  devnet: [1_000_000, 2_000_000],
+  localnet: [2_000_000, Infinity],
+} as const;
+
+/**
+ * Canonical `cardNonce` offset by cluster, so that one seed never opens the same card on two of them: `0` for Mainnet,
+ * `1,000,000` for Devnet, `2,000,000` for a local validator.
+ */
 export function clusterCardNonceOffset(cluster: "mainnet-beta" | "devnet" | "localnet"): number {
-  return cluster === "devnet" ? 1_000_000 : 0;
+  if (!Object.hasOwn(CLUSTER_CARD_NUMBERS, cluster)) {
+    throw new RangeError(`Unknown cluster ${JSON.stringify(cluster)}: use "mainnet-beta", "devnet" or "localnet"`);
+  }
+  return CLUSTER_CARD_NUMBERS[cluster][0];
+}
+
+/**
+ * Whether a card number belongs to `cluster`. A card signature does not name a cluster, and anyone can create a copy of
+ * a card on another cluster from its public account. The number ranges are what keeps them apart: a wallet that only ever
+ * opens a cluster's own numbers never signs, on one cluster, something that is valid for a card on another.
+ */
+export function isClusterCardNonce(effectiveCardNonce: number, cluster: "mainnet-beta" | "devnet" | "localnet"): boolean {
+  if (!Number.isSafeInteger(effectiveCardNonce)) return false;
+  return effectiveCardNonce >= clusterCardNonceOffset(cluster) && effectiveCardNonce < CLUSTER_CARD_NUMBERS[cluster][1];
+}
+
+/** Throws a `RangeError` when `isClusterCardNonce` is false. */
+export function assertClusterCardNonce(effectiveCardNonce: number, cluster: "mainnet-beta" | "devnet" | "localnet"): void {
+  if (isClusterCardNonce(effectiveCardNonce, cluster)) return;
+  throw new RangeError(
+    `Card number ${effectiveCardNonce} does not belong to ${cluster}: mainnet cards are numbered below 1000000, devnet cards ` +
+      "from there to 1999999, and localnet cards from 2000000 up, because a signature made for one cluster is valid for a " +
+      "copy of the card on another. Leave out nonceOffset and nonceOffsets to use this cluster's own numbers.",
+  );
 }
 
 /**
@@ -399,6 +444,12 @@ export function deriveCardRecoveryRoot(recoverySeed32: Uint8Array, cardId32: Uin
  * 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`)
  * without building the 1,024-leaf WOTS+ tree.
  * Rebuilding from seed across any number of devices ALWAYS produces the exact same `576 B` signature.
+ *
+ * Low-level: this signs whatever address it is given. The recovery key is a ONE-TIME key and depends only on the
+ * recovery seed and the card id, both of which a look-alike card shares with the real one, so two signatures for
+ * different addresses let anyone forge a third. Only pass the address that this wallet's own roots and terms derive.
+ * `DiscoveredSpendingCard.signColdReclaim()` and the `signReclaim` of a card from `AudrenWallet.deriveSpendingCard`
+ * check that themselves.
  */
 export function signCardColdReclaim(
   recoverySeed32: Uint8Array,
@@ -443,7 +494,8 @@ export const CARD_NUMBERS = 256;
 
 /**
  * Precompute `(cardSeed, recoverySeed, nonce32)` once per candidate nonce so batch card matching
- * runs only 1 SHA-256 (`deriveCardId`) per `(card, nonce)` instead of 4.
+ * runs only 1 SHA-256 (`deriveCardId`) per `(card, nonce)` instead of 4. With a `cluster`, a range must start at one of
+ * that cluster's own numbers, also when `nonceOffsets` names it, and ends at the last of them.
  */
 export function precomputeCardNonceSeeds(
   masterSeed32: Uint8Array,
@@ -459,14 +511,16 @@ export function precomputeCardNonceSeeds(
   const count = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? CARD_NUMBERS)), 4096);
   const offsets = opts?.nonceOffsets
     ? Array.from(new Set(opts.nonceOffsets))
-    : opts?.cluster === "devnet"
-      ? [1_000_000, 0]
-      : [0];
+    : [clusterCardNonceOffset(opts?.cluster ?? "mainnet-beta")];
   const out: PrecomputedCardNonceSeed[] = [];
   for (const nonceOffset of offsets) {
     for (let i = 0; i < count; i++) {
       const displayCardNonce = startNonce + i;
       const effectiveCardNonce = nonceOffset + displayCardNonce;
+      if (opts?.cluster && !isClusterCardNonce(effectiveCardNonce, opts.cluster)) {
+        if (i === 0) assertClusterCardNonce(effectiveCardNonce, opts.cluster);
+        break;
+      }
       const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
       out.push({ effectiveCardNonce, displayCardNonce, nonceOffset, cardSeed, recoverySeed, nonce32 });
     }
@@ -482,7 +536,10 @@ export function precomputeCardNonceSeeds(
  * A match proves that this seed derives the account's `cardId` and `recoveryRoot`, and that its `configHash` is
  * the hash of its own fields. It does not prove `wotsRoot`: `cardId` and `recoveryRoot` are public once a card
  * exists, so anyone can create a second card that carries them with a signing key of their own. Compare
- * `wotsRoot` with `PqSpendingCard.fromPersistedState(...).root` before sending the card any money.
+ * `wotsRoot` with `PqSpendingCard.fromPersistedState(...).root` before sending the card any money and before signing
+ * anything for it, a reclaim included.
+ *
+ * With a `cluster`, seeds of another cluster's card numbers match nothing.
  */
 export function matchCardAccountToMasterSeed(
   masterSeed32: Uint8Array,
@@ -511,6 +568,7 @@ export function matchCardAccountToMasterSeed(
 
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
+    if (opts?.cluster && !isClusterCardNonce(c.effectiveCardNonce, opts.cluster)) continue;
     const candId = matchesDerivedCardId({
       cardSeed: c.cardSeed,
       recoverySeed: c.recoverySeed,
@@ -583,6 +641,10 @@ export class PqSpendingCard {
   readonly recoveryRoot: Uint8Array;
   private _nextTap: number;
   private readonly tree: Uint8Array[];
+  /** The address of the card this signer belongs to, once it knows it. */
+  private cardAddress: string | null = null;
+  /** The one card address and destination the one-time recovery key signs. */
+  private reclaimTarget: string | null = null;
 
   private constructor(
     cardSeed: Uint8Array,
@@ -644,6 +706,37 @@ export class PqSpendingCard {
   }
 
   /**
+   * Ties this signer to the card opened with these terms: from here on it refuses to sign for any other card address,
+   * and to reclaim to any other account. The address is derived from this signer's own keys, so a card that carries the
+   * same id with somebody else's key is another address. Returns the address.
+   */
+  bindToCard(card: {
+    programId?: string;
+    assetKind: number;
+    mintKey: string | Uint8Array;
+    reclaimDest: string | Uint8Array;
+    inactivitySlots: bigint;
+  }): string {
+    const configHash = computeCardConfigHash({ ...card, wotsRoot: this.root, recoveryRoot: this.recoveryRoot });
+    const { address } = deriveCardPda(card.programId ?? DEFAULT_PROGRAM_ID, this.cardId, configHash);
+    const target = reclaimTargetOf(address, card.reclaimDest);
+    if ((this.cardAddress ?? address) !== address || (this.reclaimTarget ?? target) !== target) {
+      throw new Error("This card signer already belongs to another card");
+    }
+    this.cardAddress = address;
+    this.reclaimTarget = target;
+    return address;
+  }
+
+  private assertOwnCard(cardPda: Uint8Array): void {
+    if (this.cardAddress === null || base58Encode(cardPda) === this.cardAddress) return;
+    throw new Error(
+      `Nothing was signed: ${base58Encode(cardPda)} is not this card's address (${this.cardAddress}). ` +
+        "A card with another signing key, other terms or another program has its own address.",
+    );
+  }
+
+  /**
    * Advance `nextTap` monotonically (`max(local, chain)` — NEVER decreases!).
    * Calling `advanceMinTap(k)` signals that leaves `< k` are externally consumed / off-limits.
    * Do NOT call `advanceMinTap()` (or `DiscoveredSpendingCard.openSigner()`) from inside `persistNextTap`;
@@ -702,6 +795,7 @@ export class PqSpendingCard {
       const cardPda = pubkeyBytes(params.cardPda);
       const recipient = pubkeyBytes(params.recipient);
       const relayer = pubkeyBytes(params.relayer);
+      this.assertOwnCard(cardPda);
       if (!Number.isInteger(params.flags) || params.flags < 0 || params.flags > 0xff) {
         throw new RangeError(`Card flags out of u8 range: ${params.flags}`);
       }
@@ -809,6 +903,7 @@ export class PqSpendingCard {
       const dstAta = pubkeyBytes(params.dstAta);
       const routerProg = pubkeyBytes(params.routerProg);
       const boundPayer = pubkeyBytes(params.boundPayer);
+      this.assertOwnCard(cardPda);
       if (!Number.isInteger(params.flags) || (params.flags & ~0x07) !== 0) {
         throw new RangeError(`Card swap flags out of supported bitmask (0x00..0x07): ${params.flags}`);
       }
@@ -890,10 +985,26 @@ export class PqSpendingCard {
   /**
    * 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`).
    * Rebuilding from seed across any number of devices ALWAYS produces the exact same `576 B` signature.
+   *
+   * The recovery key may sign one message only. A card from `AudrenWallet.deriveSpendingCard` or `openSigner` signs only
+   * for its own address and `reclaimDest`; one built with `fromPersistedState` keeps to the first pair it signs for.
    */
   signReclaim(cardPda: string | Uint8Array, reclaimDest: string | Uint8Array): Uint8Array {
+    this.assertOwnCard(pubkeyBytes(cardPda));
+    const target = reclaimTargetOf(cardPda, reclaimDest);
+    if ((this.reclaimTarget ?? target) !== target) {
+      throw new Error(
+        "Nothing was signed: the recovery key of a card is a one-time key, and this one belongs to another card address " +
+          "or reclaim account. Reclaim the card to the reclaimDest it was opened with.",
+      );
+    }
+    this.reclaimTarget = target;
     return signCardColdReclaim(this.recoverySeed, this.cardId, cardPda, reclaimDest);
   }
+}
+
+function reclaimTargetOf(cardPda: string | Uint8Array, reclaimDest: string | Uint8Array): string {
+  return bytesToHex(pubkeyBytes(cardPda)) + bytesToHex(pubkeyBytes(reclaimDest));
 }
 
 /**

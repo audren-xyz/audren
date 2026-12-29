@@ -51,7 +51,7 @@
 use std::collections::HashMap;
 
 use audren_core::{
-    ACTIVE_CKPT_SIZE, ACTIVE_SLOTS, ASSET_VAULT_SIZE, CARD_ACCOUNT_SIZE,
+    ACTIVE_CKPT_SIZE, ACTIVE_SLOTS, ASSET_NATIVE_SOL, ASSET_VAULT_SIZE, CARD_ACCOUNT_SIZE,
     CHECKPOINT_RING_SIZE, CKPT_RING_CAP, CKPT_RING_HDR, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
     COMPACT_MEMO_HDR, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_CAP, CT_PAGE_HDR, CT_PAGE_SIZE, CT_REC_HDR,
     CT_REC_TOTAL, DEFAULT_PROGRAM_ID, DEFI_TICKET_SIZE, DOM_MAIL_CHAIN, DOM_MEMO_CHAIN,
@@ -66,7 +66,7 @@ use audren_core::{
     XWING_PK_LEN,
 };
 use audren_prover::{
-    build_full_base_pos, digest_from_bytes, digest_to_bytes, hash_imt_leaf, hash_imt_node,
+    build_full_base_pos, derive_asset_id, digest_from_bytes, digest_to_bytes, hash_imt_leaf, hash_imt_node,
     imt_active_depth, sha256_slices, Digest, HostSha256, ImtClient, Kb, RedundantForestClient,
     EMPTY_IMT_NODES, IMT_SHARDS, UNOCCUPIED_BASE_POS,
 };
@@ -459,6 +459,27 @@ impl ParsedAssetVault {
             deposit_attester: a32(data, 208),
         })
     }
+
+    /// `true` when this vault holds `mint` (32 zero bytes for native SOL) in `epoch`.
+    ///
+    /// A note, receipt or threshold proof names its token only by the 62-bit `asset_id`. A second
+    /// mint with the id of a well-known one takes about `2^62` hashes to find, and whoever registers
+    /// it first in an epoch owns that id there. The vault stores the full mint, so check it before
+    /// showing or accepting an amount as a named token. Read the vault from
+    /// [`crate::pda::asset_vault_pda`]`(program, epoch, derive_asset_id(mint))`, owned by the program;
+    /// when there is no such account, no note of that token exists in the epoch.
+    pub fn holds_mint(&self, epoch: u32, mint: &[u8; 32]) -> bool {
+        self.epoch == epoch
+            && self.mint_key == *mint
+            && (self.asset_kind == ASSET_NATIVE_SOL) == (*mint == [0u8; 32])
+            && self.asset_id == derive_asset_id(mint)
+    }
+}
+
+/// `true` when one of `vaults`, the on-chain vaults read for this check, holds `mint` in `epoch`
+/// ([`ParsedAssetVault::holds_mint`]). Without a vault for the mint the answer is `false`.
+pub fn asset_vaults_hold_mint(vaults: &[ParsedAssetVault], epoch: u32, mint: &[u8; 32]) -> bool {
+    vaults.iter().any(|vault| vault.holds_mint(epoch, mint))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1481,6 +1502,20 @@ pub(crate) mod test_support {
     }
 }
 
+/// An on-chain vault of `kind` with the asset id of `named` and the stored mint `stored`.
+#[cfg(test)]
+pub(crate) fn test_vault(epoch: u32, kind: u8, named: &[u8; 32], stored: &[u8; 32]) -> ParsedAssetVault {
+    let id = derive_asset_id(named);
+    let mut d = vec![0u8; ASSET_VAULT_SIZE];
+    d[0..8].copy_from_slice(&MAGIC_VAULT);
+    d[8..12].copy_from_slice(&epoch.to_le_bytes());
+    d[12..16].copy_from_slice(&id[0].0.to_le_bytes());
+    d[16..20].copy_from_slice(&id[1].0.to_le_bytes());
+    d[20] = kind;
+    d[32..64].copy_from_slice(stored);
+    ParsedAssetVault::parse(&d).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::*;
@@ -2064,5 +2099,18 @@ mod tests {
             &custom_pid, 0, &custom_chain.pool, &custom_chain.cfg, &lp, &mp, &cp, SnapshotFloors::default()
         ).is_ok());
         assert!(custom_chain.ledger(SnapshotFloors::default()).is_err());
+    }
+
+    #[test]
+    fn a_vault_vouches_only_for_the_mint_it_stores() {
+        let mint = [0x22u8; 32];
+        assert!(test_vault(3, 1, &mint, &mint).holds_mint(3, &mint));
+        assert!(!test_vault(3, 1, &mint, &mint).holds_mint(4, &mint), "a vault of another epoch");
+        // What a colliding mint looks like: the id of `mint`, another stored key.
+        assert!(!test_vault(3, 1, &mint, &[0x23; 32]).holds_mint(3, &mint));
+        assert!(!test_vault(3, 1, &[0x23; 32], &mint).holds_mint(3, &mint));
+        assert!(test_vault(0, 0, &[0; 32], &[0; 32]).holds_mint(0, &[0; 32]));
+        assert!(!test_vault(0, 1, &[0; 32], &[0; 32]).holds_mint(0, &[0; 32]));
+        assert!(!test_vault(0, 0, &mint, &mint).holds_mint(0, &mint));
     }
 }

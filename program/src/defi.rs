@@ -134,6 +134,9 @@ fn write_leaf_with_rollover(
 /// - `[nf_page1]` (REQUIRED, writable — sequential `NullifierPage(epoch, nf_count >> 8)`, lazy auto-init!)
 /// - `[nf_page2]` ONLY if `is_2in && (live_nf_count & 255) == 255`
 /// - `[proof_buf]` if `proof_in_acc`
+/// - `[dst_deposit_attester]` (signer) ONLY if `dst_vault.deposit_attester != 0`
+/// - `[src_deposit_attester]` (signer) ONLY if `src_vault.deposit_attester != 0` and the swap leaves input over. Not needed
+///   again when it is the destination's attester.
 #[inline(never)]
 pub(crate) fn ix_exec_via_escrow_masp(
     program_id: &Address,
@@ -369,6 +372,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let nf_idx1 = cur;
     cur += 1;
     let prf_idx = if proof_in_acc { let i = cur; cur += 1; Some(i) } else { None };
+    let dst_attester_idx = cur;
     if accounts.len() < cur {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -419,6 +423,8 @@ pub(crate) fn ix_exec_via_escrow_masp(
     {
         return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
     }
+    // The swap output enters the shared vault from outside, so it is a deposit like any other.
+    require_deposit_attester(accounts, dst_attester_idx, &dst_vm.deposit_attester)?;
 
     // 2. Strict Router Firewall
     let router_id = *accounts[16].address();
@@ -609,6 +615,11 @@ pub(crate) fn ix_exec_via_escrow_masp(
         &accounts[10], &accounts[8], &accounts[9], &accounts[12], &accounts[7],
         swap_in_amount, src_vm.decimals, &va_signer,
     )?;
+    // What the vault itself put into escrow (less any transfer fee): the most the leftover note may ever credit.
+    let funded_delta =
+        read_verified_token_balance(&accounts[12], &src_vm.tok_prog_key, &src_vm.mint_key, Some(&esc_key), true)?
+            .checked_sub(esc_src_bal_before)
+            .ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
     if let Some(fi) = fee_ata_idx {
         spl_transfer_checked(
             &accounts[10], &accounts[8], &accounts[9], &accounts[fi], &accounts[7],
@@ -637,30 +648,31 @@ pub(crate) fn ix_exec_via_escrow_masp(
     // 8. Exact-input OR Lossless Partial-Fill Re-Shielding (`EXEC_FLAG_REFUND_LEFTOVER`)!
     let esc_src_left =
         read_verified_token_balance(&accounts[12], &src_vm.tok_prog_key, &src_vm.mint_key, Some(&esc_key), true)?;
-    let unspent_input = esc_src_left.saturating_sub(esc_src_bal_before);
+    let unspent_input = esc_src_left.saturating_sub(esc_src_bal_before).min(funded_delta);
     if unspent_input > 0 && !refund_leftover {
         return Err(ProgramError::Custom(ERR_PARTIAL_FILL));
     }
     let mut refund_opt: Option<(Digest, u64)> = None;
-    if esc_src_left > 0 {
-        let sv_before = read_verified_token_balance(&accounts[8], &src_vm.tok_prog_key, &src_vm.mint_key, None, false)?;
-        spl_transfer_checked(
-            &accounts[10], &accounts[12], &accounts[9], &accounts[8], &accounts[11],
-            esc_src_left, src_vm.decimals, &esc_signer,
+    if unspent_input > 0 {
+        require_leftover_attester(accounts, dst_attester_idx, &src_vm.deposit_attester)?;
+        let net_refund = sweep_escrow_to_vault(
+            &accounts[10], &accounts[12], &accounts[9], &accounts[8], &accounts[11], &src_vm, unspent_input, &esc_signer,
         )?;
-        let sv_after = read_verified_token_balance(&accounts[8], &src_vm.tok_prog_key, &src_vm.mint_key, None, false)?;
-        let net_refund = sv_after.checked_sub(sv_before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
-        if refund_leftover && unspent_input > 0 {
-            if net_refund < src_vm.min_deposit_amount {
-                return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
-            }
-            record_vault_inflow_and_tvl(&mut accounts[6], net_refund, true)?;
-            let (r0, r1, r2) = amount_to_limbs(net_refund);
-            refund_opt = Some((hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id), net_refund));
-        } else {
-            // Tokens someone else left on the escrow account: swept into custody and counted, with no note.
-            record_vault_inflow_and_tvl(&mut accounts[6], net_refund, false)?;
+        if net_refund < src_vm.min_deposit_amount {
+            return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
         }
+        record_vault_inflow_and_tvl(&mut accounts[6], net_refund, true)?;
+        let (r0, r1, r2) = amount_to_limbs(net_refund);
+        refund_opt = Some((hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id), net_refund));
+    }
+    let stray_input = esc_src_left - unspent_input;
+    if stray_input > 0 {
+        // Tokens that did not come from the vault: swept into custody and counted, with no note. A note for them
+        // would be a deposit that skips the vault's attester.
+        let net_stray = sweep_escrow_to_vault(
+            &accounts[10], &accounts[12], &accounts[9], &accounts[8], &accounts[11], &src_vm, stray_input, &esc_signer,
+        )?;
+        record_vault_inflow_and_tvl(&mut accounts[6], net_stray, false)?;
     }
 
     let esc_dst_bal =
@@ -670,13 +682,9 @@ pub(crate) fn ix_exec_via_escrow_masp(
     }
 
     // 9. Sweep 100% of `esc_dst_bal` into `dst_vault_ata` -> compute zero-dust `dst_cm` ON-CHAIN!
-    let dv_before = read_verified_token_balance(&accounts[dst_vault_base + 1], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)?;
-    spl_transfer_checked(
-        &accounts[15], &accounts[13], &accounts[14], &accounts[dst_vault_base + 1], &accounts[11],
-        esc_dst_bal, dst_vm.decimals, &esc_signer,
+    let net_credit = sweep_escrow_to_vault(
+        &accounts[15], &accounts[13], &accounts[14], &accounts[dst_vault_base + 1], &accounts[11], &dst_vm, esc_dst_bal, &esc_signer,
     )?;
-    let dv_after = read_verified_token_balance(&accounts[dst_vault_base + 1], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)?;
-    let net_credit = dv_after.checked_sub(dv_before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
     if net_credit < min_out {
         return Err(ProgramError::Custom(ERR_SLIPPAGE));
     }
@@ -756,7 +764,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
 /// - `[3]`  `pool_config` (writable if `has_sb44`)
 /// - `[4]`  `imt_shard1` (writable)
 /// - `[5]`  `system_prog` (readonly)
-/// - `[6]`  `ticket_pda` (writable, PDA `["audren_dtkt", epoch, nf1]`, `416 B`)
+/// - `[6]`  `ticket_pda` (writable, PDA `["audren_dtkt", epoch, nf1]`, `480 B`)
 /// - `[7]`  `src_vault` (writable)
 /// - `[8]`  `src_vauth` (readonly)
 /// - `[9]`  `src_vault_ata` (writable)
@@ -767,7 +775,8 @@ pub(crate) fn ix_exec_via_escrow_masp(
 /// - `[14]` `escrow_dst_ata` (readonly, owned by `escrow_auth`)
 /// - `[15]` `dst_vault` (readonly)
 ///
-/// Tail: `[imt_shard2?]`, `[fee_ata?]`, `[leaf_page?]`, `[memo_page?]`, `[nf_page1]`, `[nf_page2?]`, `[proof_buf?]`
+/// Tail: `[ckpt_ring?]`, `[fee_ata?]`, `[leaf_page?]`, `[memo_page?]`, `[nf_page1]`, `[proof_buf?]`,
+/// `[dst_deposit_attester?]` (signer, ONLY if `dst_vault.deposit_attester != 0`)
 #[inline(never)]
 pub(crate) fn ix_open_defi_escrow(
     program_id: &Address,
@@ -1007,6 +1016,9 @@ pub(crate) fn ix_open_defi_escrow(
     if dst_vm.asset_kind != ASSET_SPL_TOKEN && dst_vm.asset_kind != ASSET_TOKEN_2022 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
+    // Checked again at settlement, where the deposit happens. Asking here too keeps a user from locking the input into
+    // a ticket that could then only be refunded.
+    require_deposit_attester(accounts, cur, &dst_vm.deposit_attester)?;
     if accounts[13].address() == accounts[14].address()
         || accounts[13].address() == accounts[9].address()
         || accounts[14].address() == accounts[9].address()
@@ -1014,6 +1026,17 @@ pub(crate) fn ix_open_defi_escrow(
         || accounts[14].address().as_ref() == dst_vm.canon_vault_key
     {
         return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
+    }
+    if let Some(fi) = fee_ata_idx {
+        // As on `0x05`. A fee paid into the ticket's own escrow or back into the vault would come back to nobody.
+        let fa = accounts[fi].address();
+        if fa == accounts[9].address()
+            || fa == accounts[13].address()
+            || fa == accounts[14].address()
+            || fa.as_ref() == dst_vm.canon_vault_key
+        {
+            return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
+        }
     }
     let esc_key: [u8; 32] = accounts[12].address().as_ref().try_into().unwrap();
     let esc_src_bal_before =
@@ -1220,7 +1243,9 @@ pub(crate) fn ix_open_defi_escrow(
 /// Optional tail:
 /// - `[leaf_page2]` ONLY if `mode == 0 && refund_leftover && (live_next_seq & 255) == 255`
 /// - `[memo_page2]` ONLY if `mode == 0 && (data[2] & 1) != 0`
-/// - If `mode == 0`: `[router_prog, router_accs[0..n_router]]`
+/// - If `mode == 0`: `[router_prog, router_accs[0..n_router]]`, then `[dst_deposit_attester]` (signer) ONLY if
+///   `dst_vault.deposit_attester != 0`, then `[src_deposit_attester]` (signer) ONLY if `src_vault.deposit_attester != 0`
+///   and the swap leaves input over. The timeout refund (`mode == 1`) never needs either.
 ///
 /// Data:
 /// - `mode == 0`: `[0x0E, 0, settle_flags(1), router_ix_data(...)]` (`settle_flags bit 0 = has_memo_page2`)
@@ -1362,6 +1387,7 @@ pub(crate) fn ix_settle_defi_escrow(
     ];
     let esc_signer = [Signer::from(&esc_seeds)];
     let start_page = live_next_seq >> 8;
+    let mut dst_side_open = true;
 
     if mode == 1 {
         // Permissionless Timeout Refund (`now_slot > expiry_slot`) — ALWAYS allowed + writes Dynamic Recovery Memo!
@@ -1370,45 +1396,63 @@ pub(crate) fn ix_settle_defi_escrow(
         }
         let esc_src_bal =
             read_verified_token_balance(&accounts[10], &src_vm.tok_prog_key, &src_vm.mint_key, Some(&esc_key), true)?;
-        if esc_src_bal > 0 {
-            let sv_before = read_verified_token_balance(&accounts[6], &src_vm.tok_prog_key, &src_vm.mint_key, None, false)?;
-            spl_transfer_checked(
-                &accounts[8], &accounts[10], &accounts[7], &accounts[6], &accounts[9],
-                esc_src_bal, src_vm.decimals, &esc_signer,
+        // The note gives back what the vault put into escrow, and no more. This path skips the pause, the TVL cap and the
+        // attester because it returns old value, so anything sent to the escrow since must not come back as a note.
+        let refundable = esc_src_bal.min(funded_delta);
+        if refundable > 0 {
+            let net_ref = sweep_escrow_to_vault(
+                &accounts[8], &accounts[10], &accounts[7], &accounts[6], &accounts[9], &src_vm, refundable, &esc_signer,
             )?;
-            let sv_after = read_verified_token_balance(&accounts[6], &src_vm.tok_prog_key, &src_vm.mint_key, None, false)?;
-            let net_ref = sv_after.checked_sub(sv_before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
             // Do NOT reject timeout refund on `min_deposit_amount` (T22 double-hop fee safety!).
-            if net_ref == 0 {
+            // A single unit is always eaten whole by a transfer fee, so waiting for a better fee would only keep the
+            // ticket and its rent locked: it closes without a note. Any larger amount waits.
+            if net_ref == 0 && refundable > 1 {
                 return Err(ProgramError::Custom(ERR_UNDER_CREDIT));
             }
-            record_vault_inflow_and_tvl(&mut accounts[5], net_ref, false)?;
-            let (r0, r1, r2) = amount_to_limbs(net_ref);
-            let refund_cm = hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id);
-            let gp = {
-                let (p_s, h_s) = accounts.split_at_mut(2);
-                append_note_to_masp(&mut p_s[1], &mut h_s[0], refund_cm)?
-            };
-            append_leaf_to_page(program_id, &mut accounts[16], epoch, gp, &refund_cm)?;
-            let (left, right) = accounts.split_at_mut(17);
-            append_defi_dyn_memo(
-                program_id, &mut left[3], &mut right[0], epoch, gp, true,
-                &rec_b.defi_nonce, &rec_b.vt_ref, &rec_b.mask_ref, net_ref, src_vm.asset_id,
-            )?;
+            if net_ref > 0 {
+                record_vault_inflow_and_tvl(&mut accounts[5], net_ref, false)?;
+                let (r0, r1, r2) = amount_to_limbs(net_ref);
+                let refund_cm = hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id);
+                let gp = {
+                    let (p_s, h_s) = accounts.split_at_mut(2);
+                    append_note_to_masp(&mut p_s[1], &mut h_s[0], refund_cm)?
+                };
+                append_leaf_to_page(program_id, &mut accounts[16], epoch, gp, &refund_cm)?;
+                let (left, right) = accounts.split_at_mut(17);
+                append_defi_dyn_memo(
+                    program_id, &mut left[3], &mut right[0], epoch, gp, true,
+                    &rec_b.defi_nonce, &rec_b.vt_ref, &rec_b.mask_ref, net_ref, src_vm.asset_id,
+                )?;
+            }
         }
-        let esc_dst_bal =
-            read_verified_token_balance(&accounts[11], &dst_vm.tok_prog_key, &dst_vm.mint_key, Some(&esc_key), true)?;
-        if esc_dst_bal > 0 {
-            // Tokens someone else left on the destination escrow account: swept into custody and counted, with no note.
-            let dv_before = read_verified_token_balance(&accounts[13], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)?;
-            spl_transfer_checked(
-                &accounts[15], &accounts[11], &accounts[14], &accounts[13], &accounts[9],
-                esc_dst_bal, dst_vm.decimals, &esc_signer,
+        let stray_src = esc_src_bal - refundable;
+        if stray_src > 0 {
+            // Tokens someone sent to the source escrow account: swept into custody and counted, with no note.
+            let net_stray = sweep_escrow_to_vault(
+                &accounts[8], &accounts[10], &accounts[7], &accounts[6], &accounts[9], &src_vm, stray_src, &esc_signer,
             )?;
-            let dv_after = read_verified_token_balance(&accounts[13], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)?;
-            let net_swept = dv_after.checked_sub(dv_before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
-            record_vault_inflow_and_tvl(&mut accounts[12], net_swept, false)?;
+            record_vault_inflow_and_tvl(&mut accounts[5], net_stray, false)?;
         }
+        // The issuer of the DESTINATION mint can freeze this escrow account, or the pool's own vault account. That must
+        // never hold back the refund of the source asset, so a destination side that cannot move is left where it is.
+        // All it can hold is what strangers sent there, plus its rent.
+        let esc_dst_readable =
+            read_verified_token_balance(&accounts[11], &dst_vm.tok_prog_key, &dst_vm.mint_key, Some(&esc_key), true);
+        dst_side_open = match esc_dst_readable {
+            Ok(0) => true,
+            Ok(esc_dst_bal)
+                if read_verified_token_balance(&accounts[13], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)
+                    .is_ok() =>
+            {
+                // Tokens someone else left on the destination escrow account: swept into custody and counted, with no note.
+                let net_swept = sweep_escrow_to_vault(
+                    &accounts[15], &accounts[11], &accounts[14], &accounts[13], &accounts[9], &dst_vm, esc_dst_bal, &esc_signer,
+                )?;
+                record_vault_inflow_and_tvl(&mut accounts[12], net_swept, false)?;
+                true
+            }
+            _ => false,
+        };
     } else {
         if now_slot > expiry_slot {
             return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
@@ -1432,6 +1476,8 @@ pub(crate) fn ix_settle_defi_escrow(
         }
         if let Some(li2) = leaf_idx2 { if !accounts[li2].is_writable() { return Err(ProgramError::Custom(ERR_LEAF_PAGE)); } }
         if let Some(mi2) = memo_idx2 { if !accounts[mi2].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
+        // The swap output enters the shared vault from outside, so it is a deposit like any other.
+        require_deposit_attester(accounts, router_accs_base + n_router, &dst_vm.deposit_attester)?;
 
         let router_id = *accounts[router_prog_idx].address();
         if router_id.as_ref() != router_prog_key || &router_id == program_id || router_id == pinocchio_system::ID {
@@ -1494,30 +1540,31 @@ pub(crate) fn ix_settle_defi_escrow(
         let esc_src_left =
             read_verified_token_balance(&accounts[10], &src_vm.tok_prog_key, &src_vm.mint_key, Some(&esc_key), true)?;
         let spent_by_router = esc_src_pre_cpi.saturating_sub(esc_src_left);
-        let unspent_input = funded_delta.saturating_sub(spent_by_router);
+        let unspent_input = funded_delta.saturating_sub(spent_by_router).min(esc_src_left);
         if unspent_input > 0 && !refund_leftover {
             return Err(ProgramError::Custom(ERR_PARTIAL_FILL));
         }
         let mut refund_opt: Option<(Digest, u64)> = None;
-        if esc_src_left > 0 {
-            let sv_before = read_verified_token_balance(&accounts[6], &src_vm.tok_prog_key, &src_vm.mint_key, None, false)?;
-            spl_transfer_checked(
-                &accounts[8], &accounts[10], &accounts[7], &accounts[6], &accounts[9],
-                esc_src_left, src_vm.decimals, &esc_signer,
+        if unspent_input > 0 {
+            require_leftover_attester(accounts, router_accs_base + n_router, &src_vm.deposit_attester)?;
+            let net_ref = sweep_escrow_to_vault(
+                &accounts[8], &accounts[10], &accounts[7], &accounts[6], &accounts[9], &src_vm, unspent_input, &esc_signer,
             )?;
-            let sv_after = read_verified_token_balance(&accounts[6], &src_vm.tok_prog_key, &src_vm.mint_key, None, false)?;
-            let net_ref = sv_after.checked_sub(sv_before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
-            if refund_leftover && unspent_input > 0 {
-                if net_ref < src_vm.min_deposit_amount {
-                    return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
-                }
-                record_vault_inflow_and_tvl(&mut accounts[5], net_ref, true)?;
-                let (r0, r1, r2) = amount_to_limbs(net_ref);
-                refund_opt = Some((hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id), net_ref));
-            } else {
-                // Tokens someone else left on the escrow account: swept into custody and counted, with no note.
-                record_vault_inflow_and_tvl(&mut accounts[5], net_ref, false)?;
+            if net_ref < src_vm.min_deposit_amount {
+                return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
             }
+            record_vault_inflow_and_tvl(&mut accounts[5], net_ref, true)?;
+            let (r0, r1, r2) = amount_to_limbs(net_ref);
+            refund_opt = Some((hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id), net_ref));
+        }
+        let stray_input = esc_src_left - unspent_input;
+        if stray_input > 0 {
+            // Tokens that did not come from the vault: swept into custody and counted, with no note. A note for them
+            // would be a deposit that skips the vault's attester.
+            let net_stray = sweep_escrow_to_vault(
+                &accounts[8], &accounts[10], &accounts[7], &accounts[6], &accounts[9], &src_vm, stray_input, &esc_signer,
+            )?;
+            record_vault_inflow_and_tvl(&mut accounts[5], net_stray, false)?;
         }
 
         let esc_dst_bal =
@@ -1525,13 +1572,9 @@ pub(crate) fn ix_settle_defi_escrow(
         if esc_dst_bal <= esc_dst_bal_before {
             return Err(ProgramError::Custom(ERR_SLIPPAGE));
         }
-        let dv_before = read_verified_token_balance(&accounts[13], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)?;
-        spl_transfer_checked(
-            &accounts[15], &accounts[11], &accounts[14], &accounts[13], &accounts[9],
-            esc_dst_bal, dst_vm.decimals, &esc_signer,
+        let net_credit = sweep_escrow_to_vault(
+            &accounts[15], &accounts[11], &accounts[14], &accounts[13], &accounts[9], &dst_vm, esc_dst_bal, &esc_signer,
         )?;
-        let dv_after = read_verified_token_balance(&accounts[13], &dst_vm.tok_prog_key, &dst_vm.mint_key, None, false)?;
-        let net_credit = dv_after.checked_sub(dv_before).ok_or(ProgramError::Custom(ERR_UNDER_CREDIT))?;
         if net_credit < min_out {
             return Err(ProgramError::Custom(ERR_SLIPPAGE));
         }
@@ -1573,8 +1616,10 @@ pub(crate) fn ix_settle_defi_escrow(
     // Harvest T22 fees + close BOTH escrow ATAs + close `DefiTicket` (100% rent reclaimed to `payer`!)
     t22_harvest_if_withheld(&accounts[8], &accounts[7], &accounts[10])?;
     spl_close_account(&accounts[8], &accounts[10], &accounts[0], &accounts[9], &esc_signer)?;
-    t22_harvest_if_withheld(&accounts[15], &accounts[14], &accounts[11])?;
-    spl_close_account(&accounts[15], &accounts[11], &accounts[0], &accounts[9], &esc_signer)?;
+    if dst_side_open {
+        t22_harvest_if_withheld(&accounts[15], &accounts[14], &accounts[11])?;
+        spl_close_account(&accounts[15], &accounts[11], &accounts[0], &accounts[9], &esc_signer)?;
+    }
     let (left, right) = accounts.split_at_mut(4);
     close_program_account(&mut right[0], &mut left[0])?;
     Ok(())

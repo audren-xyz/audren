@@ -216,31 +216,59 @@ function isPlainAscii(text: string): boolean {
 }
 
 const REGISTRY_TOKENS = [...WELL_KNOWN_TOKENS_MAINNET, ...WELL_KNOWN_TOKENS_DEVNET];
+
+/** @internal Decimals of a registry token. A mint's decimals never change, so they win over what an RPC reports. */
+export function registryDecimals(mint: string | undefined): number | undefined {
+  return REGISTRY_TOKENS.find((t) => t.mint === mint)?.decimals;
+}
+
 const RESERVED_SYMBOL_TEXT = [...REGISTRY_TOKENS.map((t) => t.symbol), "SOL", "WSOL", "USDC", "USDT"];
 const RESERVED_NAME_TEXT = [...REGISTRY_TOKENS.map((t) => t.name), "Wrapped SOL", "USD Coin", "Tether"];
 const labelWords = (text: string): string[] => text.split(/[^A-Za-z0-9]+/).filter((w) => w !== "");
 
 /** Every registry symbol and name, folded: a label equal to one of them is reserved. */
-const RESERVED_TOKEN_LABELS: ReadonlySet<string> = new Set([...RESERVED_SYMBOL_TEXT, ...RESERVED_NAME_TEXT].map(foldTokenLabel));
+const RESERVED_TOKEN_LABELS = [...new Set([...RESERVED_SYMBOL_TEXT, ...RESERVED_NAME_TEXT].map(foldTokenLabel))];
 /** Registry symbols, folded: reserved as any single word of a label ("Real USDC", "USDC.e"). */
-const RESERVED_TOKEN_SYMBOLS: ReadonlySet<string> = new Set(RESERVED_SYMBOL_TEXT.map(foldTokenLabel));
+const RESERVED_TOKEN_SYMBOLS = [...new Set(RESERVED_SYMBOL_TEXT.map(foldTokenLabel))];
 /** Registry names of two or more words, folded: reserved as a run of words inside a label ("USD Coin (Official)"). */
-const RESERVED_TOKEN_PHRASES: ReadonlySet<string> = new Set(RESERVED_NAME_TEXT.filter((n) => labelWords(n).length >= 2).map(foldTokenLabel));
+const RESERVED_TOKEN_PHRASES = [...new Set(RESERVED_NAME_TEXT.filter((n) => labelWords(n).length >= 2).map(foldTokenLabel))];
 
-/** True when a creator-chosen label reuses a registry label: whole, as a word (symbols), or as a run of words (names). */
+/** Characters that pass for a letter of a registry label: "S0L", "U5DC", "So1ana", "WlF" with a small L. */
+const PASSES_FOR: Readonly<Record<string, string>> = { "0": "O", "1": "IL", "5": "S", "8": "B", l: "I" };
+
+/** True when `text`, folded or read by its look-alike characters, is one of the folded `labels`. */
+function readsLikeOneOf(text: string, labels: readonly string[]): boolean {
+  const chars = text.normalize("NFKC").replace(/[^A-Za-z0-9]/g, "");
+  // A capital I looks like a small L ("SoIana"), but not like the L of an all-capital label: "SOI" is no "SOL".
+  const hasSmallLetters = /[a-z]/.test(chars);
+  return labels.some(
+    (label) =>
+      label.length === chars.length &&
+      [...chars].every(
+        (c, i) =>
+          c.toUpperCase() === label[i] || PASSES_FOR[c]?.includes(label[i]) || (c === "I" && label[i] === "L" && hasSmallLetters),
+      ),
+  );
+}
+
+/**
+ * True when a creator-chosen label reuses a registry label, or one that looks like it: whole, as a word (symbols), or as
+ * a run of words (names).
+ */
 function borrowsRegistryLabel(text: string): boolean {
   if (text === "") return false;
-  if (RESERVED_TOKEN_LABELS.has(foldTokenLabel(text))) return true;
-  const words = labelWords(text).map(foldTokenLabel);
-  if (words.some((w) => RESERVED_TOKEN_SYMBOLS.has(w))) return true;
+  if (readsLikeOneOf(text, RESERVED_TOKEN_LABELS)) return true;
+  const words = labelWords(text);
+  if (words.some((w) => readsLikeOneOf(w, RESERVED_TOKEN_SYMBOLS))) return true;
   for (let from = 0; from < words.length; from++) {
     let run = words[from];
     for (let to = from + 1; to < words.length; to++) {
       run += words[to];
-      if (RESERVED_TOKEN_PHRASES.has(run)) return true;
+      if (readsLikeOneOf(run, RESERVED_TOKEN_PHRASES)) return true;
     }
   }
-  return false;
+  // "U$DC": a dollar sign is also read as an S. A plain "$" in front of a symbol was ignored above.
+  return text.includes("$") && borrowsRegistryLabel(text.replaceAll("$", "S"));
 }
 
 /**
@@ -249,8 +277,8 @@ function borrowsRegistryLabel(text: string): boolean {
  * A mint in the curated registry gets the registry's label and `verified: true`. Any other mint's
  * symbol and name are text its creator chose, so each is kept only when it cannot be mistaken for a
  * registry token: a label that matches a registry symbol or name, contains a registry symbol as a
- * word or a multi-word registry name as a run of words (ignoring case, spacing and punctuation), or
- * that contains anything other than printable ASCII (letters from other scripts and
+ * word or a multi-word registry name as a run of words (ignoring case, spacing and punctuation, and
+ * reading 0 as O, 1 as I or L, 5 and $ as S, 8 as B), or that contains anything other than printable ASCII (letters from other scripts and
  * combining marks can look identical to a registry label), is replaced by the shortened mint address.
  * The two are judged one by one: a staked-SOL token called "jupSOL" keeps that symbol although its
  * name, "Jupiter Staked SOL", is not shown. Without a symbol to show, the name is not shown either.

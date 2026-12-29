@@ -6,13 +6,13 @@ export function CardIssuerFee({ estimate, decimals, symbol, destination }: {
   estimate: ReturnType<typeof cardIssuerEstimate>;
   decimals: number;
   symbol: string;
-  destination: "Card" | "Recipient";
+  destination: "Card" | "Recipient" | "Vault";
 }) {
   if (!estimate || estimate.error) return null;
   return (
     <span className="direct-cost" role="status">
       Issuer fee ({(estimate.bps / 100).toFixed(2)}%) {formatBalance(estimate.fee, decimals)} {symbol}.{" "}
-      <strong>Estimated {destination === "Card" ? "Card" : "recipient"} credit {formatBalance(estimate.net, decimals)} {symbol}</strong>
+      <strong>Estimated {destination === "Recipient" ? "recipient" : destination} credit {formatBalance(estimate.net, decimals)} {symbol}</strong>
     </span>
   );
 }

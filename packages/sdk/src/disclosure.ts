@@ -37,6 +37,7 @@ import {
   bytesToHex,
   deriveAssetId,
   hexToBytes,
+  isByteArray,
   isPubkeyString,
   isTxSignature,
   parseU64Decimal,
@@ -57,18 +58,25 @@ import {
   type AssetIdKb,
   type DigestKb,
 } from "./poseidon2.js";
+import { remoteErrorText } from "./http.js";
 import type { AudrenWasmProver } from "./prover-entry.js";
 import {
+  assetMintProblem,
+  assetVaultAddresses,
   buildFullBasePos,
   computeForestSnapshotHash,
+  parseAssetVaultAccounts,
   parseImtShard,
   parseMaspPool,
   parseStealthDir,
+  readAssetVaults,
   verifyImtNonMembershipBytes,
+  type AssetVaultMint,
   type AudrenInputWitness,
   type AudrenLedgerState,
   type GmaRpcAccountReader,
   type ImtClient,
+  type ParsedAssetVault,
 } from "./trees.js";
 import { decodeInvRefUtf8, normalizeInvRef } from "./xwing.js";
 import {
@@ -248,10 +256,29 @@ function checkReceiptPreimage(
  * (`trust.onChainLeafCm`). One of the two is required — without an on-chain anchor a receipt proves
  * nothing, so the result is `ok: false`.
  *
+ * `trust.assetVaults` is required too: the commitment names the token only by a 62-bit id, and the
+ * on-chain `AssetVault` of the receipt's mint (`readAssetVaults`) is what shows that the note holds
+ * that mint and not a worthless one with the same id. `verifyPaymentReceiptOnChain` reads all of this itself.
+ *
  * `invRefHex`, `txSignature` and `createdAtMs` are sender-supplied annotations. They are not part of
  * the commitment and are NOT verified by this function.
  */
 export function verifyPaymentReceipt(
+  receipt: PaymentReceiptEnvelope,
+  trust: ReceiptExpectations & {
+    ledger?: AudrenLedgerState;
+    onChainLeafCm?: Uint8Array;
+    assetVaults?: readonly AssetVaultMint[];
+  },
+): { ok: boolean; survivedSpend: boolean; reason?: string } {
+  const anchored = checkReceiptAnchor(receipt, trust);
+  if (!anchored.ok) return anchored;
+  const problem = assetMintProblem(trust.assetVaults, receipt.epoch, receipt.mint);
+  return problem ? { ok: false, survivedSpend: false, reason: problem } : anchored;
+}
+
+/** Whether the receipt's commitment is on-chain. Says nothing yet about which mint its asset id stands for. */
+function checkReceiptAnchor(
   receipt: PaymentReceiptEnvelope,
   trust: ReceiptExpectations & { ledger?: AudrenLedgerState; onChainLeafCm?: Uint8Array },
 ): { ok: boolean; survivedSpend: boolean; reason?: string } {
@@ -282,7 +309,7 @@ export function verifyPaymentReceipt(
 
 // =============================================================================
 // Scoped Single-Transaction View Key (`audtx1…`, BIP-350 Bech32m)
-// Proves 1 specific payment on Solana with ZERO balance or other-TX visibility!
+// Proves 1 specific payment on Solana without showing the balance; names the vault's `ownerPk`
 // =============================================================================
 
 const TX_VIEW_BASE_LEN = 114;
@@ -308,7 +335,10 @@ function codeToCluster(code: number): string | null {
  *
  * Security boundary: contains ONLY `(cluster, epoch, globalPos, amount, mint, ownerPk, rho, [invRef, txSignature, programId])`
  * — NEVER `spendSk` and NEVER `nk`. An auditor with `audtx1…` can verify this exact single payment directly against
- * Solana's `LeafPage` PDA, and learns ZERO about any other payment, Vault balance, or when the note is spent.
+ * Solana's `LeafPage` PDA. It does not learn the balance, the vault's private payments, or when the note is spent.
+ *
+ * The key does carry `ownerPk`, which stays the same for the whole vault. Public deposits (`0x03`) publish it with their
+ * amount, and every other receipt of the vault names it too, so the holder can tell that those belong to the same vault.
  */
 export function encodeTxViewKey(receipt: PaymentReceiptEnvelope): string {
   if (!receipt || receipt.version !== PAYMENT_RECEIPT_VERSION) {
@@ -491,7 +521,7 @@ export interface OnChainReceiptVerification {
   isNativeSol?: boolean;
   isWrappedSol?: boolean;
   symbol?: string;
-  /** Verified canonical mint (Native SOL, WSOL, or trusted registry match). `false` for unverified custom mints. */
+  /** Native SOL, WSOL or a registry token whose on-chain mint agrees with the registry. `false` for unverified custom mints. */
   verifiedToken?: boolean;
   /** `false` when Solana RPC mint metadata could not be fetched (never guesses 6 decimals!). */
   metadataAvailable?: boolean;
@@ -506,31 +536,43 @@ export interface OnChainReceiptVerification {
   survivedSpend: boolean;
 }
 
-async function resolveExpectedRecipientOwnerPkHex(
+/**
+ * The owner key behind a recipient, and its encryption key where the address or its `StealthDir` entry states one.
+ * `needEncryptionKey` also looks up the entry an `aud1…` address points to, and fails when that cannot be read.
+ *
+ * @internal
+ */
+export async function resolveExpectedRecipient(
   expectedRecipientAddress: string,
   programId: string,
   rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
   commitment: string,
-): Promise<{ ok: true; ownerPkHex: string } | { ok: false; error: string }> {
+  needEncryptionKey = false,
+): Promise<{ ok: true; ownerPkHex: string; xwingPk?: Uint8Array } | { ok: false; error: string }> {
   const trimmed = expectedRecipientAddress.trim();
   const full = decodeFullAddress(trimmed);
-  if (full) return { ok: true, ownerPkHex: bytesToHex(full.spendPk) };
-  const compact = decodeCompactAddress(trimmed);
-  if (compact) return { ok: true, ownerPkHex: bytesToHex(compact.spendPk) };
+  if (full) return { ok: true, ownerPkHex: bytesToHex(full.spendPk), xwingPk: full.xwingPk };
   if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return { ok: true, ownerPkHex: trimmed.toLowerCase() };
-  if (isPubkeyString(trimmed)) {
-    try {
-      const dirAcc = await rpc.getAccountInfo(stealthDirPda(programId, trimmed).address, commitment);
-      if (!dirAcc || dirAcc.owner !== programId) {
-        return { ok: false, error: `No registered Audren StealthDir found for Solana address ${trimmed}` };
-      }
-      return { ok: true, ownerPkHex: bytesToHex(digestToBytes(parseStealthDir(dirAcc.data).ownerPk)) };
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      return { ok: false, error: `Could not read the Audren StealthDir of Solana address ${trimmed}: ${reason}` };
-    }
+  const compact = decodeCompactAddress(trimmed);
+  if (compact && !needEncryptionKey) return { ok: true, ownerPkHex: bytesToHex(compact.spendPk) };
+  if (!compact && !isPubkeyString(trimmed)) {
+    return { ok: false, error: "Expected recipient must be an aud1…, audpq1…, registered Solana address, or 64-hex ownerPk" };
   }
-  return { ok: false, error: "Expected recipient must be an aud1…, audpq1…, registered Solana address, or 64-hex ownerPk" };
+  const solanaAddress = compact ? base58Encode(compact.kemId) : trimmed;
+  try {
+    const dirAcc = await rpc.getAccountInfo(stealthDirPda(programId, solanaAddress).address, commitment);
+    if (!dirAcc || dirAcc.owner !== programId) {
+      return { ok: false, error: `No registered Audren StealthDir found for Solana address ${solanaAddress}` };
+    }
+    const dir = parseStealthDir(dirAcc.data);
+    const ownerPkHex = bytesToHex(digestToBytes(dir.ownerPk));
+    if (compact && bytesToHex(compact.spendPk) !== ownerPkHex) {
+      return { ok: false, error: `The Audren StealthDir of Solana address ${solanaAddress} now names another vault than this aud1… address` };
+    }
+    return { ok: true, ownerPkHex, xwingPk: dir.xwingPk };
+  } catch (err) {
+    return { ok: false, error: `Could not read the Audren StealthDir of Solana address ${solanaAddress}: ${remoteErrorText(err)}` };
+  }
 }
 
 interface ResolvedMintDisplayMeta {
@@ -580,12 +622,14 @@ async function resolveMintDisplayMeta(
   const wk = lookupWellKnownToken(mint, cluster === "devnet" ? "devnet" : "mainnet-beta");
   const isTrustedRegistry = Boolean(wk?.verified);
   let onChainDecimals: number | undefined;
+  let onChainTokenProgram: string | undefined;
   let embeddedSymbol: string | undefined;
   try {
     const acc = await rpc.getAccountInfo(mint, commitment);
     if (acc && acc.data.length >= 82) {
       const parsed = parseMintAccountData(mint, acc.owner, acc.data);
       onChainDecimals = parsed.decimals;
+      onChainTokenProgram = acc.owner;
       embeddedSymbol = parsed.embeddedSymbol;
     }
   } catch {
@@ -593,13 +637,23 @@ async function resolveMintDisplayMeta(
   }
 
   if (isTrustedRegistry && wk) {
+    // A mint's decimals and token program never change, so an answer that differs from the registry is a wrong answer.
+    const agrees =
+      onChainDecimals === undefined || (onChainDecimals === wk.decimals && onChainTokenProgram === wk.tokenProgram);
     return {
       isNativeSol: false,
       isWrappedSol: false,
       symbol: wk.symbol,
-      decimals: onChainDecimals ?? wk.decimals,
-      verifiedToken: true,
+      decimals: wk.decimals,
+      verifiedToken: agrees,
       metadataAvailable: true,
+      ...(agrees
+        ? {}
+        : {
+            metadataWarning:
+              `The RPC describes ${wk.symbol} (${mint}) with other decimals or another token program than the token registry. ` +
+              "The amount shown uses the registry's decimals; check it against another RPC before you rely on it.",
+          }),
     };
   }
 
@@ -656,7 +710,7 @@ function extractVerifiedLeafFromPage(
 
 /**
  * Verify a single-transaction disclosure (`audtx1…` Scoped TX View Key, `#verify=audtx1…` URL, or `PaymentReceiptEnvelope` JSON)
- * directly against Solana consensus via direct RPC reads (`LeafPage` PDA + mint metadata + optional `StealthDir`; zero Gateway, zero full-pool sync!).
+ * directly against Solana consensus via direct RPC reads (`LeafPage` PDA + the token's `AssetVault` + mint metadata + optional `StealthDir`; zero Gateway, zero full-pool sync!).
  *
  * Security: ALWAYS pins `expectedProgramId` to `opts?.expectedProgramId ?? DEFAULT_PROGRAM_ID` so a spoofed custom
  * `programId` inside an untrusted `audtx1…` key can NEVER verify unless the caller explicitly opts in.
@@ -746,7 +800,7 @@ export async function verifyPaymentReceiptOnChain(
     };
   }
 
-  const onchainCheck = verifyPaymentReceipt(receipt, {
+  const onchainCheck = checkReceiptAnchor(receipt, {
     onChainLeafCm: extracted.leafCm,
     expectedCluster: opts?.expectedCluster,
     expectedProgramId,
@@ -766,12 +820,27 @@ export async function verifyPaymentReceiptOnChain(
     };
   }
 
-  const [meta, recipientRes] = await Promise.all([
+  const [assetVaults, meta, recipientRes] = await Promise.all([
+    readAssetVaults(rpc, { programId: expectedProgramId, epoch: receipt.epoch, mints: [receipt.mint], commitment }),
     resolveMintDisplayMeta(receipt.mint, receipt.cluster, rpc, commitment),
     recipientChecked
-      ? resolveExpectedRecipientOwnerPkHex(opts!.expectedRecipientAddress!, expectedProgramId, rpc, commitment)
+      ? resolveExpectedRecipient(opts!.expectedRecipientAddress!, expectedProgramId, rpc, commitment)
       : Promise.resolve(null),
   ]);
+  const mintProblem = assetMintProblem(assetVaults, receipt.epoch, receipt.mint);
+  if (mintProblem) {
+    return {
+      ok: false,
+      survivedSpend: false,
+      recipientChecked,
+      receipt,
+      leafPageAddress: leafPageAddr,
+      leafPageId: pageId,
+      localSlot,
+      verifiedToken: false,
+      reason: mintProblem,
+    };
+  }
 
   let recipientMatches: boolean | undefined;
   let recipientCheckError: string | undefined;
@@ -864,7 +933,7 @@ export interface OnChainBundleVerification extends SelectiveDisclosureBundleVeri
 
 /**
  * Verify a Multi-TX `SelectiveDisclosureBundle` (`audren-disclosure-bundle/v1`) directly against Solana RPC
- * by fetching ONLY the unique `LeafPage` PDA(s) (batched up to 100/call) + unique mint metadata (zero Gateway, zero full-pool sync!).
+ * by fetching ONLY the unique `LeafPage` PDA(s) (batched up to 100/call) + the `AssetVault` and metadata of each token (zero Gateway, zero full-pool sync!).
  *
  * Security: ALWAYS pins `expectedProgramId` to `opts?.expectedProgramId ?? DEFAULT_PROGRAM_ID`.
  */
@@ -922,7 +991,7 @@ export async function verifySelectiveDisclosureBundleOnChain(
 
   let expectedRecipientOwnerPkHex: string | undefined;
   if (recipientChecked && opts?.expectedRecipientAddress) {
-    const resolved = await resolveExpectedRecipientOwnerPkHex(
+    const resolved = await resolveExpectedRecipient(
       opts.expectedRecipientAddress,
       programId,
       rpc,
@@ -984,13 +1053,23 @@ export async function verifySelectiveDisclosureBundleOnChain(
     if (!extracted.ok) {
       return fail(`${extracted.reason} (receipt #${i})`, i);
     }
-    const check = verifyPaymentReceipt(r, {
+    const check = checkReceiptAnchor(r, {
       onChainLeafCm: extracted.leafCm,
       ...bundleExpect,
     });
     if (!check.ok) {
       return fail(check.reason ?? `On-chain commitment mismatch at receipt #${i}`, i);
     }
+  }
+
+  const assetVaults: ParsedAssetVault[] = [];
+  for (const epoch of new Set(bundle.receipts.map((r) => r.epoch))) {
+    const mints = bundle.receipts.filter((r) => r.epoch === epoch).map((r) => r.mint);
+    assetVaults.push(...(await readAssetVaults(rpc, { programId, epoch, mints, commitment })));
+  }
+  for (let i = 0; i < bundle.receipts.length; i++) {
+    const problem = assetMintProblem(assetVaults, bundle.receipts[i].epoch, bundle.receipts[i].mint);
+    if (problem) return fail(`${problem} (receipt #${i})`, i);
   }
 
   // Resolve display metadata for every unique mint in the bundle
@@ -1105,12 +1184,14 @@ export function createSelectiveDisclosureBundle(params: {
 /**
  * Verifies every receipt of a bundle against a ledger the caller synced and verified from Solana.
  * `trust.ledger` is required: without it no receipt has an on-chain anchor and the result is `ok: false`.
+ * So is `trust.assetVaults`, the on-chain vaults of the receipts' mints (`readAssetVaults`); see `verifyPaymentReceipt`.
  * The bundle `label` and each receipt's `invRefHex` / `txSignature` are sender-supplied text, not verified.
  */
 export function verifySelectiveDisclosureBundle(
   bundle: SelectiveDisclosureBundle,
   trust: {
     ledger?: AudrenLedgerState;
+    assetVaults?: readonly AssetVaultMint[];
     expectedCluster?: string;
     expectedProgramId?: string;
     expectedMint?: string;
@@ -1213,6 +1294,11 @@ export interface ImtShardSnapshot {
   root: Uint8Array; // 32 B
 }
 
+/**
+ * The pool and the nullifier shards of a proof's notes as of ONE moment, `slot`. All of it must come from one read
+ * (`fetchFinalizedPoolSnapshot`) or one synced ledger: with a shard from before a spend and a pool from after it, a spent
+ * note and its change both look like current holdings.
+ */
 export interface PermissionSnapshot {
   slot: bigint;
   epoch: number;
@@ -1378,9 +1464,64 @@ export interface Mode3Expectations {
 }
 
 /**
+ * Copies a presented proof, reading each field once, and returns `null` unless every field has the type it claims. The
+ * proof system sees the bytes while the spent checks see the JavaScript values, so a value that is not a real
+ * `Uint8Array` of the right length could mean one note to the first and another, or none, to the second.
+ */
+function readThresholdProof(presented: ThresholdBalanceProof): ThresholdBalanceProof | null {
+  if (!presented || typeof presented !== "object") return null;
+  const { suiteId, programId, epoch, expiresAtSlot, scopeId, threshold, proofBytes, assetId } = presented;
+  const nf2 = presented.nf2 ?? undefined;
+  const imtProof2 = presented.imtProof2 ?? undefined;
+  if (suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_2IN_UNION) return null;
+  const hasSecondNote = suiteId === SUITE_2IN_UNION;
+  if ((nf2 !== undefined) !== hasSecondNote || (imtProof2 !== undefined) !== hasSecondNote) return null;
+  if (typeof programId !== "string" || !isU32(epoch) || !isU32(scopeId)) return null;
+  if (typeof expiresAtSlot !== "bigint" || typeof threshold !== "bigint") return null;
+  if (!Array.isArray(assetId) || !isU32(assetId[0]) || !isU32(assetId[1])) return null;
+
+  const bytes = (value: unknown, length: number): Uint8Array | null =>
+    isByteArray(value, length) ? new Uint8Array(value) : null;
+  const anyLength = (value: Uint8Array | undefined): Uint8Array | null => bytes(value, value?.length ?? 0);
+  const imtProof = (p: ImtNonMembershipProof | undefined): ImtNonMembershipProof | null => {
+    if (!p || typeof p !== "object") return null;
+    const { shardId, nextIdx } = p;
+    const witnessBytes = anyLength(p.witnessBytes);
+    return isU32(shardId) && isU32(nextIdx) && witnessBytes ? { shardId, nextIdx, witnessBytes } : null;
+  };
+  const proof = {
+    proofBytes: anyLength(proofBytes),
+    nf1: bytes(presented.nf1, 32),
+    cmSurplus: bytes(presented.cmSurplus, 32),
+    verifierId: bytes(presented.verifierId, 32),
+    challenge: bytes(presented.challenge, 32),
+    imtProof1: imtProof(presented.imtProof1),
+    ...(hasSecondNote ? { nf2: bytes(nf2, 32), imtProof2: imtProof(imtProof2) } : {}),
+  };
+  if (Object.values(proof).some((v) => v === null)) return null;
+  return {
+    ...(proof as Pick<ThresholdBalanceProof, "proofBytes" | "nf1" | "cmSurplus" | "verifierId" | "challenge" | "imtProof1" | "nf2" | "imtProof2">),
+    suiteId,
+    programId,
+    epoch,
+    expiresAtSlot,
+    scopeId,
+    threshold,
+    assetId: [assetId[0], assetId[1]],
+  };
+}
+
+/**
  * Verify a Mode 3 PQ ZK Threshold Balance Proof offline against `MaspPool` forest + `PermissionSnapshot`
  * IMT shard root(s), `expected` terms the verifier chose, and `currentSlot` from the Solana clock the
  * verifier read itself (a proof whose `expiresAtSlot` has passed is rejected).
+ *
+ * `assetVaults` must hold the on-chain `AssetVault` of `expected.mint` (`readAssetVaults`, or the `mints` option of
+ * `fetchFinalizedPoolSnapshot`). The proof names its token only by a 62-bit id; the vault shows which mint that is.
+ *
+ * `ok` means that the notes were unspent at `snapshotSlot`. How old a snapshot you accept is yours to decide here;
+ * `PermissionProofVerifier.verifyPresentation` has a limit. `scopeId` is the scope the proof was made for, compared only
+ * when `expected.scopeId` is given.
  */
 export function verifyMode3ThresholdProof(params: {
   prover: AudrenWasmProver;
@@ -1389,9 +1530,12 @@ export function verifyMode3ThresholdProof(params: {
   forestBasePos: Uint32Array;
   snapshot: PermissionSnapshot;
   currentSlot: bigint;
+  assetVaults: readonly AssetVaultMint[];
   expected: Mode3Expectations;
-}): { ok: boolean; reason?: string } {
-  const { proof: tbp, forestRoots, forestBasePos, snapshot, currentSlot, expected } = params;
+}): { ok: boolean; reason?: string; scopeId?: number; snapshotSlot?: bigint } {
+  const { forestRoots, forestBasePos, snapshot, currentSlot, expected } = params;
+  const tbp = readThresholdProof(params.proof);
+  if (!tbp) return { ok: false, reason: "Malformed proof: a field is missing or has the wrong type or length" };
   if (tbp.threshold <= 0n || tbp.epoch !== snapshot.epoch) {
     return { ok: false, reason: "Invalid threshold or epoch mismatch" };
   }
@@ -1406,7 +1550,9 @@ export function verifyMode3ThresholdProof(params: {
   if (tbp.assetId[0] !== expectedAsset[0] || tbp.assetId[1] !== expectedAsset[1]) {
     return { ok: false, reason: "Proof is for a different asset" };
   }
-  if (typeof expected.minThreshold !== "bigint" || typeof tbp.threshold !== "bigint") {
+  const mintProblem = assetMintProblem(params.assetVaults, tbp.epoch, expected.mint);
+  if (mintProblem) return { ok: false, reason: mintProblem };
+  if (typeof expected.minThreshold !== "bigint") {
     return { ok: false, reason: "Thresholds must be bigint values" };
   }
   if (expected.minThreshold <= 0n || tbp.threshold < expected.minThreshold) {
@@ -1462,7 +1608,7 @@ export function verifyMode3ThresholdProof(params: {
     return { ok: false, reason: "Input note #1 nullifier is spent or IMT shard witness invalid" };
   }
 
-  if (tbp.nf2) {
+  if (tbp.nf2 !== undefined) {
     const p2 = tbp.imtProof2;
     const s2 = tbp.nf2[0];
     const snap2 = snapshot.imtShards.find((s) => s.shardId === s2);
@@ -1476,7 +1622,7 @@ export function verifyMode3ThresholdProof(params: {
       return { ok: false, reason: "Input note #2 nullifier is spent or IMT shard witness invalid" };
     }
   }
-  return { ok: true };
+  return { ok: true, scopeId: tbp.scopeId, snapshotSlot: snapshot.slot };
 }
 
 // =============================================================================
@@ -1517,17 +1663,35 @@ export interface FinalizedMaspSnapshot {
   forestBasePos: Uint32Array;
   forestHash: Uint8Array;
   imtShards: ImtShardSnapshot[];
+  /** The on-chain vaults behind the asset ids of the `mints` asked for. */
+  assetVaults: ParsedAssetVault[];
   slot?: bigint;
   unixTimestamp?: number;
 }
 
+/** An RPC client that reads several accounts as of one moment (`SolanaRpcClient` does). */
+export type SnapshotRpcReader = Required<Pick<GmaRpcAccountReader, "getMultipleAccountsRich">>;
+
+/** Most accounts Solana returns from one `getMultipleAccounts` call. */
+const MAX_ACCOUNTS_PER_READ = 100;
+const MAX_SNAPSHOT_ATTEMPTS = 5;
+
+/**
+ * Reads the pool, the clock, the nullifier shards `shardIds` and the vaults of `mints` as they were at ONE moment.
+ *
+ * Solana answers one `getMultipleAccounts` call from one state, and up to 98 shards and vaults fit in one. When more are
+ * asked for, every call also reads the pool: each spend changes the pool's spend counter, so calls that return the same
+ * pool also saw the same shards, whichever RPC node answered. Otherwise all of it is read again.
+ */
 export async function fetchFinalizedPoolSnapshot(
-  rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
+  rpc: SnapshotRpcReader,
   opts?: {
     cluster?: string;
     programId?: string;
     epoch?: number;
     shardIds?: readonly number[];
+    /** Tokens whose `AssetVault` to read, for `verifyMode3ThresholdProof` and `verifyPresentation`. */
+    mints?: readonly string[];
     commitment?: string;
     requireOnChainClock?: boolean;
   },
@@ -1537,18 +1701,52 @@ export async function fetchFinalizedPoolSnapshot(
   const commitment = opts?.commitment ?? "finalized";
   const pda = maspPoolPda(pid, epoch).address;
   const shardIds = Array.from(new Set(opts?.shardIds ?? []));
+  if (typeof rpc.getMultipleAccountsRich !== "function") {
+    throw new Error(
+      "This RPC client has no getMultipleAccountsRich, so it cannot read the pool and its spend records as of one moment, " +
+        "and a proof checked against them could count spent funds. Use SolanaRpcClient, or add that method.",
+    );
+  }
 
-  const [pAcc, cAcc, ...shardAccs] = await Promise.all([
-    rpc.getAccountInfo(pda, commitment),
-    rpc.getAccountInfo(SYSVAR_CLOCK_ID, commitment).catch(() => null),
-    ...shardIds.map((s) => rpc.getAccountInfo(imtShardPda(pid, epoch, s).address, commitment)),
-  ]);
+  const fixed = [pda, SYSVAR_CLOCK_ID];
+  const rest = [
+    ...shardIds.map((s) => imtShardPda(pid, epoch, s).address),
+    ...assetVaultAddresses(pid, epoch, opts?.mints ?? []),
+  ];
+  const perRead = MAX_ACCOUNTS_PER_READ - fixed.length;
+  const batches: string[][] = [];
+  for (let i = 0; i === 0 || i < rest.length; i += perRead) batches.push([...fixed, ...rest.slice(i, i + perRead)]);
+
+  const readAll = async () => {
+    const reads = await Promise.all(batches.map((keys) => rpc.getMultipleAccountsRich(keys, commitment)));
+    reads.forEach((accounts, i) => {
+      if (accounts.length !== batches[i].length) throw new Error("Solana RPC returned another number of accounts than requested");
+    });
+    return reads;
+  };
+  const samePool = (reads: Awaited<ReturnType<typeof readAll>>): boolean =>
+    reads.every(([p]) => p === reads[0][0] || (p && reads[0][0] && bytesEqual(p.data, reads[0][0].data)));
+  let reads = await readAll();
+  for (let attempt = 1; !samePool(reads); attempt++) {
+    if (attempt >= MAX_SNAPSHOT_ATTEMPTS) {
+      throw new Error(
+        "The pool changed during every attempt to read it, so its state at one moment is not known. The funds in it are not " +
+          "affected. Try again, or ask for fewer shards.",
+      );
+    }
+    reads = await readAll();
+  }
+  const [pAcc, cAcc] = reads[0];
+  const others = reads.flatMap((accounts) => accounts.slice(fixed.length));
+  const shardAccs = others.slice(0, shardIds.length);
+  const assetVaults = parseAssetVaultAccounts(others.slice(shardIds.length), pid);
 
   if (!pAcc || pAcc.data.length !== MASP_POOL_SIZE || !bytesEqual(pAcc.data.subarray(0, 8), utf8(MAGIC.POOL))) {
     throw new Error(`MaspPool (${pda}) missing or invalid on RPC`);
   }
   if (pAcc.owner !== pid) throw new Error(`MaspPool owner mismatch: expected ${pid}, got ${pAcc.owner}`);
   const pool = parseMaspPool(pAcc.data);
+  if (pool.epoch !== epoch) throw new Error(`MaspPool (${pda}) reports another epoch than ${epoch}`);
   const forestBasePos = buildFullBasePos(pool.activeBasePos, pool.sealedCount);
   const forestHash = computeForestSnapshotHash(pool.roots, forestBasePos);
 
@@ -1557,6 +1755,7 @@ export async function fetchFinalizedPoolSnapshot(
     const sAcc = shardAccs[i];
     if (sAcc && sAcc.owner === pid) {
       const parsed = parseImtShard(sAcc.data);
+      if (parsed.epoch !== epoch || parsed.shard !== shardIds[i]) throw new Error(`ImtShard #${shardIds[i]} epoch/id mismatch`);
       imtShards.push({ shardId: parsed.shard, nextIdx: parsed.nextIdx, root: parsed.root });
     }
   }
@@ -1581,6 +1780,7 @@ export async function fetchFinalizedPoolSnapshot(
     forestBasePos,
     forestHash,
     imtShards,
+    assetVaults,
     ...(slot !== undefined ? { slot } : {}),
     ...(unixTimestamp !== undefined ? { unixTimestamp } : {}),
   };

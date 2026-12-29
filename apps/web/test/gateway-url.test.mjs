@@ -146,6 +146,7 @@ test("An HTTP error from the RPC endpoint is said as that, with the pause it ask
   const limited = explainOperationError(new SolanaRpcHttpError(429, "Solana RPC getProgramAccounts HTTP 429: <html>Too Many Requests</html>", 12_000));
   assert.equal(limited, "Solana RPC is limiting requests (HTTP 429) after retries. It asked for a pause of 12 s. Refresh your Vault shortly.");
   assert.match(explainOperationError(new SolanaRpcHttpError(429, "Solana RPC getSlot HTTP 429: slow down")), /^Solana RPC is limiting requests \(HTTP 429\)[^0-9]*Refresh your Vault shortly/);
+  assert.match(explainOperationError(new SolanaRpcHttpError(501, "Solana RPC getSlot HTTP 501")), /not connected to Solana for this network\. Its operator has to set an RPC endpoint\. Your funds are safe/);
   const down = explainOperationError(new SolanaRpcHttpError(503, "Solana RPC getSlot HTTP 503: error 7109 Custom(7109)"));
   assert.equal(down, "Solana RPC could not complete the request (HTTP 503).", "an error page is never read as a program error");
   for (const text of [limited, down]) assert.equal(/getProgramAccounts|getSlot|html|7109/.test(text), false);

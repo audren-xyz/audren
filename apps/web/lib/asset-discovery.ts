@@ -1,17 +1,25 @@
 import {
+  ASSET_KIND,
   SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
+  assetVaultPda,
   associatedTokenAddress,
   base58Encode,
+  deriveAssetId,
   deriveMetaplexMetadataPda,
   getWellKnownTokens,
   isPubkeyString,
   lookupWellKnownToken,
+  parseAssetVault,
   parseMetaplexMetadataAccount,
   parseMintAccountData,
   resolveTokenLabel,
   shortMintLabel,
+  type AssetIdKb,
+  type AssetVaultMint,
+  type RichAccountInfo,
   type SolanaRpcClient,
   type TokenDescriptor,
 } from "@audren-xyz/sdk";
@@ -45,6 +53,58 @@ export interface DiscoveredAsset extends TokenDescriptor {
 /** Never show a different token, balance, or Card while the requested mint is missing. */
 export function selectedAsset<T extends Pick<DiscoveredAsset, "assetKey">>(assets: readonly T[], key: string): T | null {
   return assets.find((asset) => asset.assetKey === key) ?? null;
+}
+
+/**
+ * The asset each note id stands for. A note names its token by a 62-bit id, and two mints can be made to share
+ * one, so an id alone never decides what a note is worth: the pool's vault at that id holds one full mint, and
+ * only the asset with that mint is returned. An asset whose vault was not confirmed is left out, and its notes
+ * show as an unknown token rather than under a name that may be wrong.
+ */
+export function assetsByNoteId<T extends Pick<DiscoveredAsset, "mint" | "isNativeSol" | "registeredTokenVault" | "previousPoolListing">>(
+  assets: readonly T[],
+): { get(id: AssetIdKb): T | undefined } {
+  const key = (id: AssetIdKb) => `${id[0]}:${id[1]}`;
+  const byId = new Map<string, T | null>();
+  for (const asset of assets) {
+    if (asset.isNativeSol || (asset.registeredTokenVault ?? asset.previousPoolListing) !== true) continue;
+    const id = key(deriveAssetId(asset.mint));
+    // One id has one vault, so two mints that both claim it cannot both be right.
+    byId.set(id, byId.has(id) ? null : asset);
+  }
+  const sol = assets.find((asset) => asset.isNativeSol);
+  const solId = key(deriveAssetId(new Uint8Array(32)));
+  if (sol && !byId.has(solId)) byId.set(solId, sol);
+  return { get: (id) => byId.get(key(id)) ?? undefined };
+}
+
+/** The mint the pool's vault stores for an asset. Native SOL has none: its vault names the system program. */
+export function vaultMint(asset: Pick<DiscoveredAsset, "mint" | "isNativeSol">): string {
+  return asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
+}
+
+/**
+ * The vaults of a sample whose notes exist only in this browser. A check of real notes must read them from Solana
+ * (`readAssetVaults`): what is stated here is true by construction for a sample and proves nothing about a payment.
+ */
+export function sampleAssetVaults(mints: readonly string[]): AssetVaultMint[] {
+  return mints.map((mint) => ({
+    epoch: 0,
+    assetId: deriveAssetId(mint),
+    assetKind: mint === SYSTEM_PROGRAM_ID ? ASSET_KIND.NATIVE_SOL : ASSET_KIND.SPL_TOKEN,
+    mintKey: mint,
+  }));
+}
+
+/** Whether the bytes are the pool's vault for exactly this mint, checked against the full 32-byte address it stores. */
+function isVaultOf(mint: string, info: RichAccountInfo | null | undefined, programId: string, epoch: number): boolean {
+  if (info?.owner !== programId) return false;
+  try {
+    const vault = parseAssetVault(info.data);
+    return vault.assetKind !== 0 && vault.epoch === epoch && vault.mintKey === mint;
+  } catch {
+    return false;
+  }
 }
 
 /** Sort order is a suggestion only until the user sets proof terms. */
@@ -88,6 +148,9 @@ export class MintAdditions {
 
 export type AssetSnapshot = { cluster: AssetCluster; owner: string | null; assets: DiscoveredAsset[] };
 
+/** The part of a token's details that decides what its issuer takes from a transfer. */
+export type IssuerFee = Pick<DiscoveredAsset, "hasTransferFee" | "transferFeeBps" | "transferFeeMax" | "transferFeeEpochUnknown">;
+
 /** A single user-selected transfer can still be priced if a bulk listing failed.
  * Return fee fields only. Nothing here refreshes the public balance. */
 export async function readIssuerFee(
@@ -115,6 +178,9 @@ export function assetsForWallet(snapshot: AssetSnapshot, connected: string | nul
   }));
 }
 
+const CONTRADICTED_MINT_REASON =
+  "The Solana RPC reports other decimals or another token program for this mint than the ones it is known to have, so an amount could be wrong by a large factor. Your funds are not affected. Reload the page, or use another RPC provider if this stays.";
+
 type AssetDiscoveryRpc = Pick<
   SolanaRpcClient,
   "getBalance" | "call" | "getMultipleAccountsRich" | "getEpochInfo" | "discoverPoolMints"
@@ -141,11 +207,13 @@ export async function discoverDynamicAssets(params: {
   cluster: AssetCluster;
   walletAddress: string | null;
   extraMints?: readonly string[];
+  /** Mints this wallet has a confirmed deposit of. The pool listing can be some seconds older than that deposit. */
+  depositedMints?: readonly string[];
   previous?: AssetSnapshot;
   programId: string;
   epoch?: number;
 }): Promise<DiscoveredAsset[]> {
-  const { rpc, cluster, walletAddress, extraMints = [], programId, epoch = 0 } = params;
+  const { rpc, cluster, walletAddress, extraMints = [], depositedMints = [], programId, epoch = 0 } = params;
   const byKey = new Map<string, DiscoveredAsset>();
 
   const discoveredMintBalances = new Map<string, { balance: bigint; canonicalBalance: bigint }>();
@@ -216,7 +284,7 @@ export async function discoverDynamicAssets(params: {
   const wellKnown = getWellKnownTokens(cluster);
   const mintsToInspect = new Set<string>();
   for (const m of discoveredMintBalances.keys()) mintsToInspect.add(m);
-  for (const m of extraMints) {
+  for (const m of [...extraMints, ...depositedMints]) {
     if (isPubkeyString(m)) mintsToInspect.add(m);
   }
   for (const wk of wellKnown) mintsToInspect.add(wk.mint);
@@ -226,16 +294,25 @@ export async function discoverDynamicAssets(params: {
 
   const mintList = Array.from(mintsToInspect);
   let mintReadFailed = false;
+  // The program takes a deposit only into the vault that stores this full mint, so a confirmed deposit proves the vault.
+  const confirmedVaults = new Set<string>(depositedMints);
   const confirmedMissing = new Set<string>();
   if (mintList.length > 0) {
     try {
-      const [mintInfos, metaInfos, epochInfo] = await Promise.all([
-        rpc.getMultipleAccountsRich(mintList, "confirmed"),
+      // When the vault listing failed, the vault of every mint in the list is read by address instead. The list is
+      // made of public inputs only, so this says nothing about the notes the wallet holds.
+      const vaults = poolMints ? [] : mintList.map((m) => assetVaultPda(programId, epoch, deriveAssetId(m)).address);
+      const [mintAndVaultInfos, metaInfos, epochInfo] = await Promise.all([
+        rpc.getMultipleAccountsRich([...mintList, ...vaults], "confirmed"),
         rpc
           .getMultipleAccountsRich(mintList.map((m) => deriveMetaplexMetadataPda(m)), "confirmed")
           .catch(() => mintList.map(() => null)),
         rpc.getEpochInfo("confirmed").catch(() => null),
       ]);
+      const mintInfos = mintAndVaultInfos.slice(0, mintList.length);
+      for (let i = 0; i < vaults.length; i++) {
+        if (isVaultOf(mintList[i], mintAndVaultInfos[mintList.length + i], programId, epoch)) confirmedVaults.add(mintList[i]);
+      }
       const currentEpoch = epochInfo ? BigInt(epochInfo.epoch) : undefined;
       for (let i = 0; i < mintList.length; i++) {
         const mint = mintList[i];
@@ -273,18 +350,23 @@ export async function discoverDynamicAssets(params: {
               metaplexSymbol: metaplex?.symbol,
               metaplexName: metaplex?.name,
             });
+        // Decimals and token program never change for a mint. An answer that contradicts the registry, or what this
+        // wallet read before, would scale every amount typed and shown, so the known values stay and the token is blocked.
+        const known = wk ?? (params.previous?.cluster === cluster ? params.previous.assets.find((a) => a.assetKey === mint) : undefined);
+        const contradicts = known !== undefined && (parsed.decimals !== known.decimals || info.owner !== known.tokenProgram);
+        const unsupportedReason = contradicts ? CONTRADICTED_MINT_REASON : parsed.unsupportedReason;
         byKey.set(mint, {
           assetKey: mint,
           mint,
           symbol: label.symbol,
           name: label.name,
-          decimals: parsed.decimals,
-          tokenProgram: info.owner,
-          isToken2022: parsed.isToken2022,
+          decimals: contradicts ? known.decimals : parsed.decimals,
+          tokenProgram: contradicts ? known.tokenProgram : info.owner,
+          isToken2022: contradicts ? known.isToken2022 : parsed.isToken2022,
           isNativeSol: false,
           verified: label.verified,
           shortMint: shortMintLabel(mint),
-          isCardSupported: !parsed.unsupportedReason,
+          isCardSupported: !unsupportedReason,
           publicBalance: balRec?.balance ?? 0n,
           canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
           balanceUnavailable: Boolean(walletAddress && failedTokenPrograms.has(info.owner)),
@@ -292,7 +374,7 @@ export async function discoverDynamicAssets(params: {
           transferFeeBps: parsed.transferFeeBps,
           transferFeeMax: parsed.transferFeeMax,
           transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
-          unsupportedReason: parsed.unsupportedReason,
+          unsupportedReason,
         });
       }
     } catch {
@@ -349,11 +431,12 @@ export async function discoverDynamicAssets(params: {
       });
     }
   }
-  if (poolMints) {
-    const registered = new Set(poolMints.poolAccounts.map((account) => account.mint));
-    for (const asset of byKey.values()) {
-      if (!asset.isNativeSol) asset.registeredTokenVault = registered.has(asset.mint);
-    }
+  const listed = poolMints && new Set(poolMints.poolAccounts.map((account) => account.mint));
+  for (const asset of byKey.values()) {
+    if (asset.isNativeSol) continue;
+    if (confirmedVaults.has(asset.mint)) asset.registeredTokenVault = true;
+    // A failed listing is not evidence of a missing vault.
+    else if (listed) asset.registeredTokenVault = listed.has(asset.mint);
   }
   // Wallet-held positive balances first (Native SOL leading), then the rest alphabetically.
   return Array.from(byKey.values()).sort((a, b) => {

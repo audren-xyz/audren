@@ -37,6 +37,7 @@ import {
   deriveAssetId,
   findProgramAddress,
   isFeePayerSignature,
+  isPubkeyString,
   pubkeyBytes,
   sha256Slices,
   u16le,
@@ -54,6 +55,7 @@ import {
   type ParsedMintInfo,
   type TokenDescriptor,
 } from "./tokens.js";
+import { describeTransactionError } from "./tx-error.js";
 
 export const SOLANA_TX_V1_PREFIX = 0x81;
 export const SOLANA_TX_V2_PREFIX = 0x82; // SIMD-0759 Typed Transaction Signers (VersionByte = 130)
@@ -82,6 +84,8 @@ const CONFIG_MASK_PRIORITY_FEE = 0b11;
 const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100;
 const CONFIG_MASK_LOADED_ACCOUNTS_DATA_SIZE = 0b1000;
 const CONFIG_MASK_HEAP_SIZE = 0b10000;
+const CONFIG_MASK_KNOWN =
+  CONFIG_MASK_PRIORITY_FEE | CONFIG_MASK_COMPUTE_UNIT_LIMIT | CONFIG_MASK_LOADED_ACCOUNTS_DATA_SIZE | CONFIG_MASK_HEAP_SIZE;
 
 export interface AccountMeta {
   pubkey: string;
@@ -245,7 +249,8 @@ export function verifyTypedSignature(
   if (scheme === TYPED_SIGNER_SCHEME.ED25519) {
     if (typedSigBytes.length !== ED25519_TYPED_SIG_LEN) return { ok: false, scheme };
     const sig = typedSigBytes.subarray(1, 65);
-    return { ok: ed25519.verify(sig, messageBytes, signerAddressBytes), scheme, rawSignature: sig };
+    // Strict rules, as Solana applies them: an address of small order has signatures anybody can write.
+    return { ok: ed25519.verify(sig, messageBytes, signerAddressBytes, { zip215: false }), scheme, rawSignature: sig };
   }
   if (scheme === TYPED_SIGNER_SCHEME.ML_DSA_44) {
     if (typedSigBytes.length !== ML_DSA_44_TYPED_SIG_LEN) return { ok: false, scheme };
@@ -641,6 +646,11 @@ export interface ParsedV2Transaction {
 /**
  * Parse a SIMD-0759 Solana Transaction v2 (`0x82`) enforcing exact wire boundaries
  * (rejects unknown schemes, truncated fields, and trailing bytes per SIMD-0759 §Transaction format).
+ *
+ * Also rejects what no Solana validator accepts: a message without a required signature (its first account
+ * would be named as fee payer without having signed), more signers than accounts, a read-only fee payer,
+ * unknown configuration bits, an account listed twice, and an instruction that points outside the account
+ * list or runs the fee payer as a program.
  */
 export function parseV2Transaction(wireBytes: Uint8Array): ParsedV2Transaction {
   if (wireBytes.length < 42 || wireBytes[0] !== SOLANA_TX_V2_PREFIX) {
@@ -654,6 +664,18 @@ export function parseV2Transaction(wireBytes: Uint8Array): ParsedV2Transaction {
   const recentBlockhash = base58Encode(wireBytes.subarray(8, 40));
   const numInstructions = wireBytes[40];
   const numAccounts = wireBytes[41];
+  if (numRequiredSignatures < 1) throw new Error("Invalid V2 transaction: it requires no signature, so nobody authorised it");
+  if (numRequiredSignatures > SOLANA_TX_V1_MAX_SIGNATURES || numRequiredSignatures > numAccounts) {
+    throw new Error(`Invalid V2 transaction: ${numRequiredSignatures} required signatures for ${numAccounts} accounts (at most ${SOLANA_TX_V1_MAX_SIGNATURES})`);
+  }
+  if (numReadonlySigned >= numRequiredSignatures) throw new Error("Invalid V2 transaction: its fee payer is read-only");
+  if (numReadonlyUnsigned > numAccounts - numRequiredSignatures) throw new Error("Invalid V2 transaction: more read-only accounts than accounts");
+  if ((configMask & ~CONFIG_MASK_KNOWN) !== 0) throw new Error("Invalid V2 transaction: unknown configuration bits");
+  const priorityFeeBits = configMask & CONFIG_MASK_PRIORITY_FEE;
+  if (priorityFeeBits !== 0 && priorityFeeBits !== CONFIG_MASK_PRIORITY_FEE) {
+    throw new Error("Invalid V2 transaction: incomplete priority fee configuration");
+  }
+  if (numInstructions < 1 || numInstructions > 64) throw new Error(`Invalid V2 transaction: ${numInstructions} instructions (must be 1..=64)`);
   let p = 42;
 
   const accountKeyBytes: Uint8Array[] = [];
@@ -665,6 +687,7 @@ export function parseV2Transaction(wireBytes: Uint8Array): ParsedV2Transaction {
     accountKeys.push(base58Encode(k));
     p += 32;
   }
+  if (new Set(accountKeys).size !== accountKeys.length) throw new Error("Invalid V2 transaction: an account is listed twice");
   // Config values per SIMD-0385 bitmask: bits 0..1 priorityFee (u64 if nonzero), bit 2 CU limit (u32), bit 3 loadedData (u32), bit 4 heap (u32)
   if ((configMask & CONFIG_MASK_PRIORITY_FEE) !== 0) p += 8;
   if ((configMask & CONFIG_MASK_COMPUTE_UNIT_LIMIT) !== 0) p += 4;
@@ -674,15 +697,20 @@ export function parseV2Transaction(wireBytes: Uint8Array): ParsedV2Transaction {
   const ixLengths: Array<{ accCount: number; dataLen: number }> = [];
   for (let i = 0; i < numInstructions; i++) {
     if (p + 4 > wireBytes.length) throw new Error("Truncated V2 instruction header");
+    const programIndex = wireBytes[p];
+    if (programIndex === 0 || programIndex >= numAccounts) throw new Error(`Invalid V2 transaction: instruction #${i} names no program of its account list`);
     const accCount = wireBytes[p + 1];
     const dataLen = dv.getUint16(p + 2, true);
     ixLengths.push({ accCount, dataLen });
     p += 4;
   }
-  for (const ix of ixLengths) {
+  ixLengths.forEach((ix, i) => {
+    if (p + ix.accCount + ix.dataLen > wireBytes.length) throw new Error("Truncated V2 instruction payloads");
+    if (wireBytes.subarray(p, p + ix.accCount).some((index) => index >= numAccounts)) {
+      throw new Error(`Invalid V2 transaction: instruction #${i} uses an account outside its account list`);
+    }
     p += ix.accCount + ix.dataLen;
-  }
-  if (p > wireBytes.length) throw new Error("Truncated V2 instruction payloads");
+  });
   const messageBytes = wireBytes.subarray(0, p);
 
   const typedSignatures: Array<{ scheme: TypedSignerScheme; bytes: Uint8Array; rawSignature: Uint8Array }> = [];
@@ -1240,6 +1268,44 @@ export interface SolanaRpcClientOptions {
 export const RPC_DEFAULT_TIMEOUT_MS = 20_000;
 export const RPC_DEFAULT_MAX_ACCOUNT_RESPONSE_BYTES = 24 * 1024 * 1024;
 
+/** An address in an RPC answer. It can end up in a message, so text that is no address is refused here. */
+function rpcAddress(value: unknown): string {
+  if (!isPubkeyString(value)) throw new Error("Solana RPC returned an account with an invalid address");
+  return value;
+}
+
+/**
+ * The descriptor of a mint read from an RPC. The registry pins the decimals and token program of the tokens it
+ * verifies, and an amount scaled with other decimals would be a power of ten off. So the pinned values always
+ * win, and a mint account that contradicts them is neither verified nor offered for use.
+ */
+function describeMint(label: { symbol: string; name: string }, parsed: ParsedMintInfo, wk: TokenDescriptor | undefined): TokenDescriptor {
+  const contradicted = wk !== undefined && (parsed.decimals !== wk.decimals || parsed.tokenProgram !== wk.tokenProgram);
+  return {
+    mint: parsed.mint,
+    ...label,
+    decimals: wk?.decimals ?? parsed.decimals,
+    tokenProgram: wk?.tokenProgram ?? parsed.tokenProgram,
+    verified: wk !== undefined && !contradicted,
+    isToken2022: wk?.isToken2022 ?? parsed.isToken2022,
+    shortMint: shortMintLabel(parsed.mint),
+    hasPermanentDelegate: parsed.hasPermanentDelegate,
+    isNonTransferable: parsed.isNonTransferable,
+    defaultFrozen: parsed.defaultFrozen,
+    hasTransferFee: parsed.hasTransferFee,
+    transferFeeBps: parsed.transferFeeBps,
+    transferFeeMax: parsed.transferFeeMax,
+    transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
+    hasTransferHook: parsed.hasTransferHook,
+    transferHookProgram: parsed.transferHookProgram,
+    ataSpace: parsed.ataSpace,
+    unsupportedReason: contradicted
+      ? `The RPC describes ${label.symbol} with other decimals or another token program than the verified registry, so its answers cannot be trusted. Your tokens are not affected. Switch to another RPC endpoint and refresh.`
+      : parsed.unsupportedReason,
+    isCardSupported: parsed.isCardSupported && !contradicted,
+  };
+}
+
 /** An RPC node that has not reached the `minContextSlot` of the request yet (JSON-RPC error -32016). */
 class NodeBehindError extends Error {}
 const NODE_BEHIND_CODE = -32_016;
@@ -1348,6 +1414,7 @@ export class SolanaRpcClient {
       "getLatestBlockhash",
       [{ commitment }],
     );
+    if (!isPubkeyString(r?.value?.blockhash)) throw new Error("Solana RPC getLatestBlockhash returned no valid blockhash");
     this.restsOn(r.context?.slot);
     return r.value;
   }
@@ -1397,7 +1464,7 @@ export class SolanaRpcClient {
     if (!r.value) return null;
     return {
       lamports: BigInt(r.value.lamports),
-      owner: r.value.owner,
+      owner: rpcAddress(r.value.owner),
       executable: r.value.executable,
       data: base64ToBytes(r.value.data[0]),
     };
@@ -1443,10 +1510,9 @@ export class SolanaRpcClient {
         context?: { slot?: unknown };
         value: Array<{ lamports: number; owner: string; executable: boolean; data: [string, string] } | null>;
       }>("getMultipleAccounts", [batch, config]);
-      if (!r?.value || r.value.length !== batch.length) {
-        throw new Error(
-          `Solana RPC getMultipleAccounts returned ${r?.value?.length ?? 0} entries for ${batch.length} requested keys`,
-        );
+      const entries = Array.isArray(r?.value) ? r.value.length : 0;
+      if (entries !== batch.length) {
+        throw new Error(`Solana RPC getMultipleAccounts returned ${entries} entries for ${batch.length} requested keys`);
       }
       const ctxSlot = r.context?.slot;
       if (typeof ctxSlot !== "number" || !Number.isSafeInteger(ctxSlot) || ctxSlot < 0) {
@@ -1461,7 +1527,7 @@ export class SolanaRpcClient {
           acc
             ? {
                 lamports: BigInt(acc.lamports),
-                owner: acc.owner,
+                owner: rpcAddress(acc.owner),
                 executable: acc.executable,
                 data: base64ToBytes(acc.data[0]),
               }
@@ -1583,29 +1649,9 @@ export class SolanaRpcClient {
       metaplexSymbol: metaplex?.symbol,
       metaplexName: metaplex?.name,
     });
-    return {
-      mint,
-      symbol,
-      name,
-      decimals: parsed.decimals,
-      tokenProgram: parsed.tokenProgram,
-      verified: Boolean(wk),
-      isToken2022: parsed.isToken2022,
-      shortMint: shortMintLabel(mint),
-      hasPermanentDelegate: parsed.hasPermanentDelegate,
-      isNonTransferable: parsed.isNonTransferable,
-      defaultFrozen: parsed.defaultFrozen,
-      hasTransferFee: parsed.hasTransferFee,
-      transferFeeBps: parsed.transferFeeBps,
-      transferFeeMax: parsed.transferFeeMax,
-      transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
-      hasTransferHook: parsed.hasTransferHook,
-      transferHookProgram: parsed.transferHookProgram,
-      ataSpace: parsed.ataSpace,
-      unsupportedReason: parsed.unsupportedReason,
-      isCardSupported: parsed.isCardSupported,
-      parsed,
-    };
+    const descriptor = describeMint({ symbol, name }, parsed, wk);
+    const { decimals, tokenProgram, isToken2022, unsupportedReason, isCardSupported } = descriptor;
+    return { ...descriptor, parsed: { ...parsed, decimals, tokenProgram, isToken2022, unsupportedReason, isCardSupported } };
   }
 
   /**
@@ -1685,28 +1731,7 @@ export class SolanaRpcClient {
         metaplexSymbol: mp?.symbol,
         metaplexName: mp?.name,
       });
-      mintDescriptors.set(mint, {
-        mint,
-        symbol,
-        name,
-        decimals: parsed.decimals,
-        tokenProgram: parsed.tokenProgram,
-        verified: Boolean(wk),
-        isToken2022: parsed.isToken2022,
-        shortMint: shortMintLabel(mint),
-        hasPermanentDelegate: parsed.hasPermanentDelegate,
-        isNonTransferable: parsed.isNonTransferable,
-        defaultFrozen: parsed.defaultFrozen,
-        hasTransferFee: parsed.hasTransferFee,
-        transferFeeBps: parsed.transferFeeBps,
-        transferFeeMax: parsed.transferFeeMax,
-        transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
-        hasTransferHook: parsed.hasTransferHook,
-        transferHookProgram: parsed.transferHookProgram,
-        ataSpace: parsed.ataSpace,
-        unsupportedReason: parsed.unsupportedReason,
-        isCardSupported: parsed.isCardSupported,
-      });
+      mintDescriptors.set(mint, describeMint({ symbol, name }, parsed, wk));
     }
 
     const tokens: WalletTokenBalance[] = positiveRaw
@@ -1929,8 +1954,10 @@ export class SolanaRpcClient {
       }
       // A block that is merely processed can still be dropped, and only an explicit `err` says how a transaction ended.
       if ((st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") && st.err !== undefined) {
-        if (st.err !== null) throw new Error(`Transaction ${signature} failed on-chain: ${JSON.stringify(st.err)}`);
-        if (target === "confirmed" || st.confirmationStatus === target) {
+        if (st.err !== null) throw new Error(`Transaction ${signature} failed on-chain: ${describeTransactionError(st.err)}`);
+        if (!Number.isSafeInteger(st.slot)) {
+          readFailure = "; the RPC reported the transaction without a valid slot";
+        } else if (target === "confirmed" || st.confirmationStatus === target) {
           this.restsOn(st.slot);
           return { slot: st.slot, confirmationStatus: st.confirmationStatus };
         }

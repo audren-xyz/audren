@@ -3,11 +3,12 @@
  * Audren Idempotent Cluster Bootstrapper (Devnet & Mainnet).
  *
  * Ensures Epoch 0 is live and ready for zero-indexer `gMA` sync and Gateway settlement:
- *   1. `0x01 InitMaspEpoch` (PoolConfig + MaspPool + RootHistory + CheckpointRing for epoch 0)
+ *   1. `0x01 InitMaspEpoch` (PoolConfig + MaspPool + RootHistory + CheckpointRing for epoch 0) together with
+ *      `0x02 RegisterAssetVault` for Native SOL & USDC, so nobody can register those vaults first
  *   2. `0x0B InitLeafPage` (page 0)
  *   3. `0x08 InitCompactMemoPage` (page 0)
  *   4. `0x07 InitCiphertextPage` (page 0)
- *   5. `0x02 RegisterAssetVault` for Native SOL & USDC (plus any `--register-mint <mint>` flags)
+ *   5. `0x02` for any `--register-mint <mint>` flags, and for a vault that a stranger registered without its limits
  *   6. Relayer USDC ATA (idempotent) for Gateway fee settlement
  *
  * Also supports idempotent permissionless rolling-history catch-up (`catch-up` / `--catch-up`):
@@ -44,6 +45,7 @@ import {
   POOL_CONFIG_SIZE,
   SolanaRpcClient,
   SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   USDC_MINT_DEVNET,
@@ -70,6 +72,7 @@ import {
   maspPoolPda,
   memoPagePda,
   nfPagePda,
+  parseAssetVault,
   parsePoolConfig,
   poolConfigPda,
   rootHistPda,
@@ -388,38 +391,7 @@ if (isCatchUp) {
   process.exit(0);
 }
 
-// 1. 0x01 InitMaspEpoch (PoolConfig + MaspPool + RootHistory + CheckpointRing)
-const [cfgInfo, poolInfo] = await rpc.getMultipleAccounts([report.poolConfigPda, report.maspPoolPda], "confirmed");
-if (!cfgInfo || cfgInfo.length < POOL_CONFIG_SIZE || !poolInfo || poolInfo.length < MASP_POOL_SIZE) {
-  const r = await sendLegacy(
-    [
-      ixInitMaspEpoch({
-        programId,
-        authorityPayer: payer.publicKey,
-        epoch,
-        timelockDelaySlots: timelockSlots,
-        minCkptIntervalSlots,
-        guardian: payer.publicKey,
-      }),
-    ],
-    [],
-    400_000,
-  );
-  report.transactions.push({ step: `0x01 InitMaspEpoch (epoch ${epoch})`, ...r });
-}
-
-// 2. Initial sequential pages: LeafPage #0, CompactMemoPage #0, CiphertextPage #0
-const [lp0, mp0, cp0] = await rpc.getMultipleAccounts([report.leafPage0, report.memoPage0, report.ctPage0], "confirmed");
-const pageIxs = [];
-if (!lp0) pageIxs.push(ixInitLeafPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
-if (!mp0) pageIxs.push(ixInitCompactMemoPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
-if (!cp0) pageIxs.push(ixInitCiphertextPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
-if (pageIxs.length > 0) {
-  const r = await sendLegacy(pageIxs, [], 250_000);
-  report.transactions.push({ step: "0x0B/0x08/0x07 Init LeafPage#0 + CompactMemoPage#0 + CiphertextPage#0", ...r });
-}
-
-// 3. 0x02 RegisterAssetVault (Native SOL + USDC + any extra mints)
+// 1. The vaults this cluster should have (Native SOL + USDC + any extra mints)
 const vaultTargets = [
   {
     label: "Native SOL",
@@ -469,38 +441,107 @@ for (const mint of extraMints) {
   });
 }
 
+function registerVaultIx(v) {
+  return ixRegisterAssetVault({
+    programId,
+    payerOrAuth: payer.publicKey,
+    epoch,
+    assetKind: v.assetKind,
+    mint: v.mint,
+    tokenProg: v.tokenProg,
+    guardEnabled: v.guardEnabled,
+    allowFreezable: true,
+    minDeposit: v.minDeposit,
+    guardMaxOut: v.guardMaxOut,
+    guardMaxSingle: v.guardMaxSingle,
+    guardWindowSlots: v.guardWindowSlots,
+  });
+}
+
+// 2. 0x01 InitMaspEpoch (PoolConfig + MaspPool + RootHistory + CheckpointRing). The guarded vaults go in the SAME
+//    transaction: 0x02 is permissionless, so in a later one a stranger could register them first without the guard.
+const [cfgInfo, poolInfo] = await rpc.getMultipleAccounts([report.poolConfigPda, report.maspPoolPda], "confirmed");
+if (!cfgInfo || cfgInfo.length < POOL_CONFIG_SIZE || !poolInfo || poolInfo.length < MASP_POOL_SIZE) {
+  const guarded = vaultTargets.filter((v) => v.guardEnabled);
+  const r = await sendLegacy(
+    [
+      ixInitMaspEpoch({
+        programId,
+        authorityPayer: payer.publicKey,
+        epoch,
+        timelockDelaySlots: timelockSlots,
+        minCkptIntervalSlots,
+        guardian: payer.publicKey,
+      }),
+      ...guarded.map(registerVaultIx),
+    ],
+    [],
+    900_000,
+  );
+  report.transactions.push({ step: `0x01 InitMaspEpoch (epoch ${epoch}) + 0x02 for ${guarded.map((v) => v.label).join(", ")}`, ...r });
+}
+
+// 3. Initial sequential pages: LeafPage #0, CompactMemoPage #0, CiphertextPage #0
+const [lp0, mp0, cp0] = await rpc.getMultipleAccounts([report.leafPage0, report.memoPage0, report.ctPage0], "confirmed");
+const pageIxs = [];
+if (!lp0) pageIxs.push(ixInitLeafPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
+if (!mp0) pageIxs.push(ixInitCompactMemoPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
+if (!cp0) pageIxs.push(ixInitCiphertextPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
+if (pageIxs.length > 0) {
+  const r = await sendLegacy(pageIxs, [], 250_000);
+  report.transactions.push({ step: "0x0B/0x08/0x07 Init LeafPage#0 + CompactMemoPage#0 + CiphertextPage#0", ...r });
+}
+
+// 4. 0x02 RegisterAssetVault for vaults that are missing, or that a stranger registered first with the neutral defaults
+const NEUTRAL_CONFIG = {
+  guardEnabled: false,
+  allowFreezable: true,
+  minDeposit: 1n,
+  guardMaxOut: 0n,
+  guardMaxSingle: 0n,
+  guardWindowSlots: 0n,
+  vaultTvlCap: 0n,
+  depositAttester: SYSTEM_PROGRAM_ID,
+};
+
+/** The settings in which a vault on chain differs from `expected`; anything `expected` leaves out must be neutral. */
+function vaultDifferences(expected, onChain) {
+  return Object.keys(NEUTRAL_CONFIG)
+    .map((field) => [field, onChain[field], expected[field] ?? NEUTRAL_CONFIG[field]])
+    .filter(([, actual, wanted]) => actual !== wanted)
+    .map(([field, actual, wanted]) => `${field} is ${actual}, expected ${wanted}`);
+}
+
 const existingVaults = await rpc.getMultipleAccounts(
   vaultTargets.map((v) => v.vaultAddr),
   "confirmed",
 );
 for (let i = 0; i < vaultTargets.length; i++) {
-  if (!existingVaults[i]) {
-    const v = vaultTargets[i];
-    const r = await sendLegacy(
-      [
-        ixRegisterAssetVault({
-          programId,
-          payerOrAuth: payer.publicKey,
-          epoch,
-          assetKind: v.assetKind,
-          mint: v.mint,
-          tokenProg: v.tokenProg,
-          guardEnabled: v.guardEnabled,
-          allowFreezable: true,
-          minDeposit: v.minDeposit,
-          guardMaxOut: v.guardMaxOut,
-          guardMaxSingle: v.guardMaxSingle,
-          guardWindowSlots: v.guardWindowSlots,
-        }),
-      ],
-      [],
-      250_000,
-    );
+  const v = vaultTargets[i];
+  const onChain = existingVaults[i] ? parseAssetVault(existingVaults[i]) : null;
+  const differences = onChain ? vaultDifferences(v, onChain) : [];
+  if (onChain && differences.length === 0) continue;
+  if (onChain && vaultDifferences(NEUTRAL_CONFIG, onChain).length > 0) {
+    // Only the pool authority can have set this, so it is left alone.
+    console.error(`NOTE: the ${v.label} vault has its own configuration: ${differences.join("; ")}.`);
+    report.vaultDifferences = { ...report.vaultDifferences, [v.label]: differences };
+    continue;
+  }
+  try {
+    const r = await sendLegacy([registerVaultIx(v)], [], 250_000);
     report.transactions.push({ step: `0x02 RegisterAssetVault (${v.label})`, vault: v.vaultAddr, ...r });
+  } catch (err) {
+    if (!onChain) throw err;
+    console.error(
+      `ERROR: the ${v.label} vault was registered without its limits (${differences.join("; ")}), and they could not be ` +
+        `applied with 0x02: ${err instanceof Error ? err.message : err}\n` +
+        "If the vault already holds funds, set them with a timelocked 0x10 AdminControl. Do not announce this cluster before that.",
+    );
+    process.exitCode = 1;
   }
 }
 
-// 4. Relayer USDC ATA (so Gateway can collect USDC fees immediately; Native SOL requires no ATA)
+// 5. Relayer USDC ATA (so Gateway can collect USDC fees immediately; Native SOL requires no ATA)
 const relayerAtaInfo = await rpc.getAccountInfo(report.relayerUsdcAta, "confirmed");
 if (!relayerAtaInfo) {
   const r = await sendLegacy(

@@ -170,6 +170,51 @@ final class ConformanceTests: XCTestCase {
             sig576: recSig
         ))
 
+        // Cold reclaim of a card found on chain: the call derives the address itself, and signs (the
+        // same bytes as above) only for the wallet's own card on the card's own cluster.
+        let cardAtaBytes = try audrenPdaCardAta(programId: pid, cardPda: cder.cardPda).bytes
+        func cardAccount(wotsRoot: Data) -> Data {
+            var d = Data(repeating: 0, count: 288)
+            d.replaceSubrange(0..<8, with: Data("AUDRCRD1".utf8))
+            d.replaceSubrange(8..<40, with: cder.cardId)
+            d.replaceSubrange(40..<72, with: wotsRoot)
+            d[72] = 1
+            d.replaceSubrange(80..<112, with: wsolMintBytes)
+            d.replaceSubrange(144..<176, with: cder.recoveryRoot)
+            d.replaceSubrange(176..<208, with: Data(repeating: 0x55, count: 32)) // reclaim_dest
+            d[208] = 200
+            d.replaceSubrange(224..<256, with: cardAtaBytes)
+            d.replaceSubrange(256..<288, with: cder.configHash)
+            return d
+        }
+        let ownCard = cardAccount(wotsRoot: cder.wotsRoot)
+        let foundCard = try audrenMatchCardAccount(masterSeed: aliceSeed, cardAccountData: ownCard, cluster: "mainnet-beta", maxNonce: 8)
+        XCTAssertEqual(foundCard?.cardPda, cder.cardPda)
+        XCTAssertEqual(
+            try audrenCardSignColdReclaim(masterSeed: aliceSeed, cardAccountData: ownCard, cardAddress: cder.cardPda, cluster: "mainnet-beta"),
+            recSig
+        )
+        XCTAssertNil(try audrenMatchCardAccount(masterSeed: aliceSeed, cardAccountData: ownCard, cluster: "devnet", maxNonce: 8))
+        XCTAssertThrowsError(
+            try audrenMatchCardAccount(masterSeed: aliceSeed, cardAccountData: ownCard, cluster: "devnet", maxNonce: 8, nonceOffsets: [0]),
+            "a mainnet card number is refused on devnet"
+        )
+        XCTAssertThrowsError(
+            try audrenCardSignColdReclaim(masterSeed: aliceSeed, cardAccountData: ownCard, cardAddress: cder.cardPda, cluster: "devnet"),
+            "a devnet flow must not produce a signature that a mainnet card accepts"
+        )
+        XCTAssertThrowsError(
+            try audrenCardSignColdReclaim(masterSeed: aliceSeed, cardAccountData: ownCard, cardAddress: cder.cardAta, cluster: "mainnet-beta"),
+            "another address is not the wallet's card"
+        )
+        XCTAssertThrowsError(try audrenCardSignColdReclaim(
+            masterSeed: aliceSeed, cardAccountData: cardAccount(wotsRoot: Data(repeating: 0x66, count: 32)),
+            cardAddress: cder.cardPda, cluster: "mainnet-beta"
+        ))
+        XCTAssertThrowsError(try audrenCardSignColdReclaimFast(
+            recoverySeed: Data(repeating: 1, count: 32), cardId: cder.cardId, cardPda: cder.cardPda, reclaimDest: cardV["reclaim_dest"] as! String
+        ), "signing for an unchecked address is refused")
+
         // A bearer link string is spend authority: it must not appear when the record, or a result
         // that contains it, is printed.
         let bearer = try audrenCreateSenderBearerLink(
@@ -177,6 +222,15 @@ final class ConformanceTests: XCTestCase {
             mintBytes: Data(repeating: 0, count: 32)
         )
         XCTAssertTrue(bearer.link.hasPrefix("audb1"))
+        // The link is funded with a sealed memo, not with the record's own `rho`, which nobody can find.
+        let solAsset = try audrenDeriveAssetId(mintBytes: Data(repeating: 0, count: 32))
+        let funding = try audrenSealBearerFundingMemo(bearerSeed: bearer.bearerSeed, amount: 500, assetId: solAsset)
+        XCTAssertNotEqual(funding.rho, bearer.rho)
+        XCTAssertEqual(funding.memo55.count, 55)
+        XCTAssertEqual(
+            funding.commitment, try audrenHashNote(ownerPk: bearer.ownerPk, rho: funding.rho, amount: 500, assetId: solAsset)
+        )
+        XCTAssertThrowsError(try audrenSealBearerFundingMemo(bearerSeed: bearer.bearerSeed, amount: 0, assetId: solAsset))
         let discovered = FfiDiscoveredBearerLink(
             linkIndex: 0, status: "claimable", link: bearer.link, bearerSeed: bearer.bearerSeed, allNotes: [], unspentNotes: []
         )
@@ -302,7 +356,7 @@ final class ConformanceTests: XCTestCase {
         func m3Code(_ grant: FfiPermissionGrant, _ terms: FfiGrantExpectations) throws -> String? {
             try audrenVerifyMode3Presentation(
                 expectations: terms, grant: grant, issuedTerms: m3Terms, presentation: m3Placeholder,
-                poolData: Data(), imtShards: [], scopeId: nil, nowSec: 1, currentSlot: 1
+                poolData: Data(), imtShards: [], assetVaultData: Data(), scopeId: nil, nowSec: 1, currentSlot: 1
             ).code
         }
         XCTAssertEqual(try m3Code(m3Grant(cluster: "devnet"), desk), "ClusterMismatch")
@@ -370,14 +424,24 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(decTx.cluster, "mainnet-beta")
         XCTAssertEqual(decTx.amount, amt0)
         XCTAssertEqual(decTx.invRef, Data("INV-2026-01".utf8))
+        XCTAssertEqual(audrenInvRefText(invRef: decTx.invRef), "INV-2026-01")
         XCTAssertEqual(dataToHex(decTx.commitment), p2["cm0_hex"] as! String)
         var leafPage = Data(repeating: 0, count: 8_256)
         leafPage.replaceSubrange(0..<8, with: Data("AUDRLFP1".utf8))
         leafPage[16] = 1
         leafPage.replaceSubrange(64..<96, with: decTx.commitment)
-        XCTAssertTrue(try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, expectedProgramId: nil, expectedCluster: nil))
+        // The chain names a token by a 62-bit id; the pool's vault for that id names the mint.
+        func vault(_ mint: Data, asset: Data? = nil, kind: UInt8 = 1) -> Data {
+            var d = Data(repeating: 0, count: 288)
+            d.replaceSubrange(0..<8, with: Data("AUDRVLT1".utf8))
+            d.replaceSubrange(12..<20, with: asset ?? wsolAsset)
+            d[20] = kind
+            d.replaceSubrange(32..<64, with: mint)
+            return d
+        }
+        XCTAssertTrue(try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, assetVaultData: vault(wsolMintBytes), expectedProgramId: nil, expectedCluster: nil))
         XCTAssertFalse(
-            try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, expectedProgramId: nil, expectedCluster: "devnet"),
+            try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, assetVaultData: vault(wsolMintBytes), expectedProgramId: nil, expectedCluster: "devnet"),
             "a mainnet key must not verify against another cluster"
         )
         // Mode 1 receipt: preimage consistency is not verification; verification needs the on-chain leaf page.
@@ -391,12 +455,21 @@ final class ConformanceTests: XCTestCase {
             commitment: try audrenHashNote(ownerPk: alice.ownerPk, rho: rho0, amount: fakeAmount, assetId: wsolAsset)
         )
         XCTAssertTrue(try audrenPaymentReceiptIsPreimageConsistent(receipt: fabricated))
-        XCTAssertFalse(try audrenVerifyPaymentReceipt(receipt: fabricated, leafPageData: leafPage))
-        XCTAssertTrue(try audrenVerifyPaymentReceipt(receipt: receipt, leafPageData: leafPage))
-        XCTAssertFalse(try audrenVerifyPaymentReceipt(receipt: receipt, leafPageData: Data()))
+        XCTAssertFalse(try audrenVerifyPaymentReceipt(receipt: fabricated, leafPageData: leafPage, assetVaultData: vault(wsolMintBytes)))
+        XCTAssertTrue(try audrenVerifyPaymentReceipt(receipt: receipt, leafPageData: leafPage, assetVaultData: vault(wsolMintBytes)))
+        XCTAssertFalse(try audrenVerifyPaymentReceipt(receipt: receipt, leafPageData: Data(), assetVaultData: vault(wsolMintBytes)))
+        let otherMint = Data(repeating: 7, count: 32)
+        XCTAssertTrue(try audrenAssetVaultHoldsMint(assetVaultData: vault(wsolMintBytes), epoch: 0, mintBytes: wsolMintBytes))
+        XCTAssertFalse(try audrenVerifyPaymentReceipt(receipt: receipt, leafPageData: leafPage, assetVaultData: vault(otherMint)))
+        XCTAssertFalse(try audrenVerifyPaymentReceipt(receipt: receipt, leafPageData: leafPage, assetVaultData: Data()))
+        XCTAssertFalse(
+            try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, assetVaultData: Data(), expectedProgramId: nil, expectedCluster: nil),
+            "without its vault a token is not confirmed"
+        )
+        XCTAssertEqual(audrenInvRefText(invRef: Data("INV\u{202E}-1\n".utf8)), "INV-1")
         XCTAssertTrue("\(receipt)".contains("<REDACTED>"))
         leafPage[64] ^= 1
-        XCTAssertFalse(try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, expectedProgramId: nil, expectedCluster: nil))
+        XCTAssertFalse(try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, assetVaultData: vault(wsolMintBytes), expectedProgramId: nil, expectedCluster: nil))
 
         // Full-flags Native SOL + short 9-byte invRef + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 default-program pinning
         let expectedFullFlags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5"
@@ -419,11 +492,13 @@ final class ConformanceTests: XCTestCase {
         lpCustom.replaceSubrange(0..<8, with: Data("AUDRLFP1".utf8))
         lpCustom[16] = 1
         lpCustom.replaceSubrange(64..<96, with: decFull.commitment)
-        XCTAssertFalse(try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, expectedProgramId: nil, expectedCluster: "devnet"))
+        let solMint = Data(repeating: 0, count: 32)
+        let solVault = vault(solMint, asset: try audrenDeriveAssetId(mintBytes: solMint), kind: 0)
+        XCTAssertFalse(try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, assetVaultData: solVault, expectedProgramId: nil, expectedCluster: "devnet"))
         XCTAssertFalse(
-            try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, expectedProgramId: customPid, expectedCluster: nil),
+            try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, assetVaultData: solVault, expectedProgramId: customPid, expectedCluster: nil),
             "a devnet key must fail the default mainnet-beta expectation"
         )
-        XCTAssertTrue(try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, expectedProgramId: customPid, expectedCluster: "devnet"))
+        XCTAssertTrue(try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, assetVaultData: solVault, expectedProgramId: customPid, expectedCluster: "devnet"))
     }
 }

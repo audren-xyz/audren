@@ -185,7 +185,7 @@ const HOLDINGS_SCENARIOS = [
     question: "Can my accountant verify one payment without seeing my other transactions?",
     claim: "One verified 30 USDC payment",
     detail:
-      "A single-payment view key lets your accountant check the token and amount against Solana. Your other nine transfers and vault balance stay private.",
+      "A single-payment view key lets your accountant check the token and amount against Solana. It does not show your private transfers or vault balance. It names the vault that was paid, so public deposits to that vault can be linked to it.",
     ctaHref: "/demo/?mode=permissions&view=share",
     ctaLabel: "Share a payment receipt",
   },
@@ -229,7 +229,7 @@ const HOLDINGS_SCENARIOS = [
     question: "Can a checkout system see new payments without being able to spend?",
     claim: "Incoming payments or vault history",
     detail:
-      "Choose an incoming-only key for checkout or a full viewing key for vault history. Neither can spend. Swap outputs and refunds appear as hints, excluded from the balance.",
+      "Choose an incoming-only key for checkout or a full viewing key for vault history. Neither can spend. Swap outputs, refunds and Token-2022 deposits appear as hints, excluded from the balance.",
     ctaHref: "/demo/?mode=permissions&view=verify#receipt-check",
     ctaLabel: "Open the verifier",
   },
@@ -724,8 +724,8 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2 id="prove-holdings" tabIndex={-1}>Choose what to share.</h2>
               <p>
-                Show an accountant one receipt or prove you meet a minimum balance. Neither check reveals
-                the rest of your vault or requires a Solana transaction.
+                Show an accountant one receipt or prove you meet a minimum balance. Neither check shows
+                your balance or requires a Solana transaction.
               </p>
             </div>
 

@@ -2,7 +2,7 @@
   "address": "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   "metadata": {
     "name": "audren",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "spec": "0.1.0",
     "description": "Audren \u2014 Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders."
   },
@@ -95,7 +95,7 @@
     {
       "name": "registerAssetVault",
       "docs": [
-        "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
+        "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority, which may also apply them once to a vault that someone else registered first with the neutral defaults: attester, TVL cap and minimum deposit at any time, VaultGuard and `allowFreezable=0` only while the vault is empty). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
       ],
       "discriminator": [
         2
@@ -359,7 +359,7 @@
     {
       "name": "execViaEscrowMasp",
       "docs": [
-        "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting (pass `srcMint` #9 / `dstMint` #14 as writable when the corresponding asset is Token-2022), optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`."
+        "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting (pass `srcMint` #9 / `dstMint` #14 as writable when the corresponding asset is Token-2022), optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, optional `proofBuf` after `nullifierPage1`, and last the signer `dstDepositAttester` when the destination vault has a deposit attester (else 7148), followed by the signer `srcDepositAttester` when the source vault has another one and the swap leaves input over (else 7148)."
       ],
       "discriminator": [
         5
@@ -886,7 +886,7 @@
     {
       "name": "openDefiEscrow",
       "docs": [
-        "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, trailing proof buffer) follow wire layout around `nullifierPage1`."
+        "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, proof buffer) follow wire layout around `nullifierPage1`. When the destination vault has a deposit attester, it signs as the last account (else 7148)."
       ],
       "discriminator": [
         13
@@ -1081,7 +1081,7 @@
     {
       "name": "settleDefiEscrow",
       "docs": [
-        "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure."
+        "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry. In mode=0 the deposit attester of the destination vault, if it has one, signs after the router accounts (else 7148), followed by the one of the source vault if the swap leaves input over (else 7148); mode=1 never needs either. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure."
       ],
       "discriminator": [
         14
@@ -1192,7 +1192,7 @@
     {
       "name": "cardPay",
       "docs": [
-        "1-TX (~1.3 KB wire, ~48\u201357k CU, $0 per-tap nullifier rent) post-quantum WOTS+ Spending Card payment with monotonic skip-forward (`next_tap <= leaf_idx < 1024`), slot expiry, and optional permanent 16 B tombstone closure."
+        "1-TX (~1.3 KB wire, ~48\u201357k CU, $0 per-tap nullifier rent) post-quantum WOTS+ Spending Card payment with monotonic skip-forward (`next_tap <= leaf_idx < 1024`), slot expiry, and optional permanent 16 B tombstone closure (a Card that still holds funds after the payment stays open). A SOL recipient may be a live Card but no other account of this program (7112)."
       ],
       "discriminator": [
         15
@@ -1284,7 +1284,7 @@
     {
       "name": "cardReclaim",
       "docs": [
-        "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim. For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees while excess ATA and Card PDA rent above 16 B tombstone rent refund to reclaim payer `accounts[0]`. Account order \u2014 SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`."
+        "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim; mode=2 (140 B: `[0x11, 2, cardBump, assetKind, cardId, mint, wotsRoot, recoveryRoot, inactivitySlots:u64]`, accounts `[payer(SW), card(W), destination(W)]`) permissionless sweep to `reclaim_dest` of SOL that reached the card after it was closed (programs up to v1.2.0 answer 7101). For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees, the rent of the ATA and Card PDA above 16 B tombstone rent refunds to reclaim payer `accounts[0]`, and any other SOL on them goes to `reclaim_dest`. Account order \u2014 SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`."
       ],
       "discriminator": [
         17
@@ -1320,7 +1320,7 @@
     {
       "name": "cardSwap",
       "docs": [
-        "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU plain / ~99k\u2013138k CU re-shield overhead, CU_LIMIT_CARD_SWAP_RESHLD=180,000, ~1.26M\u20131.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, optional 1-TX MASP re-shielding (`CARD_FLAG_RE_SHIELD=0x04`: delivers proceeds directly into canonical `dst_vault_ata`, binds `compute_card_swap_reshield_dst` into WOTS+, appends shielded note + canonical `MEMO_FLAG_DEFI_DST=2` memo over exact post-transfer-fee output with conditional 100 B trailer `[n_router:u8, epoch:u32, owner_pk:[u8;32], rho:[u8;32], defi_nonce:[u8;12], vt_dst:[u8;3], mask_dst:[u8;16]]` immediately after `routerIxData` and 6\u20137 ordered tail accounts `[maspPool(W), rootHist(W), poolConfig(W), dstAssetVault(W), leafPage(W), memoPage(W), depositAttester(S)?]`), and optional permanent tombstone closure. Pass `srcMint` (#4) as writable when closing a Token-2022 card so withheld transfer fees can be harvested before ATA closure."
+        "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU plain / ~99k\u2013138k CU re-shield overhead, CU_LIMIT_CARD_SWAP_RESHLD=180,000, ~1.26M\u20131.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, optional 1-TX MASP re-shielding (`CARD_FLAG_RE_SHIELD=0x04`: delivers proceeds directly into canonical `dst_vault_ata`, binds `compute_card_swap_reshield_dst` into WOTS+, appends shielded note + canonical `MEMO_FLAG_DEFI_DST=2` memo over exact post-transfer-fee output with conditional 100 B trailer `[n_router:u8, epoch:u32, owner_pk:[u8;32], rho:[u8;32], defi_nonce:[u8;12], vt_dst:[u8;3], mask_dst:[u8;16]]` immediately after `routerIxData` and 6\u20137 ordered tail accounts `[maspPool(W), rootHist(W), poolConfig(W), dstAssetVault(W), leafPage(W), memoPage(W), depositAttester(S)?]`), and optional permanent tombstone closure (a Card that still holds funds after the swap stays open). `dstAta` must not belong to the Card itself (7125). Pass `srcMint` (#4) as writable when closing a Token-2022 card so withheld transfer fees can be harvested before ATA closure."
       ],
       "discriminator": [
         18

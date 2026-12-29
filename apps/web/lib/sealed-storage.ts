@@ -25,11 +25,17 @@ import {
  * earlier copy of the whole ciphertext store written back into this browser. The new key is wrapped under a key derived
  * from the passphrase (`VAULT_PASSPHRASE_KDF`) and then under the device key.
  *
- * What the passphrase achieves: a copy of the browser profile taken while the passphrase is set does not
- * open the vault without it. Its limits: such a copy allows unlimited offline guessing, so a weak
- * passphrase gives little; and a copy taken BEFORE the passphrase was set still opens the data as it was
- * then, including the same seed.
+ * What the passphrase achieves: the data written while it is set does not open without it. Its limits: a
+ * copy of the browser profile allows unlimited offline guessing, so a weak passphrase gives little; and
+ * whatever was stored BEFORE the passphrase was set stays readable. That is not only so in an earlier copy
+ * of the profile: the browser's storage files are append-only logs that keep replaced and deleted values
+ * until it compacts them, which no page can bring about. A seed is therefore protected only when it was
+ * stored for the first time after the passphrase was set (`PASSPHRASE_LIMIT_NOTE`).
  */
+
+/** What every text about the passphrase has to say about a seed that is older than the passphrase. */
+export const PASSPHRASE_LIMIT_NOTE =
+  "It does not fully protect a seed this browser stored before the passphrase was set: the browser’s files, and earlier copies of them, can still hold the old data. For full protection, set the passphrase first, then restore a different seed here and move your funds to it.";
 
 export interface BackingStorage {
   readonly length: number;

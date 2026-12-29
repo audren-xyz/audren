@@ -1,4 +1,6 @@
 import {
+  AUDREN_ERROR,
+  buildAndSignV1Transaction,
   bytesToHex,
   findLeafCommitmentsOnChain,
   findNullifiersOnChain,
@@ -8,8 +10,11 @@ import {
   type GatewayRelayVaultRequest,
   type GmaRpcAccountReader,
   type RichAccountInfo,
+  type SolanaInstruction,
+  type SolanaRpcClient,
 } from "@audren-xyz/sdk";
 import { gatewayRelay, type WalletGateway } from "./gateway-fee";
+import { explainOperationError } from "./gateway-url";
 import { slotsToMinutes } from "./slot-clock";
 import { runExclusive } from "./named-lock";
 
@@ -415,7 +420,7 @@ type LandingWindow = { kind: "slot"; slot: bigint } | { kind: "block_height"; he
 /**
  * Whether one proof can no longer land, judged only from the chain view of the same read that says
  * "not spent". A proof anyone may submit is dead only after its own `validUntilSlot`. A proof bound to
- * a signer only this wallet holds is also dead once the one
+ * a signer only this wallet holds is also dead once the last
  * transaction the wallet signed for it has passed its last valid block height.
  */
 export function attemptCannotLand(attempt: SpendAttempt, view: ChainView): boolean {
@@ -1315,9 +1320,10 @@ export async function relayAndSettleSpend(
  *
  * - `beforeProofBytes` is awaited before every transaction that carries proof bytes; the hand-off
  *   (`SpendHandOff.leaving`) runs once, before the first of them.
- * - `beforeSettlementSigning` is awaited before the settling transaction is signed. It can be passed
- *   once: a temporary signer signs exactly one settling transaction, so once that transaction's block
- *   height has passed, nothing this signer signed can settle the spend, and nothing more will be signed.
+ * - `beforeSettlementSigning` is awaited before the settling transaction is signed. It can be passed once, and
+ *   once more after each `settlementFailed`. The recorded block height never goes down, so once it has passed,
+ *   nothing this signer signed can settle the spend. Every settling transaction spends the same note, so Solana
+ *   accepts at most one of them, also when a failure was reported wrongly.
  */
 export function createSelfPayGate(hooks: {
   onProofPublish?: () => Promise<void>;
@@ -1325,9 +1331,12 @@ export function createSelfPayGate(hooks: {
 }): {
   beforeProofBytes(): Promise<void>;
   beforeSettlementSigning(tx: { lastValidBlockHeight: bigint }): Promise<void>;
+  /** The settling transaction signed last was refused, so the signer may sign a replacement. */
+  settlementFailed(): void;
 } {
   let published = false;
   let settlementClaimed = false;
+  let lastHeight = 0n;
   const beforeProofBytes = async (): Promise<void> => {
     if (published) return;
     await hooks.onProofPublish?.();
@@ -1338,10 +1347,86 @@ export function createSelfPayGate(hooks: {
     async beforeSettlementSigning(tx) {
       if (settlementClaimed) throw new Error("This temporary signer has already been asked to sign its settling transaction.");
       settlementClaimed = true;
+      if (tx.lastValidBlockHeight > lastHeight) lastHeight = tx.lastValidBlockHeight;
       await beforeProofBytes();
-      await hooks.onSettlementBroadcast?.(tx);
+      await hooks.onSettlementBroadcast?.({ lastValidBlockHeight: lastHeight });
+    },
+    settlementFailed() {
+      settlementClaimed = false;
     },
   };
+}
+
+/** Whether the program refused a spend only because its nullifier witness no longer fits the live tree. */
+const isStaleWitness = (err: unknown): boolean =>
+  explainOperationError(err) === explainOperationError(new Error(`Custom(${AUDREN_ERROR.BadImtWitness})`));
+
+/** Slots kept free before the deadline: a retry has to sync, sign and land in them. */
+const SETTLE_RETRY_MARGIN_SLOTS = 20n;
+const MAX_SETTLE_PRIORITY_FEE = 256_000n;
+/** Limits of its own, because the deadline above is checked with a slot that the RPC reports. */
+const MAX_SETTLE_TRIES = 8;
+const MAX_SETTLE_RETRY_MS = 120_000;
+
+/**
+ * Signs and sends the transaction that settles a self-paid spend, and waits for it.
+ *
+ * The program checks the spend against the live nullifier tree, and any other payment in the same shard changes
+ * that tree. Such a refusal (error 7141) spends nothing and leaves the verified proof in place, so the wallet
+ * builds the instructions again from a fresh ledger and signs a replacement with a higher priority fee. It stops when
+ * the proof is about to expire or after `MAX_SETTLE_TRIES` transactions, and signs none once `MAX_SETTLE_RETRY_MS`
+ * are over. Every other failure is the caller's.
+ */
+export async function settleSelfPaidSpend(p: {
+  rpc: Pick<SolanaRpcClient, "getLatestBlockhash" | "sendRawTransaction" | "confirmTransaction" | "getSlot">;
+  gate: Pick<ReturnType<typeof createSelfPayGate>, "beforeSettlementSigning" | "settlementFailed">;
+  signer: Parameters<typeof buildAndSignV1Transaction>[0]["feePayer"];
+  /** The settling instructions; `retry` asks for a witness from a ledger read now. */
+  build: (retry: boolean) => Promise<SolanaInstruction[]>;
+  config: Parameters<typeof buildAndSignV1Transaction>[0]["config"];
+  /** Last slot at which the proof can settle. Without it nothing is retried. */
+  validUntilSlot?: bigint;
+  onRetry?: () => void;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<{ signature: string; slot: number }> {
+  const now = p.now ?? (() => Date.now());
+  const sleep = p.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const startedAtMs = now();
+  let priorityFeeLamports = p.config.priorityFeeLamports ?? 0n;
+  let refusal: unknown;
+  const giveUp = (tries: number) =>
+    new Error(`Solana refused it ${tries} time${tries === 1 ? "" : "s"} because other payments changed the ledger first, so the wallet stopped trying.`, { cause: refusal });
+  for (let attempt = 0; ; attempt++) {
+    const instructions = await p.build(attempt > 0);
+    const latest = await p.rpc.getLatestBlockhash("confirmed");
+    // Reading the ledger again can take long, so the time is checked here, right before a replacement is signed.
+    if (attempt > 0 && now() - startedAtMs >= MAX_SETTLE_RETRY_MS) throw giveUp(attempt);
+    await p.gate.beforeSettlementSigning({ lastValidBlockHeight: BigInt(latest.lastValidBlockHeight) });
+    const built = buildAndSignV1Transaction({
+      feePayer: p.signer,
+      recentBlockhash: latest.blockhash,
+      instructions,
+      config: { ...p.config, priorityFeeLamports },
+    });
+    try {
+      // The signature is computed here, so the RPC's reply cannot name another transaction.
+      const signature = await p.rpc.sendRawTransaction(built.wireBytes, { expectedSignature: built.signature });
+      const { slot } = await p.rpc.confirmTransaction(signature, { commitment: "confirmed" });
+      return { signature, slot };
+    } catch (err) {
+      if (p.validUntilSlot === undefined || !isStaleWitness(err)) throw err;
+      refusal = err;
+      if (attempt + 1 >= MAX_SETTLE_TRIES || now() - startedAtMs >= MAX_SETTLE_RETRY_MS) throw giveUp(attempt + 1);
+      await sleep(Math.min(500 * (attempt + 1), 3_000));
+      const slot = await p.rpc.getSlot("confirmed").then(BigInt, () => null);
+      if (slot === null || slot + SETTLE_RETRY_MARGIN_SLOTS > p.validUntilSlot) throw err;
+      p.gate.settlementFailed();
+      p.onRetry?.();
+      const raised = (priorityFeeLamports || 1_000n) * 2n;
+      priorityFeeLamports = raised > MAX_SETTLE_PRIORITY_FEE ? MAX_SETTLE_PRIORITY_FEE : raised;
+    }
+  }
 }
 
 /** Hands a vault proof to a gateway: the record first, then the request. */

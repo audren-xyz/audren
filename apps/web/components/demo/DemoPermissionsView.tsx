@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  SAMPLE_PRESETS, U64_MAX, formatThresholdDisplay, sampleMinimumInput, suggestedProofMinimum, createPermissionSample, createLivePermission,
+  SAMPLE_PRESETS, U64_MAX, fitPurpose, formatThresholdDisplay, sampleMinimumInput, suggestedProofMinimum, createPermissionSample, createLivePermission,
   type PermissionSampleRequest, type LivePermissionRequest, type PermissionReport, type PortfolioRequest, type PortfolioReport,
   type CadencePreset, type DurationPreset, type ProofTtlPreset,
 } from "@/lib/permission-checks";
@@ -22,6 +22,7 @@ import {
   AudrenLedgerState,
   AudrenWallet,
   ContactChannelBook,
+  MAX_PERMISSION_PURPOSE_BYTES,
   RedundantForestClient,
   SolanaRpcClient,
   USDC_MINT,
@@ -30,11 +31,13 @@ import {
   createPaymentReceipt,
   createSelectiveDisclosureBundle,
   digestFromSeed,
+  bytesToHex,
   digestToBytes,
   formatTokenAmount,
   hashNoteU64,
   hashPk,
   lookupWellKnownToken,
+  readAssetVaults,
   selectSpendableNotes,
   shortMintLabel,
   verifyPaymentReceipt,
@@ -43,14 +46,16 @@ import {
   type DigestKb,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
-import { NATIVE_SOL_ASSET_KEY, proofAssetChoice, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { NATIVE_SOL_ASSET_KEY, assetsByNoteId, proofAssetChoice, sampleAssetVaults, tokenLabel, vaultMint, type DiscoveredAsset } from "@/lib/asset-discovery";
 import { syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { AUDREN } from "@/lib/protocol";
+import { readVaultNotes, unfinishedScanHint, type VaultNotes } from "@/lib/vault-scan";
 import { getVaultStorage } from "@/lib/vault-storage";
 import { largestTwoTotal } from "@/lib/note-quotes";
 import { parseStrictWebAmount } from "@/lib/withdrawal-plan";
 import { checkAmount, formatBalance } from "@/lib/wallet-input";
-import { fieldFeedback, FieldError, MintField, useScopedDraft } from "./WalletField";
+import { scopeOf } from "@/lib/operation-scope";
+import { fieldFeedback, FieldError, MintField, useScopedState } from "./WalletField";
 import {
   assetIdForToken,
   isDisplayableBalance,
@@ -96,10 +101,12 @@ export function DemoPermissionsView(props: {
   cluster: ClusterId;
   rpc: SolanaRpcClient;
   wallet: AudrenWallet | null;
+  /** Why this Vault's address and viewing keys are not handed out yet, or `null` (see `lib/seed-gate.ts`). */
+  keysRefusal: string | null;
   ledger: AudrenLedgerState | null;
   publicBalanceReady: boolean;
   vaultStatus: VaultReadStatus;
-  onVaultRead: (state: AudrenLedgerState, recovered: ReturnType<AudrenWallet["recoverFromLedger"]>) => void;
+  onVaultRead: (state: AudrenLedgerState, recovered: VaultNotes) => void;
   shieldedNotes: readonly RecoveredNote[];
   allVaultNotes: readonly RecoveredNote[];
   outgoingReceipts: readonly SavedOutgoingReceiptRecord[];
@@ -114,7 +121,7 @@ export function DemoPermissionsView(props: {
   auditorAutoVerifyNonce: number;
   onInspectInVerifier: (payload: string) => void;
   onAddCustomMint: (mint: string, onReady: (key: string) => void) => Promise<boolean>;
-  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
+  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string; leftOut: number };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
 }) {
@@ -122,6 +129,7 @@ export function DemoPermissionsView(props: {
     cluster,
     rpc,
     wallet,
+    keysRefusal,
     ledger: lastLedger,
     publicBalanceReady,
     vaultStatus,
@@ -150,16 +158,17 @@ export function DemoPermissionsView(props: {
   const shareDraft = useShareDraft();
   const preset = initialSample && Object.hasOwn(SAMPLE_PRESETS, initialSample) ? SAMPLE_PRESETS[initialSample] : null;
 
+  // The vaults of every listed token, also when one is checked: the list is public, the token this Vault holds is not.
+  const readListedVaults = () => readAssetVaults(rpc, { programId: AUDREN.programId, mints: discoveredAssets.map(vaultMint) });
+
   // Dynamic asset list: NEVER hardcode SOL/USDC — derive from connected wallet, shielded notes, and cluster catalog!
   const assetOptions = useMemo(() => {
     const out: Array<DiscoveredAsset & { shieldedBalance: bigint }> = [];
+    const noteAssets = assetsByNoteId(discoveredAssets);
     for (const a of discoveredAssets) {
-      const aid = assetIdForToken(a.mint, a.isNativeSol);
       let shieldedBalance = 0n;
       for (const n of shieldedNotes) {
-        if (n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1]) {
-          shieldedBalance += n.amount;
-        }
+        if (n.amount > 0n && noteAssets.get(n.assetId) === a) shieldedBalance += n.amount;
       }
       out.push({ ...a, shieldedBalance });
     }
@@ -208,7 +217,8 @@ export function DemoPermissionsView(props: {
 
   const [recipient, setRecipient] = useState(() => preset?.recipient ?? "Institutional Desk");
   const [purpose, setPurpose] = useState(() => preset?.purpose ?? "Trading eligibility");
-  const [typedMinimum, setTypedMinimum] = useScopedDraft<string | null>(proofAssetKey, null);
+  const [purposeCut, setPurposeCut] = useState(false);
+  const [typedMinimum, setTypedMinimum] = useScopedState<string | null>(proofAssetKey, null);
   const [snapshotKind, setSnapshotKind] = useState<"live" | "historical">("live");
   const [durationPreset, setDurationPreset] = useState<DurationPreset>(() => preset?.duration ?? "30d");
   const [cadencePreset, setCadencePreset] = useState<CadencePreset>(() => preset?.cadence ?? "daily");
@@ -295,10 +305,10 @@ export function DemoPermissionsView(props: {
   const hasVaultRead = !!lastLedger && (vaultStatus === "ready" || vaultStatus === "unavailable");
   const lastProvable = useMemo(() => {
     if (!activeAsset || !hasVaultRead) return 0n;
-    const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
-    const matching = shieldedNotes.filter((n) => n.assetId[0] === aid[0] && n.assetId[1] === aid[1]);
+    const noteAssets = assetsByNoteId(assetOptions);
+    const matching = shieldedNotes.filter((n) => noteAssets.get(n.assetId)?.assetKey === activeAsset.assetKey);
     return matching.length > 0 ? largestTwoTotal(matching) : 0n;
-  }, [activeAsset, shieldedNotes, hasVaultRead]);
+  }, [activeAsset, assetOptions, shieldedNotes, hasVaultRead]);
   const maxProvableLive = proofLedger ? lastProvable : 0n;
 
   const thresholdDecimals = sampleAsset?.decimals ?? 9;
@@ -326,7 +336,7 @@ export function DemoPermissionsView(props: {
   }
 
   const liveSelectionResult = useMemo(() => {
-    if (!activeAsset || !wallet || !proofLedger || parsedThreshold <= 0n) return null;
+    if (!activeAsset || !wallet || !proofLedger || parsedThreshold <= 0n || activeAsset.shieldedBalance <= 0n) return null;
     const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
     return selectSpendableNotes(shieldedNotes, aid, parsedThreshold);
   }, [activeAsset, wallet, proofLedger, parsedThreshold, shieldedNotes]);
@@ -350,7 +360,9 @@ export function DemoPermissionsView(props: {
     cluster, proofAssetKey, effectiveThresholdInput, recipient, purpose,
     snapshotKind, durationPreset, effectiveCadencePreset, ttlPreset,
   ]);
-  if (activeResult && activeResult.terms !== terms) setActiveResult(null);
+  // A live proof is also about one wallet: it does not stand for the balance of the next one.
+  const liveTerms = scopeOf(terms, wallet && bytesToHex(digestToBytes(wallet.ownerPk)));
+  if (activeResult && activeResult.terms !== (activeResult.sourceLabel === "live_vault" ? liveTerms : terms)) setActiveResult(null);
   const portfolioTerms = JSON.stringify([cluster, recipient, purpose]);
   if (portfolioResult && portfolioResult.terms !== portfolioTerms) setPortfolioResult(null);
 
@@ -415,18 +427,19 @@ export function DemoPermissionsView(props: {
       // When proving live holdings, refresh ledger state and chain slot together so roots,
       // IMT shards, and slot come from one consistent live snapshot.
       const aid = assetIdForToken(targetAsset.mint, targetAsset.isNativeSol);
-      const [freshLedger, liveSlot] = await Promise.all([
+      const [freshLedger, liveSlot, assetVaults] = await Promise.all([
         syncLedgerAboveFloor(rpc, { storage: getVaultStorage(), cluster, programId: AUDREN.programId }),
         rpc.getSlot("confirmed"),
+        readListedVaults(),
       ]);
-      const freshRec = wallet.recoverFromLedger(freshLedger);
+      const freshRec = readVaultNotes(wallet, freshLedger);
       onVaultRead(freshLedger, freshRec);
       const liveSel = selectSpendableNotes(freshRec.unspent, aid, minAmount);
       if (!liveSel.ok) {
         throw new Error(
           liveSel.needsConsolidation
             ? `Your live ${targetAsset.symbol} balance spans 3+ notes. Lower the threshold to at most the top 2 notes, or combine notes in Private Send first.`
-            : `Your live Vault holds less than ${formatThresholdDisplay(minAmount, targetAsset.decimals, targetAsset.symbol)}. Lower the threshold or click "Try sample proof" instead.`,
+            : `Your live Vault holds less than ${formatThresholdDisplay(minAmount, targetAsset.decimals, targetAsset.symbol)}. Lower the threshold or click "Try sample proof" instead.${unfinishedScanHint(freshRec)}`,
         );
       }
       const slot = BigInt(liveSlot);
@@ -457,9 +470,9 @@ export function DemoPermissionsView(props: {
       }
       const checked = await checkLive({
         kind: "prove", id: ++requestSeq.current, options,
-        source: { sourceDetail, forestRoots, forestBasePos, forestSeq, spentNullifiers: freshLedger.spentNullifiers, in1, in2, slot },
+        source: { sourceDetail, forestRoots, forestBasePos, forestSeq, spentNullifiers: freshLedger.spentNullifiers, in1, in2, slot, assetVaults },
       });
-      setActiveResult({ ...checked, terms });
+      setActiveResult({ ...checked, terms: liveTerms });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -502,35 +515,34 @@ export function DemoPermissionsView(props: {
       ownerPk: demoW.ownerPk,
       rho,
       amount: amt,
-      mint: asset.isNativeSol ? "11111111111111111111111111111111" : asset.mint,
+      mint: vaultMint(asset),
     });
-    const ok = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm) });
+    const ok = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm), assetVaults: sampleAssetVaults([receipt.mint]) });
     setReceiptResult({
       ok: ok.ok,
       detail: ok.ok
-        ? `Offline synthetic sample: Mode 1 Payment Receipt verified for ${amtDisplay} ${tokenLabel(asset)} at forest pos #${pos} — all other notes stay sealed.`
+        ? `Offline synthetic sample: Mode 1 Payment Receipt verified for ${amtDisplay} ${tokenLabel(asset)} at forest pos #${pos}. The receipt shows no balance and no other note.`
         : `Verification failed: ${ok.reason ?? "mismatch"}`,
     });
   }
 
-  function runMultiTxBundleDemo() {
+  async function runMultiTxBundleDemo() {
+    if (busy || revoking) return;
     setError(null);
     // If user has live synced Vault notes + ledger, verify a real multi-note Selective Disclosure Bundle against live LeafPages!
     if (wallet && ledger && shieldedNotes.length > 0) {
       const resolvedEntries: Array<{ note: RecoveredNote; mint: string }> = [];
       let skippedUnknownMints = 0;
+      const noteAssets = assetsByNoteId(assetOptions);
       for (const n of shieldedNotes) {
-        const matched = assetOptions.find((a) => {
-          const aid = assetIdForToken(a.mint, a.isNativeSol);
-          return aid[0] === n.assetId[0] && aid[1] === n.assetId[1];
-        });
+        const matched = noteAssets.get(n.assetId);
         if (!matched) {
           skippedUnknownMints += 1;
           continue;
         }
         resolvedEntries.push({
           note: n,
-          mint: matched.isNativeSol ? "11111111111111111111111111111111" : matched.mint,
+          mint: vaultMint(matched),
         });
         if (resolvedEntries.length >= 5) break;
       }
@@ -557,14 +569,26 @@ export function DemoPermissionsView(props: {
         });
       });
       const bundle = createSelectiveDisclosureBundle({ label: "Live Vault Audit Subset", receipts });
-      const vOk = verifySelectiveDisclosureBundle(bundle, { ledger, expectedCluster: cluster, expectedProgramId: AUDREN.programId });
+      setBusy(true);
+      setReceiptResult(null);
+      let assetVaults: Awaited<ReturnType<typeof readListedVaults>>;
+      try {
+        assetVaults = await readListedVaults();
+      } catch {
+        setError("The token accounts of the pool could not be read from Solana, so these receipts were not checked. No funds moved. Try again.");
+        return;
+      } finally {
+        setBusy(false);
+      }
+      const trust = { ledger, assetVaults, expectedCluster: cluster, expectedProgramId: AUDREN.programId };
+      const vOk = verifySelectiveDisclosureBundle(bundle, trust);
       const vDup = verifySelectiveDisclosureBundle(
         createSelectiveDisclosureBundle({ label: "Dup Check", receipts: [receipts[0], receipts[0]] }),
-        { ledger },
+        trust,
       );
       const mintSummary = Object.entries(vOk.totalsByMint)
         .map(([mint, tot]) => {
-          const matched = assetOptions.find((a) => (a.isNativeSol ? "11111111111111111111111111111111" : a.mint) === mint);
+          const matched = assetOptions.find((a) => vaultMint(a) === mint);
           return matched ? `${formatBalance(tot, matched.decimals)} ${tokenLabel(matched)}` : `${tot.toString()} units`;
         })
         .join(" + ");
@@ -586,7 +610,7 @@ export function DemoPermissionsView(props: {
     if (!sampleAsset) return;
     const asset = sampleAsset;
     const aid = assetIdForToken(asset.mint, asset.isNativeSol);
-    const mintStr = asset.isNativeSol ? "11111111111111111111111111111111" : asset.mint;
+    const mintStr = vaultMint(asset);
     const safeUnit = 10n ** BigInt(Math.min(asset.decimals, 12));
     const amounts = [125n * safeUnit, 240n * safeUnit, 85n * safeUnit];
     const f = new RedundantForestClient();
@@ -609,10 +633,11 @@ export function DemoPermissionsView(props: {
     });
     const synthLedger = { epoch: 0, leaves, memos: [], mails: [] } as unknown as AudrenLedgerState;
     const bundle = createSelectiveDisclosureBundle({ label: "Q4 Vendor Invoices (Sample)", receipts });
-    const vOk = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger });
+    const trust = { ledger: synthLedger, assetVaults: sampleAssetVaults([mintStr]) };
+    const vOk = verifySelectiveDisclosureBundle(bundle, trust);
     const vDup = verifySelectiveDisclosureBundle(
       createSelectiveDisclosureBundle({ label: "Dup Attack", receipts: [receipts[0], receipts[0]] }),
-      { ledger: synthLedger },
+      trust,
     );
     const total = vOk.totalsByMint[mintStr] ?? 0n;
     setReceiptResult({
@@ -733,7 +758,7 @@ export function DemoPermissionsView(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ padding: "10px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span style={{ color: "var(--ink)" }}>
-              <strong>Single-payment receipt sample:</strong> Verify a single payment&apos;s exact amount without exposing the rest of your Vault.
+              <strong>Single-payment receipt sample:</strong> Verify a single payment&apos;s exact amount without showing your balance or private payments.
             </span>
             <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy || missingAsset} onClick={() => void runMode1ReceiptDemo()}>
               Verify receipt sample
@@ -764,6 +789,7 @@ export function DemoPermissionsView(props: {
           cluster={cluster}
           rpc={rpc}
           wallet={wallet}
+          keysRefusal={keysRefusal}
           ledger={lastLedger}
           vaultStatus={vaultStatus}
           allVaultNotes={allVaultNotes}
@@ -778,6 +804,7 @@ export function DemoPermissionsView(props: {
           cluster={cluster}
           rpc={rpc}
           wallet={wallet}
+          keysRefusal={keysRefusal}
           discoveredAssets={discoveredAssets}
           draftInput={auditorDraftInput}
           onDraftInputChange={onAuditorDraftInputChange}
@@ -876,7 +903,7 @@ export function DemoPermissionsView(props: {
         {initialSample === "receipt" && (
           <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span style={{ color: "var(--ink)" }}>
-              <strong>Single-payment receipt sample:</strong> Prove a single payment&apos;s exact amount without exposing the rest of your Vault.
+              <strong>Single-payment receipt sample:</strong> Prove a single payment&apos;s exact amount without showing your balance or private payments.
             </span>
             <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy || missingAsset} onClick={() => void runMode1ReceiptDemo()}>
               Verify receipt sample
@@ -913,7 +940,17 @@ export function DemoPermissionsView(props: {
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
             <span style={{ color: "var(--muted)" }}>Purpose</span>
-            <input name="permissionPurpose" type="text" value={purpose} onChange={(e) => { pinMinimum(); setPurpose(e.target.value); }} style={INPUT_STYLE} />
+            <input name="permissionPurpose" type="text" value={purpose} onChange={(e) => {
+              pinMinimum();
+              const fits = fitPurpose(e.target.value);
+              setPurpose(fits);
+              setPurposeCut(fits !== e.target.value);
+            }} aria-describedby={purposeCut ? "permission-purpose-limit" : undefined} style={INPUT_STYLE} />
+            {purposeCut && (
+              <span id="permission-purpose-limit" role="status" style={{ color: "var(--vermilion)" }}>
+                The purpose is full: it holds up to {MAX_PERMISSION_PURPOSE_BYTES.toLocaleString("en-US")} bytes, about as many letters. The rest was left out.
+              </span>
+            )}
           </label>
         </div>
 
@@ -1375,7 +1412,7 @@ export function DemoPermissionsView(props: {
             <span>
               <strong>Multi-TX Selective Disclosure Bundle:</strong> Prove your live Vault notes against on-chain LeafPages in 0 txs without sharing any viewing key.
             </span>
-            <button type="button" className="btn-secondary" disabled={busy} style={{ fontSize: 12, padding: "6px 11px" }} onClick={runMultiTxBundleDemo}>
+            <button type="button" className="btn-secondary" disabled={busy} style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => void runMultiTxBundleDemo()}>
               <ShieldCheck size={12} /> Verify live bundle ({Math.min(5, shieldedNotes.length)} note{Math.min(5, shieldedNotes.length) === 1 ? "" : "s"})
             </button>
           </div>
@@ -1430,7 +1467,7 @@ export function DemoPermissionsView(props: {
               className="btn-secondary"
               disabled={busy || (missingAsset && !(wallet && ledger && shieldedNotes.length))}
               style={{ fontSize: 12.5, padding: "8px 12px" }}
-              onClick={runMultiTxBundleDemo}
+              onClick={() => void runMultiTxBundleDemo()}
             >
               <ShieldCheck size={12} /> {wallet && ledger && shieldedNotes.length > 0 ? "Multi-TX Disclosure Bundle (live)" : "Multi-TX Disclosure Bundle (offline sample)"}
             </button>

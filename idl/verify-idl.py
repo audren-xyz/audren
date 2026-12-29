@@ -9,7 +9,7 @@ Enforces:
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
 5. Byte-identical `audren_prover.wasm` mirrors across `target/`, `packages/sdk/wasm/`, and `apps/web/public/wasm/`
-6. Version `1.2.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
+6. Version `1.3.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
 7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `APEX`, `APX8`, `v8.3`, `LMS_H10`, etc.)
 """
 
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TS_CONSTANTS = ROOT / "packages" / "sdk" / "src" / "constants.ts"
-EXPECTED_VERSION = "1.2.0"
+EXPECTED_VERSION = "1.3.0"
 EXPECTED_VERIFY_BASE_IMAGE = (
     "solanafoundation/solana-verifiable-build@sha256:"
     "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"

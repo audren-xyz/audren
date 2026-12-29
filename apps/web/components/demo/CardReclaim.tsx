@@ -3,19 +3,21 @@ import { shortMintLabel } from "@audren-xyz/sdk";
 import { CopyableId } from "@/components/CopyableId";
 import { tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
 import { solscanAccountUrl } from "@/lib/explorer";
+import type { ReviewedCard } from "@/lib/operation-scope";
 import { cardIssuerEstimate, formatBalance } from "@/lib/wallet-input";
 import type { ClusterId } from "./demo-types";
 
 /** Both ways to retire a Card must go through the same review. The parent
  * remounts this form when the selected Card or its terms change. */
 export function CardReclaim({ card, asset, cluster, nonce, disabled, canReplace, onConfirm }: {
-  card: { reclaimDest: string; balance: bigint; rent: bigint | null; retainedRent: bigint | null };
+  card: ReviewedCard & { balance: bigint; rent: bigint | null; retainedRent: bigint | null };
   asset: DiscoveredAsset;
   cluster: ClusterId;
   nonce: number;
   disabled: boolean;
   canReplace: boolean;
-  onConfirm: (replace: boolean) => void;
+  /** Gets the Card this review showed, so that exactly this one is closed. */
+  onConfirm: (reviewed: ReviewedCard, replace: boolean) => void;
 }) {
   const [reviewing, setReviewing] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
@@ -35,7 +37,7 @@ export function CardReclaim({ card, asset, cluster, nonce, disabled, canReplace,
   function confirm(replace: boolean) {
     if (!reviewing || disabled || (replace && !canReplace)) return;
     setReviewing(false);
-    onConfirm(replace);
+    onConfirm(card, replace);
   }
   return (
     <div className="card-reclaim">

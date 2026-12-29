@@ -82,7 +82,12 @@ async function writeEntry(id: string, value: unknown): Promise<void> {
 }
 
 function browserDeviceKeys(): DeviceKeyStore | null {
-  if (typeof indexedDB === "undefined") return null;
+  try {
+    // A browser that blocks site storage may refuse even to name it.
+    if (!globalThis.indexedDB) return null;
+  } catch {
+    return null;
+  }
   return {
     get: () => readEntry<CryptoKey>(DEVICE_KEY_ID),
     put: (key) => writeEntry(DEVICE_KEY_ID, key),
@@ -125,7 +130,7 @@ function settle(work: Promise<SealedVault>): Promise<SealedVault> {
 
 /** Opens the vault once per tab. Never rejects. A vault with a passphrase stays closed until `unlockVaultStorage`. */
 export function openVaultStorage(): Promise<SealedVault> {
-  if (!opening) opening = settle(openSealedVault(deps()));
+  if (!opening) opening = settle(Promise.resolve().then(() => openSealedVault(deps())));
   return opening;
 }
 
@@ -145,7 +150,7 @@ export async function unlockVaultStorage(passphrase: string): Promise<VaultUnloc
 
 /** Replaces a vault that can no longer be opened with an empty one. Explicit user action only. */
 export function resetVaultStorage(): Promise<SealedVault> {
-  opening = settle(resetSealedVault(deps()));
+  opening = settle(Promise.resolve().then(() => resetSealedVault(deps())));
   return opening;
 }
 

@@ -50,6 +50,8 @@ export interface Env {
 /** `/api/*` requests per client address per minute; must match the `API_RATE_LIMITER` binding in `wrangler.jsonc`. */
 const API_REQUESTS_PER_MINUTE = 300;
 const MAX_API_BODY_BYTES = 256 * 1024;
+/** Longest wait for the whole body of a request. A client that stops sending must not hold what it sent so far. */
+const REQUEST_BODY_TIMEOUT_MS = 12_000;
 /** Longest wait for an upstream's response headers. */
 const UPSTREAM_HEADERS_TIMEOUT_MS = 15_000;
 /** Longest wait for the next chunk of an upstream's response body, counted only while one is awaited. */
@@ -329,26 +331,40 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 /**
- * Reads a request body of at most `maxBytes`. The declared length is checked first and the stream
- * is counted as it arrives, so an oversized body is rejected without ever being buffered.
+ * Reads a request body of at most `maxBytes` within `REQUEST_BODY_TIMEOUT_MS`. The declared length is
+ * checked first and the stream is counted as it arrives, so an oversized body is rejected without ever
+ * being buffered.
  */
-async function readBodyCapped(request: Request, maxBytes: number): Promise<{ ok: true; text: string } | { ok: false }> {
+async function readBodyCapped(request: Request, maxBytes: number): Promise<{ ok: true; text: string } | { ok: false; response: Response }> {
+  const tooLarge = () => ({ ok: false as const, response: jsonError("Request body is too large", 413) });
   const declared = Number(request.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > maxBytes) return { ok: false };
+  if (Number.isFinite(declared) && declared > maxBytes) return tooLarge();
   if (!request.body) return { ok: true, text: "" };
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      return { ok: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), REQUEST_BODY_TIMEOUT_MS);
+  });
+  try {
+    for (;;) {
+      const next = await Promise.race([reader.read(), deadline]);
+      if (next === "late") {
+        void reader.cancel().catch(() => {});
+        return { ok: false, response: jsonError("The request body did not arrive in time. Send the request again.", 408) };
+      }
+      if (next.done) break;
+      if (!next.value) continue;
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return tooLarge();
+      }
+      chunks.push(next.value);
     }
-    chunks.push(value);
+  } finally {
+    clearTimeout(timer);
   }
   const merged = new Uint8Array(total);
   let off = 0;
@@ -441,8 +457,8 @@ function bodyFailureResponse(err: unknown, maxBytes: number): Response {
 /** Printable ASCII with URLs and this deployment's credentials removed, at most `MAX_UPSTREAM_REASON_CHARS` long. */
 function sanitizeReason(text: string, secrets: readonly string[]): string {
   let out = text;
-  for (const secret of secrets) {
-    if (secret.length >= 4) out = out.split(secret).join("[redacted]");
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (secret.length >= 4) out = out.replace(new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "[redacted]");
   }
   return out
     .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[url]")
@@ -964,6 +980,8 @@ const TOKEN_PROGRAM_IDS = new Set([
 const MAX_ACCOUNT_SPACE = 10 * 1024 * 1024;
 /** Signatures per `getSignatureStatuses` call: the most one gateway relay reports. */
 const MAX_SIGNATURE_STATUSES = 64;
+/** Signatures per `getSignaturesForAddress` call. */
+const MAX_SIGNATURES_LISTED = 25;
 
 type Json = Record<string, unknown>;
 
@@ -1003,6 +1021,32 @@ function isBase64Tx(v: unknown): boolean {
 
 const ACCOUNT_READ_KEYS = ["encoding", "commitment"] as const;
 const COMMITMENT_KEYS = ["commitment"] as const;
+/** Base64 length of the largest v1 transaction (4,096 B), the only kind the swap test run builds. */
+const MAX_TEST_RUN_BASE64_CHARS = 5_464;
+
+/**
+ * The test run of a swap route before anything is locked, exactly as the SDK sends it: unsigned, against
+ * the current state, with one account read back. No other simulation is relayed.
+ */
+function isSwapTestRun(p: unknown[]): boolean {
+  const [tx, cfg] = p;
+  if (p.length !== 2 || !isBase64Tx(tx) || (tx as string).length > MAX_TEST_RUN_BASE64_CHARS) return false;
+  if (!isPlainObject(cfg) || Object.keys(cfg).length !== 5) return false;
+  const { accounts } = cfg;
+  return (
+    cfg.encoding === "base64" &&
+    cfg.commitment === "confirmed" &&
+    cfg.sigVerify === false &&
+    cfg.replaceRecentBlockhash === true &&
+    isPlainObject(accounts) &&
+    Object.keys(accounts).length === 2 &&
+    accounts.encoding === "base64" &&
+    Array.isArray(accounts.addresses) &&
+    accounts.addresses.length === 1 &&
+    typeof accounts.addresses[0] === "string" &&
+    BASE58_PUBKEY_RE.test(accounts.addresses[0])
+  );
+}
 
 /**
  * Per-method parameter rules. Only methods the app calls are listed, and only with the options it
@@ -1023,6 +1067,9 @@ const RPC_PARAM_RULES: Record<string, (p: unknown[]) => boolean> = {
   getSlot: (p) => p.length <= 1 && validConfig(p[0], COMMITMENT_KEYS, false),
   getBlockHeight: (p) => p.length <= 1 && validConfig(p[0], COMMITMENT_KEYS, false),
   getEpochInfo: (p) => p.length <= 1 && validConfig(p[0], COMMITMENT_KEYS, false),
+  // The leader's identity pays for the test run of a swap route, so the run names nobody's own account.
+  getSlotLeader: (p) => p.length <= 1 && validConfig(p[0], COMMITMENT_KEYS, false),
+  simulateTransaction: isSwapTestRun,
   getBalance: (p) =>
     p.length >= 1 && p.length <= 2 && typeof p[0] === "string" && BASE58_PUBKEY_RE.test(p[0]) && validConfig(p[1], COMMITMENT_KEYS, false),
   getMinimumBalanceForRentExemption: (p) =>
@@ -1049,6 +1096,24 @@ const RPC_PARAM_RULES: Record<string, (p: unknown[]) => boolean> = {
     p[0].length <= MAX_SIGNATURE_STATUSES &&
     p[0].every((sig) => typeof sig === "string" && BASE58_SIGNATURE_RE.test(sig)) &&
     validConfig(p[1], ["searchTransactionHistory"], false),
+  // The wallet checks that a recipient's own Solana wallet signed their directory entry: it lists the newest
+  // transactions of that entry and reads a few of them.
+  getSignaturesForAddress: (p) =>
+    p.length === 2 &&
+    typeof p[0] === "string" &&
+    BASE58_PUBKEY_RE.test(p[0]) &&
+    isPlainObject(p[1]) &&
+    p[1].encoding === undefined &&
+    isUint(p[1].limit, MAX_SIGNATURES_LISTED) &&
+    p[1].limit > 0 &&
+    validConfig(p[1], ["limit", "commitment"], false),
+  getTransaction: (p) =>
+    p.length === 2 &&
+    typeof p[0] === "string" &&
+    BASE58_SIGNATURE_RE.test(p[0]) &&
+    isPlainObject(p[1]) &&
+    (p[1].maxSupportedTransactionVersion === undefined || isUint(p[1].maxSupportedTransactionVersion, 2)) &&
+    validConfig(p[1], ["encoding", "commitment", "maxSupportedTransactionVersion"], true),
 };
 
 const CANONICAL_AUDREN_PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
@@ -1167,10 +1232,18 @@ function checkRpcCall(item: unknown): RpcCheck {
   return { ok: true, call, discovery: false };
 }
 
-async function handleRpcProxy(request: Request, upstreamUrl: string, cluster: string, ctx?: Waiter): Promise<Response> {
+async function handleRpcProxy(request: Request, upstreamUrl: string | undefined, cluster: "mainnet" | "devnet", ctx?: Waiter): Promise<Response> {
   if (request.method !== "POST") return jsonError("Method not allowed", 405);
+  // There is no default: Solana's public endpoints answer 403 to every request that comes from a Worker.
+  if (!upstreamUrl) {
+    const setting = cluster === "mainnet" ? "MAINNET_RPC_URL" : "DEVNET_RPC_URL";
+    return jsonError(
+      `This site has no Solana RPC for ${cluster}. Operator: set ${setting} on this Worker to an RPC endpoint that accepts requests from Cloudflare Workers. Solana's public endpoints refuse them.`,
+      501,
+    );
+  }
   const body = await readBodyCapped(request, MAX_API_BODY_BYTES);
-  if (!body.ok) return jsonError("RPC payload too large", 413);
+  if (!body.ok) return body.response;
   let parsed: unknown;
   try {
     parsed = JSON.parse(body.text);
@@ -1228,7 +1301,7 @@ async function readSwapBody(
   members: Readonly<Record<string, BodyMemberCheck>>,
 ): Promise<{ ok: true; body: string } | { ok: false; response: Response }> {
   const raw = await readBodyCapped(request, MAX_API_BODY_BYTES);
-  if (!raw.ok) return { ok: false, response: jsonError("Payload too large", 413) };
+  if (!raw.ok) return raw;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw.text);
@@ -1247,9 +1320,36 @@ async function readSwapBody(
   return { ok: true, body: JSON.stringify(parsed) };
 }
 
-/** Upstream bounds for an aggregator call that carries `credentials`. */
-function aggregatorUpstream(...credentials: string[]): UpstreamOptions {
-  return { maxBytes: MAX_AGGREGATOR_RESPONSE_BYTES, passClientErrorReason: true, secrets: credentials.filter((c) => c.length > 0) };
+/** Path words that name an API. Any other part of a configured URL can be an access token. */
+const PUBLIC_PATH_WORDS = new Set(["api", "swap", "quote", "dex", "aggregator", "jupiter", "titan", "dflow", "v1", "v2", "v3", "v4", "v5", "v6"]);
+
+/** The parts of an upstream's base URL that its error texts may repeat but this proxy must not. */
+function urlSecrets(base: string): string[] {
+  let url: URL;
+  try {
+    url = new URL(base);
+  } catch {
+    return [base];
+  }
+  const parts = [url.host, url.username, url.password, ...url.pathname.split("/"), ...url.searchParams.values()];
+  return parts
+    .flatMap((part) => {
+      try {
+        return [part, decodeURIComponent(part)];
+      } catch {
+        return [part];
+      }
+    })
+    .filter((part) => part.length > 0 && !PUBLIC_PATH_WORDS.has(part.toLowerCase()));
+}
+
+/**
+ * Upstream bounds for an aggregator call to `base` that carries `credentials`. A header value such as
+ * `Bearer X` is a secret as a whole and in its parts, because an upstream may repeat the bare token.
+ */
+function aggregatorUpstream(base: string, ...credentials: string[]): UpstreamOptions {
+  const tokens = credentials.flatMap((c) => [c, ...c.split(/\s+/).filter((part) => !/^(?:bearer|basic|token)$/i.test(part))]);
+  return { maxBytes: MAX_AGGREGATOR_RESPONSE_BYTES, passClientErrorReason: true, secrets: [...urlSecrets(base), ...tokens].filter((c) => c.length > 0) };
 }
 
 async function handleJupiterProxy(request: Request, env: Env, kind: "quote" | "swap-instructions"): Promise<Response> {
@@ -1257,7 +1357,7 @@ async function handleJupiterProxy(request: Request, env: Env, kind: "quote" | "s
   const base = (env.JUPITER_API_URL?.trim() || "https://lite-api.jup.ag/swap/v1").replace(/\/+$/, "");
   const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
   if (apiKey) headers["x-api-key"] = apiKey;
-  const upstream = aggregatorUpstream(apiKey);
+  const upstream = aggregatorUpstream(base, apiKey);
 
   if (kind === "quote") {
     if (request.method !== "GET") return jsonError("Method not allowed", 405);
@@ -1282,7 +1382,7 @@ async function handleBloxrouteProxy(request: Request, env: Env): Promise<Respons
   ).replace(/\/+$/, "");
   const headers: Record<string, string> = { accept: "application/json" };
   if (auth) headers.authorization = auth;
-  return proxyUpstream(`${base}/v1/swap-instructions${filtered.search}`, { headers }, aggregatorUpstream(auth));
+  return proxyUpstream(`${base}/v1/swap-instructions${filtered.search}`, { headers }, aggregatorUpstream(base, auth));
 }
 
 async function handleTitanProxy(request: Request, env: Env): Promise<Response> {
@@ -1300,7 +1400,7 @@ async function handleTitanProxy(request: Request, env: Env): Promise<Response> {
     headers.authorization = `Bearer ${apiKey}`;
     headers["x-api-key"] = apiKey;
   }
-  return proxyUpstream(`${base}/quote/swap${filtered.search}`, { headers }, aggregatorUpstream(apiKey));
+  return proxyUpstream(`${base}/quote/swap${filtered.search}`, { headers }, aggregatorUpstream(base, apiKey));
 }
 
 async function handleDFlowProxy(request: Request, env: Env, kind: "quote" | "swap-instructions"): Promise<Response> {
@@ -1317,12 +1417,12 @@ async function handleDFlowProxy(request: Request, env: Env, kind: "quote" | "swa
     if (request.method !== "GET") return jsonError("Method not allowed", 405);
     const filtered = validateAndFilterQuery(new URL(request.url), DFLOW_QUERY_PARAMS);
     if (!filtered.ok) return jsonError(`Unsupported query parameter: ${filtered.badKey}`, 400);
-    return proxyUpstream(`${base}/quote${filtered.search}`, { headers }, aggregatorUpstream(apiKey));
+    return proxyUpstream(`${base}/quote${filtered.search}`, { headers }, aggregatorUpstream(base, apiKey));
   }
   if (request.method !== "POST") return jsonError("Method not allowed", 405);
   const body = await readSwapBody(request, DFLOW_SWAP_BODY);
   if (!body.ok) return body.response;
-  return proxyUpstream(`${base}/swap-instructions`, { method: "POST", headers, body: body.body }, aggregatorUpstream(apiKey));
+  return proxyUpstream(`${base}/swap-instructions`, { method: "POST", headers, body: body.body }, aggregatorUpstream(base, apiKey));
 }
 
 async function handleOkxProxy(request: Request, env: Env): Promise<Response> {
@@ -1356,7 +1456,7 @@ async function handleOkxProxy(request: Request, env: Env): Promise<Response> {
     "OK-ACCESS-TIMESTAMP": timestamp,
     "OK-ACCESS-PASSPHRASE": passphrase,
   };
-  return proxyUpstream(`${base}${reqPath}${filtered.search}`, { headers }, aggregatorUpstream(apiKey, secretKey, passphrase, bytesToBase64(sig)));
+  return proxyUpstream(`${base}${reqPath}${filtered.search}`, { headers }, aggregatorUpstream(base, apiKey, secretKey, passphrase, bytesToBase64(sig)));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1435,6 +1535,9 @@ async function fetchDocumentWithPolicy(
   return { response, bytes, csp, etag };
 }
 
+/** The first 8 hex digits of the prover's SHA-256 (`AUDREN.wasmSha256` in lib/protocol.ts), as the app requests it. */
+const PROVER_WASM_VERSION = "758c7733";
+
 function assetHeaders(assetResponse: Response, url: URL): Headers {
   const headers = new Headers(assetResponse.headers);
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
@@ -1446,7 +1549,10 @@ function assetHeaders(assetResponse: Response, url: URL): Headers {
     headers.set("content-type", "text/html; charset=utf-8");
   }
   if (assetResponse.ok && url.pathname.startsWith("/wasm/")) {
-    headers.set("cache-control", "public, max-age=31536000, immutable");
+    // Only a URL that names the content may be kept for good. Under any other one, a file cached once would
+    // stay after an update, and the prover and the page would no longer fit together.
+    const pinned = url.pathname === "/wasm/audren_prover.wasm" && url.searchParams.get("v") === PROVER_WASM_VERSION;
+    headers.set("cache-control", pinned ? "public, max-age=31536000, immutable" : "no-cache");
     if (url.pathname.endsWith(".wasm")) {
       headers.set("content-type", "application/wasm");
     }
@@ -1593,12 +1699,12 @@ function apiRoute(request: Request, env: Env, pathname: string, ctx?: Waiter): A
     case "/api/rpc/mainnet":
       return {
         strict: true,
-        serve: () => handleRpcProxy(request, env.MAINNET_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com", "mainnet", ctx),
+        serve: () => handleRpcProxy(request, env.MAINNET_RPC_URL?.trim(), "mainnet", ctx),
       };
     case "/api/rpc/devnet":
       return {
         strict: true,
-        serve: () => handleRpcProxy(request, env.DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com", "devnet", ctx),
+        serve: () => handleRpcProxy(request, env.DEVNET_RPC_URL?.trim(), "devnet", ctx),
       };
     case "/api/swap/providers":
       return {

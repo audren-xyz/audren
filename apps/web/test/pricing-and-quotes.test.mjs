@@ -309,7 +309,7 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
 test("Local Spending Card demo strictly isolates ephemeral demo state from production Card #0 persistence", () => {
   const demoSrc = fs.readFileSync(path.resolve(__dirname, "../components/DemoExperience.tsx"), "utf8");
   // Must have dedicated ephemeral demo seed & state
-  assert.match(demoSrc, /const demoCardSeedRef = useRef/);
+  assert.match(demoSrc, /const demoCardRef = useRef/);
   assert.match(demoSrc, /function runLocalCardDemoTap/);
   // Extract runLocalCardDemoTap body and verify it NEVER mutates real card state, localStorage, or floors
   const start = demoSrc.indexOf("function runLocalCardDemoTap");

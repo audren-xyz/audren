@@ -150,6 +150,8 @@ function explainRpcHttpError(err: SolanaRpcHttpError): string {
     const pause = err.retryAfterMs !== undefined ? ` It asked for a pause of ${Math.ceil(err.retryAfterMs / 1000)} s.` : "";
     return `Solana RPC is limiting requests (HTTP 429) after retries.${pause} Refresh your Vault shortly.`;
   }
+  // This site's own Worker answers 501 when its operator set no RPC for the network.
+  if (err.status === 501) return "This site is not connected to Solana for this network. Its operator has to set an RPC endpoint. Your funds are safe.";
   return `Solana RPC could not complete the request (HTTP ${err.status}).`;
 }
 

@@ -296,6 +296,8 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
 //   - Any signer may register ANY valid SOL / SPL / allowlisted Token-2022 mint with neutral safe defaults
 //     (`guard_enabled = 0, allow_freezable = 1, min_deposit = 1, guard_* = 0, vault_tvl_cap = 0, deposit_attester = 0`), idempotent!
 //   - Only `PoolConfig.authority` may register with custom guards, `vault_tvl_cap > 0`, `deposit_attester != 0`, `min_deposit > 1`, or `allow_freezable = 0`.
+//   - If someone registered the vault first with the neutral defaults, the authority may still apply its configuration here
+//     (once; see `set_first_custom_vault_config`).
 //   data: [disc(1), epoch(4), asset_kind(1), vault_bump(1), va_bump(1), vata_bump(1),
 //          guard_enabled(1), allow_freezable(1), min_deposit(8),
 //          guard_max_outflow(8), guard_max_single(8), guard_window_slots(8),
@@ -397,16 +399,17 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
     check_canonical_pda(program_id, &accounts[3], &[b"audren_avlt", &ep_b, &a0_b, &a1_b], vault_bump)?;
     check_canonical_pda(program_id, &accounts[4], &[b"audren_vauth", &ep_b, &a0_b, &a1_b], va_bump)?;
 
-    // Idempotent no-op for permissionless race-free onboarding (`0x02 + 0x03` in 1 TX) if vault ALREADY exists!
     if accounts[3].owned_by(program_id) {
-        if !is_neutral_default {
-            return Err(ProgramError::Custom(ERR_BAD_OWNER));
-        }
         let vm = read_asset_vault(program_id, &accounts[3], epoch)?;
-        if vm.asset_kind == asset_kind && vm.mint_key == mint_key && vm.tok_prog_key == tok_prog_key {
+        if vm.asset_kind != asset_kind || vm.mint_key != mint_key || vm.tok_prog_key != tok_prog_key {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        // Idempotent no-op for permissionless race-free onboarding (`0x02 + 0x03` in 1 TX) if vault ALREADY exists!
+        if is_neutral_default {
             return Ok(());
         }
-        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        // Only the pool authority gets here (checked above).
+        return set_first_custom_vault_config(&mut accounts[3], data);
     }
 
     let mut canon_vault_key = [0u8; 32];
@@ -488,6 +491,41 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
     d[192..200].copy_from_slice(&vault_tvl_cap.to_le_bytes());
     // d[200..208] = tracked_tvl = 0
     d[208..240].copy_from_slice(&deposit_attester);
+    Ok(())
+}
+
+/// `0x02` by the pool authority on a vault that a stranger registered first with the neutral defaults. Without this, one
+/// permissionless `0x02` would keep a new vault free of its attester, cap and guard for a whole timelock.
+///
+/// It works only while the vault has every neutral default, so it can never loosen or replace limits that are in force.
+/// While the vault holds funds, it accepts only the controls on NEW deposits (attester, TVL cap, minimum deposit). The
+/// outflow guard limits exits of people who are already in, so it then goes through the timelock.
+#[inline(never)]
+fn set_first_custom_vault_config(vault: &mut AccountView, data: &[u8]) -> ProgramResult {
+    if !vault.is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let mut d = vault.try_borrow_mut()?;
+    let still_neutral = d[24] == 0
+        && d[25] == 1
+        && read_u64_le(&d, 128) == 1
+        && is_all_zero(&d[136..160])
+        && is_all_zero(&d[192..200])
+        && is_all_zero(&d[208..240]);
+    if !still_neutral {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+    let limits_exits = data[9] != 0 || data[10] != 1 || !is_all_zero(&data[19..43]);
+    if limits_exits && read_u64_le(&d, 200) != 0 {
+        return Err(ProgramError::Custom(ERR_TIMELOCK_NOT_READY));
+    }
+    d[24] = data[9]; // guard_enabled
+    d[160..184].fill(0); // the guard was off, so an old flow window means nothing
+    d[25] = data[10]; // allow_freezable
+    d[128..136].copy_from_slice(&data[11..19]); // min_deposit
+    d[136..160].copy_from_slice(&data[19..43]); // guard_max_outflow, guard_max_single, guard_window_slots
+    d[192..200].copy_from_slice(&data[43..51]); // vault_tvl_cap
+    d[208..240].copy_from_slice(&data[51..83]); // deposit_attester
     Ok(())
 }
 
@@ -611,16 +649,9 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     )?;
 
     // Optional per-vault deposit attester co-signature gate (`[0; 32]` = 100% permissionless!)
-    if !is_all_zero(&vm.deposit_attester) {
-        let base_tail = if vm.asset_kind == ASSET_NATIVE_SOL { 7usize } else { 11usize };
-        let att_idx = base_tail + 1 + usize::from(has_sb55 || has_defi_dst) + usize::from(has_xwing);
-        if accounts.len() <= att_idx
-            || !accounts[att_idx].is_signer()
-            || accounts[att_idx].address().as_ref() != vm.deposit_attester
-        {
-            return Err(ProgramError::Custom(ERR_ATTESTER_REQUIRED));
-        }
-    }
+    let base_tail = if vm.asset_kind == ASSET_NATIVE_SOL { 7usize } else { 11usize };
+    let att_idx = base_tail + 1 + usize::from(has_sb55 || has_defi_dst) + usize::from(has_xwing);
+    require_deposit_attester(accounts, att_idx, &vm.deposit_attester)?;
 
     let (net_credit, mut cur) = if vm.asset_kind == ASSET_NATIVE_SOL {
         Transfer { from: &accounts[0], to: &accounts[5], lamports: gross_amount }.invoke()?;
@@ -1342,6 +1373,10 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
                     let _ = read_asset_vault(program_id, &accounts[2], epoch)?;
                     {
                         let mut v = accounts[2].try_borrow_mut()?;
+                        if v[24] == 0 && ge == 1 {
+                            // A window left from before the guard was turned off would add its old inflow to the limit.
+                            v[160..184].fill(0);
+                        }
                         v[24] = ge;
                         v[128..136].copy_from_slice(&min_dep.to_le_bytes());
                         v[136..144].copy_from_slice(&max_out.to_le_bytes());

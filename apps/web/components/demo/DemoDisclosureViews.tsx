@@ -37,7 +37,6 @@ import {
   createSelectiveDisclosureBundle,
   decodeCompactAddress,
   decodeFullAddress,
-  decodeInvRefUtf8,
   decodeTxViewKey,
   digestFromBytes,
   digestFromSeed,
@@ -63,7 +62,12 @@ import {
 } from "@audren-xyz/sdk";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
-import { tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { assetsByNoteId, sampleAssetVaults, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { checkDisclosureParty, claimedText, viewingKeyCautions, type DisclosureParty } from "@/lib/disclosure-check";
+import { explainOperationError } from "@/lib/gateway-url";
+import { networkStatement } from "@/lib/network-label";
+import { MAX_OUTGOING_RECEIPTS, outgoingFromScan, recipientCouldHaveMade, unfinishedScanNote } from "@/lib/outgoing-records";
+import { RECEIPT_LINK_NOTE } from "@/lib/receipt-scope";
 import { solscanAccountUrl, solscanTxUrl } from "@/lib/explorer";
 import { AUDREN } from "@/lib/protocol";
 import { SAMPLES } from "@/lib/sandbox-examples";
@@ -95,7 +99,7 @@ function shortMiddle(value: string, head = 10, tail = 6): string {
 function sourceLabel(source: RecoveredNote["source"]): string {
   if (source === "xwing") return "Received (first contact)";
   if (source === "contact_channel") return "Received (contact)";
-  if (source === "defi_dst") return "Swap output";
+  if (source === "defi_dst") return "Swap output or Token-2022 deposit";
   if (source === "defi_refund") return "Swap refund";
   return "Vault deposit / change";
 }
@@ -146,19 +150,21 @@ export function ShareTxAuditPanel(props: {
   cluster: ClusterId;
   rpc: SolanaRpcClient;
   wallet: AudrenWallet | null;
+  keysRefusal: string | null;
   ledger: AudrenLedgerState | null;
   vaultStatus: VaultReadStatus;
   allVaultNotes: readonly RecoveredNote[];
   outgoingReceipts: readonly SavedOutgoingReceiptRecord[];
   contactBook: ContactChannelBook;
   discoveredAssets: readonly DiscoveredAsset[];
-  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
+  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string; leftOut: number };
   onInspectInVerifier: (payload: string) => void;
 }) {
   const {
     cluster,
     rpc,
     wallet,
+    keysRefusal,
     ledger,
     vaultStatus,
     allVaultNotes,
@@ -174,14 +180,7 @@ export function ShareTxAuditPanel(props: {
   const [recoveringOut, setRecoveringOut] = useState(false);
   const [recoverOutMsg, setRecoverOutMsg] = useState<string | null>(null);
 
-  const assetByIdKey = useMemo(() => {
-    const map = new Map<string, DiscoveredAsset>();
-    for (const a of discoveredAssets) {
-      const aid = assetIdForToken(a.mint, a.isNativeSol);
-      map.set(`${aid[0]}:${aid[1]}`, a);
-    }
-    return map;
-  }, [discoveredAssets]);
+  const noteAssets = useMemo(() => assetsByNoteId(discoveredAssets), [discoveredAssets]);
 
   const { shareableItems, unresolvedVaultNotes } = useMemo(() => {
     const out: ShareableTxItem[] = [];
@@ -200,7 +199,7 @@ export function ShareTxAuditPanel(props: {
       let invRefText: string | undefined;
       if (rec.receipt.invRefHex) {
         try {
-          invRefText = decodeInvRefUtf8(hexToBytes(rec.receipt.invRefHex)) || undefined;
+          invRefText = claimedText(hexToBytes(rec.receipt.invRefHex)) || undefined;
         } catch {
           invRefText = undefined;
         }
@@ -208,8 +207,8 @@ export function ShareTxAuditPanel(props: {
       out.push({
         id: `sent:${dedup}`,
         direction: "sent",
-        label: rec.recipientLabel ? `Sent to ${shortMiddle(rec.recipientLabel, 8, 6)}` : "Sent private payment",
-        statusLabel: "Sent",
+        label: `${recipientCouldHaveMade(rec) ? "Payment" : "Sent"}${rec.recipientLabel ? ` to ${shortMiddle(rec.recipientLabel, 8, 6)}` : recipientCouldHaveMade(rec) ? "" : " private payment"}`,
+        statusLabel: recipientCouldHaveMade(rec) ? "Sent by you or made by the recipient" : "Sent",
         spent: false,
         globalPos: rec.receipt.globalPos,
         epoch: rec.receipt.epoch,
@@ -228,7 +227,7 @@ export function ShareTxAuditPanel(props: {
     if (wallet && ledger) {
       for (const n of allVaultNotes) {
         if (n.amount <= 0n) continue;
-        const asset = assetByIdKey.get(`${n.assetId[0]}:${n.assetId[1]}`);
+        const asset = noteAssets.get(n.assetId);
         if (!asset) {
           unresolved.push({
             globalPos: n.globalPos,
@@ -263,7 +262,7 @@ export function ShareTxAuditPanel(props: {
           invRef: n.invRef,
           txSignature: matchingLocal?.receipt.txSignature,
         });
-        const invRefText = decodeInvRefUtf8(n.invRef) || undefined;
+        const invRefText = claimedText(n.invRef) || undefined;
         out.push({
           id: `vault:${dedup}`,
           direction: "vault",
@@ -287,7 +286,7 @@ export function ShareTxAuditPanel(props: {
       shareableItems: out.sort((a, b) => b.globalPos - a.globalPos),
       unresolvedVaultNotes: unresolved,
     };
-  }, [allVaultNotes, outgoingReceipts, wallet, ledger, cluster, assetByIdKey]);
+  }, [allVaultNotes, outgoingReceipts, wallet, ledger, cluster, noteAssets]);
 
   const { validSelectedSet, selectedItems, missingReceipts, copyScope } = useMemo(
     () => receiptSelection(shareableItems, selectedIds, cluster, bundleLabel, includeTxSig),
@@ -361,6 +360,7 @@ export function ShareTxAuditPanel(props: {
       const walletPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
       const discovered: SavedOutgoingReceiptRecord[] = [];
       let unresolvedCount = 0;
+      let cutShort = 0;
       for (const entry of contacts) {
         const addr = entry.address?.trim();
         if (!addr) continue;
@@ -412,15 +412,9 @@ export function ShareTxAuditPanel(props: {
           epoch: ledger.epoch,
         });
         if (!rec) continue;
-        const allOut: Array<{ globalPos: number; note: NonNullable<typeof rec.firstContactNote> }> = [];
-        if (rec.firstContactNote) {
-          allOut.push({ globalPos: rec.firstContactGlobalPos, note: rec.firstContactNote });
-        }
-        for (const rep of rec.repeatPayments) {
-          allOut.push({ globalPos: rep.globalPos, note: rep.note });
-        }
-        for (const { globalPos, note } of allOut) {
-          const asset = assetByIdKey.get(`${note.assetId[0]}:${note.assetId[1]}`);
+        if (!rec.complete) cutShort += 1;
+        for (const { globalPos, note, sharedChannel } of outgoingFromScan(rec)) {
+          const asset = noteAssets.get(note.assetId);
           if (!asset) {
             unresolvedCount += 1;
             continue;
@@ -447,6 +441,7 @@ export function ShareTxAuditPanel(props: {
             recipientLabel: addr,
             direction: "sent",
             createdAtMs: Date.now(),
+            sharedChannel,
           });
         }
       }
@@ -455,20 +450,26 @@ export function ShareTxAuditPanel(props: {
         const persistWarn = !persistRes.persisted
           ? ` Warning: browser storage blocked saving (${persistRes.error ?? "storage unavailable"}) — export or copy keys now.`
           : "";
+        const leftOutWarn = persistRes.leftOut > 0
+          ? ` This browser keeps ${MAX_OUTGOING_RECEIPTS} payment records, so ${persistRes.leftOut === 1 ? "one older payment is" : `${persistRes.leftOut} older payments are`} not in the list.`
+          : "";
         const unresolvedWarn =
           unresolvedCount > 0 ? ` (${unresolvedCount} outgoing payment(s) use a custom mint not yet added in Wallet.)` : "";
+        const sharedWarn = discovered.some((r) => r.sharedChannel)
+          ? " After a first payment, the recipient can also create payments that look like yours. Those are marked: check them against your own records before you rely on them."
+          : "";
         setRecoverOutMsg(
-          `Recovered ${discovered.length} outgoing payment receipt${discovered.length === 1 ? "" : "s"} directly from Solana using your recovery seed.${unresolvedWarn}${persistWarn}`,
+          `Found ${discovered.length} payment receipt${discovered.length === 1 ? "" : "s"} to your contacts on Solana with your recovery seed.${sharedWarn}${unresolvedWarn}${unfinishedScanNote(cutShort)}${leftOutWarn}${persistWarn}`,
         );
       } else if (unresolvedCount > 0) {
         setRecoverOutMsg(
-          `Found ${unresolvedCount} outgoing contact payment(s) for a custom mint not yet loaded — add that mint in Wallet and scan again.`,
+          `Found ${unresolvedCount} outgoing contact payment(s) for a custom mint not yet loaded — add that mint in Wallet and scan again.${unfinishedScanNote(cutShort)}`,
         );
       } else {
-        setRecoverOutMsg("No additional seed-recoverable outgoing contact payments found on this epoch.");
+        setRecoverOutMsg(`No additional seed-recoverable outgoing contact payments found on this epoch.${unfinishedScanNote(cutShort)}`);
       }
     } catch (e) {
-      setRecoverOutMsg(e instanceof Error ? e.message : String(e));
+      setRecoverOutMsg(explainOperationError(e));
     } finally {
       setRecoveringOut(false);
     }
@@ -493,7 +494,8 @@ export function ShareTxAuditPanel(props: {
         <div style={{ flex: "1 1 320px", fontSize: 13.5, lineHeight: 1.55, color: "var(--ink)" }}>
           <strong style={{ color: "var(--vault)" }}>Share only the exact transaction(s) an auditor needs.</strong>{" "}
           A Scoped Transaction View Key (<code>audtx1…</code>) proves one payment directly against Solana via direct RPC reads (no full-pool
-          sync and no Gateway)—never revealing your other transactions, your Vault balance, or when funds are spent next. Works even after the note is spent.
+          sync and no Gateway). It does not show your Vault balance, your private payments or when funds are spent next, and it works even after the
+          note is spent. {RECEIPT_LINK_NOTE}
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
@@ -740,7 +742,7 @@ export function ShareTxAuditPanel(props: {
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--muted)", fontFamily: "var(--font-mono)", marginTop: 3 }}>
                         Pos #{item.globalPos} · Epoch {item.epoch}
-                        {item.invRefText ? ` · Ref: ${item.invRefText}` : ""}
+                        {item.invRefText ? ` · Ref (not verified): ${item.invRefText}` : ""}
                       </div>
                     </div>
                   </label>
@@ -780,13 +782,14 @@ export function ShareTxAuditPanel(props: {
             <strong style={{ color: "var(--ink)" }}>Use sparingly:</strong> Only share a continuous viewing key if a merchant checkout
             or dedicated accountant genuinely needs to see <em>all</em> transactions rather than individual receipts above. Neither key can ever spend funds.
           </p>
+          {wallet && keysRefusal && <p role="status" style={{ margin: 0, color: "var(--ink)" }}>{keysRefusal}</p>}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10 }}>
             <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
               <div style={{ fontWeight: 600, color: "var(--ink)" }}>Incoming Viewing Key (<code>audivk1…</code>)</div>
               <div style={{ marginTop: 4 }}>
                 Sees incoming payments and invoice references only. Cannot see your deposits, change, balance, or when funds are spent.
               </div>
-              {wallet && (
+              {wallet && !keysRefusal && (
                 <WalletCopyButton label="Copy audivk1…" scope={bytesToHex(digestToBytes(wallet.ownerPk))}
                   read={() => wallet.exportIvk().toBech32()} sensitive
                   style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }} />
@@ -795,9 +798,9 @@ export function ShareTxAuditPanel(props: {
             <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
               <div style={{ fontWeight: 600, color: "var(--ink)" }}>Full Watch-Only Key (<code>audfvk1…</code>)</div>
               <div style={{ marginTop: 4 }}>
-                Sees your deposits, change, incoming payments, and live spent status. Swap outputs and refunds appear as hints and are not counted in the balance. Cannot spend funds or access Spending Cards.
+                Sees your deposits, change, incoming payments, and live spent status. Swap outputs, refunds and Token-2022 deposits appear as hints and are not counted in the balance. Cannot spend funds or access Spending Cards.
               </div>
-              {wallet && (
+              {wallet && !keysRefusal && (
                 <WalletCopyButton label="Copy audfvk1…" scope={bytesToHex(digestToBytes(wallet.ownerPk))}
                   read={() => wallet.exportFvk().toBech32()} sensitive
                   style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }} />
@@ -812,6 +815,8 @@ export function ShareTxAuditPanel(props: {
 
 interface ActiveVerificationReport {
   verification: AudrenDisclosureVerification;
+  /** Whose vault the disclosure is about, against the recipient the user entered. Absent for samples. */
+  party?: DisclosureParty;
   offlineSample?: string;
   fromSandbox?: boolean;
   elapsedMs?: number;
@@ -820,10 +825,39 @@ interface ActiveVerificationReport {
   submittedCluster: ClusterId;
 }
 
+const receiptCount = (n: number) => `${n} receipt${n === 1 ? "" : "s"}`;
+
+/** "Verified" stands only next to a recipient that was compared. */
+function VerdictTitle(props: { confirmed: boolean; title: string; unconfirmedTitle: string }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, color: props.confirmed ? "var(--vault)" : "#9a5b0c", fontWeight: 600, fontSize: 14 }}>
+      {props.confirmed ? <CheckCircle2 size={17} /> : <AlertTriangle size={17} />} {props.confirmed ? props.title : props.unconfirmedTitle}
+    </div>
+  );
+}
+
+function DisclosureOwner(props: { party?: DisclosureParty; expected?: string }) {
+  if (!props.party || props.party.ownerPkHexes.length === 0) return null;
+  const { ownerPkHexes, check } = props.party;
+  return (
+    <div style={{ fontSize: 12, marginTop: 6, color: "var(--ink-secondary)", overflowWrap: "anywhere" }}>
+      Vault owner key{ownerPkHexes.length === 1 ? "" : "s"}:{" "}
+      {ownerPkHexes.slice(0, 3).map((hex) => (
+        <span key={hex} style={{ marginRight: 8 }}>
+          <CopyableId value={hex} display={shortMiddle(hex, 10, 8)} copyLabel="Copy vault owner key" />
+        </span>
+      ))}
+      {ownerPkHexes.length > 3 && `and ${ownerPkHexes.length - 3} more `}
+      {check === "matches" && props.expected ? `· the vault of ${shortMiddle(props.expected, 14, 8)}` : "· not compared with a recipient"}
+    </div>
+  );
+}
+
 export function AuditorVerifierPanel(props: {
   cluster: ClusterId;
   rpc: SolanaRpcClient;
   wallet: AudrenWallet | null;
+  keysRefusal: string | null;
   discoveredAssets: readonly DiscoveredAsset[];
   draftInput: string;
   onDraftInputChange: (next: string) => void;
@@ -836,6 +870,7 @@ export function AuditorVerifierPanel(props: {
     cluster,
     rpc,
     wallet,
+    keysRefusal,
     discoveredAssets,
     draftInput,
     onDraftInputChange,
@@ -864,6 +899,8 @@ export function AuditorVerifierPanel(props: {
       })),
     [discoveredAssets],
   );
+
+  const noteAssets = useMemo(() => assetsByNoteId(discoveredAssets), [discoveredAssets]);
 
   // Detect cluster mismatch immediately on paste before even clicking Verify!
   const detectedKeyCluster = useMemo<ClusterId | null>(() => {
@@ -931,9 +968,11 @@ export function AuditorVerifierPanel(props: {
           expectedRecipientAddress: recAddr || undefined,
           knownAssets,
         });
+        const party = await checkDisclosureParty(res, { text, expected: recAddr, rpc, programId: AUDREN.programId });
         if (seq !== verifySeqRef.current) return;
         setReport({
           verification: res,
+          party,
           elapsedMs: performance.now() - t0,
           submittedInput: text,
           submittedRecipient: recAddr,
@@ -945,7 +984,7 @@ export function AuditorVerifierPanel(props: {
           verification: {
             kind: "unknown",
             ok: false,
-            reason: e instanceof Error ? e.message : String(e),
+            reason: explainOperationError(e),
           },
           elapsedMs: performance.now() - t0,
           submittedInput: text,
@@ -1021,7 +1060,7 @@ export function AuditorVerifierPanel(props: {
       invRef: isNativeSol ? "INV-2026-42" : undefined,
     });
     const key = encodeTxViewKey(receipt);
-    const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm) });
+    const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm), assetVaults: sampleAssetVaults([mint]) });
     setReport({
       verification: {
         kind: "single_tx",
@@ -1078,7 +1117,7 @@ export function AuditorVerifierPanel(props: {
     });
     const bundle = createSelectiveDisclosureBundle({ label: "Q4 Sample Audit (3 Invoices)", receipts });
     const synthLedger = { epoch: 0, leaves, memos: [], mails: [] } as unknown as AudrenLedgerState;
-    const verified = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger });
+    const verified = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger, assetVaults: sampleAssetVaults([SYSTEM_PROGRAM_ID]) });
     const json = JSON.stringify(bundle, null, 2);
     setReport({
       verification: {
@@ -1124,6 +1163,7 @@ export function AuditorVerifierPanel(props: {
   }
 
   const result = activeReport?.verification ?? null;
+  const party = activeReport?.party;
   const offline = activeReport?.offlineSample !== undefined;
   const fromSandbox = offline && activeReport?.fromSandbox;
   const ReceiptDetails = offline ? "details" : Fragment;
@@ -1282,7 +1322,7 @@ export function AuditorVerifierPanel(props: {
             <span style={{ color: "var(--muted)" }}>
               Optional: confirm recipient matches (<code>aud1…</code>, <code>audpq1…</code>, or Solana address)
             </span>
-            {wallet && (
+            {wallet && !keysRefusal && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -1424,7 +1464,7 @@ export function AuditorVerifierPanel(props: {
               </ul>
             </details>
           </div>
-        ) : !result.ok ? (
+        ) : !result.ok || party?.check === "differs" || party?.check === "unresolved" ? (
           <div
             role="alert"
             style={{
@@ -1442,15 +1482,19 @@ export function AuditorVerifierPanel(props: {
             <XCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
             <div>
               <strong>Verification failed</strong>
-              <div style={{ marginTop: 4 }}>{result.reason ?? (offline ? "The local sample check failed." : "Disclosure did not match on-chain Solana state.")}</div>
+              <div style={{ marginTop: 4 }}>{(party?.check === "differs" || party?.check === "unresolved" ? party.reason : result.reason) ?? (offline ? "The local sample check failed." : "Disclosure did not match on-chain Solana state.")}</div>
             </div>
           </div>
         ) : result.kind === "single_tx" && result.receipt ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
-                <CheckCircle2 size={17} /> {offline ? "Sample receipt checked locally" : "Single Transaction Verified on Solana"}
-              </div>
+              <VerdictTitle
+                confirmed={offline || party?.check === "matches"}
+                title={offline ? "Sample receipt checked locally" : "Single Transaction Verified on Solana"}
+                unconfirmedTitle="Transaction found on Solana · recipient not checked"
+              />
+              {!offline && <div style={{ fontSize: 12.5, marginTop: 4 }}>{networkStatement(cluster)}</div>}
+              <DisclosureOwner party={party} expected={activeReport?.submittedRecipient} />
               <div style={{ fontSize: 21, fontWeight: 700, fontFamily: "var(--font-mono)", marginTop: 8, color: "var(--ink)", wordBreak: "break-word" }}>
                 {result.formattedAmount}{" "}
                 {result.metadataAvailable !== false
@@ -1466,19 +1510,19 @@ export function AuditorVerifierPanel(props: {
               {result.invRefUtf8 && (
                 <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
                   Invoice / Reference <span style={{ color: "var(--muted)" }}>(not verified)</span>:{" "}
-                  <code style={{ fontWeight: 600 }}>{result.invRefUtf8}</code>
+                  <code style={{ fontWeight: 600 }}>{claimedText(result.invRefUtf8)}</code>
                 </div>
               )}
               <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
                 {fromSandbox ? (
                   <>
                     <strong>Alice can share this receipt with her accountant.</strong>{" "}
-                    It shows just this payment. Her balance stays private and the receipt can’t be used to spend funds.
+                    It shows this payment. Her balance stays private and the receipt can’t be used to spend funds. {RECEIPT_LINK_NOTE}
                   </>
                 ) : (
                   <>
-                    <strong>Only this payment is visible.</strong>{" "}
-                    {offline && result.symbol === "USDC" ? "Alice’s" : "Your"} vault balance and other payments stay private. This view key cannot spend funds.
+                    <strong>This key shows one payment, not a vault balance or private payments.</strong>{" "}
+                    {RECEIPT_LINK_NOTE} It does not say who paid, and it cannot spend funds.
                   </>
                 )}
               </div>
@@ -1504,7 +1548,7 @@ export function AuditorVerifierPanel(props: {
               </div>
             )}
 
-            {!offline && !result.recipientChecked && (
+            {!offline && party?.check !== "matches" && (
               <div
                 style={{
                   padding: "9px 12px",
@@ -1567,14 +1611,12 @@ export function AuditorVerifierPanel(props: {
                 <dd
                   style={{
                     margin: 0,
-                    color: result.recipientChecked ? (result.recipientMatches ? "var(--vault)" : "var(--vermilion)") : "#9a5b0c",
+                    color: party?.check === "matches" ? "var(--vault)" : "#9a5b0c",
                     fontWeight: 600,
                   }}
                 >
-                  {result.recipientChecked
-                    ? result.recipientMatches
-                      ? "Matched expected recipient"
-                      : "Mismatch"
+                  {party?.check === "matches"
+                    ? "Matched expected recipient"
                     : offline ? "Offline example" : "Not checked (enter recipient above)"}
                 </dd>
                 {!offline && (
@@ -1620,9 +1662,13 @@ export function AuditorVerifierPanel(props: {
         ) : result.kind === "bundle" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
-                <CheckCircle2 size={17} /> {offline ? "Sample bundle checked locally" : "Audit Bundle Verified on Solana"} ({result.verifiedCount} receipt{result.verifiedCount === 1 ? "" : "s"})
-              </div>
+              <VerdictTitle
+                confirmed={offline || party?.check === "matches"}
+                title={`${offline ? "Sample bundle checked locally" : "Audit Bundle Verified on Solana"} (${receiptCount(result.verifiedCount)})`}
+                unconfirmedTitle={`Payments found on Solana · recipient not checked (${receiptCount(result.verifiedCount)})`}
+              />
+              {!offline && <div style={{ fontSize: 12.5, marginTop: 4 }}>{networkStatement(cluster)}</div>}
+              <DisclosureOwner party={party} expected={activeReport?.submittedRecipient} />
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
                 {result.totalsSummary.map((t) => (
                   <div
@@ -1666,11 +1712,11 @@ export function AuditorVerifierPanel(props: {
             {result.label && (
               <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
                 Sender-supplied label <span style={{ color: "var(--muted)" }}>(not verified)</span>:{" "}
-                <code style={{ fontWeight: 600 }}>{result.label}</code>
+                <code style={{ fontWeight: 600 }}>{claimedText(result.label)}</code>
               </div>
             )}
 
-            {!offline && !result.recipientChecked && (
+            {!offline && party?.check !== "matches" && (
               <div
                 style={{
                   padding: "9px 12px",
@@ -1696,14 +1742,12 @@ export function AuditorVerifierPanel(props: {
               <dd
                 style={{
                   margin: 0,
-                  color: result.recipientChecked ? (result.recipientMatches ? "var(--vault)" : "var(--vermilion)") : "#9a5b0c",
+                  color: party?.check === "matches" ? "var(--vault)" : "#9a5b0c",
                   fontWeight: 600,
                 }}
               >
-                {result.recipientChecked
-                  ? result.recipientMatches
-                    ? "Every receipt matched the expected recipient"
-                    : "Mismatch"
+                {party?.check === "matches"
+                  ? "Every receipt matched the expected recipient"
                   : offline ? "Offline example" : "Not checked (enter recipient above)"}
               </dd>
             </dl>
@@ -1739,7 +1783,7 @@ export function AuditorVerifierPanel(props: {
                     </strong>
                     {item.invRefUtf8 && (
                       <span style={{ marginLeft: 8, color: "var(--muted)" }}>
-                        Ref (not verified): <code>{item.invRefUtf8}</code>
+                        Ref (not verified): <code>{claimedText(item.invRefUtf8)}</code>
                       </span>
                     )}
                   </div>
@@ -1755,18 +1799,19 @@ export function AuditorVerifierPanel(props: {
         ) : result.kind === "viewing_key" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
-                <CheckCircle2 size={17} />{" "}
-                {result.keyKind === "ivk"
-                  ? "Incoming Viewing Key (audivk1…) Verified"
-                  : "Full Watch-Only Viewing Key (audfvk1…) Verified"}
-              </div>
+              <VerdictTitle
+                confirmed={party?.check === "matches"}
+                title={result.keyKind === "ivk" ? "Incoming Viewing Key (audivk1…) Verified" : "Full Watch-Only Viewing Key (audfvk1…) Verified"}
+                unconfirmedTitle={`${result.keyKind === "ivk" ? "Incoming viewing key (audivk1…)" : "Full viewing key (audfvk1…)"} read · owner not checked`}
+              />
+              {!offline && <div style={{ fontSize: 12.5, marginTop: 4 }}>{networkStatement(cluster)}</div>}
+              <DisclosureOwner party={party} expected={activeReport?.submittedRecipient} />
               <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
                 Scope:{" "}
                 <strong>
                   {result.keyKind === "ivk"
                     ? "Incoming payments only (spent status unavailable)"
-                    : "Vault history + live spentness (this key cannot verify the amounts of swap outputs and refunds, so the balance leaves them out)"}
+                    : "Vault history (this key cannot verify the amounts of swap outputs, refunds and Token-2022 deposits, so the balance leaves them out)"}
                 </strong>{" "}
                 · <strong>Read-only (cannot spend)</strong> · {result.notes.length} note{result.notes.length === 1 ? "" : "s"} found
               </div>
@@ -1785,7 +1830,7 @@ export function AuditorVerifierPanel(props: {
                         border: "1px solid var(--vault-rule)",
                       }}
                     >
-                      {result.spentStatusAvailable ? "Unspent" : "Total received"}:{" "}
+                      {result.spentStatusAvailable ? "Unspent, as the key claims" : "Total received"}:{" "}
                       {b.decimals !== undefined
                         ? `${formatTokenAmount(b.totalAtomic, b.decimals, b.decimals)} ${b.symbol ?? "(unknown token)"}`
                         : `${b.totalAtomic.toString()} atomic units`}
@@ -1811,6 +1856,32 @@ export function AuditorVerifierPanel(props: {
               )}
             </div>
 
+            {party?.check !== "matches" && (
+              <div
+                style={{
+                  padding: "9px 12px",
+                  borderRadius: 4,
+                  border: "1px solid #c97a16",
+                  background: "rgba(201, 122, 22, 0.08)",
+                  fontSize: 12,
+                  color: "var(--ink)",
+                  display: "flex",
+                  gap: 8,
+                  lineHeight: 1.5,
+                }}
+              >
+                <AlertTriangle size={15} color="#c97a16" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  <strong>Owner NOT checked:</strong> Anyone can make a viewing key for a vault of their own. This shows what the vault behind this key
+                  received, not whose vault it is. Enter the recipient address (<code>aud1…</code> / <code>audpq1…</code>) above to confirm it.
+                </span>
+              </div>
+            )}
+
+            {viewingKeyCautions(result).map((caution) => (
+              <div key={caution} role="status" className="empty-vault-notice" style={{ fontSize: 12 }}>{caution}</div>
+            ))}
+
             {result.notes.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
                 No matching notes found on {result.cluster} Epoch {result.epoch}.
@@ -1818,11 +1889,8 @@ export function AuditorVerifierPanel(props: {
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
                 {result.notes.map((n) => {
-                  const asset = discoveredAssets.find((a) => {
-                    const aid = assetIdForToken(a.mint, a.isNativeSol);
-                    return aid[0] === n.assetId[0] && aid[1] === n.assetId[1];
-                  });
-                  const inv = decodeInvRefUtf8(n.invRef);
+                  const asset = noteAssets.get(n.assetId);
+                  const inv = claimedText(n.invRef);
                   return (
                     <div
                       key={`${n.globalPos}:${bytesToHex(digestToBytes(n.cm))}`}
@@ -1843,16 +1911,16 @@ export function AuditorVerifierPanel(props: {
                           {asset ? `${formatTokenAmount(n.amount, asset.decimals, asset.decimals)} ${tokenLabel(asset)}` : `${n.amount.toString()} atomic units`}
                         </strong>
                         <span style={{ marginLeft: 8, color: "var(--muted)" }}>{sourceLabel(n.source)}</span>
-                        {inv && <span style={{ marginLeft: 8, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>Ref: {inv}</span>}
+                        {inv && <span style={{ marginLeft: 8, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>Ref (not verified): {inv}</span>}
                       </div>
                       <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: n.spent || !n.commitmentAuthenticated ? "var(--muted)" : "var(--vault)" }}>
                         Pos #{n.globalPos}
                         {n.spent
-                          ? " · Spent"
+                          ? " · Spent (claimed)"
                           : !n.commitmentAuthenticated
                             ? " · Amount not verified"
                             : result.spentStatusAvailable
-                              ? " · Unspent"
+                              ? " · Unspent (claimed)"
                               : ""}
                       </span>
                     </div>

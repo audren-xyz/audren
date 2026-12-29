@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadLib } from "./helpers/load-lib.mjs";
+import { USDC_MINT, createBearerClaimLink } from "@audren-xyz/sdk";
+import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
 const { directFundingShortfall, directProofAdvance, DIRECT_TOKEN_TAP, checkAmount, quotedDebit, formatBalance, shieldLimit, checkReference, parseStrictSlippageBps } = await loadLib("wallet-input");
 
@@ -251,4 +252,33 @@ test("A first token deposit pays for both shared accounts using live rent and th
   assert.equal(await tokenSetupRent(rpc, true), 1_859_150n);
   assert.deepEqual(sizes, [288, 165, 288, 178]);
   await assert.rejects(tokenSetupRent({ getMinimumBalanceForRentExemption: async () => { throw new Error("unavailable"); } }, false));
+});
+
+test("Every form of claim link the app opens is taken out of the address bar, and nothing else is", async () => {
+  const { carriesClaimLink } = await loadLib("wallet-input");
+  const { link } = createBearerClaimLink(USDC_MINT);
+  for (const hash of [`#claim=${link}`, `#link=${link}`, `#${link}`, `#/${link}`, `#x=1&claim=${link}`, "#claim=damaged", "#link="]) assert.equal(carriesClaimLink(hash), true, hash.slice(0, 12));
+  for (const hash of ["", "#", "#actions", "#receipt-check", "#verify=audtx1abc", "#sample-receipt"]) assert.equal(carriesClaimLink(hash), false, hash);
+
+  const source = readSource("components/DemoExperience.tsx");
+  assert.doesNotMatch(source, /hash\.includes\("claim="\)/);
+  assert.equal(source.match(/clearClaimFragment\(\);/g)?.length, 1, "on Dismiss");
+  assert.equal(source.match(/clearClaimFragment\(freshInsp\.link\);/g)?.length, 1, "after a claim, for the link that was claimed");
+});
+
+test("Results name their network, and devnet results say that the tokens have no value", async () => {
+  const { networkStatement } = await loadLib("network-label");
+  assert.equal(networkStatement("mainnet-beta"), "On Solana Mainnet.");
+  assert.match(networkStatement("devnet"), /Devnet.*no value/);
+  assert.match(readSource("components/DemoExperience.tsx"), /networkStatement\(cluster\)/);
+  assert.equal(readSource("components/demo/DemoDisclosureViews.tsx").match(/\{!offline && <div[^\n]*networkStatement\(cluster\)/g)?.length, 3);
+});
+
+test("Every text about the passphrase says what it does not protect", async () => {
+  const { PASSPHRASE_LIMIT_NOTE } = await loadLib("sealed-storage");
+  assert.match(PASSPHRASE_LIMIT_NOTE, /before the passphrase was set.*set the passphrase first.*different seed/);
+  const source = readSource("components/DemoExperience.tsx");
+  // The import, the notice after setting it, and the description of the lock.
+  assert.equal(source.match(/PASSPHRASE_LIMIT_NOTE/g)?.length, 3);
+  assert.doesNotMatch(source, /does not open your seed without the passphrase|made while the lock is on also needs/);
 });
