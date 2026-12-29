@@ -414,6 +414,12 @@ def check_wasm_mirrors_and_versions() -> list[str]:
     if not m2 or m2.group(1) != EXPECTED_VERSION:
         errs.append(f"program/Cargo.toml version != {EXPECTED_VERSION}")
 
+    # A lock file that names an old version is rewritten by the next build, which then no longer runs on a clean checkout.
+    for lock in [ROOT / "Cargo.lock", ROOT / "program" / "Cargo.lock", *sorted((ROOT / "tests").glob("*/Cargo.lock"))]:
+        for name, version in re.findall(r'name = "(audren(?!-mock)[a-z-]*)"\nversion = "([^"]+)"', lock.read_text(encoding="utf-8")):
+            if version != EXPECTED_VERSION:
+                errs.append(f"{lock.relative_to(ROOT)} names {name} {version}, expected {EXPECTED_VERSION}")
+
     sdk_version = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text(encoding="utf-8")).get("version")
     if not str(sdk_version).startswith("1."):
         errs.append(f"packages/sdk/package.json version {sdk_version} must be 1.x")
