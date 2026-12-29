@@ -1536,7 +1536,7 @@ async function fetchDocumentWithPolicy(
 }
 
 /** The first 8 hex digits of the prover's SHA-256 (`AUDREN.wasmSha256` in lib/protocol.ts), as the app requests it. */
-const PROVER_WASM_VERSION = "758c7733";
+const PROVER_WASM_VERSION = "5d7666e2";
 
 function assetHeaders(assetResponse: Response, url: URL): Headers {
   const headers = new Headers(assetResponse.headers);

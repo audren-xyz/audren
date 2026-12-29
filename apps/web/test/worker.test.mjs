@@ -191,7 +191,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
     }
 
     // 3. The prover under the URL that names its content gets immutable + application/wasm
-    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm?v=758c7733"), env);
+    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm?v=5d7666e2"), env);
     assert.equal(okWasm.status, 200);
     assert.equal(okWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.equal(okWasm.headers.get("content-type"), "application/wasm");

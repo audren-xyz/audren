@@ -54,7 +54,7 @@ export const MAX_ROUTER_ACCOUNTS = 64;
 
 /** Canonical `audren_prover.wasm` integrity pins (`0 B` proving key — zero trusted setup!). */
 export const CANONICAL_WASM_BYTES = 652_586;
-export const CANONICAL_WASM_SHA256 = "758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71";
+export const CANONICAL_WASM_SHA256 = "5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f";
 export const CANONICAL_PROVING_KEY_BYTES = 0;
 
 /** Canonical 19 PDA seeds (`audren_*`, 100% disjoint). */

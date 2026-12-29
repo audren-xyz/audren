@@ -1,7 +1,7 @@
 // Standalone browser Web Worker for Audren SmallWood+GKR (`0 B` proving key).
 const EXPECTED_BYTES = 652586;
-const EXPECTED_SHA256 = "758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71";
-const DEFAULT_WASM_URL = "/wasm/audren_prover.wasm?v=758c7733";
+const EXPECTED_SHA256 = "5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f";
+const DEFAULT_WASM_URL = "/wasm/audren_prover.wasm?v=5d7666e2";
 const WASM_SEED_LEN = 32;
 const WASM_MAX_WITNESS_LEN = 20 * 1024;
 let wasmUrl = DEFAULT_WASM_URL;

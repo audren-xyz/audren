@@ -15,7 +15,7 @@ export const AUDREN = {
   ottersecVerifyUrl: "https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   explorerVerifiedBuildUrl: "https://explorer.solana.com/address/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt/verified-build",
   wasmBytes: 652_586,
-  wasmSha256: "758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71",
+  wasmSha256: "5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f",
   mainnetGatewayUrl: "https://gateway.audren.xyz",
   devnetGatewayUrl: "https://devnet-gateway.audren.xyz",
   maxNotesPerEpoch: "889,192,448",

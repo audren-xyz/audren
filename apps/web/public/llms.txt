@@ -44,7 +44,7 @@
 - [Codama IDL (`v1.8.0`)](https://github.com/audren-xyz/audren/blob/main/idl/audren.codama.json): Codama-format program IDL with all 19 PDA seed derivations.
 - [Cross-Language Test Vectors (`audren-test-vectors/v1`)](https://github.com/audren-xyz/audren/blob/main/spec/test-vectors.json): Canonical conformance vectors verified byte-for-byte across Rust, UniFFI, TypeScript, Swift, and Kotlin.
 - [Gateway OpenAPI 3.1 Specification](https://github.com/audren-xyz/gateway/blob/main/spec/openapi.json): Complete HTTP schema for `audren-gateway/v1`.
-- [Browser WASM Prover Binary](https://audren.xyz/wasm/audren_prover.wasm): Canonical `652,586 B` browser WASM prover (`SHA-256: 758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71`, zero proving key).
+- [Browser WASM Prover Binary](https://audren.xyz/wasm/audren_prover.wasm): Canonical `652,586 B` browser WASM prover (`SHA-256: 5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f`, zero proving key).
 - [XML Sitemap](https://audren.xyz/sitemap.xml): Canonical list of all public routes.
 - [Security Contact (`RFC 9116`)](https://audren.xyz/.well-known/security.txt): Security advisory and policy metadata.
 

@@ -25,7 +25,7 @@
 | Artifact | Version / Size | Verification |
 |---|---|---|
 | `audren.so` (Verifiable Docker sBPFv3 ELF) | `639,072 B` (`v1.3.0`, commit `86772d896f849d2fd8d7f70a46b0152126906302`) | Raw SHA-256 `524ee7629e0196c58b0a523049038c6731b58e97ce4d71afd59144409cc6f9b5` · `solana-verify` hash `bb0782a93c1c8eca2c7c1cdb8f3490587a73e91f8a18e351751f84bfa29ffd8e` · OtterSec `is_verified: true` |
-| `audren_prover.wasm` | `652,586 B` (`0 B` proving key) | SHA-256 `758c7733263543ffdfaa74a9f44f044a3421cbf4afbe634b584774bf8786cb71` |
+| `audren_prover.wasm` | `652,586 B` (`0 B` proving key) | SHA-256 `5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f` |
 | `@audren-xyz/sdk` | `1.25.0` | Published on npm (`latest`) |
 | `@audren-xyz/gateway-core` | `1.16.0` | Published on npm (`latest`) |
 | `@audren-xyz/gateway-conformance` | `1.6.1` | Published on npm (`latest`) |
