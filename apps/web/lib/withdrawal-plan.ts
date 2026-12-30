@@ -1839,8 +1839,26 @@ export const upsertPendingDefiTicketLocked = (storage: ListStore | null, record:
   runExclusive(DEFI_TICKETS_LOCK, () => upsertPendingDefiTicket(storage, record));
 
 /**
- * Removes the record of a swap. `before` runs first, under the same lock and only when the record is still there, so
- * that one tab alone tells how the swap ended.
+ * Stores what a refresh found out about a swap, unless its record changed or went away since the refresh read it
+ * (`read`; null for a swap it found on Solana alone). A swap this browser opened has a record until it ends, so without
+ * one it ended while the refresh waited for Solana. Returns the record that holds now, or null when the swap has ended.
+ */
+export const refreshPendingDefiTicketLocked = (
+  storage: ListStore | null,
+  read: PendingDefiTicketRecord | null,
+  found: PendingDefiTicketRecord,
+  openedHere: () => boolean,
+): Promise<PendingDefiTicketRecord | null> =>
+  runExclusive(DEFI_TICKETS_LOCK, () => {
+    const stored = loadPendingDefiTickets(storage).find((r) => sameTicket(r, found)) ?? null;
+    if (JSON.stringify(stored) !== JSON.stringify(read) || (!stored && openedHere())) return stored;
+    if (JSON.stringify(found) !== JSON.stringify(read)) upsertPendingDefiTicket(storage, found);
+    return found;
+  });
+
+/**
+ * Removes the record of a swap. `before` stores how the swap ended. It runs first, under the same lock and only when the
+ * record is still there, so that one tab alone tells it. What does not fit next to the record goes in its place.
  */
 export const removePendingDefiTicketLocked = (
   storage: ListStore | null,
@@ -1848,6 +1866,15 @@ export const removePendingDefiTicketLocked = (
   before?: () => Promise<unknown>,
 ): Promise<PendingDefiTicketRecord[]> =>
   runExclusive(DEFI_TICKETS_LOCK, async () => {
-    if (before && loadPendingDefiTickets(storage).some((r) => sameTicket(r, ticket))) await before();
+    const stored = loadPendingDefiTickets(storage).find((r) => sameTicket(r, ticket));
+    if (before && stored) {
+      await before().catch(async () => {
+        removePendingDefiTicket(storage, ticket);
+        await before().catch((error: unknown) => {
+          upsertPendingDefiTicket(storage, stored);
+          throw error;
+        });
+      });
+    }
     return removePendingDefiTicket(storage, ticket);
   });

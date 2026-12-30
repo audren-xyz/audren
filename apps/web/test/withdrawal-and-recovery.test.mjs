@@ -98,6 +98,7 @@ const {
   readCardTapFloor,
   readWalletRestoreGeneration,
   removePendingDefiTicket,
+  refreshPendingDefiTicketLocked,
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
@@ -2590,6 +2591,49 @@ test("The record of a swap is replaced only while its escrow is not open, and on
   upsertPendingDefiTicket(storage, live);
   await assert.rejects(removePendingDefiTicketLocked(storage, live, async () => { throw new Error("full"); }));
   assert.deepEqual(loadPendingDefiTickets(storage), [live], "what could not be told stays");
+  // What does not fit next to the record goes in its place.
+  const ends = [];
+  await removePendingDefiTicketLocked(storage, live, async () => {
+    if (loadPendingDefiTickets(storage).length > 0) throw new Error("full");
+    ends.push("told");
+  });
+  assert.deepEqual([ends, loadPendingDefiTickets(storage)], [["told"], []]);
+});
+
+test("A refresh does not bring back a swap that ended while it waited for Solana", async () => {
+  const { memoryStorage } = await import("./helpers/load-lib.mjs");
+  const storage = memoryStorage();
+  const read = {
+    cluster: "devnet", ticketAddress: "ticket-A", status: "prepared", nf1Hex: "11".repeat(32), defiNonceHex: "aa".repeat(12),
+    srcMint: "source", dstMint: "destination", expirySlot: "600", createdAtMs: 1,
+  };
+  const open = { ...read, status: "open" };
+  const elsewhere = () => false;
+  upsertPendingDefiTicket(storage, read);
+  assert.deepEqual(await refreshPendingDefiTicketLocked(storage, read, open, () => true), open);
+  assert.deepEqual(loadPendingDefiTickets(storage), [open]);
+  // Another tab changed it: what that tab knows holds.
+  const cancelled = { ...open, failure: "The route failed." };
+  upsertPendingDefiTicket(storage, cancelled);
+  assert.deepEqual(await refreshPendingDefiTicketLocked(storage, read, open, () => true), cancelled);
+  assert.deepEqual(loadPendingDefiTickets(storage), [cancelled]);
+  // Another tab removed it.
+  removePendingDefiTicket(storage, read);
+  assert.equal(await refreshPendingDefiTicketLocked(storage, read, open, elsewhere), null);
+  assert.equal(await refreshPendingDefiTicketLocked(storage, null, open, () => true), null, "opened here after this refresh had read the list");
+  assert.deepEqual(loadPendingDefiTickets(storage), []);
+  // One that another device opened is new here.
+  assert.deepEqual(await refreshPendingDefiTicketLocked(storage, null, open, elsewhere), open);
+  assert.deepEqual(loadPendingDefiTickets(storage), [open]);
+
+  const wallet = readSource("components/DemoExperience.tsx");
+  const sync = wallet.slice(wallet.indexOf("const syncAll = useCallback("), wallet.indexOf("const watched = useRef"));
+  const afterFailure = wallet.slice(wallet.indexOf("await awaitSwapResult("), wallet.indexOf("async function handleCancelSwap("));
+  for (const part of [sync, afterFailure]) {
+    assert.match(part, /refreshPendingDefiTicketLocked\(walletRecords\(\), /);
+    assert.doesNotMatch(part, /upsertPendingDefiTicket/, "by then another tab can have ended the swap");
+  }
+  assert.match(sync, /recentlySpent\(getRecordStore\(\), recordScope\(reqCluster, walletId\)\)\.has\(found\.nf1Hex\)/);
 });
 
 test("A merge quotes only two notes and one output, separately from the unfinished payment", async () => {

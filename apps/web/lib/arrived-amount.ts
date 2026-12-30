@@ -88,11 +88,11 @@ export function cardLoadMessage(
   };
 }
 
-/** A confirmed withdrawal: `sent` left the Vault, `expected` is what the recipient gets if the issuer fee did not change. */
-export function withdrawalMessage(p: { sent: bigint; expected: bigint }, format: Format): { title: string; pending: string } {
-  if (p.expected === p.sent) return { title: `Withdrew ${format(p.sent)}`, pending: "" };
+/** A confirmed withdrawal: `sent` left the Vault, `expected` is what the recipient `to` gets if the issuer fee did not change. */
+export function withdrawalMessage(p: { sent: bigint; expected: bigint; to: string }, format: Format): { title: string; pending: string } {
+  if (p.expected === p.sent) return { title: `Withdrawn ${format(p.sent)} to ${p.to}`, pending: "" };
   return {
-    title: `Withdrawal of ${format(p.sent)} confirmed`,
+    title: `Withdrawal of ${format(p.sent)} to ${p.to} confirmed`,
     pending: ` The token's issuer takes a transfer fee from it. The recipient gets about ${format(p.expected)}, which this page has not read back.`,
   };
 }

@@ -54,7 +54,7 @@ test("A Card load names the amount that arrived as its own transaction records i
   assert.match(cardLoadMessage({ sent: 100n, isToken2022: true, arrived: 90n }, format).detail, /took 10 T/);
   assert.deepEqual(amounts(cardLoadMessage({ sent: 100n, isToken2022: false, arrived: null }, format).title), ["100 T"], "SOL and SPL arrive in full");
 
-  assert.match(handler("handleFundCardPrivately"), /readArrivedAmount\(rpc, \{ signatures: paid\.sigs, owner: ctx\.cPda, mint: activeCardAsset\.mint, sent: amt \}\)/);
+  assert.match(handler("handleFundCardPrivately"), /readArrivedAmount\(rpc, \{ signatures: paid\.signatures, owner: ctx\.cPda, mint: activeCardAsset\.mint, sent: amt \}\)/);
   assert.match(handler("handleFundCardPrivately"), /cardLoadMessage\(\{ sent: amt, isToken2022, arrived \}/);
   assert.doesNotMatch(wallet, /Loaded est\./);
 });
@@ -71,8 +71,8 @@ test("A shield names the amount only once the Vault found its note", () => {
 });
 
 test("A withdrawal says what left the Vault, and calls the recipient's part an estimate while an issuer fee applies", () => {
-  assert.deepEqual(withdrawalMessage({ sent: 100n, expected: 100n }, format), { title: "Withdrew 100 T", pending: "" });
-  const withFee = withdrawalMessage({ sent: 100n, expected: 90n }, format);
+  assert.deepEqual(withdrawalMessage({ sent: 100n, expected: 100n, to: "HvwN…z9KJ" }, format), { title: "Withdrawn 100 T to HvwN…z9KJ", pending: "" });
+  const withFee = withdrawalMessage({ sent: 100n, expected: 90n, to: "HvwN…z9KJ" }, format);
   assert.deepEqual(amounts(withFee.title), ["100 T"]);
   assert.match(withFee.pending, /about 90 T, which this page has not read back/);
 });

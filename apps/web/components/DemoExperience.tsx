@@ -128,6 +128,7 @@ import {
   leafPagePda,
   lookupReceivingKeys,
   maspPoolPda,
+  parseMaspPool,
   memoPagePda,
   nfPagePda,
   normalizeInvRef,
@@ -162,6 +163,7 @@ import {
   type NoteSelectionResult,
   type RecoveredNote,
   type SolanaInstruction,
+  type SolanaRpcClient,
   type SwapQuoteCandidate,
 } from "@audren-xyz/sdk";
 import {
@@ -207,6 +209,7 @@ import {
   parseStrictWebAmount,
   planScopedBackupContactsRestore,
   readWalletRestoreGeneration,
+  refreshPendingDefiTicketLocked,
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
@@ -280,6 +283,7 @@ import { runCardDemoTap, type CardDemoResult, type DemoCard } from "@/lib/card-d
 import { cardIdentityKey, cardName, deriveCardMeta, describesCard, shownCard, type CardIdentity, type DerivedCardMeta } from "@/lib/card-keys";
 import { CARD_LOAD_PREPARATION_SLOTS, cardForLoad, readOpenCard, tokenCardBalance } from "@/lib/card-safety";
 import { exportKnownCards, loadKnownCards, rememberCards, restoreKnownCards, solOnClosedCards, type ClosedCardSol, type KnownCard } from "@/lib/closed-cards";
+import { findPaymentTransaction } from "@/lib/payment-transaction";
 import { cardLoadMessage, readArrivedAmount, shieldMessage, withdrawalMessage } from "@/lib/arrived-amount";
 import { accountSwitchRefusal, CARD_CHANGED, isReviewedCard, isReviewedNote, scopeOf, type ReviewedCard } from "@/lib/operation-scope";
 import { handOutRefusal, restoredSeedMessage, unsavedSeedRefusal } from "@/lib/seed-gate";
@@ -290,6 +294,7 @@ import { shieldNote } from "@/lib/shield-note";
 import { addContactSalts, contactSalts, contactsKey, firstContactMails, loadContactSalts, loadContacts, restoreContacts, usableChannel, type ResolvedRecipient } from "@/lib/contact-channels";
 import { claimLinkText, lookInLedger, readClaimLink, watchClaimLink, type ClaimLinkLook } from "@/lib/claim-link-check";
 import { damagedListNotices, dismissDamagedList } from "@/lib/damaged-lists";
+import { RECEIVED_NOTICE_ID, loadReceivedRead, markReceivedRead, receivedKey, receivedSince, receivedText, reviewReceived } from "@/lib/received";
 import { forgottenClaimLinks, runFollowUps, type FollowUp } from "@/lib/follow-ups";
 import { loadOutgoingReceipts, outgoingReceiptsKey, saveOutgoingReceipts, type SavedOutgoingReceiptRecord } from "@/lib/outgoing-records";
 import {
@@ -318,7 +323,9 @@ function monotonicNowMs(): number {
 import { confirmSentTransaction, replaceCardInTwoSteps, sendSignedWalletTransaction, signatureFromSignedWire, wireUsesBlockhash } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
+  NOTICE_NOT_STORED,
   PaymentNotCompletedError,
+  RecordNotStoredError,
   SPENT_NOTE_ONLY_CAVEAT,
   announceOutcome,
   applyLedgerSnapshot,
@@ -336,6 +343,7 @@ import {
   readCardView,
   readSpendEvidence,
   recordHex,
+  recentlySpent,
   recordLists,
   recordScope,
   relayAndSettleSpend,
@@ -346,11 +354,11 @@ import {
   spendRecordId,
   swapRecordId,
   unreadNewsIds,
-  watchUnresolvedPayments,
+  watchWallet,
   type EvidenceRpc,
   type InDoubtSpend,
   type SettlementDeps,
-  type SpendConfirmation,
+  type SettlingTx,
   type SpendHandOff,
 } from "@/lib/settlement";
 import { SLOT_SECONDS, createSlotClock, slotsToMinutes } from "@/lib/slot-clock";
@@ -558,11 +566,11 @@ const NO_NOTICES: PaymentNotices = { live: [], open: [], news: [] };
 interface PaidSpend {
   /** Id of its stored outcome (see `showPaid`). */
   id: string;
-  sigs: string[];
-  reportedSigs: string[];
+  /** Its transactions, and the one a gateway only names (see `SpendSettlement`). */
+  signatures: string[];
+  namedByGateway?: string;
   /** False when Solana shows only that the notes were spent (`SPENT_NOTE_ONLY_CAVEAT`). */
   proven: boolean;
-  confirmedBy: SpendConfirmation;
 }
 
 /** What `submitVaultSpend` reports back. Without `paid` the user was already told, by a notice or a message. */
@@ -597,7 +605,7 @@ interface SelfPayStep {
 const UNDO_TRIES = 3;
 
 /** Where a wallet's unresolved proofs and taps are recorded, and how Solana is read for them. */
-function buildSettlementDeps(rpc: EvidenceRpc, cluster: ClusterId, walletId: string, onChange: () => void): SettlementDeps {
+function buildSettlementDeps(rpc: EvidenceRpc & Pick<SolanaRpcClient, "call">, cluster: ClusterId, walletId: string, onChange: () => void): SettlementDeps {
   return {
     onChange,
     storage: getRecordStore(),
@@ -605,6 +613,7 @@ function buildSettlementDeps(rpc: EvidenceRpc, cluster: ClusterId, walletId: str
     readEvidence: (entries) => readSpendEvidence(rpc, entries, { programId: AUDREN.programId, epoch: 0 }),
     // A Card's counter can only be read at the Card's own address.
     readCard: (cardAddress) => readCardView(rpc, cardAddress, AUDREN.programId),
+    findTransaction: (signatures, terms) => findPaymentTransaction(rpc, AUDREN.programId, signatures, terms),
     // Record updates wait for a passphrase change to finish, and are refused in a tab whose vault key was replaced.
     withLock: (fn) => guardedVaultWrite(`audren-in-doubt:${recordScope(cluster, walletId)}`, fn),
   };
@@ -1059,12 +1068,10 @@ export function DemoExperience() {
   }, [noticesToShow]);
   const [opSuccess, setOpSuccess] = useState<{
     title: string;
-    /** Signatures Solana shows as landed (read through the wallet's RPC, or broadcast by the wallet itself). */
+    /** Transactions Solana shows as landed (read through the wallet's RPC, or broadcast by the wallet itself). */
     signatures: string[];
-    /** Signatures a gateway supplied that Solana does not show yet. */
-    reportedSignatures?: string[];
-    /** What the confirmation rests on, when it is not the payment's own notes (see `SpendConfirmation`). */
-    confirmedBy?: SpendConfirmation;
+    /** The transaction a gateway names for a payment that Solana shows as made. */
+    namedByGateway?: string;
     detail?: string;
     txViewKey?: string;
     claimLinkUrl?: string;
@@ -1524,6 +1531,8 @@ export function DemoExperience() {
     () => ({ cluster, walletId, shared: getRecordStore(), own: walletRecords() }),
     [cluster, walletId, walletRecords],
   );
+  /** Up to where the user has read about payments that arrived (see `lib/received.ts`). */
+  const [receivedRead, setReceivedRead] = useScopedState<number | null>(seedScope, null);
   const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<AudrenLedgerState | null | undefined>) | null>(null);
   const liveBeforeRef = useRef<{ scope: string; ids: readonly string[] }>({ scope: "", ids: [] });
   // The guard message currently on screen, with the records it is about. It is removed the moment one of those
@@ -1567,9 +1576,17 @@ export function DemoExperience() {
     () => buildSettlementDeps(rpc, cluster, walletId, () => readNotices()),
     [rpc, cluster, walletId, readNotices],
   );
-  function dismissNotice(id: string) {
-    dismissDamagedList(listStores(), id);
-    void markNewsRead(settlementDeps(), [id]).catch((e) => setOpError(explainOperationError(e)));
+  async function dismissNotice(id: string) {
+    try {
+      if (id === RECEIVED_NOTICE_ID && ledger) {
+        if (!markReceivedRead(walletRecords(), cluster, ledger.pool.nextSeq)) throw new RecordNotStoredError(NOTICE_NOT_STORED);
+        return readLists();
+      }
+      dismissDamagedList(listStores(), id);
+      await markNewsRead(settlementDeps(), [id]);
+    } catch (e) {
+      setOpError(explainOperationError(e));
+    }
   }
 
   /** Shows the lists of this wallet as they are stored now: claim links, open swaps, contacts, receipts. */
@@ -1580,7 +1597,8 @@ export function DemoExperience() {
     setPendingDefiTickets(loadPendingDefiTickets(own));
     setContactBook(loadContacts(own, cluster));
     setOutgoingReceipts(loadOutgoingReceipts(own, cluster));
-  }, [cluster, isActiveWallet, walletRecords]);
+    setReceivedRead(loadReceivedRead(own, cluster));
+  }, [cluster, isActiveWallet, walletRecords, setReceivedRead]);
 
   /** Ends the record of a swap whose escrow is closed and stores how it ended, for the user to read. */
   const endSwap = useCallback(
@@ -1620,7 +1638,7 @@ export function DemoExperience() {
       watchVaultEntry({ mode, target: typeof window === "undefined" ? null : window, name, onChange });
     const stops = [
       ...recordLists(recordScope(cluster, walletId)).map((list) => follow(list.key, () => readNotices())),
-      ...[SAVED_BEARER_LINKS_KEY, PENDING_DEFI_TICKETS_KEY, contactsKey(cluster), outgoingReceiptsKey(cluster)].map((name) =>
+      ...[SAVED_BEARER_LINKS_KEY, PENDING_DEFI_TICKETS_KEY, contactsKey(cluster), outgoingReceiptsKey(cluster), receivedKey(cluster)].map((name) =>
         follow(walletEntryName(walletId, name), readLists),
       ),
     ];
@@ -2124,7 +2142,7 @@ export function DemoExperience() {
         }
 
         // Check every pending DeFi ticket: the ones this wallet stored, plus the ones found on chain from its spent nullifiers.
-        const allTickets = loadPendingDefiTickets(walletRecords());
+        const allTickets = walletId ? loadPendingDefiTickets(walletRecords()) : [];
         const clusterTickets = allTickets.filter((t) => t.cluster === reqCluster);
         // The scan may have come further since this refresh read the ledger, so the notes are taken from it again.
         const notesNow = wallet && syncedLedger ? readVaultNotes(wallet, syncedLedger).notes : [];
@@ -2154,10 +2172,16 @@ export function DemoExperience() {
         setFailedSwapLookups((failed) => (openEscrows.ok ? 0 : failed + 1));
         const liveSlot = BigInt(liveSlotNum);
         const surviving: PendingDefiTicketRecord[] = [];
+        const seenTicketAddrs = new Set<string>();
+        const storeSwap = async (read: PendingDefiTicketRecord | null, found: PendingDefiTicketRecord) => {
+          const openedHere = () => recentlySpent(getRecordStore(), recordScope(reqCluster, walletId)).has(found.nf1Hex);
+          const kept = await refreshPendingDefiTicketLocked(walletRecords(), read, found, openedHere).catch(() => found);
+          if (kept) surviving.push(kept);
+          seenTicketAddrs.add(found.ticketAddress);
+        };
         const unsettled = liveRecordIds(getRecordStore(), recordScope(reqCluster, walletId));
         const decimalsOf = (ticket: PendingDefiTicketRecord) => finalAssets.find((a) => a.mint === ticket.srcMint)?.decimals;
         let readAgain = false;
-        const seenTicketAddrs = new Set<string>();
         for (const ticket of clusterTickets) {
           // The note a swap leaves proves that it is closed, whatever the listing says.
           const result = wallet ? swapResult(wallet, hexToBytes(ticket.defiNonceHex), notesNow) : null;
@@ -2184,9 +2208,7 @@ export function DemoExperience() {
           const now: PendingDefiTicketRecord = listed
             ? { ...ticket, status: "open", defiNonceHex: bytesToHex(listed.ticket.defiNonce) }
             : { ...ticket, status: ticket.status === "open" ? "submitted" : ticket.status };
-          if (now.status !== ticket.status || now.defiNonceHex !== ticket.defiNonceHex) await upsertPendingDefiTicketLocked(walletRecords(), now).catch(() => {});
-          surviving.push(now);
-          seenTicketAddrs.add(ticket.ticketAddress);
+          await storeSwap(ticket, now);
         }
         // Merge any open or expired DefiTicket found on chain from the seed alone.
         for (const esc of onchainDiscoveredEscrows) {
@@ -2219,10 +2241,9 @@ export function DemoExperience() {
             dstSymbol: dstSym,
             status: "open",
           };
-          surviving.push(recTkt);
-          seenTicketAddrs.add(recTkt.ticketAddress);
-          void upsertPendingDefiTicketLocked(walletRecords(), recTkt).catch(() => {});
+          await storeSwap(null, recTkt);
         }
+        if (superseded()) return;
         setPendingDefiTickets(surviving);
         if (readAgain) window.setTimeout(() => void syncAllRef.current?.({ force: true }), 0);
         return syncedLedger;
@@ -2233,6 +2254,13 @@ export function DemoExperience() {
     [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, mintAdditions, wallet, walletId, walletStore, walletRecords, readLists, readNotices, settlementDeps, endSwap, publishVaultRead, syncLedger, slotClock,
       isActiveWallet, setCardDiscoveryWarnings, setClosedCards, setDiscoveredActiveCards, setFailedSwapLookups, setPendingBurner, setDirectoryState],
   );
+  // What others paid into this Vault is news until the user has read it, in any tab.
+  useEffect(() => {
+    if (!wallet || !ledger || !vaultScan?.complete) return;
+    queueMicrotask(() => {
+      if (isActiveWallet()) setReceivedRead(reviewReceived(walletRecords(), cluster, allVaultNotes, ledger.pool.nextSeq));
+    });
+  }, [wallet, ledger, vaultScan, allVaultNotes, cluster, walletRecords, isActiveWallet, setReceivedRead]);
   // An RPC server that is busy usually answers a little later. One that refuses this list never does.
   useEffect(() => {
     if (syncing || failedSwapLookups === 0 || failedSwapLookups > SWAP_LOOKUP_RETRIES) return;
@@ -2240,18 +2268,42 @@ export function DemoExperience() {
     return () => window.clearTimeout(timer);
   }, [syncing, failedSwapLookups]);
 
-  // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read. How it ended is
-  // stored, which `readNotices` then shows. Nothing is scheduled after this effect is torn down.
-  const livePayments = notices.live.join(" ");
+  /** The page as it is now, for the watch: what the pool showed at the last refresh, and whether anything runs. */
+  const watched = useRef<{ pool: AudrenLedgerState["pool"] | null; busy: boolean }>({ pool: null, busy: false });
   useEffect(() => {
-    if (!livePayments || !walletId || mode === "sandbox" || vaultStorageStatus === "opening") return;
-    return watchUnresolvedPayments(settlementDeps(), (found) => {
-      for (const slot of found.slots) slotClock.observe(Number(slot));
-      dropResolvedGuardMessage(found.evidenceRead);
-      // Only a full sync can attribute a spent note the short read could not.
-      if (found.needsFullLedger) void syncAllRef.current?.({ force: true });
-    });
-  }, [livePayments, walletId, mode, vaultStorageStatus, settlementDeps, dropResolvedGuardMessage, slotClock]);
+    watched.current = { pool: ledger?.pool ?? null, busy: syncing || Boolean(operationBusy) || mode !== "wallet" };
+  }, [ledger, syncing, operationBusy, mode]);
+  // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read. How it ended is
+  // stored, which `readNotices` then shows. A new payment to this wallet shows after a refresh, which starts only when
+  // the pool has moved on. Nothing is scheduled after this effect is torn down.
+  useEffect(() => {
+    if (!walletId || mode === "sandbox" || vaultStorageStatus === "opening") return;
+    return watchWallet(
+      settlementDeps(),
+      (found) => {
+        for (const slot of found.slots) slotClock.observe(Number(slot));
+        dropResolvedGuardMessage(found.evidenceRead);
+        // Only a full sync can attribute a spent note the short read could not.
+        if (found.needsFullLedger) void syncAllRef.current?.({ force: true });
+      },
+      {
+        allowed: () => !document.hidden && !watched.current.busy && watched.current.pool !== null,
+        look: async () => {
+          const shown = watched.current.pool;
+          const [account] = await rpc.getMultipleAccounts([maspPoolPda(AUDREN.programId, 0).address], "confirmed");
+          if (!account || !shown) return false;
+          const { nextSeq, nfCount } = parseMaspPool(account);
+          if (nextSeq <= shown.nextSeq && nfCount <= shown.nfCount) return true;
+          return (await syncAllRef.current?.()) !== null;
+        },
+        onVisible: (fn) => {
+          const changed = () => void (document.hidden || fn());
+          document.addEventListener("visibilitychange", changed);
+          return () => document.removeEventListener("visibilitychange", changed);
+        },
+      },
+    );
+  }, [walletId, mode, vaultStorageStatus, settlementDeps, dropResolvedGuardMessage, slotClock, rpc]);
   /** Whether the escrows of these swaps are closed, from the pool-wide listing: no request names a ticket of this wallet. */
   const findClosedSwaps = useCallback(
     async (tickets: readonly PendingDefiTicketRecord[]): Promise<PendingDefiTicketRecord[]> => {
@@ -2960,16 +3012,6 @@ export function DemoExperience() {
     return { boundRelayer: directBurner.signer.publicKey, directBurner };
   }
 
-  /**
-   * Signatures by who vouches for them. A signature the wallet computed for a transaction it signed itself is
-   * that payment's transaction. A signature a gateway supplies is only the gateway's statement: even when that
-   * transaction exists on Solana, the wallet has not tied it to this payment, so it is shown as reported.
-   */
-  function attributeSignatures(viaGateway: boolean, signatures: readonly string[]): { sigs: string[]; reportedSigs: string[] } {
-    const unique = Array.from(new Set(signatures));
-    return viaGateway ? { sigs: [], reportedSigs: unique } : { sigs: unique, reportedSigs: [] };
-  }
-
   /** Shows a payment that went through. With that its stored news is read, in every tab. */
   function showPaid(id: string, result: NonNullable<typeof opSuccess>) {
     // On the page of another wallet it would say nothing true. The news stays for when this one is opened again.
@@ -3178,7 +3220,7 @@ export function DemoExperience() {
      * Awaited immediately before a transaction that settles the spend is signed and broadcast, with the block
      * height after which none signed so far can land. A rejection stops the broadcast.
      */
-    onSettlementBroadcast?: (tx: { lastValidBlockHeight: bigint }) => Promise<void> | void;
+    onSettlementBroadcast?: (tx: SettlingTx) => Promise<void> | void;
     /** Last slot at which the proof can settle; until then a stale nullifier witness is replaced and sent again. */
     validUntilSlot?: bigint;
   }): Promise<string[]> {
@@ -3493,6 +3535,7 @@ export function DemoExperience() {
         recipientIds: p.recipientIds,
         signerBound: !viaGateway,
         outputCommitmentsHex: [p.cmChg, p.cmBob].flatMap((cm) => (cm ? [recordHex(digestToBytes(cm))] : [])),
+        ...(p.recipient ? { pays: { to: p.recipient, amount: p.pubAmount.toString() } } : {}),
         sinceNfCount: p.freshLedger.pool.nfCount,
         sinceNextSeq: p.freshLedger.pool.nextSeq,
         validUntilSlot: p.validUntilSlot,
@@ -3506,7 +3549,7 @@ export function DemoExperience() {
         describeFailure: explainOperationError,
       });
       spendSettled.current = true;
-      if (settled.outcome === "open" || settled.outcome === "not_paid") {
+      if (settled.outcome === "open" || settled.outcome === "not_paid" || (settled.outcome === "unattributable" && settled.refused)) {
         await pointToNotices();
         return { paid: null, sent: settled.outcome === "open" && settled.accepted };
       }
@@ -3518,9 +3561,9 @@ export function DemoExperience() {
       return {
         paid: {
           id: settled.id,
-          ...attributeSignatures(viaGateway, settled.reportedSignatures),
-          proven: settled.outcome === "landed",
-          confirmedBy: settled.outcome === "landed" ? settled.confirmedBy : "spent_note_only",
+          ...(settled.outcome === "landed"
+            ? { proven: true, signatures: settled.signatures, namedByGateway: settled.namedByGateway }
+            : { proven: false, signatures: [] }),
         },
         sent: true,
       };
@@ -3643,7 +3686,7 @@ export function DemoExperience() {
           ]
         : undefined;
 
-    const beforeSettling = async (handOff: SpendHandOff, tx: { lastValidBlockHeight: bigint }) => {
+    const beforeSettling = async (handOff: SpendHandOff, tx: SettlingTx) => {
       await p.beforeSubmit?.();
       await handOff.settling(tx);
     };
@@ -5056,8 +5099,8 @@ export function DemoExperience() {
       const amountText = `${formatBalance(targetAmt, activeAsset.decimals)} ${tokenLabel(activeAsset)}`;
       const paymentResult = {
         title: bearerLinkCreated ? `Claim link funded (${amountText})` : opts?.selfConsolidate ? `Shielded notes combined (${amountText})` : `Private payment sent (${amountText})`,
-        signatures: paid.sigs,
-        reportedSignatures: paid.reportedSigs,
+        signatures: paid.signatures,
+        namedByGateway: paid.namedByGateway,
         claimLinkUrl: bearerLinkCreated ?? undefined,
       };
       confirmedSend = paymentResult;
@@ -5308,8 +5351,8 @@ export function DemoExperience() {
       }
       showPaid(paid.id, {
         title: `Claimed ${amtText} into your private Vault`,
-        signatures: paid.sigs,
-        reportedSignatures: paid.reportedSigs,
+        signatures: paid.signatures,
+        namedByGateway: paid.namedByGateway,
         detail:
           remainingAfterThis > 0
             ? `Funds are now shielded under your recovery seed. ${remainingAfterThis} more note(s) remain on that Claim Link. Claim it again to collect them.`
@@ -5658,14 +5701,13 @@ export function DemoExperience() {
       if (!paid) return void (await refreshShownCard());
       const isToken2022 = Boolean(!ctx.isSol && activeCardAsset.isToken2022);
       const arrived = paid.proven && isToken2022
-        ? await readArrivedAmount(rpc, { signatures: paid.sigs, owner: ctx.cPda, mint: activeCardAsset.mint, sent: amt })
+        ? await readArrivedAmount(rpc, { signatures: paid.signatures, owner: ctx.cPda, mint: activeCardAsset.mint, sent: amt })
         : null;
       const loaded = cardLoadMessage({ sent: amt, isToken2022, arrived }, (atomic) => `${formatBalance(atomic, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}`);
       showPaid(paid.id, {
-        confirmedBy: paid.confirmedBy,
         title: paid.proven ? loaded.title : `${formatBalance(sel.totalSelected, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} left your Vault`,
-        signatures: paid.sigs,
-        reportedSignatures: paid.reportedSigs,
+        signatures: paid.signatures,
+        namedByGateway: paid.namedByGateway,
         detail: paid.proven ? loaded.detail : `${SPENT_NOTE_ONLY_CAVEAT} The Card's balance shows what it holds now.`,
       });
       setOpBusy("Refreshing balances…");
@@ -5843,6 +5885,7 @@ export function DemoExperience() {
       // recipient, durable record, hand-off, then the outcome read from the Card's on-chain counter.
       const settled = await relayAndSettleTap(settlementDeps(), {
         cardPda: ctx.cPda,
+        pays: { to: recipientDest, amount: amt.toString() },
         recipientIds: [recipOwner],
         label: payLabel,
         viaGateway,
@@ -5982,18 +6025,17 @@ export function DemoExperience() {
         return;
       }
       const tapAmount = `${formatBalance(amt, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}`;
-      const { sigs, reportedSigs } = attributeSignatures(viaGateway, settled.reportedSignatures);
-      const ownTransaction = settled.confirmedBy === "own_transaction";
+      const payment = `Card payment #${settled.leafIdx + 1}`;
+      const proven = settled.confirmedBy === "own_transaction";
       setCardPayAmount("");
       showPaid(settled.id, {
-        title: ownTransaction ? `Card payment #${settled.leafIdx + 1} sent (${tapAmount})` : `Card tap #${settled.leafIdx + 1} was used (${tapAmount})`,
-        signatures: sigs,
-        reportedSignatures: reportedSigs,
-        detail: !ownTransaction
+        title: proven ? `Paid ${tapAmount} to ${shortMintLabel(recipOwner)}` : `Card tap #${settled.leafIdx + 1} was used (${tapAmount})`,
+        signatures: settled.signatures,
+        detail: !proven
           ? TAP_COUNTER_ONLY_CAVEAT
           : tapCredit
-            ? `Estimated recipient credit after the issuer fee is ${formatBalance(tapCredit.net, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}.`
-            : "Settled in a single Solana transaction with zero pool ledger growth.",
+            ? `${payment}. Estimated recipient credit after the issuer fee is ${formatBalance(tapCredit.net, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}.`
+            : `${payment}, confirmed on Solana.`,
       });
       setOpBusy("Refreshing balances…");
       await Promise.all([refreshWallet({ force: true }), refreshShownCard()]);
@@ -6831,7 +6873,8 @@ export function DemoExperience() {
         if (result === "open" || result === "unread") {
           // The swap keeps its notice, which offers to cancel it.
           const failure = swapFailure === null ? undefined : explainOperationError(swapFailure);
-          await upsertPendingDefiTicketLocked(walletRecords(), { ...tktRec, status: opened.outcome === "landed" ? "open" : "submitted", failure }).then(showDefiTickets, () => {});
+          const stored = loadPendingDefiTickets(walletRecords()).find((t) => t.ticketAddress === tktRec.ticketAddress) ?? null;
+          await refreshPendingDefiTicketLocked(walletRecords(), stored, { ...tktRec, status: opened.outcome === "landed" ? "open" : "submitted", failure }, () => true).then(readLists, () => {});
           return void (await pointToNotices());
         }
         await endSwap(tktRec, result, activeAsset.decimals);
@@ -7246,17 +7289,16 @@ export function DemoExperience() {
 
       if (sent) setExitAmount("");
       if (!paid) return;
-      const withdrew = withdrawalMessage({ sent: plan.pubOut, expected: plan.recipientNet }, (atomic) => `${formatBalance(atomic, activeAsset.decimals)} ${tokenLabel(activeAsset)}`);
+      const withdrew = withdrawalMessage({ sent: plan.pubOut, expected: plan.recipientNet, to: shortMintLabel(dstOwner) }, (atomic) => `${formatBalance(atomic, activeAsset.decimals)} ${tokenLabel(activeAsset)}`);
       showPaid(paid.id, {
-        confirmedBy: paid.confirmedBy,
-        // Of a withdrawal of whole notes Solana shows that the notes were spent, not that this withdrawal spent them.
+        // Without its transaction, Solana shows of a withdrawal of whole notes only that the notes were spent.
         title: paid.proven ? withdrew.title : `${formatBalance(plan.selectedTotal, activeAsset.decimals)} ${tokenLabel(activeAsset)} left your Vault`,
-        signatures: paid.sigs,
-        reportedSignatures: paid.reportedSigs,
+        signatures: paid.signatures,
+        namedByGateway: paid.namedByGateway,
         detail: paid.proven
           ? `${hasChg
             ? `${formatBalance(plan.privateChange, activeAsset.decimals)} ${tokenLabel(activeAsset)} of private change went back to your Vault.`
-            : "Public exit confirmed (zero private change)."}${withdrew.pending}`
+            : "Confirmed on Solana."}${withdrew.pending}`
           : SPENT_NOTE_ONLY_CAVEAT,
       });
       setOpBusy("Refreshing balances…");
@@ -7587,6 +7629,12 @@ export function DemoExperience() {
   // A payment that another notice is about, a swap or a record that can no longer be judged, is not listed twice.
   const toldElsewhere = new Set([...unjudgeable, ...pendingDefiTickets.map((t) => ({ nfHex: t.nf1Hex }))].map((r) => spendRecordId(r.nfHex)));
   const openNotices = notices.open.filter((n) => !toldElsewhere.has(n.id));
+  const received = receivedSince(allVaultNotes, receivedRead);
+  const receivedAmount = (assetId: RecoveredNote["assetId"], amount: bigint) => {
+    const asset = noteAssets.get(assetId);
+    return asset ? `${formatBalance(amount, asset.decimals)} ${tokenLabel(asset)}` : null;
+  };
+  const news = received.length > 0 ? [{ id: RECEIVED_NOTICE_ID, text: receivedText(received, receivedAmount) }, ...notices.news] : notices.news;
   const claimNote = claimInspection?.unspentNotes[0] ?? null;
   const activeClaimFeePreview = claimFeePreviewStatus === "ready" && claimNote && claimFeePreview &&
     claimFeePreview.gatewayUrl === activeGatewayUrl && claimFeePreview.notesKey === formatWithdrawalNotesKey([claimNote])
@@ -8198,12 +8246,12 @@ export function DemoExperience() {
               )}
 
               {/* How earlier payments ended, and which ones are still open. The same in every tab and after a reload. */}
-              {notices.news.length + openNotices.length + clusterPendingDefiTickets.length > 0 && (
+              {news.length + openNotices.length + clusterPendingDefiTickets.length > 0 && (
                 <div ref={noticesArea} style={{ display: "grid", gap: 10 }}>
-                  {notices.news.map(({ id, text }) => (
+                  {news.map(({ id, text }) => (
                     <div key={id} role="alert" style={NOTICE_STYLE}>
                       <div style={{ flex: "1 1 320px" }}>{text}</div>
-                      <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={() => dismissNotice(id)}>
+                      <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={() => void dismissNotice(id)}>
                         Dismiss
                       </button>
                     </div>
@@ -8992,10 +9040,9 @@ export function DemoExperience() {
                 {opSuccess && (
                   <div role="status" aria-live="polite" style={{ marginBottom: 14, padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 13 }}>
                     <div style={{ fontWeight: 600, color: "var(--vault)" }}>{opSuccess.title}</div>
-                    {opSuccess.signatures.length + (opSuccess.reportedSignatures?.length ?? 0) > 0 && <div>{networkStatement(cluster)}</div>}
+                    {(opSuccess.signatures.length > 0 || opSuccess.namedByGateway) && <div>{networkStatement(cluster)}</div>}
                     {opSuccess.detail && <div style={{ color: "var(--ink-secondary)", marginTop: 3 }}>{opSuccess.detail}</div>}
-                    <ReceiptTransactions cluster={cluster} signatures={opSuccess.signatures} directReturn={directReturn} />
-                    <ReceiptTransactions cluster={cluster} signatures={opSuccess.reportedSignatures} reported />
+                    <ReceiptTransactions cluster={cluster} signatures={opSuccess.signatures} namedByGateway={opSuccess.namedByGateway} directReturn={directReturn} />
                     {opSuccess.claimLinkUrl && (
                       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--vault-rule)" }}>
                         <code style={{ flex: "1 1 220px", fontSize: 11.5, wordBreak: "break-all", padding: "5px 8px", borderRadius: 4, background: "var(--sheet)", border: "1px solid var(--rule)" }}>

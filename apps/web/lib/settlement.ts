@@ -17,6 +17,7 @@ import { gatewayLedgerMoved, isLedgerMovedOn } from "./gateway-url";
 import { slotsToMinutes } from "./slot-clock";
 import type { FollowUp } from "./follow-ups";
 import { runExclusive } from "./named-lock";
+import { MAX_NAMED, type PaymentTerms, type Payout } from "./payment-transaction";
 import { hasUnseenDamage, readStoredList, writeStoredList, type ListStore } from "./stored-list";
 
 /**
@@ -26,9 +27,10 @@ import { hasUnseenDamage, readStoredList, writeStoredList, type ListStore } from
  * The wallet therefore treats every relay answer as a report and reads the chain through its own RPC.
  *
  * A spent nullifier proves only that the NOTE was spent. Whether THIS payment landed is proven by its
- * own output commitments appearing among the leaves appended since the proof was built. Every proof
- * that leaves the browser is recorded first, with its outputs, so a later read can say which of the
- * wallet's proofs for a note (if any) is the one Solana accepted.
+ * own output commitments appearing among the leaves appended since the proof was built, or, for a payment
+ * that creates no note, by its transaction as read from Solana. Every proof that leaves the browser is
+ * recorded first, with its outputs, so a later read can say which of the wallet's proofs for a note (if
+ * any) is the one Solana accepted.
  *
  * The rule that prevents paying twice, in one place:
  * - While a vault proof can still land, no other vault spend goes out, except a repeat of the SAME
@@ -39,6 +41,8 @@ import { hasUnseenDamage, readStoredList, writeStoredList, type ListStore } from
  * - A record ends in exactly one of four states: landed, expired, failed, unknown. Its outcome is stored in the same
  *   step that removes the record, and stays until the user has read it. While one that could make the user pay
  *   twice is unread, no new payment goes out.
+ * - A note that a payment of this browser spent is remembered for as long as another tab can hold a proof that spends
+ *   it too. Such a proof does not go out.
  */
 
 // =============================================================================
@@ -67,6 +71,13 @@ export interface SpendAttempt {
   nullifiersHex: string[];
   /** Output commitments this proof creates (change and recipient), lowercase hex. Empty for a spend with no outputs. */
   outputCommitmentsHex: string[];
+  /** What it pays out of the pool. */
+  pays?: Payout;
+  /**
+   * Transactions that may have settled it, oldest first: named by the gateway, or signed by this wallet for a
+   * signer-bound proof. They say where to look, not what happened.
+   */
+  signatures?: string[];
   /** Last slot at which the proof is valid. */
   validUntilSlot: string;
   /**
@@ -101,6 +112,8 @@ export interface InDoubtSpend {
   /** `MaspPool.nextSeq` when the first proof was built: where the output-commitment tail read starts. */
   sinceNextSeq: number;
   attempts: SpendAttempt[];
+  /** See `ROOM`. */
+  room?: string;
 }
 
 interface InDoubtCardTap {
@@ -115,7 +128,15 @@ interface InDoubtCardTap {
   viaGateway: boolean;
   createdAtMs: number;
   reason?: string;
+  /** See `ROOM`. */
+  room?: string;
 }
+
+/**
+ * Stored with every record and given up with it. What is learned about the payment, and how it ended, then fits into
+ * the place of the record however full the storage is by that time.
+ */
+const ROOM = " ".repeat(1_000);
 
 /**
  * How a payment that left this browser ended. It is stored until the user has read `news` and everything in `todo` is
@@ -131,6 +152,8 @@ export interface PaymentOutcome {
   todo: FollowUpTask[];
   /** What a stored record of the payment may say about its confirmation. */
   confirmation?: StoredConfirmation;
+  /** Nullifiers of the notes it spent, kept for `PROOF_LIFE_MS`. */
+  spentHex?: string[];
   atMs: number;
 }
 
@@ -138,6 +161,9 @@ export interface FollowUpTask {
   followUp: FollowUp;
   landed: boolean | null;
 }
+
+/** Past this, a proof made before has expired, wherever it went. */
+export const PROOF_LIFE_MS = 30 * 60_000;
 
 const IN_DOUBT_SPENDS_PREFIX = "audren_in_doubt_spends_v2:";
 const IN_DOUBT_TAPS_PREFIX = "audren_in_doubt_taps_v2:";
@@ -171,6 +197,7 @@ const isHexList = (v: unknown): v is string[] => Array.isArray(v) && v.every((h)
 const isStanding = (v: unknown): v is RelayStanding => v === "pending" || v === "accepted" || v === "refused" || v === "confirmed";
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isDecimal = (v: unknown): v is string => typeof v === "string" && /^\d{1,20}$/.test(v);
+const isRoom = (v: unknown): v is string | undefined => v === undefined || typeof v === "string";
 const isIdList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
 
 function isAttempt(v: unknown): v is SpendAttempt {
@@ -180,6 +207,8 @@ function isAttempt(v: unknown): v is SpendAttempt {
       typeof a === "object" &&
       isHexList(a.nullifiersHex) &&
       isHexList(a.outputCommitmentsHex) &&
+      (a.pays === undefined || (typeof a.pays?.to === "string" && isDecimal(a.pays.amount))) &&
+      (a.signatures === undefined || isIdList(a.signatures)) &&
       isDecimal(a.validUntilSlot) &&
       typeof a.signerBound === "boolean" &&
       (a.lastValidBlockHeight === undefined || isDecimal(a.lastValidBlockHeight)) &&
@@ -203,7 +232,8 @@ function isInDoubtSpend(v: unknown): v is InDoubtSpend {
       isCount(r.sinceNextSeq) &&
       Array.isArray(r.attempts) &&
       r.attempts.length > 0 &&
-      r.attempts.every(isAttempt),
+      r.attempts.every(isAttempt) &&
+      isRoom(r.room),
   );
 }
 
@@ -220,7 +250,8 @@ function isInDoubtCardTap(v: unknown): v is InDoubtCardTap {
       typeof r.label === "string" &&
       isStanding(r.standing) &&
       typeof r.viaGateway === "boolean" &&
-      typeof r.createdAtMs === "number",
+      typeof r.createdAtMs === "number" &&
+      isRoom(r.room),
   );
 }
 
@@ -233,6 +264,7 @@ function isOutcome(v: unknown): v is PaymentOutcome {
       ["landed", "expired", "failed", "unknown"].includes(o.state) &&
       (o.news === undefined || (typeof o.news?.text === "string" && typeof o.news.stopsNext === "boolean")) &&
       Array.isArray(o.todo) &&
+      (o.spentHex === undefined || isHexList(o.spentHex)) &&
       typeof o.atMs === "number",
   );
 }
@@ -265,17 +297,25 @@ export function loadOutcomes(storage: ListStore, scope: string): PaymentOutcome[
   return readStoredList(storage, `${OUTCOMES_PREFIX}${scope}`, isOutcome).items;
 }
 
-/** Stores outcomes. One that was read and whose follow-ups are done is not kept. */
+/** Stores outcomes. One that was read and whose follow-ups are done is kept only while another tab may hold a proof for its notes. */
 function saveOutcomes(storage: ListStore, scope: string, list: readonly PaymentOutcome[]): boolean {
-  return writeStoredList(storage, `${OUTCOMES_PREFIX}${scope}`, isOutcome, list.filter((o) => o.news || o.todo.length > 0));
+  const kept = list.filter((o) => o.news || o.todo.length > 0 || (o.spentHex && Date.now() - o.atMs < PROOF_LIFE_MS));
+  return writeStoredList(storage, `${OUTCOMES_PREFIX}${scope}`, isOutcome, kept);
 }
 
 /** Adds outcomes. A newer one for the same id replaces what the user is told, never what is still to be done. */
 function addOutcomes(storage: ListStore, scope: string, added: readonly PaymentOutcome[]): boolean {
   const byId = new Map(loadOutcomes(storage, scope).map((o) => [o.id, o]));
-  for (const o of added) byId.set(o.id, { ...o, todo: [...(byId.get(o.id)?.todo ?? []), ...o.todo] });
+  for (const o of added) {
+    const todo = byId.get(o.id)?.todo ?? [];
+    byId.set(o.id, { ...o, todo: [...todo, ...o.todo.filter((t) => !todo.some((known) => sameRecord(known, t)))] });
+  }
   return saveOutcomes(storage, scope, [...byId.values()]);
 }
+
+/** Nullifiers of the notes that payments of this browser spent in the last `PROOF_LIFE_MS`. */
+export const recentlySpent = (storage: ListStore, scope: string): Set<string> =>
+  new Set(loadOutcomes(storage, scope).flatMap((o) => o.spentHex ?? []));
 
 /** Ids of every unresolved record of a wallet. */
 export function liveRecordIds(storage: ListStore, scope: string): Set<string> {
@@ -289,7 +329,7 @@ export function liveRecordIds(storage: ListStore, scope: string): Set<string> {
 // Errors and messages
 // =============================================================================
 
-type BlockReason = "may_still_land" | "different_payment" | "same_recipient" | "unread_news" | "evidence_unavailable";
+type BlockReason = "may_still_land" | "different_payment" | "same_recipient" | "unread_news" | "evidence_unavailable" | "funds_used" | "card_unread";
 
 /** Raised by the guards when an unresolved earlier proof or tap forbids sending now. The new payment was not sent. */
 export class InDoubtBlockError extends Error {
@@ -304,12 +344,13 @@ export class InDoubtBlockError extends Error {
   }
 }
 
-/** Raised before a proof or tap leaves the browser when the record that prevents a double payment could not be stored. */
+/**
+ * Raised when something could not be stored: by default, before a proof or tap leaves the browser, the record that
+ * prevents a double payment. `what` says what it means for the user.
+ */
 export class RecordNotStoredError extends Error {
-  constructor() {
-    super(
-      "The payment was not sent. This browser could not store the record that prevents paying twice (site storage is full or blocked). Free up storage for this site, or export a backup and continue in a browser with working storage.",
-    );
+  constructor(what = "The payment was not sent. This browser could not store the record that prevents paying twice") {
+    super(`${what} (site storage is full or blocked). Free up storage for this site, or export a backup and continue in a browser with working storage.`);
     this.name = "RecordNotStoredError";
   }
 }
@@ -384,6 +425,11 @@ export const TAP_COUNTER_ONLY_CAVEAT =
 const STARTED_IN_ANOTHER_TAB_TEXT =
   "The new payment was not sent. Another payment was started from this wallet in another tab and may still land. Wait for it to finish, then try again.";
 
+const FUNDS_USED_TEXT =
+  "The new payment was not sent, because this wallet has just used the same funds for another one. Check your balance, then send again if you still want to.";
+
+export const NOTICE_NOT_STORED = "The notice stays. This browser could not store that you have read it";
+
 const UNREAD_NEWS_TEXT =
   "The new payment was not sent, because there is news about an earlier one. Read the notice at the top of the wallet and dismiss it. Then send again if you still want to.";
 
@@ -412,6 +458,8 @@ export interface SpendEvidence {
   outputsOnChain: ReadonlySet<string> | null;
   /** For a spent note: which of the notes its recorded proofs spend are spent (nullifiers, lowercase hex). */
   spentInputs: ReadonlySet<string>;
+  /** The proof without outputs that spent the note, and its transaction (see `withTransactions`). */
+  paidBy?: { attemptIndex: number; txSignature: string };
 }
 
 type LandingWindow = { kind: "slot"; slot: bigint } | { kind: "block_height"; height: bigint };
@@ -453,12 +501,12 @@ type SpendResolution =
   | { state: "alive"; until: LandingWindow }
   /** Not spent, and no proof can land any more. */
   | { state: "expired" }
-  /** Spent by the proof at `attemptIndex`: its own outputs are on chain. */
-  | { state: "landed"; attemptIndex: number }
+  /** Spent by the proof at `attemptIndex`: its own outputs are on chain, or Solana shows its transaction. */
+  | { state: "landed"; attemptIndex: number; txSignature?: string }
   /** Spent, but none of the recorded proofs' outputs are on chain. */
   | { state: "spent_elsewhere" }
-  /** Spent, and a recorded proof creates no output, so nothing on chain says which spend of the note this was. */
-  | { state: "spent_unattributable" }
+  /** Spent, and the proof at `attemptIndex` creates no output, so nothing on chain says whether it was this one. */
+  | { state: "spent_unattributable"; attemptIndex: number }
   /** Spent, but the outputs could not be read yet. */
   | { state: "spent_unattributed" };
 
@@ -472,6 +520,7 @@ export function resolveSpend(entry: InDoubtSpend, evidence: SpendEvidence, view:
     const live = entry.attempts.filter((a) => !attemptCannotLand(a, view));
     return live.length === 0 ? { state: "expired" } : { state: "alive", until: latestWindow(live.map(attemptWindow)) };
   }
+  if (evidence.paidBy) return { state: "landed", ...evidence.paidBy };
   const onChain = evidence.outputsOnChain;
   if (onChain === null) return { state: "spent_unattributed" };
   const index = entry.attempts.findIndex(
@@ -481,7 +530,8 @@ export function resolveSpend(entry: InDoubtSpend, evidence: SpendEvidence, view:
   // A proof without outputs leaves nothing of its own on chain: the nullifier is all there is, and any
   // spend of the note (by this payment or by another device with the same seed) produces the same one. A
   // proof spends all its notes at once, so one that is still unspent rules the proof out.
-  return entry.attempts.some((a) => mayHaveSpent(a, evidence.spentInputs)) ? { state: "spent_unattributable" } : { state: "spent_elsewhere" };
+  const silent = entry.attempts.findIndex((a) => mayHaveSpent(a, evidence.spentInputs));
+  return silent !== -1 ? { state: "spent_unattributable", attemptIndex: silent } : { state: "spent_elsewhere" };
 }
 
 type SpendGuardVerdict =
@@ -509,13 +559,21 @@ export function guardMessageIsCurrent(
 
 type DecidedSpend = Exclude<SpendResolution, { state: "alive" } | { state: "spent_unattributed" }>;
 
+const reportedText = (reason: string | undefined): string => (reason ? ` What was reported when it was sent: ${reason}` : "");
 const sendAgainText = (reason: string | undefined): string =>
-  `Nothing was paid and the funds have not moved, so you can try again.${reason ? ` What was reported when it was sent: ${reason}` : ""}`;
+  `Nothing was paid and the funds have not moved, so you can try again.${reportedText(reason)}`;
+
+const tasksOf = (attempts: readonly SpendAttempt[], landed: (a: SpendAttempt) => boolean | null): FollowUpTask[] =>
+  attempts.flatMap((a) => (a.followUps ?? []).map((followUp) => ({ followUp, landed: landed(a) })));
+
+const confirmationOf = ({ txSignature }: { txSignature?: string }): StoredConfirmation =>
+  txSignature ? { confirmedBy: "own_transaction", txSignature } : { confirmedBy: "own_outputs" };
 
 /** What is stored, told and done once it is known how a recorded spend ended. */
-function outcomeOfSpend(entry: InDoubtSpend, res: DecidedSpend, atMs: number, confirmation?: StoredConfirmation): PaymentOutcome {
+function outcomeOfSpend(entry: InDoubtSpend, res: DecidedSpend, atMs: number): PaymentOutcome {
   const last = entry.attempts[entry.attempts.length - 1];
-  const winner = res.state === "landed" ? entry.attempts[res.attemptIndex] : undefined;
+  const spender = "attemptIndex" in res ? entry.attempts[res.attemptIndex] : undefined;
+  const winner = res.state === "landed" ? spender : undefined;
   const label = (winner ?? last).label;
   // Combining notes, loading a Card or claiming a link pays nobody else, so doing it again cannot pay anyone twice.
   const paysSomeone = entry.recipientIds.length > 0;
@@ -527,21 +585,29 @@ function outcomeOfSpend(entry: InDoubtSpend, res: DecidedSpend, atMs: number, co
     spent_elsewhere: {
       state: "failed",
       news: {
-        text: `${label} did not go through. Its funds were spent by a transaction this browser did not make, for example from another device with the same seed. Check your balance before you pay again.`,
+        text: `${label} did not go through. Its funds were spent by a transaction this wallet has no record of, for example from another device with the same seed. Check your balance before you pay again.`,
         stopsNext: true,
       },
     },
-    spent_unattributable: { state: "unknown", news: { text: `${label}: ${SPENT_NOTE_ONLY_CAVEAT}`, stopsNext: true } },
+    spent_unattributable: {
+      state: "unknown",
+      news: {
+        text:
+          last.standing === "refused"
+            ? `${label} was reported as not completed, but Solana shows that its funds were spent, by it or by another payment. Check whether the destination received it before you pay again.${reportedText(last.reason)}`
+            : `${label}: ${SPENT_NOTE_ONLY_CAVEAT}`,
+        stopsNext: true,
+      },
+    },
   } as const;
   const { state, news } = told[res.state];
   return {
     id: spendRecordId(entry.nfHex),
     state,
     ...(goesOn && (state === "landed" || state === "unknown") ? {} : { news }),
-    todo: entry.attempts.flatMap((a) =>
-      (a.followUps ?? []).map((followUp) => ({ followUp, landed: state === "unknown" ? null : a === winner })),
-    ),
-    ...(winner ? { confirmation: confirmation ?? { confirmedBy: "own_outputs" } } : {}),
+    todo: tasksOf(entry.attempts, (a) => (state === "unknown" ? null : a === winner)),
+    ...(res.state === "landed" ? { confirmation: confirmationOf(res) } : {}),
+    ...(spender ? { spentHex: spender.nullifiersHex } : {}),
     atMs,
   };
 }
@@ -722,6 +788,8 @@ export interface SettlementDeps {
   /** Reads chain evidence for recorded notes; rejects with `EvidenceUnavailableError` when the RPC cannot answer. */
   readEvidence(entries: readonly InDoubtSpend[]): Promise<{ evidence: SpendEvidence[]; view: ChainView }>;
   readCard(cardPda: string): Promise<CardView>;
+  /** The transaction among `signatures` that made this payment, as read from Solana (`findPaymentTransaction`). */
+  findTransaction(signatures: readonly string[], terms: PaymentTerms): Promise<string | null>;
   /**
    * Runs `fn` while no other tab of this wallet updates the records. Defaults to a Web Lock when the
    * browser has one; without it every update still re-reads the records and removes only what it resolved.
@@ -747,24 +815,50 @@ async function locked<T>(deps: Omit<RecordDeps, "storage">, fn: () => T | Promis
 const sameRecord = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /**
- * Ends records inside the lock: first the outcomes are stored, then the records go. Without its stored outcome a record
- * stays, and the next check ends it. Only a record that is still exactly the one that was judged ends; one that another
- * tab or a repeat changed in the meantime is left alone. Returns whether any ended.
+ * Writes the lists of records that are left and the outcomes of the others, inside the lock. First the outcomes, so that
+ * nothing is lost in between; when they do not fit next to the records, in their place. False when this browser cannot
+ * store them; then nothing changed.
+ */
+function replaceRecords(
+  { storage, scope }: Pick<RecordDeps, "storage" | "scope">,
+  left: { spends?: readonly InDoubtSpend[]; taps?: readonly InDoubtCardTap[] },
+  outcomes: readonly PaymentOutcome[],
+): boolean {
+  const before = { spends: left.spends && loadInDoubtSpends(storage, scope), taps: left.taps && loadInDoubtTaps(storage, scope) };
+  const write = ({ spends, taps }: typeof left) =>
+    (!spends || saveInDoubtSpends(storage, scope, spends)) && (!taps || saveInDoubtTaps(storage, scope, taps));
+  if (addOutcomes(storage, scope, outcomes)) return write(left);
+  if (write(left) && addOutcomes(storage, scope, outcomes)) return true;
+  write(before);
+  return false;
+}
+
+/**
+ * Ends records inside the lock. Without its stored outcome a record stays, and the next check ends it. Only a record
+ * that is still exactly the one that was judged ends; one that another tab or a repeat changed in the meantime is left
+ * alone. False when this browser could not store it.
  */
 function endRecords({ storage, scope }: Pick<RecordDeps, "storage" | "scope">, spends: readonly Ended<InDoubtSpend>[], taps: readonly Ended<InDoubtCardTap>[]): boolean {
   const storedSpends = loadInDoubtSpends(storage, scope);
   const storedTaps = loadInDoubtTaps(storage, scope);
   const endedSpends = spends.filter((e) => storedSpends.some((s) => sameRecord(s, e.record)));
   const endedTaps = taps.filter((e) => storedTaps.some((s) => sameRecord(s, e.record)));
-  if (endedSpends.length + endedTaps.length === 0) return false;
-  if (!addOutcomes(storage, scope, [...endedSpends, ...endedTaps].map((e) => e.outcome))) return false;
-  if (endedSpends.length > 0) saveInDoubtSpends(storage, scope, storedSpends.filter((s) => !endedSpends.some((e) => e.record.nfHex === s.nfHex)));
-  if (endedTaps.length > 0) saveInDoubtTaps(storage, scope, storedTaps.filter((s) => !endedTaps.some((e) => sameRecord(s, e.record))));
-  return true;
+  if (endedSpends.length + endedTaps.length === 0) return true;
+  return replaceRecords(
+    { storage, scope },
+    {
+      ...(endedSpends.length > 0 ? { spends: storedSpends.filter((s) => !endedSpends.some((e) => e.record.nfHex === s.nfHex)) } : {}),
+      ...(endedTaps.length > 0 ? { taps: storedTaps.filter((s) => !endedTaps.some((e) => sameRecord(s, e.record))) } : {}),
+    },
+    [...endedSpends, ...endedTaps].map((e) => e.outcome),
+  );
 }
 
-const endRecordsLocked = (deps: RecordDeps, spends: readonly Ended<InDoubtSpend>[], taps: readonly Ended<InDoubtCardTap>[]): Promise<boolean> =>
-  spends.length + taps.length === 0 ? Promise.resolve(false) : locked(deps, () => endRecords(deps, spends, taps));
+/** Ends what a check found decided. A record that has to stay although its payment ended would stop the next payment for a false reason. */
+async function endJudged(deps: RecordDeps, spends: readonly Ended<InDoubtSpend>[], taps: readonly Ended<InDoubtCardTap>[]): Promise<void> {
+  if (spends.length + taps.length === 0 || (await locked(deps, () => endRecords(deps, spends, taps)))) return;
+  throw new RecordNotStoredError("The new payment was not sent. This browser could not store how an earlier one ended");
+}
 
 /** Ids of what the user has not read yet and what stops the next payment: news of outcomes, and damaged records. */
 export function unreadNewsIds(storage: ListStore, scope: string): Set<string> {
@@ -777,10 +871,11 @@ export function unreadNewsIds(storage: ListStore, scope: string): Set<string> {
 /** Id of the notice that a stored list was found damaged. */
 export const damagedListId = (key: string): string => `damaged:${key}`;
 
-/** Drops the news of these outcomes, inside the lock. */
-function withdrawNews({ storage, scope }: Pick<RecordDeps, "storage" | "scope">, ids: readonly string[]): void {
+/** Drops the news of these outcomes, inside the lock. False when this browser could not store that. */
+function withdrawNews({ storage, scope }: Pick<RecordDeps, "storage" | "scope">, ids: readonly string[]): boolean {
   const list = loadOutcomes(storage, scope);
-  if (list.some((o) => o.news && ids.includes(o.id))) saveOutcomes(storage, scope, list.map((o) => (ids.includes(o.id) ? { ...o, news: undefined } : o)));
+  if (!list.some((o) => o.news && ids.includes(o.id))) return true;
+  return saveOutcomes(storage, scope, list.map((o) => (ids.includes(o.id) ? { ...o, news: undefined } : o)));
 }
 
 function assertNewsRead({ storage, scope }: Pick<RecordDeps, "storage" | "scope">): void {
@@ -791,11 +886,14 @@ function assertNewsRead({ storage, scope }: Pick<RecordDeps, "storage" | "scope"
 /** Stores how something ended that has no record here, such as a swap whose escrow is closed. */
 export async function announceOutcome(deps: RecordDeps, outcome: Omit<PaymentOutcome, "atMs">): Promise<void> {
   const stored = await locked(deps, () => addOutcomes(deps.storage, deps.scope, [{ ...outcome, atMs: Date.now() }]));
-  if (!stored) throw new RecordNotStoredError();
+  if (!stored) throw new RecordNotStoredError("This browser could not store how the swap ended");
 }
 
 /** The user has read the news of these outcomes, in whichever tab. What is still to be done for them stays. */
-export const markNewsRead = (deps: RecordDeps, ids: readonly string[]): Promise<void> => locked(deps, () => withdrawNews(deps, ids));
+export const markNewsRead = (deps: RecordDeps, ids: readonly string[]): Promise<void> =>
+  locked(deps, () => {
+    if (!withdrawNews(deps, ids)) throw new RecordNotStoredError(NOTICE_NOT_STORED);
+  });
 
 /** Takes one follow-up off an outcome once it is done. */
 export function markFollowUpDone(deps: RecordDeps, id: string, task: FollowUpTask): Promise<void> {
@@ -832,7 +930,7 @@ export function paymentNotices(storage: ListStore, scope: string): { open: OpenP
   const settling = settlingHere.get(scope);
   const describe = (label: string, standing: RelayStanding) =>
     `${standing === "accepted" ? `${label} is on its way, but Solana does not show it yet.` : `It is not known yet whether ${yours(label)} went through.`} ` +
-    "The wallet keeps checking and says here how it ended, within about 15 minutes. Do not send it again until then.";
+    "The wallet keeps checking and says here how it ended, within about 15 minutes. Do not send it again until then. Another device with the same seed does not know about it.";
   const open = [
     ...loadInDoubtSpends(storage, scope).map((e) => {
       const last = e.attempts[e.attempts.length - 1];
@@ -848,6 +946,10 @@ export function paymentNotices(storage: ListStore, scope: string): { open: OpenP
 
 const overlaps = (a: readonly string[], b: readonly string[]): boolean => a.some((x) => b.includes(x));
 
+/** Recorded taps that can still pay one of `recipientIds`. A confirmed one has landed, and the user was told. */
+const openTapsTo = ({ storage, scope }: Pick<RecordDeps, "storage" | "scope">, recipientIds: readonly string[]): InDoubtCardTap[] =>
+  loadInDoubtTaps(storage, scope).filter((t) => t.standing !== "confirmed" && overlaps(t.recipientIds, recipientIds));
+
 // =============================================================================
 // Reconciling records with Solana
 // =============================================================================
@@ -856,6 +958,24 @@ const ACCEPTED_WINDOW_MS = 45_000;
 const REFUSED_WINDOW_MS = 12_000;
 const SETTLEMENT_POLL_MS = 2_000;
 const SPENT_UNATTRIBUTED_READS = 3;
+
+/**
+ * Adds to the evidence for each spent note which recorded proof spent it, where only its transaction can tell: a payment
+ * without outputs leaves nothing else.
+ */
+function withTransactions(deps: SettlementDeps, entries: readonly InDoubtSpend[], evidence: readonly SpendEvidence[]): Promise<SpendEvidence[]> {
+  return Promise.all(
+    evidence.map(async (e, i) => {
+      for (const [attemptIndex, a] of e.spent ? entries[i].attempts.entries() : []) {
+        if (a.outputCommitmentsHex.length > 0 || !a.pays || !a.signatures) continue;
+        const terms = a.signerBound ? null : { nullifiersHex: a.nullifiersHex, ...a.pays };
+        const txSignature = await deps.findTransaction(a.signatures, terms).catch(() => null);
+        if (txSignature) return { ...e, paidBy: { attemptIndex, txSignature } };
+      }
+      return e;
+    }),
+  );
+}
 
 /**
  * Brings the recorded notes up to date with Solana: what is decided ends, with its outcome stored for the user. Used by
@@ -879,6 +999,7 @@ export async function reconcileInDoubtSpends(
   let read: { evidence: SpendEvidence[]; view: ChainView };
   try {
     read = await deps.readEvidence(entries);
+    read.evidence = await withTransactions(deps, entries, read.evidence);
   } catch {
     const refersTo = entries.map((e) => spendRecordId(e.nfHex));
     return { verdict: { kind: "evidence_unavailable", message: EVIDENCE_UNAVAILABLE_TEXT, refersTo }, view: {}, evidenceRead: false, needsFullLedger: false };
@@ -891,7 +1012,7 @@ export async function reconcileInDoubtSpends(
     atMs: nowOf(deps),
     settling: opts.background ? settlingHere.get(deps.scope) : undefined,
   });
-  await endRecordsLocked(deps, ended, []);
+  await endJudged(deps, ended, []);
   return { verdict, view: read.view, evidenceRead: true, needsFullLedger };
 }
 
@@ -979,7 +1100,7 @@ export async function reconcileInDoubtTaps(deps: SettlementDeps, opts: { backgro
       if (res.state !== "alive") ended.push({ record: tap, outcome: outcomeOfTap(tap, res, nowOf(deps)) });
     }
   }
-  await endRecordsLocked(deps, [], ended);
+  await endJudged(deps, [], ended);
   return asOfSlot !== undefined ? { asOfSlot } : {};
 }
 
@@ -992,13 +1113,27 @@ interface WatchTimers {
   clear(handle: unknown): void;
 }
 
+/** How often an open page looks whether the pool has moved on, and how long it waits at most after reads that failed. */
+export const POOL_LOOK_MS = 30_000;
+const POOL_LOOK_MAX_MS = 8 * POOL_LOOK_MS;
+
+export interface PoolLook {
+  /** Whether this is a time to look: the page is visible and nothing runs on it. */
+  allowed(): boolean;
+  /** Reads whether the pool has moved on since the wallet was read, and refreshes it if so. False when that failed. */
+  look(): Promise<boolean>;
+  /** Calls `fn` whenever the page becomes visible again. Returns what ends that. */
+  onVisible(fn: () => void): () => void;
+}
+
 /**
- * Keeps asking Solana about a wallet's unresolved payments, vault proofs and Card taps alike, every
- * `UNRESOLVED_CHECK_MS` until none is left. This is what the sentence "the wallet keeps checking" rests on. How a
- * payment ended is stored, not handed to `onCheck`, so nothing is lost when a page or its watch goes away. Returns a
- * function that stops the watch; nothing is read or scheduled after it is called.
+ * The one watch of an open wallet. Every `UNRESOLVED_CHECK_MS` it asks Solana about unresolved payments, vault proofs and
+ * Card taps alike, while there are any. This is what the sentence "the wallet keeps checking" rests on. How a payment
+ * ended is stored, not handed to `onCheck`, so nothing is lost when a page or its watch goes away. Every `POOL_LOOK_MS`
+ * it looks for anything new in the pool, such as a payment to this wallet. Returns a function that stops the watch;
+ * nothing is read or scheduled after it is called.
  */
-export function watchUnresolvedPayments(
+export function watchWallet(
   deps: SettlementDeps,
   onCheck: (found: {
     /** False when Solana could not be read for the recorded vault payments. */
@@ -1008,35 +1143,47 @@ export function watchUnresolvedPayments(
     /** True when a recorded note is spent and only a full ledger sync can say by which transaction. */
     needsFullLedger: boolean;
   }) => void,
+  pool: PoolLook,
   timers: WatchTimers = { set: (fn, ms) => setTimeout(fn, ms), clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) },
 ): () => void {
-  const anyLeft = () => liveRecordIds(deps.storage, deps.scope).size > 0;
-  if (!anyLeft()) return () => {};
   let stopped = false;
   let handle: unknown = null;
+  let lookAt = nowOf(deps) + POOL_LOOK_MS;
+  let failedLooks = 0;
+  const lookAtPool = async () => {
+    const startedAt = nowOf(deps);
+    if (startedAt < lookAt || !pool.allowed()) return;
+    lookAt = Infinity;
+    failedLooks = (await pool.look().catch(() => false)) ? 0 : failedLooks + 1;
+    // From the start of this look: from its end, the next one would just miss the check that is due then.
+    lookAt = startedAt + Math.min(POOL_LOOK_MS * 2 ** failedLooks, POOL_LOOK_MAX_MS);
+  };
   const check = async () => {
     handle = null;
-    let more = true;
+    void lookAtPool();
     try {
-      const [spends, taps] = await Promise.all([
-        reconcileInDoubtSpends(deps, null, { background: true }),
-        reconcileInDoubtTaps(deps, { background: true }),
-      ]);
-      if (stopped) return;
-      onCheck({
-        evidenceRead: spends.evidenceRead,
-        slots: [spends.view.asOfSlot, taps.asOfSlot].filter((slot): slot is bigint => slot !== undefined),
-        needsFullLedger: spends.needsFullLedger,
-      });
-      more = anyLeft();
+      if (liveRecordIds(deps.storage, deps.scope).size > 0) {
+        const [spends, taps] = await Promise.all([
+          reconcileInDoubtSpends(deps, null, { background: true }),
+          reconcileInDoubtTaps(deps, { background: true }),
+        ]);
+        if (stopped) return;
+        onCheck({
+          evidenceRead: spends.evidenceRead,
+          slots: [spends.view.asOfSlot, taps.asOfSlot].filter((slot): slot is bigint => slot !== undefined),
+          needsFullLedger: spends.needsFullLedger,
+        });
+      }
     } catch {
       // A check that failed (storage or lock trouble) is tried again; the records are still there.
     }
-    if (!stopped && more) handle = timers.set(() => void check(), UNRESOLVED_CHECK_MS);
+    if (!stopped) handle = timers.set(() => void check(), UNRESOLVED_CHECK_MS);
   };
   handle = timers.set(() => void check(), UNRESOLVED_CHECK_MS);
+  const stopListening = pool.onVisible(() => void lookAtPool());
   return () => {
     stopped = true;
+    stopListening();
     if (handle !== null) timers.clear(handle);
   };
 }
@@ -1046,23 +1193,31 @@ function assertRecipientFree(deps: SettlementDeps, recipientIds: readonly string
   const spends = loadInDoubtSpends(deps.storage, deps.scope).filter(
     (e) => overlaps(e.recipientIds, recipientIds) && !exempt(spendRecordId(e.nfHex)),
   );
-  const taps = loadInDoubtTaps(deps.storage, deps.scope).filter(
-    (t) => overlaps(t.recipientIds, recipientIds) && !exempt(tapRecordId(t.cardPda, t.leafIdx)),
-  );
+  const taps = openTapsTo(deps, recipientIds);
   if (spends.length === 0 && taps.length === 0) return;
+  const ids = [...spends.map((e) => spendRecordId(e.nfHex)), ...taps.map((t) => tapRecordId(t.cardPda, t.leafIdx))];
   const windows: LandingWindow[] = [
     ...spends.flatMap((e) => e.attempts.filter((a) => !attemptCannotLand(a, view)).map(attemptWindow)),
     ...taps.map((t): LandingWindow => ({ kind: "slot", slot: BigInt(t.expirySlot) })),
   ];
-  throw new InDoubtBlockError(
-    describeSameRecipient(
-      [...spends.map((e) => e.attempts[e.attempts.length - 1].label), ...taps.map((t) => t.label)],
-      windows.length > 0 ? latestWindow(windows) : { kind: "slot", slot: 0n },
-      view,
-    ),
-    "same_recipient",
-    [...spends.map((e) => spendRecordId(e.nfHex)), ...taps.map((t) => tapRecordId(t.cardPda, t.leafIdx))],
-  );
+  // Nothing can land any more, but how the earlier payment ended is not known yet.
+  if (windows.length === 0) throw new InDoubtBlockError(EVIDENCE_UNAVAILABLE_TEXT, "evidence_unavailable", ids);
+  const labels = [...spends.map((e) => e.attempts[e.attempts.length - 1].label), ...taps.map((t) => t.label)];
+  throw new InDoubtBlockError(describeSameRecipient(labels, latestWindow(windows), view), "same_recipient", ids);
+}
+
+/** Throws while a tap from this Card is recorded: until its counter was read, no other tap may be signed with the same index. */
+function assertCardFree(deps: Pick<RecordDeps, "storage" | "scope">, cardPda: string, view: ChainView): void {
+  const taps = loadInDoubtTaps(deps.storage, deps.scope).filter((t) => t.cardPda === cardPda);
+  if (taps.length === 0) return;
+  const ids = taps.map((t) => tapRecordId(t.cardPda, t.leafIdx));
+  const open = taps.filter((t) => t.standing !== "confirmed");
+  if (open.length === 0) {
+    const text = `The new payment was not sent. ${taps[0].label} went through, but the wallet could not read this Card from Solana since, and it has to before the Card can pay again. Try again shortly.`;
+    throw new InDoubtBlockError(text, "card_unread", ids);
+  }
+  const until = latestWindow(open.map((t) => ({ kind: "slot", slot: BigInt(t.expirySlot) })));
+  throw new InDoubtBlockError(describeMayStillLand(open.map((t) => t.label), until, view), "may_still_land", ids);
 }
 
 /** Refuses a new vault spend that could pay next to an unresolved or unread earlier payment. Throws `InDoubtBlockError`. */
@@ -1082,18 +1237,7 @@ export async function guardNewTap(deps: SettlementDeps, tap: { cardPda: string; 
   const spends = await reconcileInDoubtSpends(deps, null);
   assertNewsRead(deps);
   const view: ChainView = taps.asOfSlot !== undefined ? { asOfSlot: taps.asOfSlot } : {};
-  const sameCard = loadInDoubtTaps(deps.storage, deps.scope).filter((t) => t.cardPda === tap.cardPda);
-  if (sameCard.length > 0) {
-    throw new InDoubtBlockError(
-      describeMayStillLand(
-        sameCard.map((t) => t.label),
-        { kind: "slot", slot: sameCard.reduce((m, t) => (BigInt(t.expirySlot) > m ? BigInt(t.expirySlot) : m), 0n) },
-        view,
-      ),
-      "may_still_land",
-      sameCard.map((t) => tapRecordId(t.cardPda, t.leafIdx)),
-    );
-  }
+  assertCardFree(deps, tap.cardPda, view);
   // A vault payment that could not be read stays recorded, and blocks this tap only when it pays the same recipient.
   assertRecipientFree(deps, tap.recipientIds, spends.view.asOfSlot !== undefined ? spends.view : view, () => false);
 }
@@ -1105,7 +1249,8 @@ export async function guardNewTap(deps: SettlementDeps, tap: { cardPda: string; 
 /**
  * What a settled payment's confirmation rests on. Anything stored about the payment records this:
  * - `own_outputs`: the notes this proof creates are on chain;
- * - `own_transaction`: the wallet's RPC confirmed the settling transaction the wallet signed itself;
+ * - `own_transaction`: the wallet's RPC shows the settling transaction, and the wallet signed it itself or found in it
+ *   what it asked for;
  * - `spent_note_only`: the note is spent and the proof creates no note, so nothing on chain ties the
  *   spend to this payment rather than to another spend of the same note.
  */
@@ -1116,15 +1261,19 @@ export type SpendConfirmation = "own_outputs" | "own_transaction" | "spent_note_
  * news the caller marks as read (`markNewsRead`) once it has shown the result itself.
  */
 type SpendSettlement = { id: string } & (
-  /** Solana shows this proof's own outputs, or the wallet's RPC confirmed the settling transaction it signed itself. */
-  | { outcome: "landed"; confirmedBy: "own_outputs" | "own_transaction"; reportedSignatures: string[] }
+  /**
+   * Solana shows this proof's own outputs, or its transaction. `signatures`: the transactions of this payment.
+   * `namedByGateway`: the one the gateway names for a payment its outputs prove. The wallet has not read that one.
+   */
+  | ({ outcome: "landed"; signatures: string[]; namedByGateway?: string } & Pick<StoredConfirmation, "confirmedBy">)
   /** The same payment landed through an earlier proof; this proof can no longer land. */
   | { outcome: "earlier_landed"; earlierLabel: string }
   /**
    * The funds were spent and the proof creates no note of its own. Shown as a completed payment with
-   * `SPENT_NOTE_ONLY_CAVEAT`; kept apart from `landed` wherever the payment is recorded.
+   * `SPENT_NOTE_ONLY_CAVEAT`; kept apart from `landed` wherever the payment is recorded. `refused`: whoever got it
+   * reported that it was not completed. That is no completed payment, and the stored news says what to check.
    */
-  | { outcome: "unattributable"; reportedSignatures: string[] }
+  | { outcome: "unattributable"; refused: boolean }
   /** It did not go through. The stored news says so and what to do next. */
   | { outcome: "not_paid" }
   /** Not known yet. The record stays, and the background check ends it. `accepted`: whoever got it took it. */
@@ -1134,11 +1283,16 @@ type SpendSettlement = { id: string } & (
 /**
  * What a receipt or any other stored record may say about a settled payment: what its confirmation
  * rests on, and a transaction signature only when the wallet computed it for a transaction it signed
- * itself. A signature a gateway reports is never part of it.
+ * itself, or read that transaction and found this payment in it.
  */
 export interface StoredConfirmation {
   confirmedBy: SpendConfirmation;
   txSignature?: string;
+}
+
+export interface SettlingTx {
+  signature: string;
+  lastValidBlockHeight: bigint;
 }
 
 export interface SpendHandOff {
@@ -1151,9 +1305,9 @@ export interface SpendHandOff {
   leaving(): Promise<void>;
   /**
    * For a self-paid spend: must be awaited immediately before the settling transaction is broadcast,
-   * with the block height after which that transaction cannot land. A rejection stops the broadcast.
+   * with its signature and the block height after which it cannot land. A rejection stops the broadcast.
    */
-  settling(tx: { lastValidBlockHeight: bigint }): Promise<void>;
+  settling(tx: SettlingTx): Promise<void>;
 }
 
 /**
@@ -1169,6 +1323,7 @@ export async function relayAndSettleSpend(
     /** Throws when the fee is not acceptable. Runs before anything else. */
     assertFeeAllowed: () => void;
     outputCommitmentsHex: readonly string[];
+    pays?: Payout;
     sinceNfCount: number;
     sinceNextSeq: number;
     validUntilSlot: bigint;
@@ -1195,6 +1350,7 @@ export async function relayAndSettleSpend(
   const attempt: SpendAttempt = {
     nullifiersHex: nullifiers,
     outputCommitmentsHex: p.outputCommitmentsHex.map((h) => h.toLowerCase()),
+    ...(p.pays ? { pays: p.pays } : {}),
     validUntilSlot: p.validUntilSlot.toString(),
     signerBound: p.signerBound,
     label: p.label,
@@ -1211,6 +1367,7 @@ export async function relayAndSettleSpend(
     sinceNfCount: p.sinceNfCount,
     sinceNextSeq: p.sinceNextSeq,
     attempts: [attempt],
+    room: ROOM,
   });
   /** The whole record as this call last saw it stored, kept for when another reader removes it. */
   let lastSeen: InDoubtSpend = ownEntry();
@@ -1218,6 +1375,12 @@ export async function relayAndSettleSpend(
   let settlingSigned = false;
   let settled = () => {};
   const isMine = (a: SpendAttempt) => a.createdAtMs === attempt.createdAtMs && sameRecord(a.outputCommitmentsHex, attempt.outputCommitmentsHex);
+  /** The stored record, if no other tab has ended it. `lastSeen` is then the same with all this page knows of its own attempt. */
+  const readMine = (): InDoubtSpend | undefined => {
+    const stored = loadInDoubtSpends(deps.storage, deps.scope).find((e) => e.nfHex === nfHex && e.attempts.some(isMine));
+    if (stored) lastSeen = { ...stored, attempts: stored.attempts.map((a) => (isMine(a) ? attempt : a)) };
+    return stored;
+  };
   const updateMine = (change: Partial<SpendAttempt>): Promise<boolean> =>
     locked(deps, () => {
       Object.assign(attempt, change);
@@ -1225,7 +1388,9 @@ export async function relayAndSettleSpend(
       const entry = list.find((e) => e.nfHex === nfHex);
       const index = entry ? entry.attempts.findIndex(isMine) : -1;
       if (!entry || index === -1) return false;
+      const before = JSON.stringify(entry.attempts[index]).length;
       entry.attempts[index] = { ...entry.attempts[index], ...change };
+      entry.room = entry.room?.slice(Math.max(0, JSON.stringify(entry.attempts[index]).length - before));
       return saveInDoubtSpends(deps.storage, deps.scope, list);
     });
 
@@ -1238,17 +1403,17 @@ export async function relayAndSettleSpend(
         // there now came from another tab since: any vault payment other than this one from one of its notes,
         // or a Card tap to the same recipient.
         const existing = list.find((e) => e.nfHex === nfHex);
-        // How a payment of another tab ended may have become known since as well.
+        // How a payment of another tab ended may have become known since as well, and its notes may be those of this one.
         assertNewsRead(deps);
+        const used = recentlySpent(deps.storage, deps.scope);
+        if (nullifiers.some((h) => used.has(h))) throw new InDoubtBlockError(FUNDS_USED_TEXT, "funds_used", []);
         const foreign = [
           ...list.filter((e) => !nullifiers.includes(e.nfHex) || e.intentKey !== p.intentKey).map((e) => spendRecordId(e.nfHex)),
-          ...loadInDoubtTaps(deps.storage, deps.scope)
-            .filter((t) => overlaps(t.recipientIds, p.recipientIds))
-            .map((t) => tapRecordId(t.cardPda, t.leafIdx)),
+          ...openTapsTo(deps, p.recipientIds).map((t) => tapRecordId(t.cardPda, t.leafIdx)),
         ];
         if (foreign.length > 0) throw new InDoubtBlockError(STARTED_IN_ANOTHER_TAB_TEXT, "may_still_land", foreign);
         const mine: InDoubtSpend = existing
-          ? { ...existing, recipientIds: [...new Set([...existing.recipientIds, ...p.recipientIds])], attempts: [...existing.attempts, attempt] }
+          ? { ...existing, recipientIds: [...new Set([...existing.recipientIds, ...p.recipientIds])], attempts: [...existing.attempts, attempt], room: ROOM }
           : ownEntry();
         const next = existing ? list.map((e) => (e === existing ? mine : e)) : [...list, mine];
         if (!saveInDoubtSpends(deps.storage, deps.scope, next)) throw new RecordNotStoredError();
@@ -1260,25 +1425,33 @@ export async function relayAndSettleSpend(
       }),
     settling: async (tx) => {
       if (!recorded) throw new Error("The payment was not recorded before its settling transaction.");
-      if (!(await updateMine({ lastValidBlockHeight: tx.lastValidBlockHeight.toString() }))) throw new RecordNotStoredError();
+      const signatures = [...(attempt.signatures ?? []), tx.signature].slice(-MAX_NAMED);
+      if (!(await updateMine({ lastValidBlockHeight: tx.lastValidBlockHeight.toString(), signatures }))) throw new RecordNotStoredError();
       settlingSigned = true;
     },
   };
 
-  /** Ends the record as `end` says for the attempts it holds. The answer to the user does not depend on whether that is stored. */
-  const endMine = (end: (entry: InDoubtSpend) => PaymentOutcome): Promise<unknown> =>
+  /**
+   * Ends the record as `end` says for the attempts it holds. When another tab has ended it already, that the funds were
+   * spent is told once more from here: only this page knows its transaction, or that the payment was refused. A doubt
+   * does not replace that the other tab saw this payment land; then this returns true. The answer to the user does not
+   * depend on whether the outcome is stored.
+   */
+  const endMine = (end: (entry: InDoubtSpend) => PaymentOutcome): Promise<boolean> =>
     locked(deps, () => {
-      const stored = loadInDoubtSpends(deps.storage, deps.scope).find((e) => e.nfHex === nfHex && e.attempts.some(isMine));
-      if (stored) endRecords(deps, [{ record: stored, outcome: end(stored) }], []);
-    }).catch(() => undefined);
+      const stored = readMine();
+      const outcome = end(lastSeen);
+      if (stored) endRecords(deps, [{ record: stored, outcome }], []);
+      else if (outcome.state === "unknown" && loadOutcomes(deps.storage, deps.scope).some((o) => o.id === id && o.state === "landed")) return true;
+      else if (outcome.spentHex) addOutcomes(deps.storage, deps.scope, [outcome]);
+      return false;
+    }).catch(() => false);
   /** Takes this attempt off the record: only this wallet could have submitted it, and it never will. */
   const abandonMine = (): Promise<unknown> =>
     locked(deps, () => {
-      const list = loadInDoubtSpends(deps.storage, deps.scope);
-      const todo = (attempt.followUps ?? []).map((followUp) => ({ followUp, landed: false }));
-      if (todo.length > 0 && !addOutcomes(deps.storage, deps.scope, [{ id, state: "failed", todo, atMs: now() }])) return;
-      const next = list.map((e) => (e.nfHex === nfHex ? { ...e, attempts: e.attempts.filter((a) => !isMine(a)) } : e));
-      saveInDoubtSpends(deps.storage, deps.scope, next.filter((e) => e.attempts.length > 0));
+      const next = loadInDoubtSpends(deps.storage, deps.scope).map((e) => (e.nfHex === nfHex ? { ...e, attempts: e.attempts.filter((a) => !isMine(a)) } : e));
+      const todo = tasksOf([attempt], () => false);
+      replaceRecords(deps, { spends: next.filter((e) => e.attempts.length > 0) }, todo.length > 0 ? [{ id, state: "failed", todo, atMs: now() }] : []);
     }).catch(() => undefined);
 
   try {
@@ -1306,37 +1479,37 @@ export async function relayAndSettleSpend(
       // computed locally: that is this payment, whether or not it creates a note. The note is spent by it, so
       // every earlier attempt recorded for the same note is settled with it.
       const { signatures } = report;
-      await endMine((entry) =>
-        outcomeOfSpend(entry, { state: "landed", attemptIndex: entry.attempts.findIndex(isMine) }, now(), {
-          confirmedBy: "own_transaction",
-          txSignature: signatures[signatures.length - 1],
-        }),
-      );
-      return { id, outcome: "landed", confirmedBy: "own_transaction", reportedSignatures: signatures };
+      const txSignature = signatures[signatures.length - 1];
+      await endMine((entry) => outcomeOfSpend(entry, { state: "landed", attemptIndex: entry.attempts.findIndex(isMine), txSignature }, now()));
+      return { id, outcome: "landed", confirmedBy: "own_transaction", signatures };
     }
 
+    const named = report.accepted ? report.signatures.slice(-MAX_NAMED) : [];
+    await updateMine(
+      report.accepted ? { standing: "accepted", ...(named.length > 0 ? { signatures: named } : {}) } : { standing: "refused", reason: report.text },
+    ).catch(() => false);
     const deadline = now() + (report.accepted ? ACCEPTED_WINDOW_MS : REFUSED_WINDOW_MS);
     /** Consecutive reads that showed the note spent without showing by which proof. */
     let spentUnattributed = 0;
-    const reportedSignatures = report.accepted ? report.signatures : [];
     for (;;) {
       // When another tab already ended the stored record, the question is still asked of Solana, for the record as
       // it was last seen.
-      const stored = loadInDoubtSpends(deps.storage, deps.scope).find((e) => e.nfHex === nfHex && e.attempts.some(isMine));
-      if (stored) lastSeen = stored;
+      readMine();
       const entry = lastSeen;
       // An unusable RPC answer is "not seen yet", never a verdict.
       const read = await deps.readEvidence([entry]).catch(() => null);
-      const res: SpendResolution | null = read && resolveSpend(entry, read.evidence[0], read.view);
+      const res: SpendResolution | null = read && resolveSpend(entry, (await withTransactions(deps, [entry], read.evidence))[0], read.view);
       spentUnattributed = res?.state === "spent_unattributed" ? spentUnattributed + 1 : 0;
       if (res && res.state !== "alive" && res.state !== "spent_unattributed") {
-        await endMine((ended) => outcomeOfSpend(ended, res, now()));
+        const landedInOtherTab = await endMine((ended) => outcomeOfSpend(ended, res, now()));
         if (res.state === "expired" || res.state === "spent_elsewhere") return { id, outcome: "not_paid" };
-        if (res.state === "spent_unattributable") return { id, outcome: "unattributable", reportedSignatures };
+        if (landedInOtherTab) return { id, outcome: "earlier_landed", earlierLabel: p.label };
+        if (res.state === "spent_unattributable") return { id, outcome: "unattributable", refused: !report.accepted };
         const winner = entry.attempts[res.attemptIndex];
-        return isMine(winner)
-          ? { id, outcome: "landed", confirmedBy: "own_outputs", reportedSignatures }
-          : { id, outcome: "earlier_landed", earlierLabel: winner.label };
+        if (!isMine(winner)) return { id, outcome: "earlier_landed", earlierLabel: winner.label };
+        const { confirmedBy, txSignature } = confirmationOf(res);
+        const namedByGateway = txSignature ? undefined : named[named.length - 1];
+        return { id, outcome: "landed", confirmedBy, signatures: txSignature ? [txSignature] : [], ...(namedByGateway ? { namedByGateway } : {}) };
       }
       // Outputs of a spend show up within a read or two. After that, only a full ledger sync can say whether
       // this proof or something else spent the note; the record stays and that sync settles it.
@@ -1344,7 +1517,6 @@ export async function relayAndSettleSpend(
       if (now() + SETTLEMENT_POLL_MS > deadline) break;
       await sleep(SETTLEMENT_POLL_MS);
     }
-    await updateMine(report.accepted ? { standing: "accepted" } : { standing: "refused", reason: report.text }).catch(() => false);
     return { id, outcome: "open", accepted: report.accepted };
   } finally {
     settled();
@@ -1358,18 +1530,18 @@ export async function relayAndSettleSpend(
  *
  * - `beforeProofBytes` is awaited before every transaction that carries proof bytes; the hand-off
  *   (`SpendHandOff.leaving`) runs once, before the first of them.
- * - `beforeSettlementSigning` is awaited before the settling transaction is signed. It can be passed once, and
+ * - `beforeSettlement` is awaited before the settling transaction is sent. It can be passed once, and
  *   once more after each `settlementFailed`. The recorded block height never goes down, so once it has passed,
- *   nothing this signer signed can settle the spend. Every settling transaction spends the same note, so Solana
+ *   nothing this signer sent can settle the spend. Every settling transaction spends the same note, so Solana
  *   accepts at most one of them, also when a failure was reported wrongly.
  */
 export function createSelfPayGate(hooks: {
   onProofPublish?: () => Promise<void>;
-  onSettlementBroadcast?: (tx: { lastValidBlockHeight: bigint }) => Promise<void> | void;
+  onSettlementBroadcast?: (tx: SettlingTx) => Promise<void> | void;
 }): {
   beforeProofBytes(): Promise<void>;
-  beforeSettlementSigning(tx: { lastValidBlockHeight: bigint }): Promise<void>;
-  /** The settling transaction signed last was refused, so the signer may sign a replacement. */
+  beforeSettlement(tx: SettlingTx): Promise<void>;
+  /** The settling transaction sent last was refused, so a replacement may be sent. */
   settlementFailed(): void;
 } {
   let published = false;
@@ -1382,12 +1554,12 @@ export function createSelfPayGate(hooks: {
   };
   return {
     beforeProofBytes,
-    async beforeSettlementSigning(tx) {
-      if (settlementClaimed) throw new Error("This temporary signer has already been asked to sign its settling transaction.");
+    async beforeSettlement(tx) {
+      if (settlementClaimed) throw new Error("This temporary signer has already sent its settling transaction.");
       settlementClaimed = true;
       if (tx.lastValidBlockHeight > lastHeight) lastHeight = tx.lastValidBlockHeight;
       await beforeProofBytes();
-      await hooks.onSettlementBroadcast?.({ lastValidBlockHeight: lastHeight });
+      await hooks.onSettlementBroadcast?.({ signature: tx.signature, lastValidBlockHeight: lastHeight });
     },
     settlementFailed() {
       settlementClaimed = false;
@@ -1413,7 +1585,7 @@ const MAX_SETTLE_RETRY_MS = 120_000;
  */
 export async function settleSelfPaidSpend(p: {
   rpc: Pick<SolanaRpcClient, "getLatestBlockhash" | "sendRawTransaction" | "confirmTransaction" | "getSlot">;
-  gate: Pick<ReturnType<typeof createSelfPayGate>, "beforeSettlementSigning" | "settlementFailed">;
+  gate: Pick<ReturnType<typeof createSelfPayGate>, "beforeSettlement" | "settlementFailed">;
   signer: Parameters<typeof buildAndSignV1Transaction>[0]["feePayer"];
   /** The settling instructions; `retry` asks for a witness from a ledger read now. */
   build: (retry: boolean) => Promise<SolanaInstruction[]>;
@@ -1436,13 +1608,13 @@ export async function settleSelfPaidSpend(p: {
     const latest = await p.rpc.getLatestBlockhash("confirmed");
     // Reading the ledger again can take long, so the time is checked here, right before a replacement is signed.
     if (attempt > 0 && now() - startedAtMs >= MAX_SETTLE_RETRY_MS) throw giveUp(attempt);
-    await p.gate.beforeSettlementSigning({ lastValidBlockHeight: BigInt(latest.lastValidBlockHeight) });
     const built = buildAndSignV1Transaction({
       feePayer: p.signer,
       recentBlockhash: latest.blockhash,
       instructions,
       config: { ...p.config, priorityFeeLamports },
     });
+    await p.gate.beforeSettlement({ signature: built.signature, lastValidBlockHeight: BigInt(latest.lastValidBlockHeight) });
     try {
       // The signature is computed here, so the RPC's reply cannot name another transaction.
       const signature = await p.rpc.sendRawTransaction(built.wireBytes, { expectedSignature: built.signature });
@@ -1479,7 +1651,8 @@ export function sendSpendThroughGateway(
     await handOff.leaving();
     for (let sends = 1; ; sends++) {
       try {
-        return await gatewayRelay(gateway).relayVault(body);
+        const { status, signatures, finalSignature } = await gatewayRelay(gateway).relayVault(body);
+        return { status, signatures: finalSignature ? [...signatures.filter((s) => s !== finalSignature), finalSignature] : signatures };
       } catch (err) {
         if (sends >= MAX_GATEWAY_SENDS || !gatewayLedgerMoved(err)) throw err;
         // Without a fresh ledger the gateway's answer is what the person has to hear.
@@ -1509,11 +1682,10 @@ interface TapHandOff {
 /** As `SpendSettlement`, for a tap. */
 type TapSettlement = { id: string; leafIdx: number } & (
   /**
-   * `own_transaction`: the wallet's RPC confirmed the transaction the wallet sent itself. `card_counter`:
-   * the card's counter stands just past this tap, which a tap signed with the same seed on another
-   * device would show as well.
+   * `own_transaction`: as for a spend. `card_counter`: the card's counter stands just past this tap, which a
+   * tap signed with the same seed on another device would show as well.
    */
-  | { outcome: "landed"; confirmedBy: "own_transaction" | "card_counter"; reportedSignatures: string[] }
+  | { outcome: "landed"; confirmedBy: "own_transaction" | "card_counter"; signatures: string[] }
   /** It did not go through, or nobody can tell any more. The stored news says which and what to do next. */
   | { outcome: "not_paid" }
   | { outcome: "open"; accepted: boolean }
@@ -1528,6 +1700,7 @@ export async function relayAndSettleTap(
   p: {
     assertFeeAllowed: () => void;
     cardPda: string;
+    pays: Payout;
     recipientIds: readonly string[];
     label: string;
     viaGateway: boolean;
@@ -1562,21 +1735,20 @@ export async function relayAndSettleTap(
           standing: "pending",
           viaGateway: p.viaGateway,
           createdAtMs: now(),
+          room: ROOM,
         };
-        const list = loadInDoubtTaps(deps.storage, deps.scope);
         // The guard passed, so what is there now came from another tab since: a tap from this Card, or any
         // payment to this recipient.
         const foreign = [
-          ...list
-            .filter((e) => e.cardPda === p.cardPda || overlaps(e.recipientIds, p.recipientIds))
-            .map((e) => tapRecordId(e.cardPda, e.leafIdx)),
+          ...openTapsTo(deps, p.recipientIds).map((e) => tapRecordId(e.cardPda, e.leafIdx)),
           ...loadInDoubtSpends(deps.storage, deps.scope)
             .filter((e) => overlaps(e.recipientIds, p.recipientIds))
             .map((e) => spendRecordId(e.nfHex)),
         ];
         assertNewsRead(deps);
+        assertCardFree(deps, p.cardPda, {});
         if (foreign.length > 0) throw new InDoubtBlockError(STARTED_IN_ANOTHER_TAB_TEXT, "may_still_land", foreign);
-        if (!saveInDoubtTaps(deps.storage, deps.scope, [...list, record])) throw new RecordNotStoredError();
+        if (!saveInDoubtTaps(deps.storage, deps.scope, [...loadInDoubtTaps(deps.storage, deps.scope), record])) throw new RecordNotStoredError();
         const id = tapRecordId(record.cardPda, record.leafIdx);
         // The same one-time index again: that an earlier tap with it expired is no news any more.
         withdrawNews(deps, [id]);
@@ -1604,7 +1776,7 @@ export async function relayAndSettleTap(
 
     const { leafIdx } = tap;
     const id = tapRecordId(tap.cardPda, leafIdx);
-    const reportedSignatures = report.accepted ? report.signatures : [];
+    const signatures = report.accepted ? report.signatures : [];
     const ownTransaction = report.accepted && !p.viaGateway;
     const deadline = now() + (report.accepted ? ACCEPTED_WINDOW_MS : REFUSED_WINDOW_MS);
     for (;;) {
@@ -1614,7 +1786,9 @@ export async function relayAndSettleTap(
         const outcome = outcomeOfTap(tap, res, now());
         await locked(deps, () => endRecords(deps, [], [{ record: tap, outcome }])).catch(() => false);
         if (res.state !== "landed") return { id, leafIdx, outcome: "not_paid" };
-        return { id, leafIdx, outcome: "landed", confirmedBy: ownTransaction ? "own_transaction" : "card_counter", reportedSignatures };
+        if (ownTransaction) return { id, leafIdx, outcome: "landed", confirmedBy: "own_transaction", signatures };
+        const txSignature = await deps.findTransaction(signatures, { cardPda: p.cardPda, leafIdx, ...p.pays }).catch(() => null);
+        return { id, leafIdx, outcome: "landed", ...(txSignature ? { confirmedBy: "own_transaction", signatures: [txSignature] } : { confirmedBy: "card_counter", signatures: [] }) };
       }
       if (now() + SETTLEMENT_POLL_MS > deadline) break;
       await sleep(SETTLEMENT_POLL_MS);
@@ -1622,9 +1796,10 @@ export async function relayAndSettleTap(
     // The record stays until the counter is read: until then no other tap may be signed with this index. When the
     // wallet's own RPC confirmed the transaction the wallet sent itself, the tap landed all the same.
     const standing = ownTransaction ? "confirmed" : report.accepted ? "accepted" : "refused";
-    await replaceMine({ ...tap, standing, ...(report.accepted ? {} : { reason: report.text }) }).catch(() => false);
+    const learned = { standing, ...(report.accepted ? {} : { reason: report.text }) } as const;
+    await replaceMine({ ...tap, ...learned, room: tap.room?.slice(JSON.stringify(learned).length) }).catch(() => false);
     return ownTransaction
-      ? { id, leafIdx, outcome: "landed", confirmedBy: "own_transaction", reportedSignatures }
+      ? { id, leafIdx, outcome: "landed", confirmedBy: "own_transaction", signatures }
       : { id, leafIdx, outcome: "open", accepted: report.accepted };
   } finally {
     settled();
@@ -1653,11 +1828,11 @@ export function sendTapThroughGateway(
  * is internally consistent (its nullifiers and its leaves belong to one state), so this is where a
  * spent note is attributed for good: to one of the recorded proofs, to none of them, or to nobody when
  * the proof creates no note. It has no context slot, so nothing is judged expired here; for notes still
- * unspent it moves the tail-read starting point forward so later tail reads stay short. The records are
- * read and written inside the lock, as they are now, not as they were when the sync started.
+ * unspent it moves the tail-read starting point forward so later tail reads stay short. Only a record that
+ * is still the one judged here ends.
  */
-export function applyLedgerSnapshot(
-  deps: RecordDeps,
+export async function applyLedgerSnapshot(
+  deps: SettlementDeps,
   ledger: {
     nfCount: number;
     hasNullifier(nfHex: string): boolean;
@@ -1665,15 +1840,18 @@ export function applyLedgerSnapshot(
     outputsSince(sinceNextSeq: number, commitmentsHex: readonly string[]): Set<string>;
   },
 ): Promise<void> {
-  return locked(deps, () => {
-    const entries = loadInDoubtSpends(deps.storage, deps.scope);
-    if (entries.length === 0) return;
-    const evidence: SpendEvidence[] = entries.map((e) => {
+  const entries = loadInDoubtSpends(deps.storage, deps.scope);
+  const evidence = await withTransactions(
+    deps,
+    entries,
+    entries.map((e): SpendEvidence => {
       const spentInputs = new Set([e.nfHex, ...e.attempts.flatMap((a) => a.nullifiersHex)].filter((h) => ledger.hasNullifier(h)));
       return spentInputs.has(e.nfHex)
         ? { spent: true, outputsOnChain: ledger.outputsSince(e.sinceNextSeq, e.attempts.flatMap((a) => a.outputCommitmentsHex)), spentInputs }
         : { spent: false, outputsOnChain: null, spentInputs };
-    });
+    }),
+  );
+  await locked(deps, () => {
     const { ended } = judgeInDoubtSpends({ entries, evidence, view: {}, spend: null, atMs: Date.now(), settling: settlingHere.get(deps.scope) });
     endRecords(deps, ended, []);
     const left = loadInDoubtSpends(deps.storage, deps.scope);
@@ -1693,11 +1871,18 @@ export function findUnjudgeableSpends(
   return loadInDoubtSpends(deps.storage, deps.scope).filter((e) => e.sinceNfCount > pool.nfCount || e.sinceNextSeq > pool.nextSeq);
 }
 
-/** Ends records at the user's explicit request, as payments that did not land. The wallet stops guarding against those landing later. */
+/**
+ * Ends records at the user's explicit request. The wallet stops guarding against those payments landing later, but
+ * nobody knows that they will not: a claim link keeps its number, so that no later payment goes into the same link.
+ */
 export function discardInDoubtSpends(deps: RecordDeps, nfHexes: readonly string[]): Promise<void> {
   return locked(deps, () => {
     const doomed = loadInDoubtSpends(deps.storage, deps.scope).filter((e) => nfHexes.includes(e.nfHex));
-    endRecords(deps, doomed.map((record) => ({ record, outcome: { ...outcomeOfSpend(record, { state: "expired" }, Date.now()), news: undefined } })), []);
+    const ended = doomed.map((record): Ended<InDoubtSpend> => ({
+      record,
+      outcome: { id: spendRecordId(record.nfHex), state: "unknown", todo: tasksOf(record.attempts, () => null), atMs: Date.now() },
+    }));
+    if (!endRecords(deps, ended, [])) throw new RecordNotStoredError("The record was not discarded. This browser could not store the change");
   });
 }
 

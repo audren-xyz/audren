@@ -1,7 +1,7 @@
 import { contactSaltsKey, contactsKey, isContactSalt, isSavedContact } from "./contact-channels";
 import { isKnownCardEntry, knownCardsKey } from "./closed-cards";
 import { isOutgoingReceipt, outgoingReceiptsKey } from "./outgoing-records";
-import { damagedListId, recordLists, recordScope } from "./settlement";
+import { NOTICE_NOT_STORED, RecordNotStoredError, damagedListId, recordLists, recordScope } from "./settlement";
 import { hasUnseenDamage, markDamageSeen, type ListStore } from "./stored-list";
 import { PENDING_DEFI_TICKETS_KEY, SAVED_BEARER_LINKS_KEY, isPendingDefiTicket, isSavedBearerLink } from "./withdrawal-plan";
 
@@ -64,9 +64,12 @@ export function damagedListNotices(stores: WalletStores): Array<{ id: string; te
     .map((l) => ({ id: damagedListId(l.key), text: `${l.text} The browser keeps a copy of the damaged list.` }));
 }
 
-/** The user has read the notice `id`. Lists that share its text are done with it. */
+/** The user has read the notice `id`. Lists that share its text are done with it. Throws when this browser cannot store that. */
 export function dismissDamagedList(stores: WalletStores, id: string): void {
   const lists = walletLists(stores);
   const text = lists.find((l) => damagedListId(l.key) === id)?.text;
-  for (const l of lists) if (l.text === text && hasUnseenDamage(l.store, l.key, l.accept)) markDamageSeen(l.store, l.key, l.accept);
+  for (const l of lists) {
+    if (l.text !== text || !hasUnseenDamage(l.store, l.key, l.accept)) continue;
+    if (!markDamageSeen(l.store, l.key, l.accept)) throw new RecordNotStoredError(NOTICE_NOT_STORED);
+  }
 }

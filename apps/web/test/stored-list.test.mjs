@@ -4,7 +4,7 @@ import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
 const { hasUnseenDamage, markDamageSeen, readStoredList, writeStoredList } = await loadLib("stored-list");
 const { damagedListNotices, dismissDamagedList } = await loadLib("damaged-lists");
-const { InDoubtBlockError, guardNewSpend, loadInDoubtSpends, recordLists, recordScope, saveInDoubtSpends, unreadNewsIds } = await loadLib("settlement");
+const { InDoubtBlockError, RecordNotStoredError, guardNewSpend, loadInDoubtSpends, recordLists, recordScope, saveInDoubtSpends, unreadNewsIds } = await loadLib("settlement");
 const { SAVED_BEARER_LINKS_KEY, loadBearerLinks, mutateBearerLinksLocked } = await loadLib("withdrawal-plan");
 const { walletRecordStore } = await loadLib("wallet-scope");
 const { LOCK_POLICY_ENTRY, createSealedStorage } = await loadLib("sealed-storage");
@@ -58,7 +58,7 @@ test("Damaged records of payments stop the next payment until the user has read 
   const storage = memoryStorage();
   const [spends] = recordLists(scope);
   storage.setItem(spends.key, "[{");
-  const deps = { storage, scope, readEvidence: async () => assert.fail("nothing to read"), readCard: async () => assert.fail("nothing to read") };
+  const deps = { storage, scope, readEvidence: async () => assert.fail("nothing to read"), readCard: async () => assert.fail("nothing to read"), findTransaction: async () => assert.fail("nothing to read") };
   const pay = () => guardNewSpend(deps, { nullifiersHex: ["bb".repeat(32)], intentKey: "x", recipientIds: ["bob"] });
   await assert.rejects(pay(), (e) => e instanceof InDoubtBlockError && e.reason === "unread_news");
   assert.equal(unreadNewsIds(storage, scope).size, 1);
@@ -67,6 +67,12 @@ test("Damaged records of payments stop the next payment until the user has read 
   const [notice, ...others] = damagedListNotices(stores);
   assert.deepEqual(others, []);
   assert.match(notice.text, /^The record of your latest payments in this browser is damaged\. .*wait that long, then check your balance and the recipient before you pay again\. The browser keeps a copy/);
+  // Without room for the copy the notice stays, and the user hears why.
+  const set = storage.setItem;
+  storage.setItem = () => { throw new Error("QuotaExceededError"); };
+  assert.throws(() => dismissDamagedList(stores, notice.id), (e) => e instanceof RecordNotStoredError && /^The notice stays\. .*Free up storage for this site, or export a backup/.test(e.message));
+  storage.setItem = set;
+  assert.equal(damagedListNotices(stores).length, 1);
   dismissDamagedList(stores, notice.id);
   assert.deepEqual(damagedListNotices(stores), []);
   assert.equal(storage.getItem(spends.key), "[{", "the damaged list itself is still there");

@@ -66,7 +66,10 @@ export default function PrivacyPage() {
                     address and request timing unless you use a VPN, Tor, or self-hosted endpoint. Paying an{" "}
                     <code>aud1…</code> or Solana address looks up its directory entry on the RPC, which shows the recipient to the RPC; a full{" "}
                     <code>audpq1…</code> address avoids the lookup. Opening the Card tab reads your Card’s own
-                    address.
+                    address. While the wallet is open and visible, it reads the state of the pool about every 30
+                    seconds, a request that is the same for every wallet. After a gateway has sent a Card payment, or a
+                    withdrawal or Card load that leaves no change in your Vault, the wallet reads that transaction to
+                    confirm it, so the RPC can tell that it is yours.
                   </li>
                   <li>
                     <strong>Published receiving address:</strong> Publishing an <code>aud1…</code> address is optional. The

@@ -1,7 +1,7 @@
 import { digestEqual, digestFromBytes, hexToBytes, type AudrenLedgerState, type SavedContactChannel } from "@audren-xyz/sdk";
 import { addContact, addContactSalts } from "./contact-channels";
 import { loadOutgoingReceipts, saveOutgoingReceipts, type SavedOutgoingReceiptRecord } from "./outgoing-records";
-import { loadInDoubtSpends, loadOutcomes, markFollowUpDone, type FollowUpTask, type PaymentOutcome, type SettlementDeps } from "./settlement";
+import { PROOF_LIFE_MS, loadInDoubtSpends, loadOutcomes, markFollowUpDone, type FollowUpTask, type PaymentOutcome, type SettlementDeps } from "./settlement";
 import type { ListStore } from "./stored-list";
 import {
   mutateBearerLinksLocked,
@@ -75,9 +75,6 @@ export async function runFollowUps(deps: SettlementDeps, ctx: FollowUpContext): 
   }
 }
 
-/** Past this a proof made for a link has expired, wherever it went. */
-const CLAIM_LINK_RESERVED_MS = 30 * 60_000;
-
 /**
  * Links that were reserved for a payment that never left the browser, for example because the page was closed while it
  * made the proof. A payment that did leave names its link in its record or outcome.
@@ -91,6 +88,6 @@ export function forgottenClaimLinks(
     ...loadInDoubtSpends(storage, scope).flatMap((e) => e.attempts.flatMap((a) => a.followUps ?? [])),
     ...loadOutcomes(storage, scope).flatMap((o) => o.todo.map((t) => t.followUp)),
   ].flatMap((f) => (f.kind === "claim_link" ? [f.link.link] : []));
-  const forgotten = links.filter((l) => l.cluster === cluster && l.status === "pending" && nowMs - l.createdAtMs > CLAIM_LINK_RESERVED_MS && !named.includes(l.link));
+  const forgotten = links.filter((l) => l.cluster === cluster && l.status === "pending" && nowMs - l.createdAtMs > PROOF_LIFE_MS && !named.includes(l.link));
   return new Set(forgotten.map((l) => l.link));
 }

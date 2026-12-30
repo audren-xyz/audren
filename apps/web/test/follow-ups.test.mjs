@@ -4,17 +4,17 @@ import { AudrenWallet, INV_REF_LEN, createPaymentReceipt, digestFromBytes } from
 import { loadLib, memoryStorage, readSource } from "./helpers/load-lib.mjs";
 
 const { forgottenClaimLinks, runFollowUps } = await loadLib("follow-ups");
-const { loadInDoubtSpends, loadOutcomes, markNewsRead, reconcileInDoubtSpends, recordScope, relayAndSettleSpend, spendIntentKey } = await loadLib("settlement");
+const { announceOutcome, discardInDoubtSpends, loadInDoubtSpends, loadOutcomes, markNewsRead, reconcileInDoubtSpends, recordScope, relayAndSettleSpend, spendIntentKey } = await loadLib("settlement");
 const { loadContactSalts, loadContacts } = await loadLib("contact-channels");
 const { loadOutgoingReceipts } = await loadLib("outgoing-records");
-const { loadBearerLinks, loadPendingDefiTickets, mutateBearerLinksLocked, upsertPendingDefiTicket } = await loadLib("withdrawal-plan");
+const { loadBearerLinks, loadPendingDefiTickets, mutateBearerLinksLocked, reserveNextBearerLinkIndexLocked, upsertPendingDefiTicket } = await loadLib("withdrawal-plan");
 const { walletRecordStore } = await loadLib("wallet-scope");
 
 const WALLET_ID = "aa".repeat(32);
 const SCOPE = recordScope("devnet", WALLET_ID);
 const NF = "0a".repeat(32);
 const OUT = "0b".repeat(32);
-const LINK = { link: "https://audren.xyz/demo/?tab=links#claim=audb1x", amountLabel: "1", symbol: "SOL", cluster: "devnet", createdAtMs: 1_000, status: "pending", linkIndex: 4 };
+const LINK = { link: "https://audren.xyz/demo/?tab=links#claim=audb1x", amountLabel: "1", symbol: "SOL", cluster: "devnet", createdAtMs: 1_000, status: "pending", linkIndex: 4, walletOwnerPkHex: WALLET_ID };
 const CONTACT = { peerOwnerPkHex: "cc".repeat(32), chKeyHex: "dd".repeat(32), rotEpoch: 0, address: "audpq1bob", createdAtMs: 1, lastUsedAtMs: 1 };
 const SALT = "ee".repeat(INV_REF_LEN);
 const TICKET = { cluster: "devnet", ticketAddress: "ticket", nf1Hex: NF, defiNonceHex: "11".repeat(12), srcMint: "a", dstMint: "b", srcSymbol: "SOL", dstSymbol: "USDC", expirySlot: "900", status: "prepared" };
@@ -38,6 +38,7 @@ async function openPayment() {
     now: () => t,
     sleep: async (ms) => void (t += ms),
     readCard: async () => assert.fail("no Card here"),
+    findTransaction: async () => null,
     readEvidence: async (entries) => ({
       evidence: entries.map(() => ({ spent: solana.spent, outputsOnChain: solana.spent ? new Set(solana.landed ? [OUT] : []) : null, spentInputs: new Set(solana.spent ? [NF] : []) })),
       view: { asOfSlot: solana.asOfSlot },
@@ -110,6 +111,33 @@ test("A payment that expired takes its reserved link and its swap back, and make
   assert.deepEqual(loadOutcomes(p.deps.storage, SCOPE)[0].todo, []);
 });
 
+test("A payment the user stops watching can still land, so its claim link and its number stay taken", async () => {
+  const p = await openPayment();
+  await discardInDoubtSpends(p.deps, [NF]);
+  await p.run(null);
+  assert.deepEqual(p.left(), { contacts: [], salts: [], receipts: [], links: ["outstanding"], swaps: 1 });
+  assert.deepEqual(loadOutcomes(p.deps.storage, SCOPE), []);
+  const next = await reserveNextBearerLinkIndexLocked(p.records, {
+    cluster: "devnet",
+    walletOwnerPkHex: WALLET_ID,
+    minIndex: 4n,
+    buildForIndex: (index) => ({ payload: null, record: { ...LINK, link: `audb1-${index}` } }),
+  });
+  assert.equal(next.linkIndex, 5n, "a second payment into link 4 would go to whoever holds that link");
+});
+
+test("A receipt that another tab stored first gets the transaction from the page that sent it", async () => {
+  const p = await openPayment();
+  Object.assign(p.solana, { spent: true, landed: true });
+  await reconcileInDoubtSpends(p.deps, null, { background: true });
+  await p.run([OUT_DIGEST]);
+  const stored = () => loadOutgoingReceipts(p.records, "devnet").map((r) => [r.receipt.txSignature, r.confirmedBy]);
+  assert.deepEqual(stored(), [[undefined, "own_outputs"]]);
+  await announceOutcome(p.deps, { id: `spend:${NF}`, state: "landed", todo: [{ followUp: { kind: "receipt", record: receipt() }, landed: true }], confirmation: { confirmedBy: "own_transaction", txSignature: "settling" } });
+  await p.run([OUT_DIGEST]);
+  assert.deepEqual(stored(), [["settling", "own_transaction"]]);
+});
+
 test("A follow-up that could not be stored is done the next time", async () => {
   const p = await openPayment();
   Object.assign(p.solana, { spent: true, landed: true });
@@ -148,6 +176,8 @@ test("Every payment hands over what it leaves behind before it goes out", () => 
   }
   assert.doesNotMatch(send, /saveOutgoingReceipts\(|saveChannel\((?!contactChannel)|addContactSalts\(/, "nothing is saved from the moment of the answer");
   assert.match(body("submitVaultSpend"), /followUps: p\.followUps,/);
+  // A payment that was refused is no completed one, whatever Solana shows of its funds: its notice says what to check.
+  assert.match(body("submitVaultSpend"), /\(settled\.outcome === "unattributable" && settled\.refused\)\) \{\n\s+await pointToNotices\(\);\n\s+return \{ paid: null,/);
   assert.match(body("handleExecutePrivateSwap"), /followUps: \[\{ kind: "swap",/);
   // They are carried out by every refresh, whoever made the payment, and before a newer refresh can cut this one short.
   const sync = wallet.slice(wallet.indexOf("const syncAll = useCallback("));
