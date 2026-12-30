@@ -46,9 +46,11 @@ export function wireUsesBlockhash(wire: Uint8Array, blockhash: string): boolean 
 /** Solana accepts a transaction for 150 blocks, never under 40 s. An approval given sooner needs no look at the chain. */
 const APPROVED_SOON_MS = 40_000;
 const APPROVAL_ASKS = 3;
+/** About a minute: what a second approval and the transactions after it need before the payment's own deadline. */
+const DEADLINE_MARGIN_SLOTS = 150n;
 
 export class ApprovedTooLateError extends Error {
-  /** Like a declined request: nothing signed was sent, so a record written ahead of it can be taken back. */
+  /** Like a declined request: nothing signed was sent. */
   readonly __audrenWalletPromptRejected = true;
   constructor() {
     super("The approval in your wallet came too late. Solana accepts a transaction for about a minute after it was prepared. This transaction was not sent. Unlock your wallet, start again and approve within a minute.");
@@ -58,13 +60,15 @@ export class ApprovedTooLateError extends Error {
 /**
  * Has the wallet sign a transaction, and asks again with a fresh blockhash when the approval came after the
  * transaction had expired, for example because the wallet had to be unlocked first. Runs before anything is sent, so
- * no approval but the returned one can ever land.
+ * no approval but the returned one can ever land. It does not ask again when `validUntilSlot`, the last slot in which
+ * what the transaction starts can still settle, is too close: a new proof or signature is needed then.
  */
 export async function signInTime<T extends { blockhash: string; lastValidBlockHeight: number }>(
-  rpc: Pick<SolanaRpcClient, "getBlockHeight">,
+  rpc: Pick<SolanaRpcClient, "getBlockHeight" | "getSlot">,
   prepare: () => Promise<T>,
   sign: (prepared: T) => Promise<Uint8Array>,
   onAskAgain: () => void,
+  validUntilSlot?: bigint,
   now: () => number = Date.now,
 ): Promise<{ prepared: T; signed: Uint8Array }> {
   for (let ask = 1; ; ask++) {
@@ -75,7 +79,8 @@ export async function signInTime<T extends { blockhash: string; lastValidBlockHe
     // Without an answer the transaction is sent as it is: Solana refuses it if it did expire.
     const height = await rpc.getBlockHeight("confirmed").catch(() => null);
     if (height === null || height <= prepared.lastValidBlockHeight) return { prepared, signed };
-    if (ask === APPROVAL_ASKS) throw new ApprovedTooLateError();
+    const lastSlot = validUntilSlot === undefined ? null : validUntilSlot - DEADLINE_MARGIN_SLOTS;
+    if (ask === APPROVAL_ASKS || (lastSlot !== null && BigInt(await rpc.getSlot("confirmed")) > lastSlot)) throw new ApprovedTooLateError();
     onAskAgain();
   }
 }

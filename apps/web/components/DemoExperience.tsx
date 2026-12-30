@@ -3067,6 +3067,8 @@ export function DemoExperience() {
       onSignature?: (sig: string) => Promise<void> | void;
       onConfirmed?: (slot?: number) => Promise<void> | void;
       computeUnitLimit?: number;
+      /** Last slot in which what this transaction starts can settle. After it the wallet is not asked again. */
+      validUntilSlot?: bigint;
     },
   ): Promise<string> {
     if (!connectedPubkey) throw new WalletDraftError("Connect your Solana wallet first.");
@@ -3122,12 +3124,13 @@ export function DemoExperience() {
           return standard ? await standard.sign(wire) : (await inj.provider.signTransaction!(txShim)).serialize();
         } catch (signErr) {
           if (isWalletPromptUserRejection(signErr)) throw new WalletRequestCanceled(signErr);
-          if (useV1) throw new Error(WALLET_CANNOT_SIGN_V1);
+          if (useV1 && !standard) throw new Error(WALLET_CANNOT_SIGN_V1);
           const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
           (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
           throw tagged;
         }
-      }, () => setOpBusy("That approval came after the transaction had expired, so it was not sent. Approve it once more in your wallet…"));
+      }, () => setOpBusy("That approval came after the transaction had expired, so it was not sent. Approve it once more in your wallet…"), callbacks?.validUntilSlot);
+      setOpBusy("Confirming the transaction on Solana…");
       signedBytes = signed;
       // The id the wallet tracks is read from the bytes it is about to send; a wallet that returns bytes without
       // a signature has not signed, and nothing is sent.
@@ -3300,6 +3303,7 @@ export function DemoExperience() {
             return record({ fundingSignature: sig, fundingSubmittedAtMs: Date.now() });
           },
           onConfirmed: (slot) => record({ fundedSlot: slot }),
+          validUntilSlot: params.validUntilSlot,
         },
       );
 
@@ -5965,6 +5969,7 @@ export function DemoExperience() {
             try {
               const signature = await signAndSendWithExtension([payIx], {
                 onBeforeBroadcast: () => handOff.leaving({ leafIdx, expirySlot }),
+                validUntilSlot: expirySlot,
               });
               return { status: "confirmed", signatures: [signature] };
             } catch (err) {
@@ -6186,12 +6191,15 @@ export function DemoExperience() {
             },
           );
           if (!result.complete) {
-            showCard(result.cause instanceof WalletRequestCanceled ? null : fresh);
+            const notSent = Boolean((result.cause as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected);
+            showCard(notSent ? null : fresh);
             setOpSuccess({
               title: `${ctx.name} closed and funds reclaimed`,
               signatures: result.signatures,
               detail: result.cause instanceof WalletRequestCanceled
                 ? `${rentSummary} You canceled the replacement. You can create a new Card when ready.`
+                : notSent
+                ? `${rentSummary} ${freshName} was not opened. You can create a new Card when ready. ${explainOperationError(result.cause)}`
                 : `${rentSummary} Opening ${freshName} was not confirmed. Check your Cards before creating another. ${explainOperationError(result.cause)}`,
             });
             setOpBusy("Refreshing balances…");

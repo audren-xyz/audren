@@ -127,12 +127,12 @@ test("An approval given after the transaction expired is not sent: the wallet is
   const { signInTime, ApprovedTooLateError } = await loadLib("tx-signature");
   const hashes = [1, 2, 3, 4].map((b) => new Uint8Array(32).fill(b));
   // Each ask takes `tookMs`; the chain is at `height` afterwards. Blockhash n expires after block n * 1000.
-  async function run(tookMs, heights, signedWith = (hash) => hash) {
+  async function run(tookMs, heights, signedWith = (hash) => hash, deadline = {}) {
     let clock = 0, asked = 0, looked = 0, askedAgain = 0;
-    const rpc = { getBlockHeight: async () => { const h = heights[looked++]; if (h === undefined) throw new Error("rpc down"); return h; } };
+    const rpc = { getBlockHeight: async () => { const h = heights[looked++]; if (h === undefined) throw new Error("rpc down"); return h; }, getSlot: async () => deadline.slot };
     const prepare = async () => ({ blockhash: base58Encode(hashes[asked]), lastValidBlockHeight: (asked + 1) * 1000, n: ++asked });
     const sign = async ({ n }) => { clock += tookMs[n - 1]; return new Uint8Array([7, ...signedWith(hashes[n - 1]), 7]); };
-    const result = await signInTime(rpc, prepare, sign, () => { askedAgain++; }, () => clock).catch((e) => e);
+    const result = await signInTime(rpc, prepare, sign, () => { askedAgain++; }, deadline.validUntilSlot, () => clock).catch((e) => e);
     return { used: result.prepared?.n ?? result.constructor, asked, looked, askedAgain };
   }
   assert.deepEqual(await run([5_000], []), { used: 1, asked: 1, looked: 0, askedAgain: 0 }, "a quick approval costs no request");
@@ -141,9 +141,13 @@ test("An approval given after the transaction expired is not sent: the wallet is
   assert.deepEqual(await run([90_000, 90_000, 90_000], [1001, 2001, 3001]), { used: ApprovedTooLateError, asked: 3, looked: 3, askedAgain: 2 });
   assert.deepEqual(await run([90_000], []), { used: 1, asked: 1, looked: 1, askedAgain: 0 }, "no answer about the height: Solana decides");
   assert.deepEqual(await run([90_000], [9999], () => new Uint8Array(32).fill(99)), { used: 1, asked: 1, looked: 0, askedAgain: 0 }, "the wallet put in its own blockhash");
+  // A proof or Card signature has its own deadline. A second approval that cannot settle in time is not asked for.
+  const inTime = { slot: 850, validUntilSlot: 1_000n }, tooClose = { slot: 851, validUntilSlot: 1_000n };
+  assert.deepEqual(await run([90_000, 5_000], [1001], undefined, inTime), { used: 2, asked: 2, looked: 1, askedAgain: 1 });
+  assert.deepEqual(await run([90_000, 5_000], [1001], undefined, tooClose), { used: ApprovedTooLateError, asked: 1, looked: 1, askedAgain: 0 });
   const late = new ApprovedTooLateError();
   assert.match(late.message, /was not sent.*start again and approve within a minute/);
-  assert.equal(late.__audrenWalletPromptRejected, true, "callers take back what they recorded for it");
+  assert.equal(late.__audrenWalletPromptRejected, true, "callers treat it as not sent");
 });
 
 test("Card replacement keeps the confirmed reclaim separate from a cancelled or uncertain second approval", async () => {
