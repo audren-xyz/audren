@@ -4,9 +4,9 @@ export const AUDREN = {
   publishedSdkVersion: "2.1.0",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   maspPoolPda: "6n9iXNs3rLcHncobrkkVj1FKbSDpaJKQ6mDHz3FGexYP",
-  programSizeBytes: 639_072,
-  programSha256: "524ee7629e0196c58b0a523049038c6731b58e97ce4d71afd59144409cc6f9b5",
-  programExecutableHash: "bb0782a93c1c8eca2c7c1cdb8f3490587a73e91f8a18e351751f84bfa29ffd8e",
+  programSizeBytes: 641_600,
+  programSha256: "281c5e70ec9afab49d3e766d3f8be40ee61b936ac5973dcb102d5ab6f3945434",
+  programExecutableHash: "b6eaaacb5f6d16b76acd2be6cde80991a855692a6e7a2ea1dfba39f06a7499ef",
   verifiedCommit: "0e9e11227b17f244108e702c96ed139c1993830e",
   /** Checked by `.github/workflows/verify-production.yml`. */
   programMetadataPublished: true,
