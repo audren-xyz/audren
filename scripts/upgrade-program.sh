@@ -54,7 +54,8 @@ PROGRAM_METADATA_PKG="@solana-program/program-metadata@0.11.0"
 REPO_OWNER_NAME="audren-xyz/audren"
 REPO_URL="https://github.com/${REPO_OWNER_NAME}"
 PROGRAM_LIB_NAME="audren"
-# Released ELFs whose accounts must still work after an upgrade: the first release, and the one that is live now.
+# Released ELFs whose accounts must still work after an upgrade: the first release, and the one that v1.3.0 replaced.
+# The next program change starts from v1.3.0: move the second pin (and its test in litesvm_e2e.rs) to it then.
 BASELINE_V1_0_0_SHA256="395c541bfcc6556c253b2e90ff8e7535f0597230593d820b617b0e44618b5f99"
 BASELINE_V1_2_0_SHA256="1e792b05eb2631929ab161bf1b61c1baa24b13d7a77c0b3e06dfa5e92eea8dd0"
 PROGRAM_WORKSPACE_PATH="program"
@@ -138,6 +139,25 @@ program_metadata() {
 
 program_hash() {
   solana-verify --config "$RPC_CONFIG" get-program-hash "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]'
+}
+
+# solana-verify 0.5.2 ignores `--config` for this one command and reads the default config file of the home directory,
+# so with the operator's own home it would ask whichever cluster that names.
+buffer_hash() {
+  HOME="$RPC_HOME" solana-verify get-buffer-hash "$1" | tail -n 1 | tr -d '[:space:]'
+}
+
+# Prints what a hash command returns, read again for up to a minute until it is the expected hash: solana-verify reads
+# "finalized" state, some 13 s behind the "confirmed" transaction that wrote it. The caller still compares the result.
+await_hash() {
+  local expected="$1" got="" attempt
+  shift
+  for attempt in {1..12}; do
+    got="$("$@")" || got=""
+    [[ "$got" == "$expected" ]] && break
+    [[ "$attempt" -lt 12 ]] && sleep 5
+  done
+  printf '%s' "$got"
 }
 
 read_version_at_commit() {
@@ -812,12 +832,12 @@ deploy_cluster() {
     exit 1
   fi
 
-  local local_hash buffer_hash
+  local local_hash written_hash
   local_hash="$(solana-verify get-executable-hash "$so_path" | tail -n 1 | tr -d '[:space:]')"
   # A read that fails leaves the hash empty, so that the buffer is closed below and its rent comes back.
-  buffer_hash="$(solana-verify --config "$RPC_CONFIG" get-buffer-hash "$buf_addr" | tail -n 1 | tr -d '[:space:]')" || buffer_hash=""
-  if [[ "$buffer_hash" != "$local_hash" ]]; then
-    echo "Error: the buffer's hash is ${buffer_hash:-unreadable}, and the tested ELF's is $local_hash. Nothing was deployed; closing the buffer..." >&2
+  written_hash="$(await_hash "$local_hash" buffer_hash "$buf_addr")"
+  if [[ "$written_hash" != "$local_hash" ]]; then
+    echo "Error: the buffer's hash is ${written_hash:-unreadable}, and the tested ELF's is $local_hash. Nothing was deployed; closing the buffer..." >&2
     solana --config "$RPC_CONFIG" program close "$buf_addr" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
     exit 1
   fi
@@ -838,7 +858,7 @@ deploy_cluster() {
   fi
 
   local chain_hash
-  chain_hash="$(program_hash)"
+  chain_hash="$(await_hash "$local_hash" program_hash)"
   if [[ "$local_hash" != "$chain_hash" ]]; then
     echo "Error: on-chain executable hash ($chain_hash) != local ELF hash ($local_hash)!" >&2
     exit 1

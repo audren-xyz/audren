@@ -24,13 +24,13 @@
 
 | Artifact | Version / Size | Verification |
 |---|---|---|
-| `audren.so` (Verifiable Docker sBPFv3 ELF) | `639,072 B` (`v1.3.0`, commit `86772d896f849d2fd8d7f70a46b0152126906302`) | Raw SHA-256 `524ee7629e0196c58b0a523049038c6731b58e97ce4d71afd59144409cc6f9b5` · `solana-verify` hash `bb0782a93c1c8eca2c7c1cdb8f3490587a73e91f8a18e351751f84bfa29ffd8e` · OtterSec `is_verified: true` |
+| `audren.so` (Verifiable Docker sBPFv3 ELF) | `639,072 B` (`v1.3.0`, commit `0e9e11227b17f244108e702c96ed139c1993830e`) | Raw SHA-256 `524ee7629e0196c58b0a523049038c6731b58e97ce4d71afd59144409cc6f9b5` · `solana-verify` hash `bb0782a93c1c8eca2c7c1cdb8f3490587a73e91f8a18e351751f84bfa29ffd8e` · OtterSec `is_verified: true` |
 | `audren_prover.wasm` | `652,586 B` (`0 B` proving key) | SHA-256 `5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f` |
 | `@audren-xyz/sdk` | `1.25.0` | Published on npm (`latest`) |
 | `@audren-xyz/gateway-core` | `1.16.0` | Published on npm (`latest`) |
 | `@audren-xyz/gateway-conformance` | `1.6.1` | Published on npm (`latest`) |
 | Verifiable Docker Base Image | Pinned digest | `solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` |
-| GitHub Release | `v1.2.0` | `https://github.com/audren-xyz/audren/releases/tag/v1.2.0` |
+| GitHub Release | `v1.3.0` | `https://github.com/audren-xyz/audren/releases/tag/v1.3.0` |
 
 ## 3. Public Endpoints
 
@@ -43,10 +43,15 @@
 
 ## 4. Verified Live Cluster Transaction Receipts
 
-### Mainnet (`mainnet-beta`, verified commit `86772d896f849d2fd8d7f70a46b0152126906302`)
+### Mainnet (`mainnet-beta`, verified commit `0e9e11227b17f244108e702c96ed139c1993830e`)
 
 | Operation | Signature |
 |---|---|
+| Verifiable sBPFv3 Program Upgrade (`v1.3.0`, `639,072 B`) | `2ixdR1vNUYS7rKM8xChPmdbKreysvfRvp8E1A7hu29cCfjJJ5YhPwQ3mvHkQW52JXkWr1V4Gu9okAxhwGHzfvH9n` |
+| Otter Verify PDA Upload (`verify.osec.io` `is_verified: true` @ `0e9e11227b17`) | `3wBnWnnAtjHwnbbV1NX31BicSNGBjFWvV7zPXW8mBHYbQQeNAdumU9BCJAdYhN1Dw5ZgPpjyShpdPZfXTMn6H9E7` |
+| Live `v1.3.0` Full Mainnet E2E (`0x03`, `0x16`, `0x04` X-Wing + Channel, `0x13/0x14` 2-in Merge, `0x0C/0x0F/0x11` Card via `gateway.audren.xyz`) | `4WMNXi55xU34U4K2YccxQWxmFoVxr9hyWt29kJE8sSk6UcnxSY1PtNqX44nZuyV3ijFfvLr2KqLC8FzukTAHsNv` · `56g3ARaytQWcfAhajRVvvVFc5aZmpUuUBabyTDFyV6DJZRCfzKJwVULr81UWDpqvBncsaENvxZogpJJWADWGXN8w` · `U7HvuAeZJg4Bo4qJXhvT46yNTdxsSYwj23CjyXa3jFWJrSkXttANqb1yUdskRKmh4ZBzoCxyrFQGVBAA7LUYUyi` · `3Qs4XUzRpehAxcXQs63mf5uuYSJgq4M3YXu2r1gnQCGJihieSFWcejKWmtMcuNJVVKGLHGC2gZk55JTzbt2hGviQ` · `3xoXV5oq63qkeWnfZrrSGnTGNMt4PzVDgRg3dqABTG93YB7S5747AcWCcgczZXkmJ796bQ5t6CVhAEj7ZCV9wpAp` · `2tsGNQ12fU9AUbNhVdoxcjw3ASXd9MaSmi5hciNRABiaFMjDNVtd62dEmai29yEuRYkYf69EW28gsZcAjsMXsGdM` · `4uqhMXyrPxteVbfCM5tEpDe6ju5U1G33YYYuvfGXBr16YxaG7jiRfYrG6aXKVHWH17cVaeFx8MpurTyMxmWGHMAQ` · `3E3nX1tD4BUwSDMkFw7NN9rFGG2owV2j7JBzJLp7nEWCse95mNW87iiVJcCuqmQ8k3eXmw4emRahHAh6twnJGxbL` |
+| Live `v1.3.0` Private Aggregator Swap via Jupiter (`0x03` / `0x0D` / `0x0E`, `0.10 USDC -> 0.001682479 WSOL`, verified via Cold Seed) | `2jkarvdmcnLajDFqqSDTPYgt6TVHtimdmtwPUdqiZzn8b7acwxYsD9ruS98M6BwNYHQDvRkGoRaQ1e7bVF5VCXdu` · `4i1qZns4wdbiVvGMwYpKdQhBN4RbGGifvo3ih5APKoXtNdeTNLJ6z8iFJKksUnUM8KdAt9gadTNntjfJz7EhDzsu` · `5yqx1DVgnejCVP3k119XyNJGi7tnKBt5jEwkjAEm7ZpDSJS24Qgjvcygnm8onafDwr5ucGgbzrCSErBKn347NVVr` |
+| Live `v1.3.0` Card closing: closing tap with a stray lamport, `0x11` mode 2 sweep of a closed Card, cold reclaim of a WSOL Card with unsynced SOL | `EVcDFWx7a5y2mLzvqdnA38964y9X5B7CWem3NsSXe2EFNUVHh9Fej3mCjsZdNGWdrYVDvmk8Zs7eoTuEv9nHFJm` · `4YqY4SQg2A1KqGAzqhxSVs4wc2FeQvpu8dSeXztb8yoArPGpaXbkHTsd3W5JWGnzjyd1BYCLEF6TWKfWSYv1iMsW` · `3BC5eyMCp6oo9PoFC6RAc5QjnjSmZzFc4VDgTHMFnbUWQR5sc5zpyM1CukbUHUCKJMzwtaMyb7fEzjwHnQuTcPmb` |
 | Verifiable sBPFv3 Program Upgrade (`v1.2.0`, `630,136 B`) | `3HCd7eEqZRW5DGdVk9J7ANhmngEYnjo93zuDBFAe9rroz56uCkwHjqke91zs6UfcefaWoRn6WXVGRiRTawcTKjuC` |
 | Otter Verify PDA Upload (`verify.osec.io` `is_verified: true` @ `86772d896f84`) | `2to3g1VqBUvXdxGE2wHaPqsLwMmGRfUkd4FBPQoRBzsxWpBi3n8SQRhdmVrU9biFBGyZbz8a68xjTZsVjADxEXoq` |
 | Live `v1.2.0` `0x03 DepositMasp` (`DEP_FLAG_HAS_DEFI_DST = 0x04`, `0.002 SOL`) + cold-seed recovery + `0x04 SpendMasp` | `57i9G8JE2aFaiF7KezUMnVPCUfirimvm3j9P8JP64fsLUodKQVfGevB8jmF7b3pyn76kCY9eGXYGLe4Sjuk9YG4D` · `2SW3YRGPVwNzLLJCnJXg2HyQaSjsr4oZp8FWgv5Xu42JMSLCL6eeRtrKnRhm3DR2WT2gC2AV4rtBrTMT3jkUktYC` |
@@ -68,10 +73,13 @@
 | `0x03` / `0x0D` / `0x0E` Live Mainnet Private Aggregator Swap via Jupiter (`0.10 USDC -> 0.001750617 WSOL` / `1,750,617` WSOL lamports, verified via Cold Seed; Watch-Only FVK reports the output as an unauthenticated hint) | `5aAHt3skcAkWEMMm2XNtq7YA8bvZksHPAjihEeAfAXzK361UqSWfVUkaWPQftEpSUbxbaKsEHArBkhz1HK3P8qA8` · `pABWXzZfJ5JGzaHVjYYLBfpAx4jP1NiLFomMVABkggEoo1YRLLUjWz5bsFWMpv3Gj1xMSpSmptTPZebJBXqMWEd` · `4PSR2p2JN2jh7suiLspXXfeZA6tZbgYfLmDtXCaQDuyroUoMzmrmURmEJ8aqHrPzuzt5CydaiMW1x74HR5Af3DPG` |
 | `0x0E SettleDefiEscrow` timeout refund (expired ticket closed, refund note appended) | `5H5TAAK3Ar4n3MwZDha9mtqksE1UP59Q5otuedKwwMSAQsuTEE1kAGXhHhPjLg6HnTqNTTGf9x4WxGK1t9rCniR3` |
 
-### Devnet (`devnet`, verified commit `86772d896f849d2fd8d7f70a46b0152126906302`)
+### Devnet (`devnet`, verified commit `0e9e11227b17f244108e702c96ed139c1993830e`)
 
 | Operation | Signature |
 |---|---|
+| Verifiable sBPFv3 Program Upgrade (`v1.3.0`, `639,072 B`) | `3FGiw8mZBgzsZmmRHiqYP31WHnvQxXYUPzHSDrDo6d9DChVKNxoGLaZ7XaoSdCUZe9WStTKt5HzBTQkZDrnLErsv` |
+| Live `v1.3.0` Devnet E2E (`0x03`, `0x16`, `0x04` X-Wing + Channel, `0x13/0x14` 2-in Merge, `0x0C/0x0F/0x11` Card via `devnet-gateway.audren.xyz`) | `228D2mkDqAv6512AsvdKwyK6Agfvmm6avBCrxqYh6yM69p7vikYjTcbMm7AhdM3umm6eSrkYP5XT1sw7VDUQbiWP` · `5seDn5Nk2B3asqiDuadSNqphswbRaveYe5fviz8dwMkQ5bN64U9KiTMM7wVKXFuDsqjkw6xAd65RsMLuSDCdLerf` · `2uNwaiSZH1pxQ5i2UPVSgTqWCwo5ahzm3yDA3EghrqmfLr89gRncQBeETvmFGZczg1CCvQqe9vttKhNW3QwWHKas` · `UAEb7gjaqDcSPVF3Wjey8K87dCGk5oYAdcDiaPmDVodbSCkFb45p3YoQkBkWDiMopcQKAhb9bR5C64L8LxkMEfo` · `4nSz4zZR4JHYx7dGU2qSYt2EKCzkxMSs8EKWJUUgjDmmVvWokeuokjafxRGmqorLGAFPwjokcgzbPgaxs22voJZ2` · `4nj7T7Y7rLzKtkZsDi7yXPnpR2J5Q5ec9D51NrBw1wbHEcyAWd1ZRjUaokw17H43SJZ9fH1iUtt61bdebcErr8RB` · `3MxDhFFv9x4DmPEwBmjTzXZw4io2RqATs8A2sDZQMZ4pF9WR5gntXZHJeoUvUQTHmALzokWYSHau4oYntCMWLBYH` · `67Ts9GxKdbmw794aQvKZJLyqwoWS7L7xjj4Yf8DQq9nQBhwVX2yRXvLbeurXEDhEpWpTamF4a1xZcijBkoLhjxnj` |
+| Live `v1.3.0` `deposit_attester` on every inflow: `0x03` deposit, `0x0D` open, `0x0E` settlement with leftover input (both vaults' attesters sign) | `2dHEGJsDuEwyTncYsvmRxNbYQZHwZH2sYPYKaqkYAB5m1Mzyq6cFcS4Nve56goHHkcSSq7Fcf2MSyYzWpp5bV56H` · `5mL2bDDpjU95ouGpFVytf7kLmoZZ4KeVV1gmSEHdcakQAGTxGucTYhSvRFBov1mJxH7cXbJiEVeAmTMQnsextUtX` · `4pPnvF3uqeQ1Dhbgh1tpU21oeVatNpDKHggw84mhvC83HGR55yKMtudgVR59ewHuz5PzjYCBMUsqmkguXhmo8rp5` |
 | Verifiable sBPFv3 Program Upgrade (`v1.2.0`, `630,136 B`) | `2bsaGxCyU8hJxzHiRszWxKtcYommx5KEjH34rZPQbTN6CRStw1JdRwt5C4P878oCQjx2udvoF8Z48bD3QxRwcaZ7` |
 | Verifiable sBPFv3 Program Upgrade (`v1.1.0`, `621,208 B`) | `44ygWpSEGUV3GKJmJXwmtqLGJ5uJBcH1zpUW8bMna9ryK6b9gkZnmsKUXzn8ux3iNC6vcouaTKz82tTRdoqoKMzc` |
 | `0x08` / `0x07` Epoch-0 Rolling-History Catch-Up (`authMemoCount=69` -> `831a500c…`, `authCtCount=11` -> `c932b600…`) | `2zPQP9FEowF49ArPhABN4gA7gyoWYTXQeyGDS7BJymjU8efyUNKtD9NaTWKwFunvY2kvhBCU6YukTZYa3gbbjAr1` · `3YhxBh2ZMgnJzxmWKSDBfBsJHtjRBzCZFgdtR79DDt5cTNzSFYUu7NaRdcwg5w6DrF4KtNCQxP9czveq1KX3oKE` · `9q3N5zTJ9Q5jMwag14rLCK3w1Je4AzPQuoeyGKg55xFZFpEHYZdhqc9FcpTNFWEHwTumrvq5rAFLHQM7aFsyZxj` |
