@@ -7,7 +7,7 @@ Subsystem guides:
 - IDLs & zero-drift gate: [`idl/README.md`](idl/README.md) · [`docs/WIRE_STABILITY.md`](docs/WIRE_STABILITY.md)
 - Architecture & Economics: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/COSTS_AND_ECONOMICS.md`](docs/COSTS_AND_ECONOMICS.md) · [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md)
 - Post-Quantum Readiness, Engineering Review & Verifier Assurance: [`docs/CRYPTOGRAPHIC_RESPONSE.md`](docs/CRYPTOGRAPHIC_RESPONSE.md) · [`docs/ENGINEERING_REVIEW.md`](docs/ENGINEERING_REVIEW.md) · [`docs/VERIFIER_ASSURANCE.md`](docs/VERIFIER_ASSURANCE.md)
-- Cluster Deployments & Scripts: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`scripts/README.md`](scripts/README.md) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
+- Cluster Deployments & Scripts: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`scripts/README.md`](scripts/README.md) · running a relay: [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)
 - TypeScript, Swift, Kotlin SDKs & Web App: [`packages/sdk/README.md`](packages/sdk/README.md) · [`packages/swift/README.md`](packages/swift/README.md) · [`packages/kotlin/README.md`](packages/kotlin/README.md) · [`apps/web/AGENTS.md`](apps/web/AGENTS.md)
 
 ---
