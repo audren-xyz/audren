@@ -34,12 +34,12 @@ function page(magic, size, pageId, count) {
 /** A pool with 42 notes and one spent nullifier (NF_A), whose spend created OUT_1 at position 40. */
 function chainRpc({ slot = 900, blockHeight = 7_000, nfCount = 1 } = {}) {
   const pool = new Uint8Array(MASP_POOL_SIZE);
-  pool.set(new TextEncoder().encode("AUDRMSP1"), 0);
+  pool.set(new TextEncoder().encode("AUDRMSP2"), 0);
   new DataView(pool.buffer).setUint32(16, 42, true);
   new DataView(pool.buffer).setUint32(32, nfCount, true);
-  const nfPage = page("AUDRNFP1", NF_PAGE_SIZE, 0, 1);
+  const nfPage = page("AUDRNFP2", NF_PAGE_SIZE, 0, 1);
   nfPage.set(hexToBytes(NF_A), NF_PAGE_HDR);
-  const leafPage = page("AUDRLFP1", LEAF_PAGE_SIZE, 0, 42);
+  const leafPage = page("AUDRLFP2", LEAF_PAGE_SIZE, 0, 42);
   leafPage.set(hexToBytes(OUT_1), LEAF_PAGE_HDR + 40 * 32);
   const accounts = new Map([
     [maspPoolPda(PID, 0).address, pool],
@@ -105,14 +105,14 @@ test("Leaves answered from just before the slot that spent the note do not turn 
   // where this payment's output is not appended yet. Both answers satisfy the minimum slot the wallet asks for.
   const rpc = chainRpc();
   const behind = new Uint8Array(LEAF_PAGE_SIZE);
-  behind.set(new TextEncoder().encode("AUDRLFP1"), 0);
+  behind.set(new TextEncoder().encode("AUDRLFP2"), 0);
   new DataView(behind.buffer).setUint16(16, 40, true);
   const leafKey = leafPagePda(PID, 0, 0).address;
   const poolKey = maspPoolPda(PID, 0).address;
   const base = rpc.getMultipleAccountsWithContext;
   const olderPool = async () => {
     const pool = new Uint8Array(MASP_POOL_SIZE);
-    pool.set(new TextEncoder().encode("AUDRMSP1"), 0);
+    pool.set(new TextEncoder().encode("AUDRMSP2"), 0);
     new DataView(pool.buffer).setUint32(16, 40, true);
     new DataView(pool.buffer).setUint32(32, 1, true);
     return pool;
@@ -174,7 +174,7 @@ test("A card read says closed only for a closed-card account; an account the nod
   const none = { getMultipleAccountsWithContext: async () => ({ slot: 77, accounts: [null] }) };
   assert.deepEqual(await readCardView(none, "CardPda", PID), { state: "unknown", asOfSlot: 77n }, "a node that lags behind returns no account for a card that exists");
   const tombstone = new Uint8Array(16);
-  tombstone.set(new TextEncoder().encode("AUDRCDCL"), 0);
+  tombstone.set(new TextEncoder().encode("AUDRCDC2"), 0);
   const closed = { getMultipleAccountsWithContext: async () => ({ slot: 78, accounts: [{ owner: PID, lamports: 1n, executable: false, data: tombstone }] }) };
   assert.deepEqual(await readCardView(closed, "CardPda", PID), { state: "closed", asOfSlot: 78n });
   const foreign = { getMultipleAccountsWithContext: async () => ({ slot: 79, accounts: [{ owner: "SomeoneElse", lamports: 1n, executable: false, data: new Uint8Array(288) }] }) };

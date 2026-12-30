@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { MAX_PERMISSION_PURPOSE_BYTES, SYSTEM_PROGRAM_ID, USDC_MINT, WSOL_MINT, deriveAssetId } from "@audren-xyz/sdk";
+import { IMT_RING, ImtClient, ImtShardClient, MAX_PERMISSION_PURPOSE_BYTES, SYSTEM_PROGRAM_ID, USDC_MINT, WSOL_MINT, digestToBytes, hashNullifier, imtShardOf } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
-const { SAMPLE_PRESETS, createLivePermission, createPermissionSample, fitPurpose, sampleSource } = await loadLib("permission-checks");
-const { sampleAssetVaults, vaultMint } = await loadLib("asset-discovery");
+const { SAMPLE_PRESETS, createLivePermission, createPermissionSample, fitPurpose, sampleSource, spentShards } = await loadLib("permission-checks");
+const { assetIdOf, assetRef, sampleAssetVaults } = await loadLib("asset-discovery");
 const { BALANCE_EXAMPLES } = await loadLib("balance-example");
 const prover = await AudrenWasmProver.fromBytes(await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url)));
 
@@ -16,10 +16,30 @@ const options = {
   cluster: "mainnet-beta", targetAsset: usdc, minAmount, rec: "Desk", purp: "Eligibility", nowSec: 1_800_000_000,
   durationPreset: "once", effectiveCadencePreset: "once", ttlPreset: "5m", snapshotKind: "live",
 };
+const usdcVaults = sampleAssetVaults([assetRef(usdc)]);
 /** A live proof as the wallet asks for it: the ledger's own forest and spent notes, and the vaults read from Solana. */
-function proveLive(extra = {}, vaults = sampleAssetVaults([USDC_MINT])) {
-  const { imt: _imt, sourceLabel: _label, ...source } = sampleSource(usdc, minAmount, deriveAssetId(USDC_MINT));
-  return createLivePermission().evaluate({ kind: "prove", id: 1, options: { ...options, ...extra }, source: { ...source, spentNullifiers: [], assetVaults: vaults } }, prover);
+function proveLive(extra = {}, assetVaults = usdcVaults, spentWith = () => new ImtClient()) {
+  const { imt: _imt, sourceLabel: _label, ...source } = sampleSource(usdc, minAmount);
+  const { nk, rho, basePos, localPath } = source.in1;
+  const imt = spentWith(digestToBytes(hashNullifier(nk, rho, basePos + localPath)));
+  const spent = spentShards(imt, [source.in1]);
+  return createLivePermission().evaluate({ kind: "prove", id: 1, options: { ...options, ...extra }, source: { ...source, spent, assetVaults } }, prover);
+}
+/** A pool whose shard of `nf` holds these nullifiers, the first `folded` of them in its tree and the rest pending. */
+function poolWith(nf, claims, folded) {
+  const imt = new ImtClient();
+  imt.shards[imtShardOf(nf)] = ImtShardClient.fromNullifiers(claims, folded);
+  return imt;
+}
+/** Nullifiers of other people's notes in the shard of `nf`. */
+function neighbours(nf, count) {
+  const out = [];
+  for (let i = 0; out.length < count; i++) {
+    const other = nf.slice();
+    new DataView(other.buffer).setUint32(8, i, true);
+    if (imtShardOf(other) === imtShardOf(nf)) out.push(other);
+  }
+  return out;
 }
 const byLabel = (report, label) => report.checks.find((c) => c.label === label);
 
@@ -30,17 +50,44 @@ test("A live balance proof counts only against the pool's own vault of that toke
   assert.equal(good.grant.mint, USDC_MINT);
 
   // The proof names the token by a short id. Without the vault, or with one of another mint, nothing says which token it is.
-  for (const vaults of [[], sampleAssetVaults([WSOL_MINT]), [{ ...sampleAssetVaults([USDC_MINT])[0], mintKey: WSOL_MINT }]]) {
+  const wsol = assetRef({ mint: WSOL_MINT, decimals: 9, isNativeSol: false });
+  for (const vaults of [[], sampleAssetVaults([wsol]), [{ ...usdcVaults[0], mintKey: WSOL_MINT }], [{ ...usdcVaults[0], decimals: 9 }]]) {
     assert.equal(proveLive({}, vaults).verifiedOk, false);
   }
 });
 
-test("SOL and wrapped SOL are named by different vaults", () => {
-  assert.equal(vaultMint({ mint: WSOL_MINT, isNativeSol: true }), SYSTEM_PROGRAM_ID);
-  assert.equal(vaultMint({ mint: WSOL_MINT, isNativeSol: false }), WSOL_MINT);
-  const [sol, wsol] = sampleAssetVaults([SYSTEM_PROGRAM_ID, WSOL_MINT]);
+test("A note that is spent backs no balance proof, also while its spend waits to be folded", () => {
+  // The control: the shard is in use, other spends wait in it, and the note itself is unspent.
+  for (const [waiting, folded] of [[3, 1], [IMT_RING, 0]]) {
+    const report = proveLive({}, usdcVaults, (nf) => poolWith(nf, neighbours(nf, waiting), folded));
+    assert.deepEqual(report.checks.filter((c) => !c.passed), [], `${waiting} spends, ${folded} folded`);
+    assert.ok(byLabel(report, "Post-spend replay rejected").passed);
+  }
+  const spentIn = (folded) => (nf) => poolWith(nf, [...neighbours(nf, 1), nf], folded);
+  assert.throws(() => proveLive({}, usdcVaults, spentIn(1)), /already present/, "pending");
+  assert.throws(() => proveLive({}, usdcVaults, spentIn(2)), /already present/, "in the tree");
+});
+
+test("The shards handed to the proof are the pool's own, with what waits in them", () => {
+  const { in1 } = sampleSource(usdc, minAmount);
+  const nf = digestToBytes(hashNullifier(in1.nk, in1.rho, in1.basePos + in1.localPath));
+  const claims = neighbours(nf, 5);
+  const pool = poolWith(nf, claims, 2);
+  assert.deepEqual(spentShards(pool, [in1, in1]), [{ shardId: imtShardOf(nf), claims, folded: 2 }]);
+  // A verifier compares the snapshot with the account on Solana, which counts the pending ones apart.
+  const [shard] = pool.snapshotFor([nf]);
+  assert.deepEqual([shard.nextIdx, shard.pending], [3, claims.slice(2)]);
+  assert.match(readSource("components/demo/DemoPermissionsView.tsx"), /spent: spentShards\(freshLedger\.imt, inputs\)/);
+});
+
+test("SOL and wrapped SOL are different assets, and the decimals are part of a token", () => {
+  const listed = { mint: WSOL_MINT, decimals: 9 };
+  assert.equal(assetRef({ ...listed, isNativeSol: true }).mint, SYSTEM_PROGRAM_ID);
+  assert.equal(assetRef({ ...listed, isNativeSol: false }).mint, WSOL_MINT);
+  const [sol, wsol] = sampleAssetVaults([assetRef({ ...listed, isNativeSol: true }), assetRef({ ...listed, isNativeSol: false })]);
   assert.notDeepEqual(sol.assetId, wsol.assetId);
   assert.notEqual(sol.assetKind, wsol.assetKind);
+  assert.notDeepEqual(assetIdOf(usdc), assetIdOf({ ...usdc, decimals: 9 }));
 });
 
 test("A proof about an old state of the pool is refused, and the check says why and what to do", () => {

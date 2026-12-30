@@ -40,10 +40,10 @@ export default function PrivacyPage() {
                 <span className={s.cellIndex}>What stays on your device</span>
                 <h3>Keys, notes &amp; browser storage</h3>
                 <ul className={s.dashList}>
-                  <li>When you open the Wallet or Permissions modes in the hosted web app, your 32-byte recovery seed, saved outgoing contact channels, unclaimed bearer links, open DeFi ticket recovery metadata, and local Spending Card counters are kept on your device and never sent to any server. They are written to browser <code>localStorage</code> only in encrypted form, under blinded entry names. The encryption key is stored wrapped by a WebCrypto key that the browser holds in IndexedDB and does not hand to page scripts.</li>
+                  <li>When you open the Wallet or Permissions modes in the hosted web app, your 32-byte recovery seed, saved contacts, unclaimed bearer links, open DeFi ticket recovery metadata, and local Spending Card counters are kept on your device and never sent to any server. They are written to browser <code>localStorage</code> only in encrypted form, under blinded entry names. The encryption key is stored wrapped by a WebCrypto key that the browser holds in IndexedDB and does not hand to page scripts.</li>
                   <li>That keeps wallet secrets out of plain page storage and away from scripts or extensions that only read <code>localStorage</code>. It is not protection against someone who can read the browser profile on disk (the browser keeps that key there), nor against code running inside this site&apos;s origin. The optional passphrase under Seed &amp; backup narrows the first case: when it is set, the wallet data is sealed again under a new key, and a profile copied from then on does not open without the passphrase (PBKDF2-SHA-256, 600,000 iterations). Whoever holds such a copy can try passphrases without limit, so the protection is as strong as the passphrase. A profile copied before the passphrase was set still opens the data as it was then, including the same seed. Clearing site data erases the key, so keep your own backup. Where the browser offers no WebCrypto or IndexedDB, nothing is written and the seed lives in memory for that tab only. Sandbox mode stays strictly in memory with zero browser storage reads or writes and zero wallet-extension access.</li>
                   <li>All WebAssembly proof generation and 24-bit view-tag scanning execute locally on your device; generated proof bytes and encrypted memos are then submitted to your chosen Gateway (or directly to Solana RPC in Direct Self-Pay).</li>
-                  <li>Exported encrypted backups let you move your recovery seed, saved outgoing contact channels, and local Spending Card counters to another device; your recovery seed alone restores spendable Vault balances, spent marks, and Spending Card reclaim rights directly from Solana RPC.</li>
+                  <li>Exported encrypted backups let you move your recovery seed, saved contacts, and local Spending Card counters to another device; your recovery seed alone restores spendable Vault balances, spent marks, and Spending Card reclaim rights directly from Solana RPC.</li>
                   <li>
                     <strong>Hosted site telemetry disclosure:</strong> No advertising cookies, cross-site trackers, or
                     session-replay scripts are loaded. However, the hosted <code>audren.xyz</code> Cloudflare zone
@@ -64,9 +64,16 @@ export default function PrivacyPage() {
                     the hosted UI). At the protocol level, self-hosting <code>apps/web</code> or using any SDK / raw
                     client connects directly to your chosen Solana RPC. Any RPC node or Gateway you call can see your IP
                     address and request timing unless you use a VPN, Tor, or self-hosted endpoint. Paying an{" "}
-                    <code>aud1…</code> or Solana address looks that address up on the RPC, together with the transaction in
-                    which its owner registered it, which shows the recipient to the RPC; a full <code>audpq1…</code> address avoids the lookup. Opening the Card tab reads your Card’s own
+                    <code>aud1…</code> or Solana address looks up its directory entry on the RPC, which shows the recipient to the RPC; a full{" "}
+                    <code>audpq1…</code> address avoids the lookup. Opening the Card tab reads your Card’s own
                     address.
+                  </li>
+                  <li>
+                    <strong>Published receiving address:</strong> Publishing an <code>aud1…</code> address is optional. The
+                    entry is public and permanent: it names your Solana address and the receiving keys of your vault, signed
+                    by your wallet. Anyone can see that this Solana address uses Audren, but not what the vault receives.
+                    Revoking the entry stops payments to it and does not erase it. A full <code>audpq1…</code> address needs
+                    no entry.
                   </li>
                   <li>
                     <strong>Direct Self-Pay Vault Transfer:</strong> In local-signer SDK flows, your signer is the

@@ -8,12 +8,13 @@ import {
   base58Encode,
   deriveAssetId,
   deriveMetaplexMetadataPda,
-  pubkeyBytes,
+  deriveNativeSolAssetId,
   shortMintLabel,
 } from "@audren-xyz/sdk";
+import { assetVaultData } from "./helpers/accounts.mjs";
 import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
-const { NATIVE_SOL_ASSET_KEY, assetsByNoteId, discoverDynamicAssets, tokenLabel } = await loadLib("asset-discovery");
+const { NATIVE_SOL_ASSET_KEY, assetIdOf, assetRef, assetsByNoteId, discoverDynamicAssets, tokenLabel } = await loadLib("asset-discovery");
 
 const PID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 const FAKE_USDC = base58Encode(new Uint8Array(32).fill(21));
@@ -100,8 +101,8 @@ function fakeRpc() {
         mints: [],
         classicSplMints: [],
         poolAccounts: [
-          { mint: FAKE_USDC, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "x" },
-          { mint: HONEST, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "y" },
+          { mint: FAKE_USDC, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "x", decimals: 6, attempt: 0 },
+          { mint: HONEST, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "y", decimals: 9, attempt: 0 },
         ],
       };
     },
@@ -254,6 +255,9 @@ test("A failed mint read keeps the receipt currency without carrying public fund
   assert.deepEqual(retry, fresh);
 });
 
+/** Every address that tells an RPC which token is asked about. */
+const namesOf = (mint) => [mint, deriveMetaplexMetadataPda(mint), assetVaultPda(PID, 0, deriveAssetId(mint, 9, 0)).address];
+
 test("A failed pool list uses local labels only, and a confirmed absent mint stays absent", async () => {
   const query = { cluster: "mainnet-beta", walletAddress: null, programId: PID };
   const fresh = await discoverDynamicAssets({ ...query, rpc: fakeRpc() });
@@ -267,8 +271,7 @@ test("A failed pool list uses local labels only, and a confirmed absent mint sta
   assert.equal(local.balanceUnavailable, false);
   assert.equal(local.canonicalPublicBalance, 0n);
   const requests = unavailable.log.filter(([call]) => call === "getMultipleAccountsRich");
-  assert.equal(requests.length, 2);
-  assert.ok(requests.every(([, keys]) => !keys.includes(HONEST) && !keys.includes(deriveMetaplexMetadataPda(HONEST))));
+  assert.ok(requests.length > 0 && requests.every(([, keys]) => namesOf(HONEST).every((name) => !keys.includes(name))));
 
   unavailable.getMultipleAccountsRich = async (keys) => keys.map(() => null);
   const missing = await discoverDynamicAssets({ ...query, rpc: unavailable, previous, extraMints: [HONEST] });
@@ -299,8 +302,7 @@ test("A wallet connecting during repeated pool outages keeps public token labels
     assert.equal(token.publicBalance, 0n);
     assert.equal(token.canonicalPublicBalance, 0n);
     const reads = rpc.log.filter(([call]) => call === "getMultipleAccountsRich");
-    assert.equal(reads.length, 2);
-    assert.ok(reads.every(([, keys]) => !keys.includes(HONEST) && !keys.includes(deriveMetaplexMetadataPda(HONEST))));
+    assert.ok(reads.length > 0 && reads.every(([, keys]) => namesOf(HONEST).every((name) => !keys.includes(name))));
     const recovered = await discoverDynamicAssets({
       ...query, rpc: fakeRpc(), previous: { ...initial, owner: FAKE_USDC, assets: connected }, walletAddress: FAKE_USDC,
     });
@@ -329,19 +331,7 @@ test("A failed token account list never imports a different network or wallet's 
   assert.equal(await listed({ ...previous, owner: FAKE_USDC, assets: [interrupted] }), undefined);
 });
 
-/** An AssetVault account for `mint`, as `parseAssetVault` reads it. */
-function vaultAccount(mint, decimals = 6) {
-  const d = new Uint8Array(288);
-  d.set(new TextEncoder().encode("AUDRVLT1"));
-  const view = new DataView(d.buffer);
-  const [a, b] = deriveAssetId(mint);
-  view.setUint32(12, a, true);
-  view.setUint32(16, b, true);
-  d[20] = 1;
-  d[21] = decimals;
-  d.set(pubkeyBytes(mint), 32);
-  return { owner: PID, data: d };
-}
+const vaultAccount = (mint, decimals = 6) => ({ owner: PID, data: assetVaultData({ mint, decimals }) });
 
 test("An RPC that misstates a known token's decimals or program cannot rescale amounts", async () => {
   const query = { cluster: "mainnet-beta", walletAddress: null, programId: PID };
@@ -373,7 +363,7 @@ test("A vault without a readable mint does not stop the token list", async () =>
   const rpc = fakeRpc();
   const read = rpc.getMultipleAccountsRich;
   const hidden = [HONEST, FAKE_USDC];
-  const vaults = new Map(hidden.map((mint) => [assetVaultPda(PID, 0, deriveAssetId(mint)).address, vaultAccount(mint)]));
+  const vaults = new Map(hidden.map((mint) => [assetVaultPda(PID, 0, deriveAssetId(mint, 6, 0)).address, vaultAccount(mint)]));
   rpc.discoverPoolMints = async () => { throw new Error("offline"); };
   rpc.getMultipleAccountsRich = async (keys) =>
     (await read(keys)).map((a, i) => (keys[i] === HONEST ? null : vaults.has(keys[i]) ? { lamports: 1n, executable: false, ...vaults.get(keys[i]) } : a));
@@ -390,13 +380,13 @@ test("The wallet's own deposit shows at once, also while the pool listing is old
     return rpc;
   };
   const before = await discoverDynamicAssets({ ...query, rpc: stale(), extraMints: [HONEST] });
-  assert.equal(assetsByNoteId(before).get(deriveAssetId(HONEST)), undefined);
-  const after = await discoverDynamicAssets({ ...query, rpc: stale(), depositedMints: [HONEST] });
-  assert.equal(assetsByNoteId(after).get(deriveAssetId(HONEST))?.mint, HONEST);
+  assert.equal(assetsByNoteId(before).get(deriveAssetId(HONEST, 9, 0)), undefined);
+  const after = await discoverDynamicAssets({ ...query, rpc: stale(), deposited: [{ mint: HONEST, decimals: 9, attempt: 0 }] });
+  assert.equal(assetsByNoteId(after).get(deriveAssetId(HONEST, 9, 0))?.mint, HONEST);
   assert.equal(after.find((a) => a.mint === USDC_MINT).registeredTokenVault, false, "it vouches for no other token");
   // The wallet states a deposit only after Solana confirmed it, and before it reads the Vault again.
   const deposit = readSource("components/DemoExperience.tsx").match(/async function handleLiveDeposit\([\s\S]*?\n  \}\n/)[0];
-  const order = ["await signAndSendWithExtension(ixs", "depositedMintsRef.current.push({ cluster, mint: activeAsset.mint })", "refreshWallet({ force: true })"].map((s) => deposit.indexOf(s));
+  const order = ["await signAndSendWithExtension(ixs", "depositedAssetsRef.current.push({ cluster, asset })", "refreshWallet({ force: true })"].map((s) => deposit.indexOf(s));
   assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], String(order));
 });
 
@@ -404,26 +394,51 @@ test("A note is named after the mint its vault stores, never after its short id 
   const query = { cluster: "mainnet-beta", walletAddress: null, programId: PID };
   // USDC is in the registry, but this pool has no USDC vault: a note with that id is not USDC.
   const assets = await discoverDynamicAssets({ ...query, rpc: fakeRpc() });
-  assert.equal(assetsByNoteId(assets).get(deriveAssetId(USDC_MINT)), undefined);
-  assert.equal(assetsByNoteId(assets).get(deriveAssetId(HONEST)).mint, HONEST);
-  assert.equal(assetsByNoteId(assets).get(deriveAssetId(new Uint8Array(32))).assetKey, NATIVE_SOL_ASSET_KEY);
+  assert.equal(assetsByNoteId(assets).get(deriveAssetId(USDC_MINT, 6, 0)), undefined);
+  assert.equal(assetsByNoteId(assets).get(deriveAssetId(HONEST, 9, 0)).mint, HONEST);
+  assert.equal(assetsByNoteId(assets).get(deriveNativeSolAssetId()).assetKey, NATIVE_SOL_ASSET_KEY);
 
   // Two assets that claim one id: neither names the note.
-  const vaulted = { mint: HONEST, registeredTokenVault: true };
-  assert.equal(assetsByNoteId([vaulted, { ...vaulted }]).get(deriveAssetId(HONEST)), undefined);
-  assert.equal(assetsByNoteId([{ mint: HONEST, previousPoolListing: true }]).get(deriveAssetId(HONEST)).mint, HONEST, "the last listing that succeeded counts during an outage");
+  const vaulted = { mint: HONEST, decimals: 9, registeredTokenVault: true };
+  assert.equal(assetsByNoteId([vaulted, { ...vaulted }]).get(deriveAssetId(HONEST, 9, 0)), undefined);
+  assert.equal(assetsByNoteId([{ mint: HONEST, decimals: 9, previousPoolListing: true }]).get(deriveAssetId(HONEST, 9, 0)).mint, HONEST, "the last listing that succeeded counts during an outage");
 
   // Without the listing, the vaults are read by address and checked against the full mint they store.
   const outage = (account) => {
     const rpc = fakeRpc();
     rpc.discoverPoolMints = async () => { throw new Error("403"); };
     const read = rpc.getMultipleAccountsRich;
-    const vault = assetVaultPda(PID, 0, deriveAssetId(USDC_MINT)).address;
+    const vault = assetVaultPda(PID, 0, deriveAssetId(USDC_MINT, 6, 0)).address;
     rpc.getMultipleAccountsRich = async (keys) => (await read(keys)).map((a, i) => (keys[i] === vault ? { lamports: 1n, executable: false, ...account } : a));
     return rpc;
   };
-  const named = async (account) => assetsByNoteId(await discoverDynamicAssets({ ...query, rpc: outage(account) })).get(deriveAssetId(USDC_MINT))?.symbol;
+  const named = async (account) => assetsByNoteId(await discoverDynamicAssets({ ...query, rpc: outage(account) })).get(deriveAssetId(USDC_MINT, 6, 0))?.symbol;
   assert.equal(await named(vaultAccount(USDC_MINT)), "USDC");
   assert.equal(await named(vaultAccount(FAKE_USDC)), undefined, "the vault at this id holds another mint");
   assert.equal(await named({ ...vaultAccount(USDC_MINT), owner: SPL_TOKEN_PROGRAM_ID }), undefined, "not an account of the pool");
+});
+
+test("The decimals and the attempt of a vault are part of the asset, and only the vault of this very token names its notes", async () => {
+  const query = { cluster: "mainnet-beta", walletAddress: null, programId: PID };
+  const listing = (over) => {
+    const rpc = fakeRpc();
+    rpc.discoverPoolMints = async () => ({ poolAccounts: [{ mint: HONEST, tokenProgram: SPL_TOKEN_PROGRAM_ID, vaultAta: "y", decimals: 9, attempt: 0, ...over }] });
+    return rpc;
+  };
+  const third = await discoverDynamicAssets({ ...query, rpc: listing({ attempt: 3 }) });
+  const asset = third.find((a) => a.mint === HONEST);
+  assert.deepEqual(assetRef(asset), { mint: HONEST, decimals: 9, attempt: 3 });
+  assert.deepEqual(assetIdOf(asset), deriveAssetId(HONEST, 9, 3));
+  assert.equal(assetsByNoteId(third).get(deriveAssetId(HONEST, 9, 3))?.mint, HONEST);
+  assert.equal(assetsByNoteId(third).get(deriveAssetId(HONEST, 9, 0)), undefined);
+
+  // A vault's decimals are part of its id. When the mint is answered with others, the vault's stay and the token is blocked.
+  const other = (await discoverDynamicAssets({ ...query, rpc: listing({ decimals: 6 }) })).find((a) => a.mint === HONEST);
+  assert.equal(other.decimals, 6);
+  assert.match(other.unsupportedReason, /other decimals/);
+  assert.equal(other.isCardSupported, false);
+
+  // SOL is listed under the wrapped mint, but its notes are SOL notes.
+  const sol = third.find((a) => a.assetKey === NATIVE_SOL_ASSET_KEY);
+  assert.deepEqual(assetIdOf(sol), deriveNativeSolAssetId());
 });

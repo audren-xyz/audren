@@ -208,7 +208,7 @@ class VaultReplacedError extends Error {
 
 /**
  * Runs a read-modify-write of a record that guards against paying twice (an unresolved payment, a Card
- * tap counter, a first-contact channel index) or against losing money (the key of a temporary signer that
+ * tap counter) or against losing money (the key of a temporary signer that
  * is about to be funded): alone among the holders of `name`, and never while the vault is being sealed
  * again under a new key. The vault lock is held shared here and exclusive by a passphrase change, so a
  * write either precedes the change and is carried over, or follows it and is refused here when this tab

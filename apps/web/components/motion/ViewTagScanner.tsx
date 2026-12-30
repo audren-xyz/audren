@@ -37,7 +37,7 @@ const STEPS = [
   {
     label: "Seed vs. backup scope",
     caption:
-      "Your recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweeps. Export an encrypted backup to also preserve outgoing contact channels and local Spending Card counters.",
+      "Your recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweeps. Export an encrypted backup to also preserve saved contacts and local Spending Card counters.",
   },
 ] as const;
 

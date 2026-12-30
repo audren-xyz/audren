@@ -140,7 +140,7 @@ export function GatewaysExperience() {
     input?.focus({ preventScroll: true });
     input?.scrollIntoView({ block: "center" });
   }
-  // Working SOL balance: ~0.10 SOL covers 1 active relay + next ledger page, plus ~0.06 SOL per extra concurrent relay (matches docs/DEPLOY_YOUR_OWN_RELAY.md).
+  // Working SOL balance: ~0.10 SOL covers 1 active relay + next ledger page, plus ~0.06 SOL per extra concurrent relay (section "Operator balance" of https://github.com/audren-xyz/gateway).
   const suggestedStartSol = (0.1 + Math.max(0, maxConcurrentProofs - 1) * 0.06).toFixed(2);
   const balSeqRef = useRef(0);
 
@@ -1354,7 +1354,7 @@ npx wrangler deploy --config wrangler.prod.jsonc`;
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/witness</code></td>
-                    <td>Supplies fresh Depth-30 IMT shard non-membership witnesses (72–1,032 B/input, cross-verified locally by wallets).</td>
+                    <td>Supplies fresh Depth-30 IMT shard non-membership witnesses (76–1,036 B/input, cross-verified locally by wallets).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/vault</code></td>

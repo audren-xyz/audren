@@ -1,31 +1,19 @@
 import {
-  ASSET_KIND,
   CARD_MAX_TAPS,
-  DEFAULT_PROGRAM_ID,
   PAUSE_STATE,
-  PqSpendingCard,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   WSOL_MINT,
-  bytesEqual,
-  cardAtaPda,
-  cardPda,
   compileLegacyMessage,
-  computeCardConfigHash,
   computeToken2022TransferFee,
-  deriveAssetId,
-  deriveCardSeedsFromMaster,
   formatTokenAmount,
-  matchesDerivedCardId,
   parseTokenAmount,
   parseU64Decimal,
-  pubkeyBytes,
   selectSpendableNotes,
   type AssetIdKb,
   type GatewayQuoteRequest,
   type AudrenLedgerState,
   type NoteSelectionResult,
-  type ParsedCardAccount,
   type ProofSuiteId,
   type RecoveredNote,
   type SolanaInstruction,
@@ -434,6 +422,7 @@ function finalizeResolved(params: {
  */
 export async function resolveWithdrawalPlan(params: {
   mint: string;
+  assetId: AssetIdKb;
   /** The amount to pay out, or `null` for the most that one withdrawal can. */
   targetAmt: bigint | null;
   notes: readonly RecoveredNote[];
@@ -446,8 +435,7 @@ export async function resolveWithdrawalPlan(params: {
   countNewShards?: CountNewShards;
   fetchQuote?: (op: "exit" | "spend", suiteId: ProofSuiteId, newImtShards: number | undefined) => Promise<WithdrawalQuoteInfo>;
 }): Promise<ResolvedWithdrawalPlan> {
-  const { mint, notes, poolPauseState, isDirect } = params;
-  const assetId = deriveAssetId(mint);
+  const { mint, assetId, notes, poolPauseState, isDirect } = params;
   const assetNotes = notesOfAsset(notes, assetId);
   const targetAmt = params.targetAmt ?? largestTwoTotal(assetNotes);
   const t22Opts = {
@@ -1054,18 +1042,18 @@ export function verifySendFeeConfirmation(params: {
 // Spending Card tap counters, saved Claim Links and open swap tickets
 // =============================================================================
 
-export const CARD_TAP_FLOOR_PREFIX = "audren_demo_card_tap_floor_v1:";
+export const CARD_TAP_FLOOR_PREFIX = "audren_card_taps:";
 /** Separate local-only sealed key recording whether this browser created the card locally or imported it. NEVER exported in backups. */
-export const CARD_PROVENANCE_PREFIX = "audren_demo_card_prov_v1:";
+export const CARD_PROVENANCE_PREFIX = "audren_card_origin:";
 /** Sealed wallet-local restore generation incremented on every raw-seed or backup restore to invalidate prior local card provenance. */
-export const WALLET_RESTORE_GEN_KEY = "audren_demo_wallet_restore_gen_v1";
-export const SAVED_BEARER_LINKS_KEY = "audren_demo_bearer_links_v1";
+export const WALLET_RESTORE_GEN_KEY = "audren_restore_generation";
+export const SAVED_BEARER_LINKS_KEY = "audren_claim_links";
 
 /** Wallet-level restore-generation lock name (MUST be acquired outermost, BEFORE vault lock and per-card locks). */
 export function walletRestoreGenLockName(walletId: string): string {
   return `audren-wallet-restore-gen:${walletId}`;
 }
-const PENDING_DEFI_TICKETS_KEY = "audren_demo_defi_tickets_v2";
+const PENDING_DEFI_TICKETS_KEY = "audren_open_swaps";
 
 /**
  * Computes exact Direct Self-Pay temporary burner funding in lamports from the live Solana
@@ -1357,29 +1345,18 @@ export function markCardLocalCreated(
 }
 
 /**
- * Exports all valid numeric Spending Card tap floors (`0..=1024`, preserving explicit `"0"`) plus
- * `__nonce__:` entries for encrypted vault backups. Local-only provenance and restore generation
- * keys are intentionally excluded from portable backups.
+ * The tap counters of this wallet's Cards for an encrypted backup, an explicit 0 included. Where a Card was created and
+ * how often a seed was restored stay in this browser.
  */
-export function exportCardTapFloorsStrict(
-  storage: InspectableCardStorage | null,
-  nonceMap: Record<string, number>,
-): Record<string, number> {
+export function exportCardTapFloors(storage: InspectableCardStorage | null): Record<string, number> {
   const out: Record<string, number> = {};
-  if (storage && typeof storage.length === "number" && typeof storage.key === "function") {
-    for (let i = 0; i < storage.length; i++) {
-      const k = storage.key(i);
-      if (k && k.startsWith(CARD_TAP_FLOOR_PREFIX)) {
-        const cardAddr = k.slice(CARD_TAP_FLOOR_PREFIX.length);
-        const r = inspectCardTapFloor(storage, cardAddr);
-        if (r.status === "valid" && r.floor >= 0) {
-          out[cardAddr] = r.floor;
-        }
-      }
-    }
-  }
-  for (const [k, v] of Object.entries(nonceMap)) {
-    if (Number.isInteger(v) && v >= 0) out[`__nonce__:${k}`] = v;
+  if (!storage || typeof storage.length !== "number" || typeof storage.key !== "function") return out;
+  for (let i = 0; i < storage.length; i++) {
+    const key: string | null = storage.key(i);
+    if (!key?.startsWith(CARD_TAP_FLOOR_PREFIX)) continue;
+    const cardAddress = key.slice(CARD_TAP_FLOOR_PREFIX.length);
+    const read = inspectCardTapFloor(storage, cardAddress);
+    if (read.status === "valid") out[cardAddress] = read.floor;
   }
   return out;
 }
@@ -1393,24 +1370,12 @@ export async function restoreCardTapFloorsLocked(
   storage: InspectableCardStorage | null,
   raw: Record<string, number> | undefined,
   withCardLock: <T>(cardPdaAddress: string, fn: () => T | Promise<T>) => Promise<T>,
-): Promise<{
-  nonces: Record<string, number>;
-  attemptedFloors: number;
-  failedFloors: number;
-}> {
-  const nonces: Record<string, number> = {};
+): Promise<{ attemptedFloors: number; failedFloors: number }> {
   let attemptedFloors = 0;
   let failedFloors = 0;
-  if (!raw || typeof raw !== "object") {
-    return { nonces, attemptedFloors, failedFloors };
-  }
+  if (!raw || typeof raw !== "object") return { attemptedFloors, failedFloors };
   for (const [k, v] of Object.entries(raw)) {
-    if (!Number.isInteger(v) || v < 0) continue;
-    if (k.startsWith("__nonce__:")) {
-      nonces[k.slice("__nonce__:".length)] = v;
-      continue;
-    }
-    if (v > CARD_MAX_TAPS) continue;
+    if (!Number.isInteger(v) || v < 0 || v > CARD_MAX_TAPS) continue;
     attemptedFloors += 1;
     if (!storage) {
       failedFloors += 1;
@@ -1443,7 +1408,7 @@ export async function restoreCardTapFloorsLocked(
       failedFloors += 1;
     }
   }
-  return { nonces, attemptedFloors, failedFloors };
+  return { attemptedFloors, failedFloors };
 }
 
 export type CardTapEligibilityStatus =
@@ -1453,7 +1418,7 @@ export type CardTapEligibilityStatus =
   | "no_web_locks"
   | "imported"
   | "stale_generation"
-  | "legacy_unknown"
+  | "unknown_origin"
   | "unreadable_state";
 
 export interface CardTapEligibility {
@@ -1540,7 +1505,7 @@ export function evaluateCardTapEligibility(params: {
   if (provRead.status === "absent" || floorRead.status === "absent") {
     return {
       exclusive: false,
-      status: "legacy_unknown",
+      status: "unknown_origin",
       safeNextTap,
       remainingTaps,
       reason:
@@ -1575,66 +1540,6 @@ export function evaluateCardTapEligibility(params: {
     safeNextTap,
     remainingTaps,
   };
-}
-
-/**
- * Verifies full wallet-derived ownership binding of an on-chain 288-byte active Spending Card:
- * exact `cardId`, `wotsRoot` (signing root), `recoveryRoot`, `configHash`, canonical `cardPda`,
- * and canonical `cardAtaPda`. Must run before cold reclaim (when uncached), funding, or tapping
- * so a look-alike account carrying this wallet's `cardId`/`recoveryRoot` with a foreign `wotsRoot`
- * can never be mistaken for this wallet's card.
- */
-export function verifyDiscoveredCardOwnership(params: {
-  masterSeed32: Uint8Array;
-  effectiveCardNonce: number;
-  parsedCard: ParsedCardAccount;
-  cardPdaAddress: string;
-  programId?: string;
-}): { ok: true; signer: PqSpendingCard } | { ok: false; reason: string } {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const p = params.parsedCard;
-  const isSol = p.assetKind === ASSET_KIND.NATIVE_SOL;
-  const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(p.mintKey);
-  const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(params.masterSeed32, params.effectiveCardNonce);
-  const expectedCardId = matchesDerivedCardId({
-    cardSeed,
-    recoverySeed,
-    nonce32,
-    assetKind: p.assetKind,
-    mintKey,
-    reclaimDest: p.reclaimDest,
-    inactivitySlots: p.inactivitySlots,
-    expectedCardId: p.cardId,
-  });
-  if (!expectedCardId) {
-    return { ok: false, reason: "On-chain cardId does not match this wallet's derived Spending Card." };
-  }
-  const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, expectedCardId, p.nextTap);
-  if (!bytesEqual(signer.recoveryRoot, p.recoveryRoot)) {
-    return { ok: false, reason: "On-chain recoveryRoot does not match this wallet's recovery key." };
-  }
-  if (!bytesEqual(signer.root, p.wotsRoot)) {
-    return { ok: false, reason: "On-chain signing root (wotsRoot) belongs to a different key — look-alike Card rejected." };
-  }
-  const expectedCfgHash = computeCardConfigHash({
-    assetKind: p.assetKind,
-    mintKey,
-    wotsRoot: signer.root,
-    recoveryRoot: signer.recoveryRoot,
-    reclaimDest: p.reclaimDest,
-    inactivitySlots: p.inactivitySlots,
-  });
-  if (!bytesEqual(expectedCfgHash, p.configHash)) {
-    return { ok: false, reason: "On-chain configHash does not match derived Card parameters." };
-  }
-  const expectedPda = signer.bindToCard({ ...p, mintKey, programId: pid });
-  if (expectedPda !== params.cardPdaAddress) {
-    return { ok: false, reason: "Card address does not match canonical PDA for these parameters." };
-  }
-  if (!isSol && p.cardAtaKey !== cardAtaPda(pid, expectedPda).address) {
-    return { ok: false, reason: "Card token account does not match canonical card_ata PDA." };
-  }
-  return { ok: true, signer };
 }
 
 /**
@@ -1756,8 +1661,8 @@ export function persistBearerLinksStrict(storage: Storage | null, links: readonl
 }
 
 /** Names of the locks that keep one tab from overwriting a record another tab has just stored. */
-const BEARER_LINKS_LOCK = "audren:bearer_links_v1";
-const DEFI_TICKETS_LOCK = "audren:defi_tickets_v1";
+const BEARER_LINKS_LOCK = "audren:claim_links";
+const DEFI_TICKETS_LOCK = "audren:open_swaps";
 
 export function mergeBearerLinkLists(
   persisted: readonly SavedBearerLinkRecord[],
@@ -1884,6 +1789,8 @@ export interface PendingDefiTicketRecord {
   cluster: "mainnet-beta" | "devnet";
   ticketAddress: string;
   nf1Hex: string;
+  /** `ParsedDefiTicket.defiNonce`: with the seed it gives the key that cancels the swap, and names the notes it leaves. */
+  defiNonceHex: string;
   srcAssetId: [number, number];
   srcMint: string;
   srcTokProg: string;

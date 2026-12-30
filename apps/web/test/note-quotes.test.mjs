@@ -6,7 +6,7 @@ import { loadLib, readSource } from "./helpers/load-lib.mjs";
 const { NoteQuotes, notesOfAsset } = await loadLib("note-quotes");
 const { canReuseWithdrawalPreview, computeMaxSpendableWithFee, quotePreview, resolveSpendFeeQuote, resolveWithdrawalPlan, shownQuote, vaultQuoteRequest } = await loadLib("withdrawal-plan");
 
-const assetId = deriveAssetId(WSOL_MINT);
+const assetId = deriveAssetId(WSOL_MINT, 9, 0);
 const RENT = 3_048_800n;
 /** A note, and the nullifier shard it would open (`null` when that shard is in use). */
 const note = (amount, opens, globalPos) => ({ globalPos, assetId, amount, opens, rho: zeroDigest(), cm: zeroDigest(), source: "self_backup" });
@@ -29,7 +29,7 @@ test("A withdrawal is quoted for the notes it selects, however its fee moves the
     asked.push([operation, suiteId, shards]);
     return { operation, feeAmt: feeOf(suiteId, shards, operation === "exit" ? 114_332n : 620_322n), feeDest: "gw", quoteId: `${operation}|${suiteId}|${shards}`, expiresAtMs: 60_000, quotedAtMs: 0 };
   };
-  const base = { mint: WSOL_MINT, poolPauseState: 0, isDirect: false, countNewShards };
+  const base = { mint: WSOL_MINT, assetId, poolPauseState: 0, isDirect: false, countNewShards };
   const three = [note(100_100_000n, 1, 0), note(3_569_122n, 2, 1), note(107_814_254n, 3, 2)];
   const plan = await resolveWithdrawalPlan({ ...base, targetAmt: 100_000_000n, notes: three, fetchQuote: quoting([]) });
   const spent = plan.plan.selection.selected;
@@ -152,7 +152,7 @@ const withdrawing = (refuses = () => false) => async (operation, suiteId, shards
   if (refuses(operation, suiteId, shards)) throw Object.assign(new Error("DAILY_BUDGET_REACHED"), { code: "DAILY_BUDGET_REACHED" });
   return { operation, feeAmt: feeOf(suiteId, shards, operation === "exit" ? 114_332n : 620_322n), feeDest: "gw", quoteId: `${operation}|${suiteId}|${shards}` };
 };
-const withdraw = (over) => resolveWithdrawalPlan({ mint: WSOL_MINT, poolPauseState: 0, isDirect: false, countNewShards, fetchQuote: withdrawing(), ...over });
+const withdraw = (over) => resolveWithdrawalPlan({ mint: WSOL_MINT, assetId, poolPauseState: 0, isDirect: false, countNewShards, fetchQuote: withdrawing(), ...over });
 
 test("A withdrawal without an amount pays out the most that one or two notes can", async () => {
   for (const poolPauseState of [0, 1]) {

@@ -21,8 +21,8 @@ const SNIPPETS: Record<LangId, { label: string; install: string; file: string; c
     install: "pnpm add @audren-xyz/sdk",
     file: "quickstart.ts",
     code: `import {
-  AudrenWallet, RedundantForestClient, SUITE_1IN_UNION, WSOL_MINT,
-  deriveAssetId, digestFromSeed, sealSelfBackupRandom,
+  AudrenWallet, RedundantForestClient, SUITE_1IN_UNION,
+  deriveNativeSolAssetId, digestFromSeed, sealSelfBackupRandom,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 
@@ -33,7 +33,7 @@ const bob = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 console.log("Shareable address:", alice.fullAddress());
 
 // 2. Append a note to the shared pool and generate a browser proof (0 B proving-key download)
-const assetId = deriveAssetId(WSOL_MINT);
+const assetId = deriveNativeSolAssetId(); // a token: deriveAssetId(mint, decimals)
 const dep = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 2_000_000_000n, assetId);
 const forest = new RedundantForestClient();
 const pos = forest.append(dep.cm);
@@ -61,38 +61,47 @@ console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFi
   },
   rust: {
     label: "Rust",
-    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }\naudren-core = { git = "https://github.com/audren-xyz/audren.git" }\naudren-stark-core = { git = "https://github.com/audren-xyz/audren.git" }',
+    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }',
     file: "main.rs",
-    code: `use audren_client::{sign_card_tap, AudrenWallet};
-use audren_core::ASSET_SPL_TOKEN;
-use audren_stark_core::sha_backend::HostSha256;
-use audren_stark_core::wallet::card_pq::{verify_card_sig, verify_card_reclaim_sig};
+    code: `use audren_client::audren_core::{ASSET_SPL_TOKEN, CLUSTER_ID_MAINNET, DEFAULT_PROGRAM_ID};
+use audren_client::audren_stark_core::sha_backend::HostSha256;
+use audren_client::audren_stark_core::wallet::card_pq::{verify_card_reclaim_sig, verify_card_sig};
+use audren_client::{AudrenWallet, CardTap, CardTerms};
 
 fn main() {
     // Example seed only — generate CSPRNG 32-byte seeds for real funds!
-    let master_seed = [0x42u8; 32];
-    let alice = AudrenWallet::from_seed(master_seed);
+    let alice = AudrenWallet::from_seed([0x42u8; 32]);
     println!("Full address: {}", alice.full_address());
 
-    // Derive 1,024-tap Everyday Spending Card #0 (use ASSET_SPL_TOKEN = 1 or ASSET_TOKEN_2022 = 2)
-    let mint = [0x11u8; 32];
-    let reclaim_dest = [0x22u8; 32];
-    // The last argument is the tap counter your app stored durably for this card (0 for a new card).
-    let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &mint, &reclaim_dest, 216_000, 0);
-    let card_pda = [0x33u8; 32];
-    let recipient = [0x44u8; 32];
-    let expiry_slot = 500_000_000u64; // set to current_slot + 150 from Solana RPC
+    // A new 1,024-tap Spending Card with a random number. The seed finds it again on Solana.
+    // Its terms are fixed for good and bound by every signature, so nothing signed here is valid on another cluster.
+    let mut card = alice.new_spending_card(&CardTerms {
+        program_id: &DEFAULT_PROGRAM_ID,
+        cluster_id: &CLUSTER_ID_MAINNET, // CLUSTER_ID_DEVNET on Devnet
+        asset_kind: ASSET_SPL_TOKEN,     // or ASSET_NATIVE_SOL with a zero mint, or ASSET_TOKEN_2022
+        mint: &[0x11u8; 32],
+        reclaim_dest: &[0x22u8; 32],
+        inactivity_slots: 216_000,
+    }).expect("new card");
+    println!("Card address: {}", card.address());
+
     // One leaf signs exactly one payment: the closure receives leaf_idx + 1 and must store it durably
     // before it returns. When fee == 0 and bind_payer (flags & 2) == 0, relayer MUST be all-zero on-chain!
-    let proof = sign_card_tap(
-        &mut card, &card_pda, 0, &recipient, &[0u8; 32],
-        5_000_000, 0, 0, expiry_slot, |next| -> Result<(), ()> { let _ = next; Ok(()) },
-    ).expect("tap < 1024");
-    assert!(verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, expiry_slot, &recipient, &[0u8; 32], 5_000_000, 0, 0, &proof).is_ok());
+    let tap = CardTap {
+        leaf_idx: card.next_tap(),
+        expiry_slot: 500_000_000, // set to current_slot + 150 from Solana RPC
+        recipient: &[0x44u8; 32],
+        relayer: &[0u8; 32],
+        amount: 5_000_000,
+        fee: 0,
+        flags: 0,
+    };
+    let proof = card.sign_tap(&tap, |next| -> Result<(), ()> { let _ = next; Ok(()) }).expect("tap < 1024");
+    assert!(verify_card_sig(HostSha256, card.card_id(), card.config_hash(), card.wots_root(), &tap, &proof).is_ok());
 
-    // Deterministic stateless 576 B cold-seed reclaim
-    let reclaim_sig = card.sign_reclaim(HostSha256, &card_pda, &reclaim_dest);
-    assert!(verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &reclaim_dest, &reclaim_sig).is_ok());
+    // Deterministic stateless 576 B cold-seed reclaim, always to the Card's own reclaim_dest
+    let sig = card.sign_reclaim();
+    assert!(verify_card_reclaim_sig(HostSha256, card.card_id(), card.config_hash(), card.recovery_root(), card.reclaim_dest(), &sig).is_ok());
 }`,
   },
   swift: {
@@ -112,23 +121,21 @@ func quickstart(
     let wallet = try audrenWalletFromSeed(masterSeed: masterSeedData)
     print("Full address:", wallet.fullAddress)
 
-    // Sign a single-transaction tap on Everyday Spending Card #0 (assetKind: 0 = SOL, 1 = SPL, 2 = Token-2022)
-    let _ = try audrenCardDerive(
-        programId: "${AUDREN.programId}", masterSeed: masterSeedData,
-        cardNonce: 0, assetKind: 1, mintBytes: mintData,
+    // assetKind: 0 = SOL, 1 = SPL, 2 = Token-2022. These terms are part of the card's address.
+    let terms = FfiCardTerms(
+        programId: "${AUDREN.programId}", cluster: "mainnet-beta",
+        assetKind: 1, mintBytes: mintData,
         reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000
     )
+    // A new card gets a random number. audrenFindSpendingCards finds the card again from the seed.
+    let card = try audrenCardDerive(masterSeed: masterSeedData, terms: terms)
     // persistedNextTap is the tap counter your app stored durably for this card: store leafIdx + 1 before
     // sending the tap, because one leaf signs exactly one payment.
-    // Pass relayer: nil when fee == 0 and flags == 0 (or pass relayerPubkey when fee > 0 or bind_payer flag is set)
-    let _ = try audrenCardSignTap(
-        programId: "${AUDREN.programId}", masterSeed: masterSeedData,
-        cardNonce: 0, assetKind: 1, mintBytes: mintData,
-        reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000,
-        persistedNextTap: 0,
-        leafIdx: 0, recipient: merchantAtaPubkey, relayer: nil,
-        amount: 5_000_000, fee: 0, flags: 0, expirySlot: currentSlot + 150
+    let tap = FfiCardTap(leafIdx: 0, recipient: merchantAtaPubkey, amount: 5_000_000, expirySlot: currentSlot + 150)
+    let proof = try audrenCardSignTap(
+        masterSeed: masterSeedData, cardNumber: card.cardNumber, terms: terms, persistedNextTap: 0, tap: tap
     )
+    print("Card:", card.cardPda, "signature bytes:", proof.count)
 }`,
   },
   kotlin: {
@@ -147,21 +154,19 @@ fun quickstart(
     val wallet = audrenWalletFromSeed(masterSeed)
     println("Full address: \${wallet.fullAddress}")
 
-    // Sign a single-transaction tap on Everyday Spending Card #0 (assetKind: 0u = SOL, 1u = SPL, 2u = Token-2022)
-    val card = audrenCardDerive(
-        "${AUDREN.programId}", masterSeed, 0uL, 1u,
-        mintBytes, reclaimDestPubkey, 432_000uL
+    // assetKind: 0u = SOL, 1u = SPL, 2u = Token-2022. These terms are part of the card's address.
+    val terms = FfiCardTerms(
+        programId = "${AUDREN.programId}", cluster = "mainnet-beta",
+        assetKind = 1u, mintBytes = mintBytes,
+        reclaimDest = reclaimDestPubkey, inactivitySlots = 432_000uL,
     )
-    // The two values after inactivitySlots are persistedNextTap (the tap counter your app stored durably for
-    // this card) and leafIdx: store leafIdx + 1 before sending the tap, because one leaf signs exactly one payment.
-    // Pass relayer = null when fee == 0 and flags == 0 (or pass relayerPubkey when fee > 0 or bind_payer flag is set)
-    val tapProof = audrenCardSignTap(
-        "${AUDREN.programId}", masterSeed, 0uL, 1u,
-        mintBytes, reclaimDestPubkey, 432_000uL,
-        0u, 0u, merchantAtaPubkey, null,
-        5_000_000uL, 0uL, 0u, currentSlot + 150uL
-    )
-    check(card.cardPda.isNotEmpty() && tapProof.isNotEmpty())
+    // A new card gets a random number. audrenFindSpendingCards finds the card again from the seed.
+    val card = audrenCardDerive(masterSeed, terms)
+    // persistedNextTap is the tap counter your app stored durably for this card: store leafIdx + 1 before
+    // sending the tap, because one leaf signs exactly one payment.
+    val tap = FfiCardTap(leafIdx = 0u, recipient = merchantAtaPubkey, amount = 5_000_000uL, expirySlot = currentSlot + 150uL)
+    val proof = audrenCardSignTap(masterSeed, card.cardNumber, terms, persistedNextTap = 0u, tap = tap)
+    println("Card: \${card.cardPda}, signature bytes: \${proof.size}")
 }`,
   },
   cpi: {
@@ -198,7 +203,7 @@ pub fn shield_from_program(
     install: "Zero Audren SDK & Zero Gateway — standard Solana RPC + published Anchor/Codama IDLs",
     file: "raw-solana.mjs",
     code: `// Talk directly to Audren on Solana without the Audren SDK or a gateway.
-// Instruction tags (0x01..=0x16), 19 PDA seeds, and 16 account layouts are published in
+// Instruction tags (0x01..=0x17), 19 PDA seeds, and 16 account layouts are published in
 // idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md;
 // canonical byte-field offsets live in crates/audren-core/src/lib.rs.
 
@@ -218,12 +223,12 @@ const res = await fetch("https://api.mainnet-beta.solana.com", {
 });
 const { result } = await res.json();
 const pool = Buffer.from(result.value.data[0], "base64");
-console.log("Magic:", pool.subarray(0, 8).toString("ascii")); // "AUDRMSP1"
+console.log("Magic:", pool.subarray(0, 8).toString("ascii")); // "AUDRMSP2"
 console.log("Notes (next_seq):", pool.readUInt32LE(16));
 console.log("Nullifiers (nf_count):", pool.readUInt32LE(32));
 
 // 2. Encode raw 0x0B InitLeafPage (epoch=0, page_id=1) with zero external packages:
-const bump = 255; // canonical PDA bump for ["audren_leaf", epoch=0, page_id=1]
+const bump = 255; // canonical PDA bump for ["audren2_leaf", epoch=0, page_id=1]
 const initLeafData = Buffer.alloc(10);
 initLeafData[0] = 0x0b;           // tag: InitLeafPage
 initLeafData.writeUInt32LE(0, 1); // epoch: u32 LE
@@ -398,9 +403,9 @@ export function DevelopersExperience() {
                     <td className={s.tableLead}>Shielded Vault &amp; Private Send</td>
                     <td>
                       <code>AudrenWallet</code> · <code>ixDepositMasp</code> · <code>ixSpendMasp</code> ·{" "}
-                      <code>sendStealthXwingSeedRecoverable</code> · <code>ContactChannel</code>
+                      <code>lookupReceivingKeys</code> · <code>sendFirstContact</code> · <code>ContactChannel</code>
                     </td>
-                    <td><code>0x02</code> · <code>0x03</code> · <code>0x04</code> · <code>0x13</code>–<code>0x14</code></td>
+                    <td><code>0x02</code> · <code>0x03</code> · <code>0x04</code> · <code>0x06</code> · <code>0x13</code>–<code>0x14</code></td>
                     <td>
                       <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/quickstart.mjs`} target="_blank" rel="noreferrer">
                         quickstart.mjs
@@ -466,7 +471,7 @@ export function DevelopersExperience() {
                     <td className={s.tableLead}>Scoped View Keys &amp; Proof Permissions</td>
                     <td>
                       <code>encodeTxViewKey</code> (<code>audtx1…</code>) · <code>createSelectiveDisclosureBundle</code> ·{" "}
-                      <code>verifyAudrenDisclosure</code> · <code>WalletPermissionController</code>
+                      <code>proveFvk</code> · <code>verifyAudrenDisclosure</code> · <code>WalletPermissionController</code>
                     </td>
                     <td><code>0 TX</code> (direct RPC verify)</td>
                     <td>
@@ -508,7 +513,7 @@ export function DevelopersExperience() {
                 <span className={s.cellIndex}>Single-File Agent Reference</span>
                 <h3><code>/llms-full.txt</code></h3>
                 <p className={s.cellLead}>
-                  All 22 opcodes, 19 PDA seeds, 16 account magics, 41 error codes, byte offsets, copy-paste SDK/Zero-SDK
+                  All 23 opcodes, 19 PDA seeds, 16 account magics, 43 error codes, byte offsets, copy-paste SDK/Zero-SDK
                   recipes, and fail-closed guardrails in one file.
                 </p>
                 <div style={{ marginTop: 10 }}>
@@ -606,14 +611,14 @@ export function DevelopersExperience() {
                   <a href={`${AUDREN.githubCore}/blob/main/idl/audren.anchor.json`} target="_blank" rel="noreferrer">
                     <code>audren.anchor.json</code>
                   </a>{" "}
-                  (all 22 instructions, 16 accounts, and 41 errors).
+                  (all 23 instructions, 16 accounts, and 43 errors).
                 </p>
               </article>
               <article className={s.ledgerCell}>
                 <span className={s.cellIndex}>One-Call Recovery, Docs &amp; AI Agents</span>
                 <h3>Portfolio Discovery, <code>llms.txt</code> &amp; Examples</h3>
                 <p className={s.cellLead}>
-                  Recover Vault balances, active Spending Cards (within the scanned nonce window), outbound Claim
+                  Recover Vault balances, active Spending Cards, outbound Claim
                   Links, open DeFi escrows (matched locally with zero nullifiers sent to RPC), and incoming Contact
                   Channels from one 32-byte seed via <code>recoverWalletPortfolio</code> (plus per-recipient outgoing
                   channel recovery via <code>recoverOutgoingContactChannel</code>, or raw Solana RPC with zero SDK). Read

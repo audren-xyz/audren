@@ -980,8 +980,6 @@ const TOKEN_PROGRAM_IDS = new Set([
 const MAX_ACCOUNT_SPACE = 10 * 1024 * 1024;
 /** Signatures per `getSignatureStatuses` call: the most one gateway relay reports. */
 const MAX_SIGNATURE_STATUSES = 64;
-/** Signatures per `getSignaturesForAddress` call. */
-const MAX_SIGNATURES_LISTED = 25;
 
 type Json = Record<string, unknown>;
 
@@ -1054,6 +1052,8 @@ function isSwapTestRun(p: unknown[]): boolean {
  * account read and the send alone, and no option that makes the upstream do more work than the method needs.
  */
 const RPC_PARAM_RULES: Record<string, (p: unknown[]) => boolean> = {
+  // The wallet compares it with the network it shows before it uses this endpoint.
+  getGenesisHash: (p) => p.length === 0,
   getAccountInfo: (p) =>
     p.length === 2 && typeof p[0] === "string" && BASE58_PUBKEY_RE.test(p[0]) && validConfig(p[1], ACCOUNT_READ_KEYS, true),
   getMultipleAccounts: (p) =>
@@ -1096,17 +1096,6 @@ const RPC_PARAM_RULES: Record<string, (p: unknown[]) => boolean> = {
     p[0].length <= MAX_SIGNATURE_STATUSES &&
     p[0].every((sig) => typeof sig === "string" && BASE58_SIGNATURE_RE.test(sig)) &&
     validConfig(p[1], ["searchTransactionHistory"], false),
-  // The wallet checks that a recipient's own Solana wallet signed their directory entry: it lists the newest
-  // transactions of that entry and reads a few of them.
-  getSignaturesForAddress: (p) =>
-    p.length === 2 &&
-    typeof p[0] === "string" &&
-    BASE58_PUBKEY_RE.test(p[0]) &&
-    isPlainObject(p[1]) &&
-    p[1].encoding === undefined &&
-    isUint(p[1].limit, MAX_SIGNATURES_LISTED) &&
-    p[1].limit > 0 &&
-    validConfig(p[1], ["limit", "commitment"], false),
   getTransaction: (p) =>
     p.length === 2 &&
     typeof p[0] === "string" &&
@@ -1139,24 +1128,22 @@ function shortBase58ByteLength(text: string): number | null {
 
 /**
  * The three live-account scans the app runs. Each is identified by its `(dataSize, magic at offset
- * 0)` pair, because sizes are shared between kinds. `prefixOffset` is where a hash-distributed field
+ * 0)` pair, because other accounts can have the same size. `prefixOffset` is where a hash-distributed field
  * of the account starts: a card's config hash (computed by the program, so a card's creator cannot
  * choose it), a ticket's nullifier, a vault's mint. A scan may be narrowed to accounts whose field
  * begins with a given 1..4-byte prefix, which lets a client that can no longer fit the whole kind in
  * one response read it as a fixed set of ranges that does not depend on what the wallet holds.
- * `pubkeyOffset` is the one further `memcmp` a kind accepts (a card's reclaim destination).
  */
-const SCOPED_DISCOVERY_KINDS: ReadonlyArray<{ dataSize: number; magic: string; prefixOffset: number; pubkeyOffset?: number }> = [
-  { dataSize: 288, magic: "Bvp8mj7wjb6", prefixOffset: 256, pubkeyOffset: 176 }, // Spending Cards, base58("AUDRCRD1")
-  { dataSize: 480, magic: "Bvp8mjZ7CE4", prefixOffset: 56 }, // Heavy-DeFi escrow tickets, base58("AUDRTKT1")
-  { dataSize: 288, magic: "Bvp8mjc5WGg", prefixOffset: 32 }, // Registered asset vaults, base58("AUDRVLT1")
+const SCOPED_DISCOVERY_KINDS: ReadonlyArray<{ dataSize: number; magic: string; prefixOffset: number }> = [
+  { dataSize: 304, magic: "Bvp8mj7wjb7", prefixOffset: 256 }, // Spending Cards, base58("AUDRCRD2")
+  { dataSize: 544, magic: "Bvp8mjZ7CE5", prefixOffset: 56 }, // Heavy-DeFi escrow tickets, base58("AUDRTKT2")
+  { dataSize: 288, magic: "Bvp8mjc5WGh", prefixOffset: 32 }, // Registered asset vaults, base58("AUDRVLT2")
 ];
 
 /**
  * Whether a `getProgramAccounts` call is one of the scoped discovery scans: the canonical program,
  * base64 encoding, and exactly a `dataSize` filter and the kind's magic at offset 0, optionally with
- * the kind's prefix filter and its pubkey filter, each at most once. A `memcmp` carries `offset` and
- * `bytes` only. Every other `getProgramAccounts` call is refused with HTTP 403.
+ * the kind's prefix filter once. A `memcmp` carries `offset` and `bytes` only. Every other `getProgramAccounts` call is refused with HTTP 403.
  */
 function isAllowedScopedProgramAccounts(item: unknown): boolean {
   if (!isPlainObject(item)) return false;
@@ -1168,7 +1155,7 @@ function isAllowedScopedProgramAccounts(item: unknown): boolean {
   }
   if (cfg.encoding !== "base64") return false;
   if (cfg.commitment !== undefined && (typeof cfg.commitment !== "string" || !ALLOWED_COMMITMENTS.has(cfg.commitment))) return false;
-  if (!Array.isArray(cfg.filters) || cfg.filters.length < 2 || cfg.filters.length > 4) return false;
+  if (!Array.isArray(cfg.filters) || cfg.filters.length < 2 || cfg.filters.length > 3) return false;
 
   let dataSize: number | null = null;
   const memcmpAt = new Map<number, string>();
@@ -1193,14 +1180,8 @@ function isAllowedScopedProgramAccounts(item: unknown): boolean {
   if (!kind) return false;
   for (const [offset, bytes] of memcmpAt) {
     if (offset === 0) continue;
-    if (offset === kind.prefixOffset) {
-      const length = shortBase58ByteLength(bytes);
-      if (length === null || length < 1 || length > MAX_SCAN_PREFIX_BYTES) return false;
-    } else if (offset === kind.pubkeyOffset) {
-      if (!BASE58_PUBKEY_RE.test(bytes)) return false;
-    } else {
-      return false;
-    }
+    const length = offset === kind.prefixOffset ? shortBase58ByteLength(bytes) : null;
+    if (length === null || length < 1 || length > MAX_SCAN_PREFIX_BYTES) return false;
   }
   return true;
 }

@@ -4,7 +4,7 @@ import test from "node:test";
 import { SUITE_1IN_UNION, USDC_MINT, deriveAssetId, zeroDigest } from "@audren-xyz/sdk";
 const { feeBasisLabel, resolveSpendFeeQuote } = await loadLib("withdrawal-plan");
 
-const assetId = deriveAssetId(USDC_MINT);
+const assetId = deriveAssetId(USDC_MINT, 6, 0);
 const note = (amount, globalPos) => ({ globalPos, assetId, amount, rho: zeroDigest(), cm: zeroDigest(), source: "self_backup" });
 const selectedNotes = ({ selection }) => (selection.ok ? selection.selected.length : null);
 const quoting = (fee) => async () => ({ totalFeeAtomic: String(fee) });

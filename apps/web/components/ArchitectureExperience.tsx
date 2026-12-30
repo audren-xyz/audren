@@ -10,13 +10,14 @@ import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
   { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "5.4k–5.8k CU", pct: 0.4, note: "6-slot active-peaks ring · a pinned snapshot stays provable until later pins evict it" },
+  { name: "0x17 FoldNullifiers (one waiting nullifier · Depth-30 IMT)", cu: "~20k CU", pct: 1.4, note: "Permissionless · moves a nullifier from a shard's log into its tree" },
   { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "42k–74k CU", pct: 5.3, note: "Single tx today & w/ ML-DSA-44 · 889M pool" },
-  { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "45k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
-  { name: "0x12 CardSwap (WOTS+ DEX Swap / Atomic Re-Shield)", cu: "55k–138k CU", pct: 9.9, note: "Single tx · ~1.26M–1.34M CU free for any compatible Solana DEX/CPI route (SPL/T22)" },
-  { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "53k–99k CU", pct: 7.0, note: "~1.3M CU free for multi-hop DeFi routes" },
-  { name: "0x14 FinishResumableSpend (2-in TX B · 2× Depth-30 IMT)", cu: "819k–848k CU", pct: 60.6, note: "552k CU headroom · closes ProofState & ProofBuf (100% rent refund)" },
-  { name: "0x13 StartResumableSpend (2-in TX A · SUITE_2IN_UNION)", cu: "1,156k–1,164k CU", pct: 83.2, note: "236k CU headroom · zero-conjecture 18.3 KB proof" },
-  { name: "0x04 SpendMasp (1-in SUITE_1IN_UNION · Depth-30 IMT)", cu: "1,222k–1,271k CU", pct: 90.8, note: "129k–178k CU headroom · zero-conjecture 15.1 KB" },
+  { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "~50k CU", pct: 3.6, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
+  { name: "0x12 CardSwap (WOTS+ DEX Swap / Atomic Re-Shield)", cu: "58k–138k CU", pct: 9.9, note: "Single tx · ~1.26M–1.34M CU free for any compatible Solana DEX/CPI route (SPL/T22)" },
+  { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "61k–99k CU", pct: 7.0, note: "~1.3M CU free for multi-hop DeFi routes" },
+  { name: "0x14 FinishResumableSpend (2-in TX B · 2× Depth-30 IMT)", cu: "812k–846k CU", pct: 60.4, note: "554k CU headroom · closes ProofState & ProofBuf (100% rent refund)" },
+  { name: "0x13 StartResumableSpend (2-in TX A · SUITE_2IN_UNION)", cu: "1,159k–1,163k CU", pct: 83.1, note: "237k CU headroom · zero-conjecture 18.3 KB proof" },
+  { name: "0x04 SpendMasp (1-in SUITE_1IN_UNION · Depth-30 IMT)", cu: "1,214k–1,260k CU", pct: 90.0, note: "140k–186k CU headroom · zero-conjecture 15.1 KB" },
 ] as const;
 
 export function ArchitectureExperience() {
@@ -108,8 +109,11 @@ export function ArchitectureExperience() {
               typical). A proof survives a larger deposit burst only if its exact snapshot was pinned in the 6-slot{" "}
               <code>CheckpointRing</code> (<code>0x16 PinCheckpoint</code>) and later pins have not evicted that entry;
               otherwise the sender re-proves, with no funds at risk. Every spend appends its nullifier(s) to a lazy-auto-init
-              sequential <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to
-              rebuild all 256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
+              sequential <code>NullifierPage</code> (<code>AUDRNFP2</code>), allowing stateless wallets and gateways to
+              rebuild all {AUDREN.imtShards} Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer. Each{" "}
+              <code>ImtShard</code> keeps its last 32 roots and a log of its last 32 claims, so a witness stays valid while up to
+              31 other spends land in the same shard; a nullifier that waits in the log counts as spent at once and moves into
+              the tree via <code>0x17 FoldNullifiers</code>.{" "}
               The escalation-only <code>guardian</code> is strictly capped at instant <code>PAUSE_SOFT (1)</code> (which blocks new private
               mints while keeping full public exits via <code>0x04 SpendMasp</code> or <code>0x13/0x14</code> with zero private change open within
               per-asset <code>VaultGuard</code> limits; a note larger than its mint’s per-instruction cap cannot exit whole during a soft
@@ -231,7 +235,7 @@ export function ArchitectureExperience() {
               <h2>Canonical On-Chain Accounts ({ACCOUNTS.length} Layouts).</h2>
               <p>
                 Every account begins with an 8-byte <code>AUDR*</code> magic discriminator, uses deterministic{" "}
-                <code>audren_*</code> PDA seeds, and fits cleanly inside Solana’s CPI allocation boundaries.
+                <code>audren2_*</code> PDA seeds, and fits cleanly inside Solana’s CPI allocation boundaries.
               </p>
             </div>
             <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Canonical on-chain accounts">
@@ -261,11 +265,11 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* 22 INSTRUCTIONS */}
+        {/* INSTRUCTIONS */}
         <section className={s.sectionAlt} id="instructions">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Complete Instruction Set ({INSTRUCTIONS.length} Tags · 0x01–0x16).</h2>
+              <h2>Complete Instruction Set ({INSTRUCTIONS.length} Tags · 0x01–0x17).</h2>
               <p>Unrecognized instruction tags fail closed with <code>BadInstruction (7101)</code>.</p>
             </div>
             <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Complete instruction set">

@@ -9,11 +9,11 @@ import type { ClusterId } from "./demo-types";
 
 /** Both ways to retire a Card must go through the same review. The parent
  * remounts this form when the selected Card or its terms change. */
-export function CardReclaim({ card, asset, cluster, nonce, disabled, canReplace, onConfirm }: {
+export function CardReclaim({ card, asset, cluster, name, disabled, canReplace, onConfirm }: {
   card: ReviewedCard & { balance: bigint; rent: bigint | null; retainedRent: bigint | null };
   asset: DiscoveredAsset;
   cluster: ClusterId;
-  nonce: number;
+  name: string;
   disabled: boolean;
   canReplace: boolean;
   /** Gets the Card this review showed, so that exactly this one is closed. */
@@ -55,7 +55,7 @@ export function CardReclaim({ card, asset, cluster, nonce, disabled, canReplace,
         <section ref={panel} tabIndex={-1} aria-labelledby="close-card-title" onKeyDown={(event) => {
           if (event.key === "Escape" && !disabled) cancel();
         }}>
-          <strong id="close-card-title">Close Card #{nonce} permanently?</strong>
+          <strong id="close-card-title">Close {name} permanently?</strong>
           <p className="card-reclaim-amount">
             {estimate ? "Estimated return" : "Card balance"}
             <strong>{formatBalance(estimate?.net ?? card.balance, asset.decimals)} {symbol}</strong>

@@ -5,6 +5,7 @@ import {
   ASSET_KIND,
   CARD_FLAGS,
   DEFAULT_PROGRAM_ID,
+  NATIVE_SOL_ASSET,
   PAUSE_STATE,
   SOLANA_TX_V1_MAX_SIZE,
   SPL_TOKEN_PROGRAM_ID,
@@ -79,7 +80,7 @@ test("Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,09
   }
 });
 
-test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL CardPay fits <= 4,096 B, T22 CardReclaim sets writable mint, Bearer links take 32-byte mint", () => {
+test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL CardPay fits <= 4,096 B, T22 CardReclaim sets writable mint, Bearer links take a token with its decimals", () => {
   const { signer: payer } = generateEd25519Signer();
   const { signer: other } = generateEd25519Signer();
   const buf = proofBufPda(DEFAULT_PROGRAM_ID, payer.publicKey, 1n).address;
@@ -101,7 +102,7 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
     pubAmount: 100_000n,
     relayerFee: 0n,
     assetKind: ASSET_KIND.SPL_TOKEN,
-    assetId: deriveAssetId(USDC_MINT),
+    assetId: deriveAssetId(USDC_MINT, 6, 0),
     mint: USDC_MINT,
     tokenProg: SPL_TOKEN_PROGRAM_ID,
     recipient: other.publicKey,
@@ -122,7 +123,7 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
     nf2,
     pubAmount: 100_000n,
     relayerFee: 0n,
-    assetId: deriveAssetId(USDC_MINT),
+    assetId: deriveAssetId(USDC_MINT, 6, 0),
     recipient: other.publicKey,
     proofBuf: buf,
   });
@@ -142,7 +143,7 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
     pubAmount: 100_000n,
     relayerFee: 0n,
     assetKind: ASSET_KIND.SPL_TOKEN,
-    assetId: deriveAssetId(USDC_MINT),
+    assetId: deriveAssetId(USDC_MINT, 6, 0),
     mint: USDC_MINT,
     tokenProg: SPL_TOKEN_PROGRAM_ID,
     recipient: other.publicKey,
@@ -166,16 +167,18 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
     expirySlot: 500_000_000n,
     refundLeftover: true,
     nRouter: 4,
-    srcAssetId: deriveAssetId(USDC_MINT),
+    srcAssetId: deriveAssetId(USDC_MINT, 6, 0),
     srcMint: USDC_MINT,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: other.publicKey,
     escrowDstAta: other.publicKey,
-    dstAssetId: deriveAssetId(WSOL_MINT),
+    dstAssetId: deriveAssetId(WSOL_MINT, 9, 0),
     routerProg: other.publicKey,
     routerIxHash: new Uint8Array(32).fill(3),
     routerAccsHash: new Uint8Array(32).fill(4),
     recBundle: new Uint8Array(146).fill(5),
+    escrowSalt: new Uint8Array(32).fill(6),
+    cancelHash: new Uint8Array(32).fill(7),
     proofBuf: { address: buf, autoClose: true },
     proofInline: new Uint8Array(0),
   });
@@ -223,9 +226,9 @@ test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL Car
   const mintMeta = reclaimT22.keys.find((k) => k.pubkey === USDC_MINT);
   assert.ok(mintMeta && mintMeta.isWritable, "Token-2022 CardReclaim mint must default to writable");
 
-  // Bearer claim link accepts both Native SOL pseudo-mint and SPL mint cleanly
-  const bSol = createBearerClaimLink("11111111111111111111111111111111");
-  const bUsdc = createBearerClaimLink(USDC_MINT);
+  // Bearer claim links take native SOL and SPL tokens
+  const bSol = createBearerClaimLink(NATIVE_SOL_ASSET);
+  const bUsdc = createBearerClaimLink({ mint: USDC_MINT, decimals: 6 });
   assert.ok(bSol.link.startsWith("audb1") && bUsdc.link.startsWith("audb1"));
 });
 
@@ -245,6 +248,7 @@ test("2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), an
   const quotedSuites1 = [];
   const plan2 = await resolveWithdrawalPlan({
     mint: SYSTEM_PROGRAM_ID,
+    assetId: solAsset,
     targetAmt: 1_500_000n,
     notes: [makeNote(0, 1_000_000n), makeNote(1, 500_000n)],
     poolPauseState: PAUSE_STATE.LIVE,
@@ -268,6 +272,7 @@ test("2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), an
   const quotedSuites2 = [];
   const planBump = await resolveWithdrawalPlan({
     mint: SYSTEM_PROGRAM_ID,
+    assetId: solAsset,
     targetAmt: 950_000n, // fits in 1_000_000n alone, but 950_000 + 120_048 > 1_000_000 -> bumps to 2 notes!
     notes: [makeNote(0, 1_000_000n), makeNote(1, 800_000n)],
     poolPauseState: PAUSE_STATE.LIVE,

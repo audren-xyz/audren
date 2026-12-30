@@ -1,16 +1,13 @@
 import {
-  SYSTEM_PROGRAM_ID,
   bytesEqual,
   deriveDefiEphemeralRandom,
   digestEqual,
   openDefiDynMemo,
-  parseAssetVault,
   sealSelfBackupRandom,
   type AssetIdKb,
   type AudrenLedgerState,
   type AudrenWallet,
   type DigestKb,
-  type ParsedAssetVault,
   type ixDepositMasp,
 } from "@audren-xyz/sdk";
 
@@ -61,22 +58,4 @@ export function shieldNote(
       return null;
     },
   };
-}
-
-/**
- * The vault a deposit of this token goes to, or `null` when it does not exist yet. A vault that holds another mint
- * or counts in other decimals than the token on screen would turn the entered amount into a different one.
- */
-export function vaultForDeposit(
-  info: Uint8Array | null | undefined,
-  asset: { mint: string; decimals: number; isNativeSol?: boolean },
-): ParsedAssetVault | null {
-  if (!info) return null;
-  const vault = parseAssetVault(info);
-  if (vault.mintKey !== (asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint) || vault.decimals !== asset.decimals) {
-    throw new Error(
-      "Nothing was shielded. The Vault on Solana does not describe this token the way your wallet shows it. Refresh your Vault, and do not deposit this token while the message stays.",
-    );
-  }
-  return vault;
 }

@@ -26,7 +26,7 @@ export interface WalletStorage extends Storage {
   hasEntry(name: string): boolean;
 }
 
-const WALLET_SCOPE_PREFIX = "audren_wallet:";
+const WALLET_SCOPE_PREFIX = "audren_wallet_v2:";
 
 const WALLET_ID = /^[0-9a-f]{64}$/;
 

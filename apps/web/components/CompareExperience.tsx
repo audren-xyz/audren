@@ -84,7 +84,7 @@ const COMPARE_ROWS = [
     audren: {
       label: "Recovery seed",
       tone: "hidden" as const,
-      note: "Your recovery seed restores vault balances from Solana. An encrypted backup also saves outgoing contact channels and card counters.",
+      note: "Your recovery seed restores vault balances from Solana. An encrypted backup also saves your contacts and card counters.",
     },
   },
   {

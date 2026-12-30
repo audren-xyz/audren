@@ -11,10 +11,11 @@ import {
   ASSET_KIND,
   AudrenLedgerState,
   AudrenWallet,
-  CARD_ACCOUNT_SIZE,
+  CLUSTER_ID_MAINNET,
   COMPACT_MEMO_ENTRY,
   COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
+  DOM_MEMO_CHAIN,
   FOREST_SUBTREES,
   ImtClient,
   LEAF_PAGE_HDR,
@@ -25,12 +26,18 @@ import {
   MASP_ROOTS_OFF,
   MEMO_FLAG,
   PAUSE_STATE,
+  POOL_CFG_AUTH_MEMO_COUNT_OFF,
+  POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_AUTH_VERSION_V1,
+  POOL_CFG_CLUSTER_ID_OFF,
+  POOL_CFG_MEMO_HEAD_OFF,
   POOL_CONFIG_SIZE,
   PqSpendingCard,
   RedundantForestClient,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
+  SYSTEM_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
   associatedTokenAddress,
@@ -38,23 +45,17 @@ import {
   base58Encode,
   buildCreateAtaIdempotentIx,
   cardAtaPda,
-  cardPda,
-  clusterCardNonceOffset,
-  computeCardConfigHash,
+  computeHistoryChainStep,
   deriveAssetId,
-  deriveCardId,
-  deriveCardSeedsFromMaster,
   digestToBytes,
   generateEd25519Signer,
   ixCardReclaim,
   ixInitSpendingCard,
-  parseCardState,
   sealSelfBackupRandom,
   utf8,
   zeroDigest,
 } from "@audren-xyz/sdk";
 const {
-  DIRECT_BURNER_CLEAR_PREFIX,
   DIRECT_BURNER_COOLDOWN_MS,
   UNKNOWN_EXPIRY_BLOCKS,
   UNKNOWN_EXPIRY_WAIT_MS,
@@ -71,7 +72,6 @@ const {
   safelyClearEmptyDirectBurner,
 } = await loadLib("direct-recovery");
 const {
-  CARD_PROVENANCE_PREFIX,
   CARD_TAP_FLOOR_PREFIX,
   WALLET_RESTORE_GEN_KEY,
   advanceWalletRestoreGeneration,
@@ -79,7 +79,7 @@ const {
   canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
   evaluateCardTapEligibility,
-  exportCardTapFloorsStrict,
+  exportCardTapFloors,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
   inspectCardTapFloor,
@@ -108,7 +108,6 @@ const {
   selectAtomicOrSplitReclaimPlan,
   upsertBearerLinkStrictLocked,
   upsertPendingDefiTicket,
-  verifyDiscoveredCardOwnership,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
   walletRestoreGenLockName,
@@ -149,10 +148,16 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
+const ASSET_IDS = {
+  [T22_MINT]: deriveAssetId(T22_MINT, 6, 0),
+  [USDC_MINT]: deriveAssetId(USDC_MINT, 6, 0),
+  [WSOL_MINT]: deriveAssetId(WSOL_MINT, 9, 0),
+};
+
 function makeNote(mint, amount, globalPos) {
   return {
     globalPos,
-    assetId: deriveAssetId(mint),
+    assetId: ASSET_IDS[mint],
     amount,
     rho: zeroDigest(),
     cm: zeroDigest(),
@@ -810,6 +815,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   // Step 1: Preview resolves `0x04 SpendMasp` full exit at exitFee = 14_586 (1 hop, recipientNet = 94_986_143)
   const preview = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt,
     notes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -841,6 +847,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   // Fresh click plan shifts to 0x04 partial withdrawal (1 hop, fee 29_844, private change 19_984_742).
   const driftedFresh = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt,
     notes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -915,6 +922,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   // Full precision drift fallback: 1-lamport SOL fee change MUST display full 9 decimals (never "0.000247 SOL → 0.000247 SOL"!)
   const solBefore = await resolveWithdrawalPlan({
     mint: WSOL_MINT,
+    assetId: ASSET_IDS[WSOL_MINT],
     targetAmt: 1_000_000_000n,
     notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
     poolPauseState: PAUSE_STATE.LIVE,
@@ -927,6 +935,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   });
   const solAfter = await resolveWithdrawalPlan({
     mint: WSOL_MINT,
+    assetId: ASSET_IDS[WSOL_MINT],
     targetAmt: 1_000_000_000n,
     notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1012,6 +1021,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   const initialNotes = [makeNote(USDC_MINT, 100_000_000n, 0)];
   const previewPlan = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: ASSET_IDS[USDC_MINT],
     targetAmt: 40_000_000n,
     notes: initialNotes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1047,6 +1057,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
   const softFresh = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: ASSET_IDS[USDC_MINT],
     targetAmt: 40_000_000n,
     notes: initialNotes,
     poolPauseState: PAUSE_STATE.SOFT,
@@ -1059,7 +1070,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
 
   // A Soft Pause closes merges too, so nobody is told to merge notes first.
-  const threeNotes = { mint: USDC_MINT, targetAmt: 55_000_000n, notes: [20_000_000n, 20_000_001n, 20_000_002n].map((amount, i) => makeNote(USDC_MINT, amount, i)), isDirect: true, fetchQuote: quoteFetcher };
+  const threeNotes = { mint: USDC_MINT, assetId: ASSET_IDS[USDC_MINT], targetAmt: 55_000_000n, notes: [20_000_000n, 20_000_001n, 20_000_002n].map((amount, i) => makeNote(USDC_MINT, amount, i)), isDirect: true, fetchQuote: quoteFetcher };
   assert.equal((await resolveWithdrawalPlan({ ...threeNotes, poolPauseState: PAUSE_STATE.LIVE })).route, "consolidate_first");
   const pausedThree = await resolveWithdrawalPlan({ ...threeNotes, poolPauseState: PAUSE_STATE.SOFT });
   assert.equal(pausedThree.route, "blocked");
@@ -1073,6 +1084,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
   const hardFresh = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: ASSET_IDS[USDC_MINT],
     targetAmt: 40_000_000n,
     notes: initialNotes,
     poolPauseState: PAUSE_STATE.HARD,
@@ -1093,6 +1105,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
   const incomingFresh = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: ASSET_IDS[USDC_MINT],
     targetAmt: 40_000_000n,
     notes: notesWithIncoming,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1114,6 +1127,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
   const spentFresh = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: ASSET_IDS[USDC_MINT],
     targetAmt: 40_000_000n,
     notes: replacementNotes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1128,6 +1142,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   const t22Notes = [makeNote(T22_MINT, 100_000_000n, 0)];
   const t22Preview = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt: 40_000_000n,
     notes: t22Notes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1158,6 +1173,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
   const t22Fresh = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt: 40_000_000n,
     notes: t22Notes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1198,6 +1214,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const { fetchQuote } = makeQuoteFetcher({ exit: 14_586n, swap: 79_251n });
     const res = await resolveWithdrawalPlan({
       mint: T22_MINT,
+      assetId: ASSET_IDS[T22_MINT],
       targetAmt: 99_920_749n,
       notes: [makeNote(T22_MINT, 100_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1220,6 +1237,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const res = await resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: ASSET_IDS[USDC_MINT],
       targetAmt: 99_986_144n,
       notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1238,6 +1256,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const { fetchQuote } = makeQuoteFetcher({ exit: 247_425n, swap: 506_257n });
     const resExit = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
+      assetId: ASSET_IDS[WSOL_MINT],
       targetAmt: 999_752_575n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1249,6 +1268,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
 
     const resZeroEscrow = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
+      assetId: ASSET_IDS[WSOL_MINT],
       targetAmt: 999_493_743n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1271,6 +1291,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
       const res = await resolveWithdrawalPlan({
         mint: USDC_MINT,
+        assetId: ASSET_IDS[USDC_MINT],
         targetAmt: 99_986_144n,
         notes: noteAmounts.map((a, idx) => makeNote(USDC_MINT, a, idx)),
         poolPauseState: pauseState,
@@ -1290,6 +1311,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const res = await resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: ASSET_IDS[USDC_MINT],
       targetAmt: 10_000n,
       notes: [makeNote(USDC_MINT, 10_000n, 0), makeNote(USDC_MINT, 100_000_000n, 1)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1308,6 +1330,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const { fetchQuote, calls } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const blockedPartial = await resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: ASSET_IDS[USDC_MINT],
       targetAmt: 40_000_000n,
       notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
       poolPauseState: PAUSE_STATE.SOFT,
@@ -1319,6 +1342,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const callsBeforeHard = calls.length;
     const blockedHard = await resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: ASSET_IDS[USDC_MINT],
       targetAmt: 100_000_000n,
       notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
       poolPauseState: PAUSE_STATE.HARD,
@@ -1333,6 +1357,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
   {
     const fullDirect = await resolveWithdrawalPlan({
       mint: T22_MINT,
+      assetId: ASSET_IDS[T22_MINT],
       targetAmt: 100_000_000n,
       notes: [makeNote(T22_MINT, 100_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1347,6 +1372,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
 
     const partialDirect = await resolveWithdrawalPlan({
       mint: T22_MINT,
+      assetId: ASSET_IDS[T22_MINT],
       targetAmt: 40_000_000n,
       notes: [makeNote(T22_MINT, 100_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1377,6 +1403,7 @@ function buildVerifiedGmaWithDeposits(entries) {
   mdv.setUint32(8, 0, true);
   mdv.setUint32(12, 0, true);
   mdv.setUint16(16, entries.length, true);
+  let memoHead = new Uint8Array(32);
 
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
@@ -1388,6 +1415,7 @@ function buildVerifiedGmaWithDeposits(entries) {
     mp[off + 5] = MEMO_FLAG.DEPOSIT_SB;
     mp.set(e.viewTag, off + 6);
     mp.set(e.backup55, off + 9);
+    memoHead = computeHistoryChainStep(DOM_MEMO_CHAIN, base58Decode(PROGRAM_ID), 0, i, memoHead, mp.subarray(off, off + COMPACT_MEMO_ENTRY));
   }
 
   const pool = new Uint8Array(MASP_POOL_SIZE);
@@ -1408,9 +1436,10 @@ function buildVerifiedGmaWithDeposits(entries) {
   const cfg = new Uint8Array(POOL_CONFIG_SIZE);
   cfg.set(utf8(MAGIC.CFG), 0);
   const cdv = new DataView(cfg.buffer);
-  cdv.setUint32(8, 0, true);
-  cdv.setUint32(160, 0, true);
-  cdv.setUint32(164, 0, true);
+  cfg.set(memoHead, POOL_CFG_MEMO_HEAD_OFF);
+  cdv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, entries.length, true);
+  cfg[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+  cfg.set(base58Decode(CLUSTER_ID_MAINNET), POOL_CFG_CLUSTER_ID_OFF);
 
   return AudrenLedgerState.fromGmaVerified({
     poolData: pool,
@@ -1424,8 +1453,8 @@ function buildVerifiedGmaWithDeposits(entries) {
 
 test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never duplicates SOL", async () => {
   const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x52));
-  const wsolAsset = deriveAssetId(WSOL_MINT);
-  const usdcAsset = deriveAssetId(USDC_MINT);
+  const wsolAsset = ASSET_IDS[WSOL_MINT];
+  const usdcAsset = ASSET_IDS[USDC_MINT];
   const tNow = 1_700_000_000_000;
   const dstOwner = "DestOwner11111111111111111111111111111111111";
 
@@ -1443,6 +1472,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
     const previewTarget = previewUsdcNotes[0].amount;
     const previewPlan = await resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: ASSET_IDS[USDC_MINT],
       targetAmt: previewTarget,
       notes: initialRec.unspent,
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1487,6 +1517,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
     );
     const directPlan = await resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: ASSET_IDS[USDC_MINT],
       targetAmt: freshTarget,
       notes: freshUsdcNotes,
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1521,6 +1552,27 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
   }
 });
 
+test("A withdrawal spends only notes of its own asset id, also when another asset has the same mint", async () => {
+  const usdc = ASSET_IDS[USDC_MINT];
+  const others = [deriveAssetId(USDC_MINT, 6, 1), deriveAssetId(USDC_MINT, 9, 0), [usdc[0], usdc[1] ^ 1], [usdc[0] ^ 1, usdc[1]]];
+  const plan = (notes, targetAmt, isDirect) => resolveWithdrawalPlan({
+    mint: USDC_MINT, assetId: usdc, targetAmt, notes, poolPauseState: PAUSE_STATE.LIVE, isDirect,
+    fetchQuote: async (operation) => ({ operation, feeAmt: 0n, quoteId: "q" }),
+  });
+  for (const assetId of others) {
+    const foreign = [40_000_000n, 90_000_000n].map((amount, i) => ({ ...makeNote(USDC_MINT, amount, i), assetId }));
+    for (const isDirect of [true, false]) {
+      const label = `asset ${assetId}, ${isDirect ? "self-paid" : "through the gateway"}`;
+      assert.equal((await plan(foreign, 40_000_000n, isDirect)).route, "insufficient_balance", label);
+      const own = [...foreign, makeNote(USDC_MINT, 100_000_000n, 2)];
+      const part = await plan(own, 40_000_000n, isDirect);
+      assert.deepEqual([part.route, part.selectedTotal, part.privateChange], ["partial_spend_payout", 100_000_000n, 60_000_000n], label);
+      const most = await plan(own, null, isDirect);
+      assert.deepEqual([most.route, most.selectedTotal, most.targetAmt], ["full_exit", 100_000_000n, 100_000_000n], label);
+    }
+  }
+});
+
 test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknown epoch both fail closed", async () => {
   const tNow = 1_700_000_000_000;
   const notes = [makeNote(T22_MINT, 100_000_000n, 0)];
@@ -1535,6 +1587,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   // Both 5% and 10% of 99.99 exceed the 1.00 max fee cap, so recipientNet is IDENTICAL (98.99 T22)!
   const preview5 = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt: 100_000_000n,
     notes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1546,6 +1599,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   });
   const fresh10 = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt: 100_000_000n,
     notes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1623,6 +1677,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   assert.equal(formatTransferFeeKey({ hasTransferFee: false, transferFeeBps: 0, transferFeeMax: 0n }), "0:0:");
   const directSolPlan = await resolveWithdrawalPlan({
     mint: WSOL_MINT,
+    assetId: ASSET_IDS[WSOL_MINT],
     targetAmt: 1_000_000_000n,
     notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1634,6 +1689,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   );
   const directDiscoveredUsdcPlan = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: ASSET_IDS[USDC_MINT],
     targetAmt: 100_000_000n,
     notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1650,6 +1706,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   );
   const directFeeFreeT22Plan = await resolveWithdrawalPlan({
     mint: T22_MINT,
+    assetId: ASSET_IDS[T22_MINT],
     targetAmt: 100_000_000n,
     notes: [makeNote(T22_MINT, 100_000_000n, 0)],
     poolPauseState: PAUSE_STATE.LIVE,
@@ -1722,6 +1779,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
     for (const poolPauseState of [PAUSE_STATE.LIVE, PAUSE_STATE.SOFT]) {
       const res = await resolveWithdrawalPlan({
         mint: WSOL_MINT,
+        assetId: ASSET_IDS[WSOL_MINT],
         targetAmt: null,
         notes: amounts.map((amount, i) => makeNote(WSOL_MINT, amount, i)),
         poolPauseState,
@@ -1740,6 +1798,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
     const fetchQuote = makeLocalFetcher({ exit: 14_586n, swap: 28_351n });
     const zeroNetFullExit = await resolveWithdrawalPlan({
       mint: T22_MINT,
+      assetId: ASSET_IDS[T22_MINT],
       targetAmt: 14_587n,
       notes: [makeNote(T22_MINT, 14_587n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1763,6 +1822,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
     {
       const zeroNetTiny = await resolveWithdrawalPlan({
         mint: T22_MINT,
+        assetId: ASSET_IDS[T22_MINT],
         targetAmt: 1n,
         notes: [makeNote(T22_MINT, 100_000n, 0)],
         poolPauseState: PAUSE_STATE.LIVE,
@@ -1785,6 +1845,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
     {
       const oneNetTiny = await resolveWithdrawalPlan({
         mint: T22_MINT,
+        assetId: ASSET_IDS[T22_MINT],
         targetAmt: 2n,
         notes: [makeNote(T22_MINT, 100_000n, 0)],
         poolPauseState: PAUSE_STATE.LIVE,
@@ -1802,6 +1863,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
     // Soft-pause partial withdrawal MUST preserve the soft-pause explanation (never overwritten by zero-net reason!)
     const softPartial = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
+      assetId: ASSET_IDS[WSOL_MINT],
       targetAmt: 250_000_000n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
       poolPauseState: PAUSE_STATE.SOFT,
@@ -1821,6 +1883,7 @@ test("A withdrawal without an amount takes one or two whole notes, and none pays
     // Independent defense-in-depth gate: synthetic runnable plan with recipientNet = 0n MUST be blocked
     const validPlan = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
+      assetId: ASSET_IDS[WSOL_MINT],
       targetAmt: 1_000_000_000n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1921,6 +1984,7 @@ test("Send fee confirmation gate prevents silent higher fees on recipient change
   {
     const directGrown = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
+      assetId: ASSET_IDS[WSOL_MINT],
       targetAmt: 1_500_000_000n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0), makeNote(WSOL_MINT, 500_000_000n, 1)],
       poolPauseState: PAUSE_STATE.LIVE,
@@ -1939,11 +2003,8 @@ test("Send fee confirmation gate prevents silent higher fees on recipient change
   }
 });
 
-test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card separation, durable Claim Links (>20), multi-ticket DeFi journal, and custom fee actionLabel", async () => {
+test("Production safety helpers: fail-closed WOTS+ card tap floor, durable Claim Links (>20), multi-ticket DeFi journal, and custom fee actionLabel", async () => {
   const storage = makeMemoryStorage();
-
-  assert.equal(clusterCardNonceOffset("mainnet-beta"), 0);
-  assert.equal(clusterCardNonceOffset("devnet"), 1_000_000);
 
   assert.equal(readCardTapFloor(storage, "CardPda1"), 0);
   reserveCardTapFloor(storage, "CardPda1", 1);
@@ -2003,6 +2064,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
     cluster,
     ticketAddress: addr,
     nf1Hex: "11".repeat(32),
+    defiNonceHex: "22".repeat(12),
     srcAssetId: [1, 2],
     srcMint: USDC_MINT,
     srcTokProg: PROGRAM_ID,
@@ -2041,7 +2103,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   assert.match(chk.reason, /click Load Card again/i);
 
   // [4M, 6.651338M, 20M]: the suite of the quote matches the number of notes selected.
-  const usdcAsset = deriveAssetId(USDC_MINT);
+  const usdcAsset = ASSET_IDS[USDC_MINT];
   const usdcNote = (pos, amount) => ({
     globalPos: pos,
     assetId: usdcAsset,
@@ -2158,11 +2220,10 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
 });
 
 test("A fee quote names the nullifier shards the notes it will spend open, and is reused only for as many", async () => {
-  const imt = new ImtClient();
   const nf = (shard, tail) => { const b = new Uint8Array(32).fill(tail); b[0] = shard; return b; };
-  imt.insert(nf(5, 1));
+  const imt = ImtClient.fromNullifiers([nf(5, 1)]);
   const note = (amount, nullifierBytes, pos) => ({ ...makeNote(WSOL_MINT, amount, pos), nullifierBytes });
-  const assetId = deriveAssetId(WSOL_MINT);
+  const assetId = ASSET_IDS[WSOL_MINT];
   const ledger = { imt };
   const big = note(100_000_000n, nf(5, 2), 0); // its shard is in use
   const small = note(1_000_000n, nf(6, 2), 1); // its shard is not
@@ -2209,7 +2270,7 @@ test("A fee quote names the nullifier shards the notes it will spend open, and i
   // Withdrawals follow the same rule.
   const exits = [];
   const plan = await resolveWithdrawalPlan({
-    mint: WSOL_MINT, targetAmt: 50_000_000n, notes: [big, small], poolPauseState: 0, isDirect: false, countNewShards: count,
+    mint: WSOL_MINT, assetId, targetAmt: 50_000_000n, notes: [big, small], poolPauseState: 0, isDirect: false, countNewShards: count,
     fetchQuote: async (operation, suiteId, shards) => { exits.push([operation, shards]); return { operation, feeAmt: FEE + RENT * BigInt(shards ?? 1), feeDest: "gw", quoteId: "q" }; },
   });
   assert.equal(plan.route, "partial_spend_payout");
@@ -2258,7 +2319,7 @@ test("Direct Self-Pay: Recover SOL returns everything a session holds and keeps 
   assert.ok(offline.kept());
 });
 
-test("Item 3: Fail-closed Spending Card provenance state machine, legacy migration, restore generation, look-alike guard, & atomic 0x11+0x0C", async () => {
+test("A Card pays only in the browser that opened it, until its seed is restored there, and a Card is closed and replaced in one transaction when it fits", async () => {
   const mkStore = (initial = {}, hiddenEntries = new Set()) => {
     const map = new Map(Object.entries(initial));
     return {
@@ -2273,18 +2334,18 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
     };
   };
 
-  // 1. Legacy decimal string WITHOUT provenance record -> floor preserved, tapping DISABLED (legacy_unknown / reclaim-only)
-  const legacyStore = mkStore({ [`${CARD_TAP_FLOOR_PREFIX}LegacyCard`]: "7", unrelatedKey: "hello" });
-  assert.equal(readCardTapFloor(legacyStore, "LegacyCard"), 7);
-  const legacyElig = evaluateCardTapEligibility({
-    storage: legacyStore,
-    cardAddress: "LegacyCard",
+  // 1. A tap counter without a record of where the Card was opened: the counter is kept, paying is off.
+  const counterOnly = mkStore({ [`${CARD_TAP_FLOOR_PREFIX}CounterOnly`]: "7", unrelatedKey: "hello" });
+  assert.equal(readCardTapFloor(counterOnly, "CounterOnly"), 7);
+  const counterElig = evaluateCardTapEligibility({
+    storage: counterOnly,
+    cardAddress: "CounterOnly",
     chainNextTap: 0,
     originWebLocks: true,
   });
-  assert.equal(legacyElig.exclusive, false);
-  assert.equal(legacyElig.status, "legacy_unknown");
-  assert.equal(legacyElig.safeNextTap, 7);
+  assert.equal(counterElig.exclusive, false);
+  assert.equal(counterElig.status, "unknown_origin");
+  assert.equal(counterElig.safeNextTap, 7);
 
   // 2. Withheld first tap (`nextTap == 0`, no provenance) -> NOT exclusive!
   const withheldElig = evaluateCardTapEligibility({
@@ -2294,7 +2355,7 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
     originWebLocks: true,
   });
   assert.equal(withheldElig.exclusive, false);
-  assert.equal(withheldElig.status, "legacy_unknown");
+  assert.equal(withheldElig.status, "unknown_origin");
 
   // 3. Local creation -> plain decimal `"0"` floor FIRST, then `"local"` provenance matching current generation LAST -> exclusive!
   const localStore = mkStore();
@@ -2322,12 +2383,11 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
   assert.equal(noLocksElig.status, "no_web_locks");
 
   // 4. Zero-floor backup export & restore round-trip: `"0"` exported, provenance excluded, restored card becomes `"imported"` & reclaim-only!
-  const exported = exportCardTapFloorsStrict(localStore, { "mainnet-beta:SOL": 0 });
-  assert.equal(exported["CardA"], 0, "explicit 0 floor must be exported");
-  assert.equal(exported["__nonce__:mainnet-beta:SOL"], 0);
-  for (const k of Object.keys(exported)) {
-    assert.ok(!k.includes("prov") && !k.includes("gen"), "local-only provenance/gen must never be exported");
-  }
+  localStore.setItem(`${CARD_TAP_FLOOR_PREFIX}Damaged`, "not-a-number");
+  localStore.setItem("unrelatedKey", "hello");
+  localStore.setItem(WALLET_RESTORE_GEN_KEY, "0");
+  assert.deepEqual(exportCardTapFloors(localStore), { CardA: 0 }, "every readable counter, a 0 included, and nothing else");
+  assert.deepEqual(exportCardTapFloors(null), {});
 
   // Same-seed older-backup omitted-entry invalidation via wallet-local restore generation!
   const genAdv = advanceWalletRestoreGeneration(localStore);
@@ -2347,10 +2407,16 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
   const freshStore = mkStore();
   const restored = await restoreCardTapFloorsLocked(
     freshStore,
-    { CardA: 0, CardHigh: 12, "__nonce__:mainnet-beta:SOL": 2 },
+    { CardA: 0, CardHigh: 12, TooHigh: 1_025, Negative: -1 },
     async (cPda, fn) => runExclusive(`audren-card-tap:${cPda}`, fn),
   );
-  assert.equal(restored.failedFloors, 0);
+  assert.deepEqual(restored, { attemptedFloors: 2, failedFloors: 0 });
+  const unwritable = { ...mkStore(), setItem() { throw new Error("QuotaExceededError"); } };
+  assert.deepEqual(
+    await restoreCardTapFloorsLocked(unwritable, { CardA: 3 }, async (_cPda, fn) => fn()),
+    { attemptedFloors: 1, failedFloors: 1 },
+    "a counter that was not stored is reported",
+  );
   assert.equal(freshStore.getItem(`${CARD_TAP_FLOOR_PREFIX}CardA`), "0");
   assert.deepEqual(readCardProvenance(freshStore, "CardA"), { status: "imported" });
   const importedElig = evaluateCardTapEligibility({
@@ -2431,92 +2497,28 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
   ]);
   assert.deepEqual(order, ["restore", "tap-blocked:stale_generation"]);
 
-  // 6. Look-alike card spoof test: genuine closed card + foreign account carrying our cardId & recoveryRoot but foreign wotsRoot MUST be rejected!
-  const masterSeed = new Uint8Array(32).fill(0x37);
   const owner = generateEd25519Signer().signer.publicKey;
-  const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed, 0);
-  const cardId = deriveCardId({
-    cardSeed,
-    recoverySeed,
-    nonce32,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  });
-  const genuineSigner = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-  const genuineCfg = computeCardConfigHash({
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    wotsRoot: genuineSigner.root,
-    recoveryRoot: genuineSigner.recoveryRoot,
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  });
-  const genuinePda = cardPda(PROGRAM_ID, cardId, genuineCfg).address;
-  const fakeWotsRoot = new Uint8Array(32).fill(0xee);
-  const fakeCfg = computeCardConfigHash({
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    wotsRoot: fakeWotsRoot,
-    recoveryRoot: genuineSigner.recoveryRoot,
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  });
-  const fakePda = cardPda(PROGRAM_ID, cardId, fakeCfg).address;
-  const mkRawCard = (wotsRoot, cfgHash) => {
-    const raw = new Uint8Array(CARD_ACCOUNT_SIZE);
-    raw.set(utf8(MAGIC.CARD), 0);
-    raw.set(cardId, 8);
-    raw.set(wotsRoot, 40);
-    raw[72] = ASSET_KIND.NATIVE_SOL;
-    raw[73] = 9;
-    raw.set(genuineSigner.recoveryRoot, 144);
-    raw.set(base58Decode(owner), 176);
-    new DataView(raw.buffer).setBigUint64(208, 432_000n, true);
-    raw.set(cfgHash, 256);
-    return parseCardState(raw);
+  const solTerms = {
+    programId: PROGRAM_ID, cluster: "devnet", assetKind: ASSET_KIND.NATIVE_SOL, mintKey: SYSTEM_PROGRAM_ID, reclaimDest: owner, inactivitySlots: 432_000n,
   };
-  assert.equal(
-    verifyDiscoveredCardOwnership({
-      masterSeed32: masterSeed,
-      effectiveCardNonce: 0,
-      parsedCard: mkRawCard(genuineSigner.root, genuineCfg),
-      cardPdaAddress: genuinePda,
-      programId: PROGRAM_ID,
-    }).ok,
-    true,
-  );
-  const spoofCheck = verifyDiscoveredCardOwnership({
-    masterSeed32: masterSeed,
-    effectiveCardNonce: 0,
-    parsedCard: mkRawCard(fakeWotsRoot, fakeCfg),
-    cardPdaAddress: fakePda,
-    programId: PROGRAM_ID,
+  const closing = PqSpendingCard.fromSeed({ masterSeed: new Uint8Array(32).fill(0x37), cardNumber: 1n, terms: solTerms });
+  /** Keys only fill bytes here, so none are derived. */
+  const replacement = (terms) => ({
+    terms, cardId: new Uint8Array(32).fill(2), root: new Uint8Array(32).fill(3), recoveryRoot: new Uint8Array(32).fill(4), hint: closing.hint,
   });
-  assert.equal(spoofCheck.ok, false, "look-alike card with foreign wotsRoot MUST be rejected");
 
-  // 7. Atomic 0x11 + 0x0C transaction wire-size preflight (SOL & SPL fit <= 1,232 B legacy; oversized splits cleanly!)
+  // 6. Atomic 0x11 + 0x0C transaction wire-size preflight (at most 1,232 bytes)
   const bh = base58Encode(new Uint8Array(32).fill(9));
-  const coldSig = genuineSigner.signReclaim(genuinePda, owner);
+  const coldSig = closing.signReclaim();
   const solReclaimIx = ixCardReclaim({
     programId: PROGRAM_ID,
     payer: owner,
-    cardPda: genuinePda,
+    cardPda: closing.address,
     assetKind: ASSET_KIND.NATIVE_SOL,
     reclaimDest: owner,
     coldSig,
   });
-  const solInitIx = ixInitSpendingCard({
-    programId: PROGRAM_ID,
-    payer: owner,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    cardId: new Uint8Array(32).fill(2),
-    wotsRoot: new Uint8Array(32).fill(3),
-    recoveryRoot: new Uint8Array(32).fill(4),
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  }).instruction;
+  const solInitIx = ixInitSpendingCard({ payer: owner, card: replacement(solTerms) }).instruction;
   const solAtomic = selectAtomicOrSplitReclaimPlan({
     feePayer: owner,
     recentBlockhash: bh,
@@ -2527,11 +2529,11 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
   assert.ok(solAtomic.wireBytes <= 1_232, `SOL atomic wireBytes=${solAtomic.wireBytes} <= 1232`);
 
   const ownerUsdcAta = associatedTokenAddress(owner, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address;
-  const splCardAta = cardAtaPda(PROGRAM_ID, genuinePda).address;
+  const splCardAta = cardAtaPda(PROGRAM_ID, closing.address).address;
   const splReclaimIx = ixCardReclaim({
     programId: PROGRAM_ID,
     payer: owner,
-    cardPda: genuinePda,
+    cardPda: closing.address,
     assetKind: ASSET_KIND.SPL_TOKEN,
     cardAta: splCardAta,
     mint: USDC_MINT,
@@ -2540,17 +2542,10 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
     coldSig,
   });
   const splInitIx = ixInitSpendingCard({
-    programId: PROGRAM_ID,
     payer: owner,
-    assetKind: ASSET_KIND.SPL_TOKEN,
+    card: replacement({ ...solTerms, assetKind: ASSET_KIND.SPL_TOKEN, mintKey: USDC_MINT, reclaimDest: ownerUsdcAta }),
     allowFreezable: true,
-    mint: USDC_MINT,
     tokenProg: SPL_TOKEN_PROGRAM_ID,
-    cardId: new Uint8Array(32).fill(5),
-    wotsRoot: new Uint8Array(32).fill(6),
-    recoveryRoot: new Uint8Array(32).fill(7),
-    reclaimDest: ownerUsdcAta,
-    inactivitySlots: 432_000n,
   }).instruction;
   const createAtaIx = buildCreateAtaIdempotentIx({
     payer: owner,
@@ -2558,99 +2553,14 @@ test("Item 3: Fail-closed Spending Card provenance state machine, legacy migrati
     mint: USDC_MINT,
     tokenProgramId: SPL_TOKEN_PROGRAM_ID,
   }).instruction;
-  const splAtomicWithAta = selectAtomicOrSplitReclaimPlan({
-    feePayer: owner,
-    recentBlockhash: bh,
-    reclaimIxs: [createAtaIx, splReclaimIx],
-    replaceIxs: [splInitIx],
-  });
-  assert.equal(splAtomicWithAta.mode, "atomic");
-  assert.ok(splAtomicWithAta.wireBytes <= 1_232, `SPL+ATA atomic wireBytes=${splAtomicWithAta.wireBytes} <= 1232`);
-  const forcedSplit = selectAtomicOrSplitReclaimPlan({
-    feePayer: owner,
-    recentBlockhash: bh,
-    reclaimIxs: [createAtaIx, splReclaimIx],
-    replaceIxs: [splInitIx],
-    maxLegacyBytes: 1_000,
-  });
-  assert.equal(forcedSplit.mode, "split_2tx");
-});
-
-test("verifyDiscoveredCardOwnership accepts canonical Native SOL card while rejecting spoofed roots", () => {
-  const masterSeed32 = new Uint8Array(32).fill(0x3a);
-  const owner = generateEd25519Signer().signer.publicKey;
-  const effectiveCardNonce = 2;
-  const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-  const canonCardId = deriveCardId({
-    cardSeed,
-    recoverySeed,
-    nonce32,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  });
-  const cardSigner = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, canonCardId, 0);
-  const cardCfgHash = computeCardConfigHash({
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    wotsRoot: cardSigner.root,
-    recoveryRoot: cardSigner.recoveryRoot,
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  });
-  const canonPda = cardPda(PROGRAM_ID, canonCardId, cardCfgHash).address;
-  const parsedCard = {
-    tombstone: false,
-    cardId: canonCardId,
-    wotsRoot: cardSigner.root,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    decimals: 9,
-    nextTap: 0,
-    mintKey: base58Encode(new Uint8Array(32)),
-    tokProgKey: base58Encode(new Uint8Array(32)),
-    recoveryRoot: cardSigner.recoveryRoot,
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-    reclaimAfterSlot: 0n,
-    cardAtaKey: base58Encode(new Uint8Array(32)),
-    configHash: cardCfgHash,
-  };
-  const verified = verifyDiscoveredCardOwnership({
-    masterSeed32,
-    effectiveCardNonce,
-    parsedCard,
-    cardPdaAddress: canonPda,
-    programId: PROGRAM_ID,
-  });
-  assert.equal(verified.ok, true, "canonical Native SOL card must pass ownership verification");
-  assert.deepEqual(verified.signer.cardId, canonCardId);
-
-  // Look-alike spoofed wotsRoot MUST still be rejected!
-  const spoofedRoot = new Uint8Array(32).fill(0xee);
-  assert.throws(
-    () => verified.signer.signReclaim(base58Encode(new Uint8Array(32).fill(1)), owner),
-    /Nothing was signed/,
-    "the signer belongs to this Card only: the recovery key may sign one message",
-  );
-
-  const spoofCfgHash = computeCardConfigHash({
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    wotsRoot: spoofedRoot,
-    recoveryRoot: cardSigner.recoveryRoot,
-    reclaimDest: owner,
-    inactivitySlots: 432_000n,
-  });
-  const spoofPda = cardPda(PROGRAM_ID, canonCardId, spoofCfgHash).address;
-  const rejected = verifyDiscoveredCardOwnership({
-    masterSeed32,
-    effectiveCardNonce,
-    parsedCard: { ...parsedCard, wotsRoot: spoofedRoot, configHash: spoofCfgHash },
-    cardPdaAddress: spoofPda,
-    programId: PROGRAM_ID,
-  });
-  assert.equal(rejected.ok, false, "spoofed wotsRoot on canonical native SOL card must still fail ownership verification");
+  const splPlan = (reclaimIxs) => selectAtomicOrSplitReclaimPlan({ feePayer: owner, recentBlockhash: bh, reclaimIxs, replaceIxs: [splInitIx] });
+  const splAtomic = splPlan([splReclaimIx]);
+  assert.equal(splAtomic.mode, "atomic");
+  assert.ok(splAtomic.wireBytes <= 1_232, `SPL atomic wireBytes=${splAtomic.wireBytes} <= 1232`);
+  // Creating the missing token account as well does not fit, so the Card is closed first and replaced after that.
+  const withNewAta = splPlan([createAtaIx, splReclaimIx]);
+  assert.equal(withNewAta.mode, "split_2tx");
+  assert.ok(withNewAta.combinedWireBytes > 1_232, `SPL with a new token account: ${withNewAta.combinedWireBytes} > 1232`);
 });
 
 test("A failed swap discards only its own preparation, preserving a newer or confirmed ticket", async () => {

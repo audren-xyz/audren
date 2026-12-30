@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MASP_POOL_SIZE, POOL_CONFIG_SIZE, maspPoolPda, poolConfigPda } from "@audren-xyz/sdk";
+import { MAGIC, MASP_POOL_SIZE, POOL_CFG_AUTH_VERSION_OFF, POOL_CFG_AUTH_VERSION_V1, POOL_CFG_CLUSTER_ID_OFF, POOL_CONFIG_SIZE, clusterId, maspPoolPda, poolConfigPda } from "@audren-xyz/sdk";
 import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
 const { StaleLedgerError, loadLedgerFloor, raiseLedgerFloor, resetLedgerFloor, syncLedgerAboveFloor } = await loadLib("ledger-floor");
@@ -9,7 +9,7 @@ const PID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 
 function poolAccount({ nextSeq, nfCount, epoch = 0 }) {
   const d = new Uint8Array(MASP_POOL_SIZE);
-  d.set(new TextEncoder().encode("AUDRMSP1"), 0);
+  d.set(new TextEncoder().encode(MAGIC.POOL), 0);
   const dv = new DataView(d.buffer);
   dv.setUint32(8, epoch, true);
   dv.setUint32(16, nextSeq, true);
@@ -19,8 +19,10 @@ function poolAccount({ nextSeq, nfCount, epoch = 0 }) {
 
 function configAccount(epoch = 0) {
   const d = new Uint8Array(POOL_CONFIG_SIZE);
-  d.set(new TextEncoder().encode("AUDRCFG1"), 0);
+  d.set(new TextEncoder().encode(MAGIC.CFG), 0);
   new DataView(d.buffer).setUint32(8, epoch, true);
+  d[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+  d.set(clusterId("devnet"), POOL_CFG_CLUSTER_ID_OFF);
   return d;
 }
 
@@ -63,7 +65,7 @@ test("The floor holds for the session when storage is unavailable or corrupted",
   raiseLedgerFloor(null, "floor-c", PID, marks({ minNextSeq: 5, minNfCount: 2 }));
   assert.deepEqual(loadLedgerFloor(null, "floor-c", PID, 0), marks({ minNextSeq: 5, minNfCount: 2 }));
   const storage = memoryStorage();
-  storage.setItem(`audren_ledger_floor_v1:floor-c:${PID}:0`, "{not json");
+  storage.setItem(`audren_ledger_floor_v2:floor-c:${PID}:0`, "{not json");
   assert.deepEqual(loadLedgerFloor(storage, "floor-c", PID, 0), marks({ minNextSeq: 5, minNfCount: 2 }));
 });
 

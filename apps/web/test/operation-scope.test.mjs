@@ -73,8 +73,8 @@ test("A Claim Link is claimed for the note on screen, and only that link is clea
   assert.equal(isReviewedNote(undefined, shown), false);
 
   const { holdsClaimLink } = await loadLib("wallet-input");
-  const { createBearerClaimLink, SYSTEM_PROGRAM_ID } = await import("@audren-xyz/sdk");
-  const [first, second] = [1, 2].map((b) => createBearerClaimLink(SYSTEM_PROGRAM_ID, new Uint8Array(32).fill(b)).link);
+  const { createBearerClaimLink, NATIVE_SOL_ASSET } = await import("@audren-xyz/sdk");
+  const [first, second] = [1, 2].map((b) => createBearerClaimLink(NATIVE_SOL_ASSET, new Uint8Array(32).fill(b)).link);
   for (const text of [first, `#claim=${first}`, `https://audren.xyz/demo/?tab=links#claim=${first}`]) {
     assert.equal(holdsClaimLink(text, first), true, text.slice(0, 20));
     assert.equal(holdsClaimLink(text, second), false, text.slice(0, 20));
@@ -102,8 +102,8 @@ test("What an earlier action reports does not read as if it were about the page 
 test("Everything the wallet shows about an account, Card or link is kept with its scope", () => {
   const declared = (name) => wallet.match(new RegExp(`\\[${name}, set\\w+\\] = (useScopedState|useState)[\\s\\S]*?>\\(([^,)]+)`))?.slice(1);
   const scopes = {
-    accountScope: ["stealthDirStatus", "discoveredActiveCards", "selectedDiscoveredCard", "cardDiscoveryWarnings"],
-    walletScope: ["payeeReview", "sendRecipient", "sendInvRef", "linkInvRef"],
+    accountScope: ["directoryState", "directoryReview", "discoveredActiveCards", "cardChoice", "cardDiscoveryWarnings", "closedCards", "closedCardSol"],
+    walletScope: ["resolvedRecipient", "sendRecipient", "sendInvRef", "linkInvRef"],
     seedScope: ["pendingBurner"],
     cardInfoScope: ["cardLiveInfo", "cardLookupError"],
     claimScope: ["claimInspection", "claimInspectError", "claimFeePreview", "claimFeePreviewStatus", "claimFeePreviewError"],
@@ -112,7 +112,9 @@ test("Everything the wallet shows about an account, Card or link is kept with it
   };
   for (const [scope, names] of Object.entries(scopes)) for (const name of names) assert.deepEqual(declared(name), ["useScopedState", scope], name);
   assert.match(wallet, /const accountScope = scopeOf\(walletScope, connectedPubkey\);/);
-  assert.match(wallet, /const cardInfoScope = scopeOf\(accountScope, cardAssetKey, cardNonce, selectedDiscoveredCard\?\.address/);
+  assert.match(wallet, /const cardInfoScope = scopeOf\(accountScope, shownCardKey, seedRestoreNonce\);/);
+  assert.match(wallet, /const shownCardKey = shownIdentity \? cardIdentityKey\(shownIdentity\) : "";/);
+  assert.match(wallet, /\[claimLinkInstead, setClaimLinkInstead\] = useScopedState<boolean>\(scopeOf\(walletScope, sendRecipient\), false\);/);
   assert.match(wallet, /const claimScope = scopeOf\(seedScope, validClaim\);/);
 
   // From the first payment helper on, a handler can outlast the account it started with: it writes saved lists only

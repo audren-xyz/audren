@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AudrenWallet, bytesToHex, CH_DIR_INIT_TO_RESP, DEFAULT_MAX_CHANNEL_CHECKS, digestFromBytes, sendStealthXwingRandom } from "@audren-xyz/sdk";
+import { AudrenWallet, bytesToHex, CH_DIR_INIT_TO_RESP, DEFAULT_MAX_CHANNEL_CHECKS, digestFromBytes, sendFirstContact } from "@audren-xyz/sdk";
 import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
 const { SCAN_STEP_CHECKS, continueVaultScan, markLookedUp, readVaultNotes, spentVaultNotes, SWAP_LOOKUP_RETRIES, SWAP_LOOKUP_RETRY_MS, swapLookupNotices, unfinishedScanHint, vaultScanNotices } = await loadLib("vault-scan");
 
 /** A first payment of 5, thousands of strange memos, and a repeat payment of 7 after `rotations` key changes. */
 function longLedger(wallet, rotations = 0) {
-  const first = sendStealthXwingRandom(wallet.ownerPk, wallet.xwingPk, 5n, [1, 2], new Uint8Array(11));
+  const first = sendFirstContact({
+    senderSeed: new Uint8Array(32).fill(2),
+    recipient: { ownerPk: wallet.ownerPk, xwingPk: wallet.xwingPk },
+    amount: 5n, assetId: [1, 2], cluster: "devnet",
+  });
   const leaves = [first.cm];
   const memos = [];
   const strange = digestFromBytes(new Uint8Array(32));
@@ -70,7 +74,8 @@ test("A spent note that a later step finds has its unfinished swap looked up, on
 
   const src = readSource("components/DemoExperience.tsx");
   assert.match(src, /continueVaultScan\(wallet, ledger, swapLookups\.current\.spent\);[\s\S]{0,120}if \(lookForSwaps\) void syncAllRef\.current\?\.\(\{ force: true \}\);/);
-  assert.match(src, /const spentNotesForDefi = wallet && syncedLedger \? spentVaultNotes\(readVaultNotes\(wallet, syncedLedger\)\.notes/);
+  assert.match(src, /const notesNow = wallet && syncedLedger \? readVaultNotes\(wallet, syncedLedger\)\.notes : \[\];/);
+  assert.match(src, /const spentNotesForDefi = syncedLedger \? spentVaultNotes\(notesNow, syncedLedger\) : \[\];/);
 });
 
 test("An unfinished search is explained in plain words, and a short one does not flash a notice", () => {

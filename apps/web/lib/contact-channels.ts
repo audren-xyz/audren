@@ -1,35 +1,24 @@
 import {
-  ContactChannel,
+  INV_REF_LEN,
   bytesToHex,
-  decodeCompactAddress,
   decodeFullAddress,
-  digestEqual,
   digestFromBytes,
   digestToBytes,
   hexToBytes,
   recoverOutgoingContactChannel,
-  sha256Slices,
   type AudrenLedgerState,
   type AudrenWallet,
+  type ContactChannel,
   type ContactChannelBook,
   type DigestKb,
+  type RecoveredNote,
 } from "@audren-xyz/sdk";
 
 /**
- * A first contact sealed with fresh randomness (see `channel-floor.ts`). The seed cannot find it again, so
- * the wallet keeps what it needs to use the channel once the payment is on chain: the note that opened it
- * and the channel key.
+ * A first contact is sealed with a random salt, and the wallet needs that salt to find the channel again. It is kept in
+ * the change note of the payment, where the seed finds it. A payment without change has no such note, so this browser
+ * keeps its salt, and a backup file carries it.
  */
-export interface FreshFirstContact {
-  /** The recipient's owner key, hex. */
-  recipientId: string;
-  /** Hash of the encryption key the first message was sealed to. */
-  xwingHash: string;
-  /** Commitment of the note that carried the first message. */
-  cm: string;
-  chKeyHex: string;
-}
-
 interface RecordStore {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -41,42 +30,27 @@ interface ContactScope {
   walletId: string;
 }
 
-const FRESH_CONTACTS_KEY = "audren_fresh_first_contacts_v1:";
-const MAX_FRESH_CONTACTS = 1_000;
-const HEX32 = /^[0-9a-f]{64}$/;
+const CONTACT_SALTS_KEY = "audren_contact_salts_v2:";
+const MAX_CONTACT_SALTS = 1_000;
+const SALT_HEX = new RegExp(`^[0-9a-f]{${2 * INV_REF_LEN}}$`);
 
-const recordKey = (scope: ContactScope) => `${FRESH_CONTACTS_KEY}${scope.cluster}:${scope.walletId}`;
+const recordKey = (scope: ContactScope) => `${CONTACT_SALTS_KEY}${scope.cluster}:${scope.walletId}`;
 
-export function xwingKeyHash(xwingPk: Uint8Array): string {
-  return bytesToHex(sha256Slices(new TextEncoder().encode("AUDR-WEB-XWING-KEY|"), xwingPk));
-}
-
-function isFreshContact(v: unknown): v is FreshFirstContact {
-  if (!v || typeof v !== "object") return false;
-  const c = v as Record<string, unknown>;
-  return [c.recipientId, c.xwingHash, c.cm, c.chKeyHex].every((x) => typeof x === "string" && HEX32.test(x));
-}
-
-/** The wallet's recorded first contacts on one network; entries that are not readable are left out. */
-export function loadFreshContacts(store: RecordStore, scope: ContactScope): FreshFirstContact[] {
+/** The salts this browser keeps for a wallet on one network, hex; entries that are not salts are left out. */
+export function loadContactSalts(store: RecordStore, scope: ContactScope): string[] {
   try {
     const raw: unknown = JSON.parse(store.getItem(recordKey(scope)) ?? "[]");
-    return Array.isArray(raw) ? raw.filter(isFreshContact) : [];
+    return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string" && SALT_HEX.test(s)) : [];
   } catch {
     return [];
   }
 }
 
-/** Adds first contacts to the wallet's record, keeping the ones already there. Returns whether they are stored. */
-export function addFreshContacts(store: RecordStore, scope: ContactScope, incoming: unknown): boolean {
-  const valid = Array.isArray(incoming) ? incoming.filter(isFreshContact) : [];
+/** Adds salts to the ones already there. Returns whether all of them are stored. */
+export function addContactSalts(store: RecordStore, scope: ContactScope, incoming: unknown): boolean {
+  const valid = Array.isArray(incoming) ? incoming.filter((s): s is string => typeof s === "string" && SALT_HEX.test(s)) : [];
   if (valid.length === 0) return true;
-  const known = loadFreshContacts(store, scope);
-  const seen = new Set(known.map((c) => c.cm));
-  const next = [...known, ...valid.filter((c) => !seen.has(c.cm) && seen.add(c.cm))]
-    .slice(-MAX_FRESH_CONTACTS)
-    .map(({ recipientId, xwingHash, cm, chKeyHex }) => ({ recipientId, xwingHash, cm, chKeyHex }));
-  const serialized = JSON.stringify(next);
+  const serialized = JSON.stringify([...new Set([...loadContactSalts(store, scope), ...valid])].slice(-MAX_CONTACT_SALTS));
   try {
     store.setItem(recordKey(scope), serialized);
     return store.getItem(recordKey(scope)) === serialized;
@@ -85,26 +59,21 @@ export function addFreshContacts(store: RecordStore, scope: ContactScope, incomi
   }
 }
 
+/** Every salt this wallet may have opened a channel with: those in its own change notes, and those kept by this browser. */
+export function contactSalts(notes: readonly Pick<RecoveredNote, "source" | "invRef">[], kept: readonly string[]): Uint8Array[] {
+  return [...notes.filter((n) => n.source === "self_backup").map((n) => n.invRef), ...kept.map((s) => hexToBytes(s))];
+}
+
 /**
  * What to add to a confirmed payment when this browser did not store its contact. `channelKept` says whether the
- * encrypted channel can be found again after a reload: from the seed, or from the stored record of a first contact
- * that was sealed with fresh randomness. The payment itself does not depend on it.
+ * encrypted channel can be found again after a reload: from the change note, or from the salt this browser stored. The
+ * payment itself does not depend on it.
  */
 export function contactNotSavedNote(p: { contactSaved: boolean; channelKept: boolean }): string {
   if (!p.channelKept) {
     return " This browser could not store the encrypted channel to this recipient, and your seed cannot restore it. The payment is complete and your funds are safe. After a reload the next payment to them is a first contact again, which can cost a higher fee.";
   }
   return p.contactSaved ? "" : " This browser could not store this contact. The payment is complete, and the wallet finds the encrypted channel again.";
-}
-
-/** The record of a first contact that was just sealed with fresh randomness. */
-export function freshContactOf(sealed: { cm: DigestKb; channel: ContactChannel }, xwingPk: Uint8Array): FreshFirstContact {
-  return {
-    recipientId: bytesToHex(digestToBytes(sealed.channel.peerOwnerPk)),
-    xwingHash: xwingKeyHash(xwingPk),
-    cm: bytesToHex(digestToBytes(sealed.cm)),
-    chKeyHex: bytesToHex(sealed.channel.exportChannelKey()),
-  };
 }
 
 /**
@@ -122,12 +91,16 @@ export function usableChannel(p: {
   recipientXwingPk: Uint8Array;
   ledger: AudrenLedgerState;
   scope: { cluster: string; programId: string; epoch: number };
-  /** First contacts sealed with fresh randomness, which the seed cannot recover. */
-  freshContacts?: readonly FreshFirstContact[];
+  /** `contactSalts` of the paying wallet. */
+  salts: readonly Uint8Array[];
 }): ContactChannel | null {
   const recipientId = bytesToHex(digestToBytes(p.recipientOwnerPk));
-  const found = recoverOutgoingContactChannel(p.wallet.masterSeed, p.recipientOwnerPk, p.recipientXwingPk, p.ledger, { ...p.scope, newestOnly: true });
-  return found?.recipientCanFollow ? furthestUsable(found, p.book.getChannel(recipientId)) : freshChannel(p, recipientId);
+  const found = recoverOutgoingContactChannel(p.wallet.masterSeed, p.recipientOwnerPk, p.recipientXwingPk, p.ledger, {
+    ...p.scope,
+    salts: p.salts,
+    newestOnly: true,
+  });
+  return found?.recipientCanFollow ? furthestUsable(found, p.book.getChannel(recipientId)) : null;
 }
 
 /** The saved channel when it is the one the pool shows and no further along, else the one recovered from the pool. */
@@ -160,30 +133,15 @@ export function firstContactMails(p: {
   wallet: AudrenWallet | null;
   ledger: AudrenLedgerState | null;
   scope: { cluster: string; programId: string; epoch: number };
-  freshContacts: () => readonly FreshFirstContact[];
+  salts: () => readonly Uint8Array[];
 }): 0 | 1 {
   const full = decodeFullAddress(p.recipient);
   const typedPk = full ? digestFromBytes(full.spendPk) : null;
   const keys = full && typedPk ? { ownerPk: typedPk, xwingPk: full.xwingPk } : p.resolved?.recipient === p.recipient ? p.resolved : null;
   if (keys && p.wallet && p.ledger) {
     const { book, wallet, ledger, scope } = p;
-    return usableChannel({ book, wallet, recipientOwnerPk: keys.ownerPk, recipientXwingPk: keys.xwingPk, ledger, scope, freshContacts: p.freshContacts() }) ? 0 : 1;
+    return usableChannel({ book, wallet, recipientOwnerPk: keys.ownerPk, recipientXwingPk: keys.xwingPk, ledger, scope, salts: p.salts() }) ? 0 : 1;
   }
-  const spendPk = full?.spendPk ?? decodeCompactAddress(p.recipient)?.spendPk;
-  if (spendPk && p.book.getChannel(bytesToHex(spendPk))) return 0;
+  if (full && p.book.getChannel(bytesToHex(full.spendPk))) return 0;
   return p.book.list().some((ch) => ch.address === p.recipient) ? 0 : 1;
-}
-
-function freshChannel(
-  p: { recipientOwnerPk: DigestKb; recipientXwingPk: Uint8Array; ledger: AudrenLedgerState; freshContacts?: readonly FreshFirstContact[] },
-  recipientId: string,
-): ContactChannel | null {
-  const xwingHash = xwingKeyHash(p.recipientXwingPk);
-  const mine = (p.freshContacts ?? []).filter((c) => c.recipientId === recipientId && c.xwingHash === xwingHash);
-  for (const c of mine.reverse()) {
-    const cm = digestFromBytes(hexToBytes(c.cm));
-    // A note's commitment is on chain only when the transaction that carried its first message landed.
-    if (cm && p.ledger.leaves.some((leaf) => digestEqual(leaf, cm))) return new ContactChannel(p.recipientOwnerPk, hexToBytes(c.chKeyHex));
-  }
-  return null;
 }

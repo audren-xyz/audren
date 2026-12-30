@@ -46,7 +46,6 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
     "content-type": "application/json",
     "sec-fetch-site": "same-origin",
   };
-  const syntheticReclaimOwner = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
 
   try {
     // 0. Bare non-browser curl (missing Origin & Sec-Fetch-Site) to /api/rpc/* MUST fail closed with 403
@@ -100,7 +99,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
         method: "getProgramAccounts",
         params: [
           "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-          { encoding: "base64", filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }] },
+          { encoding: "base64", filters: [{ dataSize: 304 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb7" } }] },
         ],
       },
       {
@@ -109,7 +108,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
         method: "getProgramAccounts",
         params: [
           "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
-          { encoding: "base64", filters: [{ dataSize: 288 }] },
+          { encoding: "base64", filters: [{ dataSize: 304 }] },
         ],
       },
       {
@@ -118,7 +117,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
         method: "getProgramAccounts",
         params: [
           "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
-          { encoding: "jsonParsed", filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }] },
+          { encoding: "jsonParsed", filters: [{ dataSize: 304 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb7" } }] },
         ],
       },
     ]) {
@@ -133,7 +132,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       assert.equal(denied.status, 403, `Unscoped getProgramAccounts must be rejected: ${JSON.stringify(badBody)}`);
     }
 
-    // 2b. Strictly scoped AUDRCRD1 (288 B) and AUDRTKT1 (480 B) discovery queries MUST be allowed (200)
+    // 2b. Strictly scoped AUDRCRD2 (304 B) and AUDRTKT2 (544 B) discovery queries MUST be allowed (200)
     for (const goodBody of [
       {
         jsonrpc: "2.0",
@@ -144,7 +143,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
           {
             encoding: "base64",
             commitment: "confirmed",
-            filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }],
+            filters: [{ dataSize: 304 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb7" } }],
           },
         ],
       },
@@ -158,9 +157,9 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
             encoding: "base64",
             commitment: "confirmed",
             filters: [
-              { dataSize: 288 },
-              { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } },
-              { memcmp: { offset: 176, bytes: syntheticReclaimOwner } },
+              { dataSize: 304 },
+              { memcmp: { offset: 0, bytes: "Bvp8mj7wjb7" } },
+              { memcmp: { offset: 256, bytes: "2" } },
             ],
           },
         ],
@@ -174,7 +173,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
           {
             encoding: "base64",
             commitment: "confirmed",
-            filters: [{ dataSize: 480 }, { memcmp: { offset: 0, bytes: "Bvp8mjZ7CE4" } }],
+            filters: [{ dataSize: 544 }, { memcmp: { offset: 0, bytes: "Bvp8mjZ7CE5" } }],
           },
         ],
       },
@@ -749,7 +748,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["sendTransaction", [TX_B64, { encoding: "base64", preflightCommitment: "confirmed", minContextSlot: 5 }]],
       ["getSignatureStatuses", [[SIG], { searchTransactionHistory: true }]],
       ["getSignatureStatuses", [Array(64).fill(SIG), { searchTransactionHistory: true }]],
-      ["getSignaturesForAddress", [KEY_A, { limit: 25, commitment: "confirmed" }]],
+      ["getGenesisHash", []],
       ["getTransaction", [SIG, { encoding: "base64", commitment: "confirmed", maxSupportedTransactionVersion: 2 }]],
     ];
     for (const [method, params] of allowed) {
@@ -814,12 +813,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["sendTransaction", [TX_B64, { encoding: "base64", sigVerify: true }]],
       ["getSignatureStatuses", [Array(65).fill(SIG), { searchTransactionHistory: true }]],
       ["getSignatureStatuses", [["short"]]],
-      ["getSignaturesForAddress", [KEY_A]],
-      ["getSignaturesForAddress", [KEY_A, { commitment: "confirmed" }]],
-      ["getSignaturesForAddress", [KEY_A, { limit: 0 }]],
-      ["getSignaturesForAddress", [KEY_A, { limit: 26 }]],
-      ["getSignaturesForAddress", [KEY_A, { limit: 5, before: SIG }]],
-      ["getSignaturesForAddress", ["not-a-key", { limit: 5 }]],
+      ["getGenesisHash", [{ commitment: "confirmed" }]],
       ["getTransaction", [SIG]],
       ["getTransaction", [SIG, { encoding: "jsonParsed" }]],
       ["getTransaction", [SIG, { ...b64cfg, maxSupportedTransactionVersion: 3 }]],
@@ -839,6 +833,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["getTokenAccountBalance", [KEY_A]],
       ["getTokenAccountBalance", [KEY_A, { commitment: "confirmed" }]],
       ["getBlockTime", [1]],
+      ["getSignaturesForAddress", [KEY_A, { limit: 5 }]],
       ["getProgramAccounts", [TOKEN_PROGRAM, b64cfg]],
       ["constructor", []],
       ["__proto__", []],
@@ -954,7 +949,7 @@ test("Upstream fetches refuse redirects, cap the response per call kind with a t
   // An answer declared larger than the cap gets the typed answer a client can act on, for every kind of call.
   const discoveryScan = {
     jsonrpc: "2.0", id: "caps", method: "getProgramAccounts",
-    params: [PROGRAM, { encoding: "base64", commitment: "confirmed", filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }] }],
+    params: [PROGRAM, { encoding: "base64", commitment: "confirmed", filters: [{ dataSize: 304 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb7" } }] }],
   };
   const MIB = 1024 * 1024;
   const declaredAs = (bytes) => async () => new Response("{}", { status: 200, headers: { "content-length": String(bytes) } });
@@ -1708,9 +1703,9 @@ test("An unexpected failure answers 500 JSON with the security headers and an er
 // Scoped getProgramAccounts discovery scans
 // ---------------------------------------------------------------------------------------------
 
-const CARD_MAGIC = "Bvp8mj7wjb6"; // base58("AUDRCRD1")
-const TICKET_MAGIC = "Bvp8mjZ7CE4"; // base58("AUDRTKT1")
-const VAULT_MAGIC = "Bvp8mjc5WGg"; // base58("AUDRVLT1")
+const CARD_MAGIC = "Bvp8mj7wjb7"; // base58("AUDRCRD2")
+const TICKET_MAGIC = "Bvp8mjZ7CE5"; // base58("AUDRTKT2")
+const VAULT_MAGIC = "Bvp8mjc5WGh"; // base58("AUDRVLT2")
 const scan = (filters, { programId = PROGRAM, config = {}, id = 1 } = {}) => ({
   jsonrpc: "2.0",
   id,
@@ -1722,7 +1717,7 @@ const magicAt0 = (magic) => ({ memcmp: { offset: 0, bytes: magic } });
 test("A discovery scan's answer is reused for five seconds and shared by identical scans in flight; nothing else is cached", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 40 * MINUTE });
   const MIB = 1024 * 1024;
-  const cards = (id, extraFilters = []) => scan([{ dataSize: 288 }, magicAt0(CARD_MAGIC), ...extraFilters], { id });
+  const cards = (id, extraFilters = []) => scan([{ dataSize: 304 }, magicAt0(CARD_MAGIC), ...extraFilters], { id });
   const calls = [];
   let reply = (n) => new Response(JSON.stringify({ jsonrpc: "2.0", result: [{ pubkey: KEY_A, serial: n }], id: 1 }), { status: 200 });
   const upstream = async (url, init) => {
@@ -1941,7 +1936,7 @@ test("A discovery scan's answer is reused for five seconds and shared by identic
   });
 });
 
-test("The asset-vault discovery query (AUDRVLT1, 288 B) is forwarded on both clusters, and nothing broader is", async () => {
+test("The asset-vault discovery query (AUDRVLT2, 288 B) is forwarded on both clusters, and nothing broader is", async () => {
   const vaultQuery = (overrides = {}) => scan(overrides.filters ?? [{ dataSize: 288 }, magicAt0(VAULT_MAGIC)], overrides);
   const calls = [];
   await withFetch(okUpstream(calls), async () => {
@@ -1966,12 +1961,12 @@ test("The asset-vault discovery query (AUDRVLT1, 288 B) is forwarded on both clu
 
     // Anything broader, or aimed elsewhere, is refused before the upstream is contacted.
     const rejected = {
-      "a different magic at offset 0": vaultQuery({ filters: [{ dataSize: 288 }, magicAt0("Bvp8mjc5WGh")] }),
+      "a different magic at offset 0": vaultQuery({ filters: [{ dataSize: 288 }, magicAt0("Bvp8mjc5WGg")] }),
       "a pubkey filter": vaultQuery({ filters: [{ dataSize: 288 }, magicAt0(VAULT_MAGIC), { memcmp: { offset: 176, bytes: KEY_A } }] }),
       "an extra memcmp at another offset": vaultQuery({ filters: [{ dataSize: 288 }, magicAt0(VAULT_MAGIC), { memcmp: { offset: 8, bytes: KEY_A } }] }),
       "a missing dataSize": vaultQuery({ filters: [magicAt0(VAULT_MAGIC)] }),
       "a missing dataSize with the magic repeated": vaultQuery({ filters: [magicAt0(VAULT_MAGIC), magicAt0(VAULT_MAGIC)] }),
-      "another dataSize": vaultQuery({ filters: [{ dataSize: 480 }, magicAt0(VAULT_MAGIC)] }),
+      "another dataSize": vaultQuery({ filters: [{ dataSize: 544 }, magicAt0(VAULT_MAGIC)] }),
       "the magic at another offset": vaultQuery({ filters: [{ dataSize: 288 }, { memcmp: { offset: 8, bytes: VAULT_MAGIC } }] }),
       "an encoding key inside memcmp": vaultQuery({ filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: VAULT_MAGIC, encoding: "base58" } }] }),
       "another program id": vaultQuery({ programId: TOKEN_PROGRAM }),
@@ -1986,17 +1981,13 @@ test("The asset-vault discovery query (AUDRVLT1, 288 B) is forwarded on both clu
       }
     }
     assert.equal(calls.length, forwarded, "no rejected query reaches the upstream");
-
-    // The card entry that shares dataSize 288 keeps its own magic and its optional reclaim filter.
-    const cardWithReclaim = scan([{ dataSize: 288 }, magicAt0(CARD_MAGIC), { memcmp: { offset: 176, bytes: KEY_A } }]);
-    assert.equal((await send("mainnet", cardWithReclaim)).status, 200);
   });
 });
 
 test("A discovery scan may be narrowed to a 1..4-byte prefix of its kind's hash-distributed field, and to nothing else", async () => {
   const KINDS = {
-    card: { dataSize: 288, magic: CARD_MAGIC, prefixOffset: 256 },
-    ticket: { dataSize: 480, magic: TICKET_MAGIC, prefixOffset: 56 },
+    card: { dataSize: 304, magic: CARD_MAGIC, prefixOffset: 256 },
+    ticket: { dataSize: 544, magic: TICKET_MAGIC, prefixOffset: 56 },
     vault: { dataSize: 288, magic: VAULT_MAGIC, prefixOffset: 32 },
   };
   const prefixed = (kind, bytes, offset = KINDS[kind].prefixOffset) => [
@@ -2029,9 +2020,9 @@ test("A discovery scan may be narrowed to a 1..4-byte prefix of its kind's hash-
       const res = await send(scan(prefixed("card", base58(bytes))));
       assert.equal(res.status, 200, `card prefix ${JSON.stringify(bytes)} (${base58(bytes)}) must be relayed`);
     }
-    // A card scan may carry its reclaim-destination filter as well, in any order.
-    const both = [{ memcmp: { offset: 176, bytes: KEY_A } }, { memcmp: { offset: 256, bytes: base58([0x4f]) } }, magicAt0(CARD_MAGIC), { dataSize: 288 }];
-    assert.equal((await send(scan(both))).status, 200);
+    // The order of the filters does not matter.
+    const shuffled = [{ memcmp: { offset: 256, bytes: base58([0x4f]) } }, magicAt0(CARD_MAGIC), { dataSize: 304 }];
+    assert.equal((await send(scan(shuffled))).status, 200);
     const forwarded = calls.length;
     assert.equal(forwarded, 3 * 256 + 7 + 1);
 
@@ -2051,11 +2042,11 @@ test("A discovery scan may be narrowed to a 1..4-byte prefix of its kind's hash-
       "a prefix at offset 257": scan(prefixed("card", base58([9]), 257)),
       "a fractional offset": scan(prefixed("card", base58([9]), 256.5)),
       "two prefix filters": scan([...prefixed("card", base58([9])), { memcmp: { offset: 256, bytes: base58([10]) } }]),
-      "a prefix with an encoding key": scan([{ dataSize: 288 }, magicAt0(CARD_MAGIC), { memcmp: { offset: 256, bytes: base58([9]), encoding: "base58" } }]),
-      "a prefix without the magic": scan([{ dataSize: 288 }, { memcmp: { offset: 256, bytes: base58([9]) } }]),
+      "a prefix with an encoding key": scan([{ dataSize: 304 }, magicAt0(CARD_MAGIC), { memcmp: { offset: 256, bytes: base58([9]), encoding: "base58" } }]),
+      "a prefix without the magic": scan([{ dataSize: 304 }, { memcmp: { offset: 256, bytes: base58([9]) } }]),
       "a prefix without dataSize": scan([magicAt0(CARD_MAGIC), { memcmp: { offset: 256, bytes: base58([9]) } }]),
-      "a ticket scan with a pubkey filter": scan([{ dataSize: 480 }, magicAt0(TICKET_MAGIC), { memcmp: { offset: 176, bytes: KEY_A } }]),
-      "five filters": scan([...both, { dataSize: 288 }]),
+      "a card scan by reclaim destination": scan([{ dataSize: 304 }, magicAt0(CARD_MAGIC), { memcmp: { offset: 176, bytes: KEY_A } }]),
+      "a second dataSize": scan([...shuffled, { dataSize: 304 }]),
       "a prefix on another program": scan(prefixed("card", base58([9])), { programId: TOKEN_PROGRAM }),
       "a prefix with a dataSlice": scan(prefixed("card", base58([9])), { config: { dataSlice: { offset: 0, length: 32 } } }),
     };

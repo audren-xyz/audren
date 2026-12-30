@@ -3,6 +3,7 @@
 import { receiptSelection } from "@/lib/receipt-selection";
 import { formatBalance } from "@/lib/wallet-input";
 import { WalletCopyButton } from "./WalletCopyButton";
+import { WatchOnlyKeyExport } from "./WatchOnlyKeyExport";
 
 import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -14,6 +15,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  FolderOpen,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -24,21 +26,19 @@ import {
   AudrenWallet,
   ContactChannelBook,
   MAX_DISCLOSURE_BUNDLE_RECEIPTS,
+  MAX_PROOF_ENVELOPE_BYTES,
+  NATIVE_SOL_ASSET,
+  ReceivingKeysError,
   RedundantForestClient,
   SolanaRpcClient,
   SYSTEM_PROGRAM_ID,
   USDC_MINT,
   USDC_MINT_DEVNET,
-  WSOL_MINT,
-  base58Decode,
-  base58Encode,
   bytesToHex,
   createPaymentReceipt,
   createSelectiveDisclosureBundle,
-  decodeCompactAddress,
-  decodeFullAddress,
   decodeTxViewKey,
-  digestFromBytes,
+  deriveAssetId,
   digestFromSeed,
   digestToBytes,
   encodeTxViewKey,
@@ -47,10 +47,9 @@ import {
   hashNoteU64,
   hashPk,
   hexToBytes,
-  parseStealthDir,
+  lookupReceivingKeys,
   parseTokenAmount,
   recoverOutgoingContactChannel,
-  stealthDirPda,
   verifyAudrenDisclosure,
   verifyPaymentReceipt,
   verifySelectiveDisclosureBundle,
@@ -58,22 +57,25 @@ import {
   type DigestKb,
   type PaymentReceiptEnvelope,
   type PortfolioKnownAsset,
+  type ReceivingKeys,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 import { keepVisibleOnRotation } from "@/components/keepVisibleOnRotation";
 import { CopyableId } from "@/components/CopyableId";
-import { assetsByNoteId, sampleAssetVaults, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
-import { checkDisclosureParty, claimedText, viewingKeyCautions, type DisclosureParty } from "@/lib/disclosure-check";
+import { assetRef, assetsByNoteId, sampleAssetVaults, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { contactSalts, loadContactSalts } from "@/lib/contact-channels";
+import { claimedText, disclosureParty, viewingKeyCautions, type DisclosureParty } from "@/lib/disclosure-check";
 import { explainOperationError } from "@/lib/gateway-url";
 import { networkStatement } from "@/lib/network-label";
 import { MAX_OUTGOING_RECEIPTS, outgoingFromScan, recipientCouldHaveMade, unfinishedScanNote } from "@/lib/outgoing-records";
-import { RECEIPT_LINK_NOTE } from "@/lib/receipt-scope";
+import { RECEIPT_LINK_NOTE, payerReference } from "@/lib/receipt-scope";
 import { solscanAccountUrl, solscanTxUrl } from "@/lib/explorer";
 import { AUDREN } from "@/lib/protocol";
 import { SAMPLES } from "@/lib/sandbox-examples";
+import { getRecordStore } from "@/lib/vault-storage";
 import {
-  assetIdForToken,
   buildAuditorVerifyUrl,
+  loadVerifiedProver,
   randomBytes,
   type ClusterId,
   type SavedOutgoingReceiptRecord,
@@ -129,7 +131,6 @@ interface ShareableTxItem {
   amountAtomic: bigint;
   symbol: string;
   decimals: number;
-  mint: string;
   invRefText?: string;
   recipientLabel?: string;
   txSignature?: string;
@@ -215,7 +216,6 @@ export function ShareTxAuditPanel(props: {
         amountAtomic: BigInt(rec.receipt.amountAtomic),
         symbol: rec.symbol,
         decimals: rec.decimals,
-        mint: rec.receipt.mint,
         invRefText,
         recipientLabel: rec.recipientLabel,
         txSignature: rec.receipt.txSignature,
@@ -236,7 +236,7 @@ export function ShareTxAuditPanel(props: {
           });
           continue;
         }
-        const mint = asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
+        const invRef = payerReference(n);
         const noteOwnerPk = n.ephemSpendSk && n.ephemNk ? hashPk(n.ephemSpendSk, n.ephemNk) : wallet.ownerPk;
         const cmHex = bytesToHex(digestToBytes(n.cm));
         const dedup = `${ledger.epoch}:${n.globalPos}:${cmHex}`;
@@ -258,11 +258,11 @@ export function ShareTxAuditPanel(props: {
           ownerPk: noteOwnerPk,
           rho: n.rho,
           amount: n.amount,
-          mint,
-          invRef: n.invRef,
+          asset: assetRef(asset),
+          invRef,
           txSignature: matchingLocal?.receipt.txSignature,
         });
-        const invRefText = claimedText(n.invRef) || undefined;
+        const invRefText = (invRef && claimedText(invRef)) || undefined;
         out.push({
           id: `vault:${dedup}`,
           direction: "vault",
@@ -274,7 +274,6 @@ export function ShareTxAuditPanel(props: {
           amountAtomic: n.amount,
           symbol: tokenLabel(asset),
           decimals: asset.decimals,
-          mint,
           invRefText,
           txSignature: matchingLocal?.receipt.txSignature,
           receipt,
@@ -361,52 +360,21 @@ export function ShareTxAuditPanel(props: {
       const discovered: SavedOutgoingReceiptRecord[] = [];
       let unresolvedCount = 0;
       let cutShort = 0;
+      let withoutKeys = 0;
+      const salts = contactSalts(allVaultNotes, loadContactSalts(getRecordStore(), { cluster, walletId: walletPkHex }));
       for (const entry of contacts) {
         const addr = entry.address?.trim();
         if (!addr) continue;
-        let recOwnerPk: DigestKb | null = null;
-        let recXwingPk: Uint8Array | null = null;
-        const full = decodeFullAddress(addr);
-        if (full) {
-          recOwnerPk = digestFromBytes(full.spendPk);
-          recXwingPk = full.xwingPk;
-        } else {
-          const compact = decodeCompactAddress(addr);
-          if (compact) {
-            recOwnerPk = digestFromBytes(compact.spendPk);
-            const dirAcc = await rpc.getAccountInfo(
-              stealthDirPda(AUDREN.programId, base58Encode(compact.kemId)).address,
-              "confirmed",
-            );
-            if (dirAcc && dirAcc.owner === AUDREN.programId) {
-              try {
-                recXwingPk = parseStealthDir(dirAcc.data).xwingPk;
-              } catch {
-                recXwingPk = null;
-              }
-            }
-          } else {
-            // Also support registered raw 32-byte Base58 Solana addresses (matching handlePrivateSend!)
-            try {
-              const rawPk = base58Decode(addr);
-              if (rawPk.length === 32) {
-                const dirAcc = await rpc.getAccountInfo(
-                  stealthDirPda(AUDREN.programId, addr).address,
-                  "confirmed",
-                );
-                if (dirAcc && dirAcc.owner === AUDREN.programId) {
-                  const parsed = parseStealthDir(dirAcc.data);
-                  recOwnerPk = parsed.ownerPk;
-                  recXwingPk = parsed.xwingPk;
-                }
-              }
-            } catch {
-              // ignore non-base58 label
-            }
-          }
+        let keys: ReceivingKeys;
+        try {
+          keys = await lookupReceivingKeys(addr, rpc, { cluster, programId: AUDREN.programId });
+        } catch (e) {
+          if (!(e instanceof ReceivingKeysError)) throw e;
+          withoutKeys += 1;
+          continue;
         }
-        if (!recOwnerPk || !recXwingPk) continue;
-        const rec = recoverOutgoingContactChannel(wallet.masterSeed, recOwnerPk, recXwingPk, ledger, {
+        const rec = recoverOutgoingContactChannel(wallet.masterSeed, keys.ownerPk, keys.xwingPk, ledger, {
+          salts,
           cluster,
           programId: AUDREN.programId,
           epoch: ledger.epoch,
@@ -419,16 +387,15 @@ export function ShareTxAuditPanel(props: {
             unresolvedCount += 1;
             continue;
           }
-          const mint = asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
           const receipt = createPaymentReceipt({
             cluster,
             programId: AUDREN.programId,
             epoch: ledger.epoch,
             globalPos,
-            ownerPk: recOwnerPk,
+            ownerPk: keys.ownerPk,
             rho: note.rho,
             amount: note.amount,
-            mint,
+            asset: assetRef(asset),
             invRef: note.invRef,
           });
           discovered.push({
@@ -445,6 +412,9 @@ export function ShareTxAuditPanel(props: {
           });
         }
       }
+      const incomplete = unfinishedScanNote(cutShort) + (withoutKeys > 0
+        ? ` ${withoutKeys === 1 ? "One contact was" : `${withoutKeys} contacts were`} left out, because Solana has no valid receiving keys for ${withoutKeys === 1 ? "that address" : "those addresses"}.`
+        : "");
       if (discovered.length > 0) {
         const persistRes = onSaveRecoveredOutgoing(discovered);
         const persistWarn = !persistRes.persisted
@@ -459,14 +429,14 @@ export function ShareTxAuditPanel(props: {
           ? " After a first payment, the recipient can also create payments that look like yours. Those are marked: check them against your own records before you rely on them."
           : "";
         setRecoverOutMsg(
-          `Found ${discovered.length} payment receipt${discovered.length === 1 ? "" : "s"} to your contacts on Solana with your recovery seed.${sharedWarn}${unresolvedWarn}${unfinishedScanNote(cutShort)}${leftOutWarn}${persistWarn}`,
+          `Found ${discovered.length} payment receipt${discovered.length === 1 ? "" : "s"} to your contacts on Solana with your recovery seed.${sharedWarn}${unresolvedWarn}${incomplete}${leftOutWarn}${persistWarn}`,
         );
       } else if (unresolvedCount > 0) {
         setRecoverOutMsg(
-          `Found ${unresolvedCount} outgoing contact payment(s) for a custom mint not yet loaded — add that mint in Wallet and scan again.${unfinishedScanNote(cutShort)}`,
+          `Found ${unresolvedCount} outgoing contact payment(s) for a custom mint not yet loaded — add that mint in Wallet and scan again.${incomplete}`,
         );
       } else {
-        setRecoverOutMsg(`No additional seed-recoverable outgoing contact payments found on this epoch.${unfinishedScanNote(cutShort)}`);
+        setRecoverOutMsg(`No additional seed-recoverable outgoing contact payments found on this epoch.${incomplete}`);
       }
     } catch (e) {
       setRecoverOutMsg(explainOperationError(e));
@@ -800,11 +770,7 @@ export function ShareTxAuditPanel(props: {
               <div style={{ marginTop: 4 }}>
                 Sees your deposits, change, incoming payments, and live spent status. Swap outputs, refunds and Token-2022 deposits appear as hints and are not counted in the balance. Cannot spend funds or access Spending Cards.
               </div>
-              {wallet && !keysRefusal && (
-                <WalletCopyButton label="Copy audfvk1…" scope={bytesToHex(digestToBytes(wallet.ownerPk))}
-                  read={() => wallet.exportFvk().toBech32()} sensitive
-                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }} />
-              )}
+              {wallet && !keysRefusal && <div style={{ marginTop: 8 }}><WatchOnlyKeyExport wallet={wallet} /></div>}
             </div>
           </div>
         </div>
@@ -885,6 +851,8 @@ export function AuditorVerifierPanel(props: {
   const reportPanel = useRef<HTMLDivElement>(null);
   const sampleButton = useRef<HTMLButtonElement>(null);
   const paymentButton = useRef<HTMLButtonElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const verifySeqRef = useRef(0);
   const lastAutoNonceRef = useRef<number>(0);
 
@@ -961,18 +929,20 @@ export function AuditorVerifierPanel(props: {
       setVerifying(true);
       const t0 = performance.now();
       try {
+        // Only a full viewing key carries a proof to check, so only it needs the prover's download.
+        const prover = /^audfvk1/i.test(text) ? await loadVerifiedProver() : undefined;
         const res = await verifyAudrenDisclosure(text, rpc, {
+          prover,
           cluster,
           expectedCluster: cluster,
           expectedProgramId: AUDREN.programId,
           expectedRecipientAddress: recAddr || undefined,
           knownAssets,
         });
-        const party = await checkDisclosureParty(res, { text, expected: recAddr, rpc, programId: AUDREN.programId });
         if (seq !== verifySeqRef.current) return;
         setReport({
           verification: res,
-          party,
+          party: disclosureParty(res, recAddr),
           elapsedMs: performance.now() - t0,
           submittedInput: text,
           submittedRecipient: recAddr,
@@ -1019,10 +989,21 @@ export function AuditorVerifierPanel(props: {
     return () => window.clearTimeout(timer);
   }, [autoVerifyNonce, draftInput, draftRecipient, cluster, runVerifyOnChain]);
 
+  async function openDisclosureFile(file: File) {
+    try {
+      // Nothing longer can be verified, and a wrong pick can be a very large file.
+      if (file.size > MAX_PROOF_ENVELOPE_BYTES) throw new Error();
+      handleInputChange((await file.text()).trim());
+    } catch {
+      setFileError("This file is not a viewing key, a receipt or an Audit Bundle. Choose the file you were sent, or paste its text.");
+    }
+  }
+
   function handleInputChange(next: string) {
     verifySeqRef.current += 1;
     setVerifying(false);
     setReport(null);
+    setFileError(null);
     onDraftInputChange(next);
   }
 
@@ -1040,9 +1021,9 @@ export function AuditorVerifierPanel(props: {
     setVerifying(false);
     const sampleW = AudrenWallet.fromSeed(randomBytes(32));
     const isNativeSol = symbol === "SOL";
-    const mint = isNativeSol ? SYSTEM_PROGRAM_ID : cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
-    const decimals = isNativeSol ? 9 : 6;
-    const aid = assetIdForToken(mint, isNativeSol);
+    const asset = isNativeSol ? NATIVE_SOL_ASSET : { mint: cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT, decimals: 6 };
+    const { decimals } = asset;
+    const aid = deriveAssetId(asset.mint, decimals);
     const amt = parseTokenAmount(isNativeSol ? "1.25" : SAMPLES[0].amount, decimals);
     const rho = digestFromSeed("AUDR-SAMPLE-TX-VIEW|", randomBytes(32));
     const cm = hashNoteU64(sampleW.ownerPk, rho, amt, aid);
@@ -1056,11 +1037,11 @@ export function AuditorVerifierPanel(props: {
       ownerPk: sampleW.ownerPk,
       rho,
       amount: amt,
-      mint,
+      asset,
       invRef: isNativeSol ? "INV-2026-42" : undefined,
     });
     const key = encodeTxViewKey(receipt);
-    const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm), assetVaults: sampleAssetVaults([mint]) });
+    const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm), assetVaults: sampleAssetVaults([asset]) });
     setReport({
       verification: {
         kind: "single_tx",
@@ -1074,7 +1055,6 @@ export function AuditorVerifierPanel(props: {
         isNativeSol,
         isWrappedSol: false,
         verifiedToken: true,
-        metadataAvailable: true,
         symbol,
         decimals,
         formattedAmount: formatTokenAmount(amt, decimals, decimals),
@@ -1093,7 +1073,7 @@ export function AuditorVerifierPanel(props: {
     verifySeqRef.current += 1;
     setVerifying(false);
     const sampleW = AudrenWallet.fromSeed(randomBytes(32));
-    const aid = assetIdForToken(WSOL_MINT, true);
+    const aid = deriveAssetId(NATIVE_SOL_ASSET.mint, NATIVE_SOL_ASSET.decimals);
     const amts = [parseTokenAmount("0.5", 9), parseTokenAmount("1.25", 9), parseTokenAmount("0.75", 9)];
     const refs = ["INV-Q4-01", "INV-Q4-02", "INV-Q4-03"];
     const f = new RedundantForestClient();
@@ -1111,13 +1091,13 @@ export function AuditorVerifierPanel(props: {
         ownerPk: sampleW.ownerPk,
         rho,
         amount: amt,
-        mint: SYSTEM_PROGRAM_ID,
+        asset: NATIVE_SOL_ASSET,
         invRef: refs[i],
       });
     });
     const bundle = createSelectiveDisclosureBundle({ label: "Q4 Sample Audit (3 Invoices)", receipts });
     const synthLedger = { epoch: 0, leaves, memos: [], mails: [] } as unknown as AudrenLedgerState;
-    const verified = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger, assetVaults: sampleAssetVaults([SYSTEM_PROGRAM_ID]) });
+    const verified = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger, assetVaults: sampleAssetVaults([NATIVE_SOL_ASSET]) });
     const json = JSON.stringify(bundle, null, 2);
     setReport({
       verification: {
@@ -1135,7 +1115,6 @@ export function AuditorVerifierPanel(props: {
           isNativeSol: true,
           isWrappedSol: false,
           verifiedToken: true,
-          metadataAvailable: true,
           symbol: "SOL",
           decimals: 9,
           formattedAmount: formatTokenAmount(BigInt(r.amountAtomic), 9, 9),
@@ -1147,7 +1126,6 @@ export function AuditorVerifierPanel(props: {
             isNativeSol: true,
             isWrappedSol: false,
             verifiedToken: true,
-            metadataAvailable: true,
             symbol: "SOL",
             decimals: 9,
             totalAtomic: verified.totalsByMint[SYSTEM_PROGRAM_ID] ?? 0n,
@@ -1301,13 +1279,30 @@ export function AuditorVerifierPanel(props: {
         </div>
 
         <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
-          For a live check, paste a view key, verification link, payment receipt or Audit Bundle. Your browser reads Solana
-          directly. The RPC provider sees which pages and tokens you check. No spending key is needed.
+          For a live check, paste a view key, verification link, payment receipt or Audit Bundle, or open the file you were
+          sent. Your browser reads Solana directly. The RPC provider sees which pages and tokens you check. No spending key is needed.
         </p>
 
-        <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
-          <span style={{ color: "var(--muted)" }}>View key, auditor link, or JSON bundle</span>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <label htmlFor="auditor-disclosure-input" style={{ color: "var(--muted)" }}>View key, auditor link, or JSON bundle</label>
+            <button type="button" className="btn-secondary" style={{ fontSize: 13, minHeight: 36, padding: "5px 10px" }} onClick={() => fileInput.current?.click()}>
+              <FolderOpen size={13} aria-hidden /> Open a file
+            </button>
+            <input
+              ref={fileInput}
+              type="file"
+              hidden
+              accept=".txt,.json,text/plain,application/json"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void openDisclosureFile(file);
+              }}
+            />
+          </div>
           <textarea
+            id="auditor-disclosure-input"
             name="auditorDisclosureInput"
             rows={5}
             value={draftInput}
@@ -1315,7 +1310,8 @@ export function AuditorVerifierPanel(props: {
             placeholder="Paste audtx1…, https://audren.xyz/demo/?mode=permissions#verify=audtx1…, Audit Bundle JSON, or audivk1…/audfvk1…"
             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12, resize: "vertical", minHeight: 110 }}
           />
-        </label>
+          {fileError && <span role="alert" style={{ color: "var(--vermilion)" }}>{fileError}</span>}
+        </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1405,6 +1401,7 @@ export function AuditorVerifierPanel(props: {
                 verifySeqRef.current += 1;
                 setVerifying(false);
                 setReport(null);
+                setFileError(null);
                 onDraftInputChange("");
                 onDraftRecipientChange("");
               }}
@@ -1450,7 +1447,7 @@ export function AuditorVerifierPanel(props: {
 
         {verifying ? (
           <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", display: "flex", alignItems: "center", gap: 8 }}>
-            <Loader2 size={16} className="animate-spin" /> Fetching on-chain LeafPage &amp; token metadata from Solana {cluster === "devnet" ? "Devnet" : "Mainnet"}…
+            <Loader2 size={16} className="animate-spin" /> Reading Solana {cluster === "devnet" ? "Devnet" : "Mainnet"}…
           </div>
         ) : !result ? (
           <div style={{ padding: 16, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
@@ -1464,7 +1461,7 @@ export function AuditorVerifierPanel(props: {
               </ul>
             </details>
           </div>
-        ) : !result.ok || party?.check === "differs" || party?.check === "unresolved" ? (
+        ) : !result.ok || party?.check === "refused" ? (
           <div
             role="alert"
             style={{
@@ -1482,7 +1479,7 @@ export function AuditorVerifierPanel(props: {
             <XCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
             <div>
               <strong>Verification failed</strong>
-              <div style={{ marginTop: 4 }}>{(party?.check === "differs" || party?.check === "unresolved" ? party.reason : result.reason) ?? (offline ? "The local sample check failed." : "Disclosure did not match on-chain Solana state.")}</div>
+              <div style={{ marginTop: 4 }}>{party?.reason ?? result.reason ?? (offline ? "The local sample check failed." : "Disclosure did not match on-chain Solana state.")}</div>
             </div>
           </div>
         ) : result.kind === "single_tx" && result.receipt ? (
@@ -1497,15 +1494,13 @@ export function AuditorVerifierPanel(props: {
               <DisclosureOwner party={party} expected={activeReport?.submittedRecipient} />
               <div style={{ fontSize: 21, fontWeight: 700, fontFamily: "var(--font-mono)", marginTop: 8, color: "var(--ink)", wordBreak: "break-word" }}>
                 {result.formattedAmount}{" "}
-                {result.metadataAvailable !== false
-                  ? formatAuditMintBadge({
-                      mint: result.receipt.mint,
-                      symbol: result.symbol,
-                      isNativeSol: result.isNativeSol,
-                      isWrappedSol: result.isWrappedSol,
-                      verifiedToken: result.verifiedToken,
-                    })
-                  : ""}
+                {formatAuditMintBadge({
+                  mint: result.receipt.mint,
+                  symbol: result.symbol,
+                  isNativeSol: result.isNativeSol,
+                  isWrappedSol: result.isWrappedSol,
+                  verifiedToken: result.verifiedToken,
+                })}
               </div>
               {result.invRefUtf8 && (
                 <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
@@ -1683,8 +1678,7 @@ export function AuditorVerifierPanel(props: {
                     }}
                   >
                     <strong>
-                      Total: {t.formattedTotal}{" "}
-                      {t.metadataAvailable ? formatAuditMintBadge(t) : ""}
+                      Total: {t.formattedTotal} {formatAuditMintBadge(t)}
                     </strong>
                     {!t.isNativeSol && (
                       <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -1771,15 +1765,7 @@ export function AuditorVerifierPanel(props: {
                   <div>
                     <strong style={{ fontFamily: "var(--font-mono)" }}>
                       #{idx + 1}: {item.formattedAmount}{" "}
-                      {item.metadataAvailable
-                        ? formatAuditMintBadge({
-                            mint: item.receipt.mint,
-                            symbol: item.symbol,
-                            isNativeSol: item.isNativeSol,
-                            isWrappedSol: item.isWrappedSol,
-                            verifiedToken: item.verifiedToken,
-                          })
-                        : ""}
+                      {formatAuditMintBadge({ ...item, mint: item.receipt.mint })}
                     </strong>
                     {item.invRefUtf8 && (
                       <span style={{ marginLeft: 8, color: "var(--muted)" }}>
@@ -1830,7 +1816,7 @@ export function AuditorVerifierPanel(props: {
                         border: "1px solid var(--vault-rule)",
                       }}
                     >
-                      {result.spentStatusAvailable ? "Unspent, as the key claims" : "Total received"}:{" "}
+                      {result.spentStatusAvailable ? "Unspent, at least" : "Total received"}:{" "}
                       {b.decimals !== undefined
                         ? `${formatTokenAmount(b.totalAtomic, b.decimals, b.decimals)} ${b.symbol ?? "(unknown token)"}`
                         : `${b.totalAtomic.toString()} atomic units`}
@@ -1890,7 +1876,8 @@ export function AuditorVerifierPanel(props: {
               <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
                 {result.notes.map((n) => {
                   const asset = noteAssets.get(n.assetId);
-                  const inv = claimedText(n.invRef);
+                  const invRef = payerReference(n);
+                  const inv = invRef && claimedText(invRef);
                   return (
                     <div
                       key={`${n.globalPos}:${bytesToHex(digestToBytes(n.cm))}`}
@@ -1916,11 +1903,11 @@ export function AuditorVerifierPanel(props: {
                       <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: n.spent || !n.commitmentAuthenticated ? "var(--muted)" : "var(--vault)" }}>
                         Pos #{n.globalPos}
                         {n.spent
-                          ? " · Spent (claimed)"
+                          ? " · Spent"
                           : !n.commitmentAuthenticated
                             ? " · Amount not verified"
                             : result.spentStatusAvailable
-                              ? " · Unspent (claimed)"
+                              ? " · Unspent"
                               : ""}
                       </span>
                     </div>

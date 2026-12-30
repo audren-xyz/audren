@@ -15,7 +15,7 @@ const PAYMENTS = [
 
 const CAPTIONS = [
   "Illustrative walkthrough: Alice sends her first payment to your single aud1… address. Her wallet establishes an encrypted contact channel and blinds the note.",
-  "When Alice pays you again, her wallet reuses that saved outgoing channel—skipping the 1,166-byte first-contact envelope and writing only a 55-byte memo (including an optional encrypted invoice reference). If she loses her saved outgoing channel (e.g., seed-only restore without an encrypted backup), her wallet establishes a fresh channel on the next send.",
+  "When Alice pays you again, her wallet reuses that saved outgoing channel—skipping the 1,166-byte first-contact envelope and writing only a 55-byte memo (including an optional encrypted invoice reference). After a seed-only restore, her wallet finds this channel again when she pays the same address, if the first payment left her change. Otherwise the next payment is a first contact again.",
   "Carol pays the exact same aud1… address. Fresh randomness produces an unlinkable on-chain commitment.",
   "Your wallet scans compact on-chain pages directly from Solana RPC and recovers all three incoming payments from your recovery seed alone—even on a brand-new device.",
 ] as const;

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CARD_ACCOUNT_SIZE, CARD_NUMBERS, CARD_TOMBSTONE_SIZE, MAGIC, clusterCardNonceOffset } from "@audren-xyz/sdk";
-import { loadLib, memoryStorage, readSource } from "./helpers/load-lib.mjs";
+import { CARD_ACCOUNT_SIZE, CARD_TOMBSTONE_SIZE, MAGIC, parseCardState } from "@audren-xyz/sdk";
+import { loadLib } from "./helpers/load-lib.mjs";
 
-const { browserCardStart, cardForLoad, isCardOfNetwork, randomCardNumber, shownCardNumber, CARD_LOAD_PREPARATION_SLOTS } = await loadLib("card-safety");
+const { cardForLoad, CARD_LOAD_PREPARATION_SLOTS } = await loadLib("card-safety");
 const { firstSolPaymentRefusal } = await loadLib("withdrawal-plan");
 const PID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 
@@ -42,49 +42,9 @@ test("SOL is never loaded onto a Card that is closed or that anyone may close be
   assert.ok(CARD_LOAD_PREPARATION_SLOTS > 0n);
 });
 
-test("On devnet the wallet signs only for devnet-numbered Cards, and on mainnet only for its own", () => {
-  const devnet = clusterCardNonceOffset("devnet");
-  assert.equal(isCardOfNetwork("devnet", devnet), true);
-  assert.equal(isCardOfNetwork("devnet", devnet + 255), true);
-  assert.equal(isCardOfNetwork("mainnet-beta", 0), true);
-  for (const mainnetNumber of [0, 7, 255]) assert.equal(isCardOfNetwork("devnet", mainnetNumber), false, "a mainnet Card recreated on devnet");
-  assert.equal(isCardOfNetwork("mainnet-beta", devnet), false);
-  assert.equal(isCardOfNetwork("devnet", NaN), false);
-});
-
 test("SOL is not paid out to an account of the Audren program, such as a closed Card", () => {
   const p = { lamports: 5n, recipientExists: true, minimum: 1n };
   assert.equal(firstSolPaymentRefusal(p), null);
   assert.match(firstSolPaymentRefusal({ ...p, programAccount: true }), /Nothing was sent/);
   assert.equal(firstSolPaymentRefusal({ ...p, programAccount: false }), null);
-});
-
-test("Each browser starts at its own random Card number, which stays inside the range a seed scan covers", () => {
-  const seen = new Set(Array.from({ length: 200 }, () => randomCardNumber()));
-  assert.ok(seen.size > 60, "two browsers with one seed rarely start at the same number");
-  for (const n of seen) assert.ok(Number.isInteger(n) && n >= 0 && n < CARD_NUMBERS);
-
-  const browser = memoryStorage();
-  const start = browserCardStart(browser);
-  assert.equal(browserCardStart(browser), start, "a browser keeps its start");
-  const starts = new Set(Array.from({ length: 40 }, () => browserCardStart(memoryStorage())));
-  assert.ok(starts.size > 15, "it is not the lowest free number everywhere");
-  for (const damaged of ["-1", "256", "1e2", "abc", "1.5"]) {
-    const n = browserCardStart({ getItem: () => damaged, setItem() {} });
-    assert.ok(Number.isInteger(n) && n >= 0 && n < CARD_NUMBERS, damaged);
-  }
-  assert.ok(browserCardStart(null) >= 0);
-});
-
-test("The Card on display is the user's choice, then one this browser can pay from, then its own start", () => {
-  assert.equal(shownCardNumber({ chosen: 4, payable: [0], start: 90 }), 4);
-  assert.equal(shownCardNumber({ chosen: 0, payable: [7], start: 90 }), 0);
-  assert.equal(shownCardNumber({ payable: [0, 3], start: 90 }), 0, "a Card opened before this change stays in front");
-  assert.equal(shownCardNumber({ payable: [], start: 90 }), 90);
-
-  const src = readSource("components/DemoExperience.tsx");
-  const starts = src.match(/startDisplayNonce: [^,\n]+/g);
-  assert.equal(starts?.length, 4);
-  for (const s of starts) assert.equal(s, "startDisplayNonce: randomCardNumber()", "a search from a shared number gives two browsers one Card");
-  assert.doesNotMatch(src, /cardRestore\.nonces/, "a backup must not hand its Card number to a second browser");
 });

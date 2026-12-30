@@ -229,7 +229,7 @@ const HOLDINGS_SCENARIOS = [
     question: "Can a checkout system see new payments without being able to spend?",
     claim: "Incoming payments or vault history",
     detail:
-      "Choose an incoming-only key for checkout or a full viewing key for vault history. Neither can spend. Swap outputs, refunds and Token-2022 deposits appear as hints, excluded from the balance.",
+      "Choose an incoming-only key for checkout or a full viewing key for vault history, which proves which of the payments it shows are spent. Neither can spend. Swap outputs, refunds and Token-2022 deposits appear as hints, excluded from the balance.",
     ctaHref: "/demo/?mode=permissions&view=verify#receipt-check",
     ctaLabel: "Open the verifier",
   },
@@ -287,7 +287,7 @@ const POOL_CASES: readonly PoolCase[] = [
       { phase: "Return", headline: "Receive JitoSOL", detail: "Fresh private note" },
     ],
     resultText:
-      "A single-step swap cancels if the price misses your minimum. If a two-step swap expires, a refund returns the funds to your vault.",
+      "A single-step swap cancels if the price misses your minimum. You can cancel a two-step swap at any time, and the funds return to your vault.",
     hiddenLabel: "The source note and who controls the new note",
     publicLabel: "One-time escrow account, DeFi router, tokens, traded amounts, timing, fee payer, and any relay fee",
     txHref: "/how-it-works/#defi",
@@ -486,7 +486,7 @@ function ProofHandoff({ sandboxHref }: { sandboxHref: string }) {
         </div>
         <span className={styles.deviceMeta}>
           One recovery seed restores your spendable Vault balances &amp; Card reclaim rights; an encrypted backup also
-          saves outgoing contact channels and local Card counters.
+          saves your contacts and local Card counters.
         </span>
       </article>
 

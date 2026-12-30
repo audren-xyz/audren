@@ -16,7 +16,7 @@ export function unsavedSeedRefusal(seed: SeedState, before: string): string | nu
 }
 
 /**
- * Why this Vault's addresses, check code and viewing keys are not handed out yet, or `null`. Each of them leads
+ * Why this Vault's addresses and viewing keys are not handed out yet, or `null`. Each of them leads
  * others to pay this Vault, or to rely on it.
  */
 export function handOutRefusal(seed: SeedState): string | null {

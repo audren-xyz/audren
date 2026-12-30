@@ -22,7 +22,7 @@ interface FloorStorage {
   removeItem(key: string): void;
 }
 
-const LEDGER_FLOOR_PREFIX = "audren_ledger_floor_v1:";
+const LEDGER_FLOOR_PREFIX = "audren_ledger_floor_v2:";
 
 const sessionFloors = new Map<string, LedgerFloors>();
 const COUNTERS = ["minNextSeq", "minNfCount", "minActiveMemoPage", "minActiveCtPage"] as const;

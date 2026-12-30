@@ -11,7 +11,7 @@ test("An imported or exhausted Card permits replacement, never loading or paying
   const active = { exists: true, tapEligibility: { exclusive: true } };
   assert.equal(cardActions(asset, active, true, true).canSpend, true);
   assert.equal(cardActions(asset, null, true, true).canSpend, false);
-  for (const status of ["imported", "exhausted", "stale_generation", "legacy_unknown"]) {
+  for (const status of ["imported", "exhausted", "stale_generation", "unknown_origin"]) {
     const access = cardActions(asset, { exists: true, tapEligibility: { exclusive: false, status } }, true, true);
     assert.equal(access.canSpend, false);
     assert.equal(access.canOpen, true);
@@ -211,8 +211,8 @@ test("Overlapping Card status checks share rent reads, retry failures and expire
   const read = cardRentReader(rpc, () => time);
   const pending = read();
   assert.equal(pending, read());
-  assert.deepEqual(await pending, { rent: 1_071_200n, retainedRent: null });
-  assert.deepEqual(await read(), { rent: 1_071_200n, retainedRent: 370_800n });
+  assert.deepEqual(await pending, { rent: 1_112_400n, retainedRent: null });
+  assert.deepEqual(await read(), { rent: 1_112_400n, retainedRent: 370_800n });
   await read();
   assert.equal(calls, 4);
   await cardRentReader(rpc, () => time)();
@@ -256,7 +256,7 @@ test("A first token deposit pays for both shared accounts using live rent and th
 
 test("Every form of claim link the app opens is taken out of the address bar, and nothing else is", async () => {
   const { carriesClaimLink } = await loadLib("wallet-input");
-  const { link } = createBearerClaimLink(USDC_MINT);
+  const { link } = createBearerClaimLink({ mint: USDC_MINT, decimals: 6 });
   for (const hash of [`#claim=${link}`, `#link=${link}`, `#${link}`, `#/${link}`, `#x=1&claim=${link}`, "#claim=damaged", "#link="]) assert.equal(carriesClaimLink(hash), true, hash.slice(0, 12));
   for (const hash of ["", "#", "#actions", "#receipt-check", "#verify=audtx1abc", "#sample-receipt"]) assert.equal(carriesClaimLink(hash), false, hash);
 

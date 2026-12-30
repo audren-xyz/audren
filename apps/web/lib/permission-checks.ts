@@ -1,16 +1,16 @@
 import {
-  AudrenWallet, DEFAULT_MAX_SNAPSHOT_AGE_SLOTS, ImtClient, MAX_PERMISSION_PURPOSE_BYTES, PERMISSION_MAX_SLOTS_PER_SEC, PermissionProofVerifier,
-  RedundantForestClient, SYSTEM_PROGRAM_ID, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT, WalletPermissionController,
-  computeForestSnapshotHash, deriveAssetId, digestFromSeed, digestToBytes, formatTokenAmount,
-  hashNoteU64, hashNullifier, lookupWellKnownToken, sha256Slices,
-  type AssetIdKb, type AssetVaultMint, type AudrenInputWitness, type DigestKb, type PermissionSnapshot,
+  AudrenWallet, DEFAULT_MAX_SNAPSHOT_AGE_SLOTS, ImtClient, ImtShardClient, MAX_PERMISSION_PURPOSE_BYTES, NATIVE_SOL_ASSET,
+  PERMISSION_MAX_SLOTS_PER_SEC, PermissionProofVerifier, RedundantForestClient, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT,
+  WalletPermissionController, computeForestSnapshotHash, deriveAssetId, digestFromSeed, digestToBytes, formatTokenAmount,
+  hashNoteU64, hashNullifier, imtShardOf, lookupWellKnownToken, sha256Slices,
+  type AudrenInputWitness, type DigestKb, type ParsedAssetVault, type PermissionSnapshot,
   type PermissionedHoldingsProof, type ProofPermissionGrant,
 } from "@audren-xyz/sdk";
 import type { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import type { ClusterId } from "@/components/demo/demo-types";
 import { BALANCE_EXAMPLES, type BalanceExample } from "./balance-example";
 import { AUDREN } from "./protocol";
-import { sampleAssetVaults, vaultMint } from "./asset-discovery";
+import { assetIdOf, assetRef, sampleAssetVaults, type DiscoveredAsset } from "./asset-discovery";
 
 export type DurationPreset = "once" | "24h" | "7d" | "30d" | "scheduled" | "until_revoked";
 export type CadencePreset = "once" | "daily" | "max3";
@@ -144,18 +144,41 @@ export function fitPurpose(text: string, suffix = ""): string {
   return kept;
 }
 
-type ProofAsset = { mint: string; symbol: string; decimals: number; isNativeSol: boolean };
+type ProofAsset = Pick<DiscoveredAsset, "mint" | "symbol" | "decimals" | "attempt" | "isNativeSol">;
+
+/** Everything spent into one shard, in order. The first `folded` are in its tree, the rest still wait to be folded. */
+type SpentShard = { shardId: number; claims: Uint8Array[]; folded: number };
+
+/** The shards these notes would be spent into: all a proof about them needs to know of what was spent. */
+export function spentShards(imt: ImtClient, inputs: readonly AudrenInputWitness[]): SpentShard[] {
+  return [...new Set(inputs.map((input) => imtShardOf(nullifierOf(input))))].map((shardId) => {
+    const { leaves, pending } = imt.shards[shardId];
+    return { shardId, claims: [...leaves.slice(1).map((leaf) => leaf.val), ...pending], folded: leaves.length - 1 };
+  });
+}
+
+function imtOf(shards: readonly SpentShard[]): ImtClient {
+  const imt = new ImtClient();
+  for (const { shardId, claims, folded } of shards) imt.shards[shardId] = ImtShardClient.fromNullifiers(claims, folded);
+  return imt;
+}
+
+function nullifierOf(input: AudrenInputWitness): Uint8Array {
+  return digestToBytes(hashNullifier(input.nk, input.rho, input.basePos + input.localPath));
+}
+
 export type PermissionSource = Pick<ActivePermissionDemo,
   "sourceLabel" | "sourceDetail" | "forestRoots" | "forestBasePos" | "imt" | "in1" | "in2" | "slot"
 > & {
   forestSeq: number;
   /** The pool's vaults as read from Solana, or the sample's own. They say which mint is behind the notes' asset id. */
-  assetVaults: readonly AssetVaultMint[];
+  assetVaults: readonly ParsedAssetVault[];
 };
 
-export function sampleSource(targetAsset: ProofAsset, minAmount: bigint, aid: AssetIdKb): PermissionSource {
+export function sampleSource(targetAsset: ProofAsset, minAmount: bigint): PermissionSource {
   // Explicit offline synthetic fixture (never confused with real wallet funds!)
   const syntheticWallet = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
+  const aid = assetIdOf(targetAsset);
   const bonus = minAmount / 2n > 0n ? minAmount / 2n : 1n;
   const syntheticAmt = minAmount + bonus <= U64_MAX ? minAmount + bonus : U64_MAX;
   const rho = digestFromSeed("AUDR-PERM-DEMO-RHO|", crypto.getRandomValues(new Uint8Array(32)));
@@ -169,7 +192,7 @@ export function sampleSource(targetAsset: ProofAsset, minAmount: bigint, aid: As
     imt: new ImtClient(),
     in1: f.witnessFor(syntheticWallet.spendSk, syntheticWallet.nk, rho, syntheticAmt, aid, pos),
     slot: 1n,
-    assetVaults: sampleAssetVaults([vaultMint(targetAsset)]),
+    assetVaults: sampleAssetVaults([assetRef(targetAsset)]),
     sourceLabel: "synthetic_fixture",
     sourceDetail: `This example uses ${formatThresholdDisplay(syntheticAmt, targetAsset.decimals, targetAsset.symbol)} in sample funds. It does not check your live balance.`,
   };
@@ -211,27 +234,16 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
   const maxUses = durationPreset === "once" || effectiveCadencePreset === "once" ? 1 : effectiveCadencePreset === "max3" ? 3 : null;
   const proofTtlSec = ttlPreset === "60s" ? 60 : ttlPreset === "5m" ? 300 : 3600;
 
-  const nf1Pos = in1.basePos + in1.localPath;
-  const nf1 = digestToBytes(hashNullifier(in1.nk, in1.rho, nf1Pos));
-  const shardIds = new Set<number>([nf1[0]]);
-  if (in2) {
-    const nf2Pos = in2.basePos + in2.localPath;
-    shardIds.add(digestToBytes(hashNullifier(in2.nk, in2.rho, nf2Pos))[0]);
-  }
+  const inputs = in2 ? [in1, in2] : [in1];
   const makeSnapshot = (curImt: ImtClient, snapSlot: bigint): PermissionSnapshot => ({
     slot: snapSlot,
     epoch: 0,
     forestSeq,
     forestHash: computeForestSnapshotHash(forestRoots, forestBasePos),
-    imtShards: Array.from(shardIds).map((sid) => ({
-      shardId: sid,
-      nextIdx: curImt.shards[sid].nextIdx(),
-      root: curImt.shards[sid].root(),
-    })),
+    imtShards: curImt.snapshotFor(inputs.map(nullifierOf)),
   });
 
   const snapshot = makeSnapshot(imt, slot);
-  const grantMintParam = vaultMint(targetAsset);
   const controller = new WalletPermissionController();
   const verifier = new PermissionProofVerifier();
 
@@ -241,7 +253,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     epoch: 0,
     recipient: rec,
     purpose: purp,
-    mint: grantMintParam,
+    ...assetRef(targetAsset),
     minAmount,
     validFromSec,
     validUntilSec,
@@ -258,7 +270,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     cluster,
     programId: AUDREN.programId,
     epoch: 0,
-    mint: grantMintParam,
+    ...assetRef(targetAsset),
     minAmount,
     recipient: rec,
     purpose: purp,
@@ -371,14 +383,11 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     detail: refusalText(expiredVerdict),
   });
 
-  // 5. Post-spend state check (simulate spending note #1 into IMT shard!)
-  const spentImt = new ImtClient();
-  for (const sid of shardIds) {
-    for (const leaf of imt.shards[sid].leaves) {
-      if (leaf.val.some((b) => b !== 0)) spentImt.insert(leaf.val);
-    }
-  }
-  spentImt.insert(nf1);
+  // 5. Post-spend state check: spend note #1 in a copy. A full queue takes no spend, so what waits is folded first.
+  const nf1 = nullifierOf(in1);
+  const spentImt = imtOf(spentShards(imt, inputs));
+  spentImt.shardFor(nf1).fold();
+  spentImt.claim(nf1);
   const postSpendSnap = makeSnapshot(spentImt, slot + 1n);
   if (snapshotKind === "live") {
     const postSpendVerdict = freshVerifier.verifyPresentation({
@@ -457,7 +466,7 @@ function checkPermission(options: PermissionOptions, source: PermissionSource): 
     epoch: 0,
     recipient: rec,
     purpose: purp,
-    mint: grantMintParam,
+    ...assetRef(targetAsset),
     minAmount,
     validFromSec,
     validUntilSec,
@@ -547,7 +556,8 @@ function revokePermission(activeResult: ActivePermissionDemo, prover: AudrenWasm
 type ProveRequest = { kind: "prove"; id: number; options: Omit<PermissionOptions, "prover"> };
 type RevokeRequest = { kind: "revoke"; id: number };
 type LiveRequest = ProveRequest & {
-  source: Omit<PermissionSource, "sourceLabel" | "imt"> & { spentNullifiers: readonly Uint8Array[] };
+  /** `spent`: `spentShards` of the notes behind the proof. */
+  source: Omit<PermissionSource, "sourceLabel" | "imt"> & { spent: readonly SpentShard[] };
 };
 export type LivePermissionRequest = LiveRequest | RevokeRequest;
 export type PermissionSampleRequest = ProveRequest | RevokeRequest;
@@ -590,20 +600,16 @@ function permissionSession<T extends ProveRequest>(sourceFor: (request: T) => Pe
 
 export function createLivePermission() {
   return permissionSession<LiveRequest>(({ source }) => {
-    // Reconstruct the public index locally. The post-spend check must never
-    // modify the wallet's live ledger, even in the no-worker fallback.
-    const { spentNullifiers, ...snapshot } = source;
-    const imt = new ImtClient();
-    for (const nf of spentNullifiers) imt.insert(nf);
-    return { ...snapshot, sourceLabel: "live_vault", imt };
+    const { spent, ...snapshot } = source;
+    return { ...snapshot, sourceLabel: "live_vault", imt: imtOf(spent) };
   }, "Prove your live balance again before revoking.");
 }
 
 export function createPermissionSample() {
-  const sample = permissionSession<ProveRequest>(({ options: { targetAsset, minAmount } }) => {
-    const aid = deriveAssetId(targetAsset.isNativeSol ? new Uint8Array(32) : targetAsset.mint);
-    return sampleSource(targetAsset, minAmount, aid);
-  }, "Run the sample again before revoking it.");
+  const sample = permissionSession<ProveRequest>(
+    ({ options: { targetAsset, minAmount } }) => sampleSource(targetAsset, minAmount),
+    "Run the sample again before revoking it.",
+  );
   return (request: PermissionSampleRequest | PortfolioRequest, prover: AudrenWasmProver) => {
     if (request.kind === "portfolio") return checkPortfolioExample(request, prover);
     return sample.evaluate(request, prover);
@@ -623,7 +629,6 @@ export function checkBalanceExample({ id, cluster }: PreviewRequest, prover: Aud
   const asset = isNativeSol ? { mint: WSOL_MINT, symbol: "SOL", decimals: 9 } : lookupWellKnownToken(mint, cluster);
   if (!asset) throw new Error("The USDC example is unavailable on this network.");
   const targetAsset = { ...asset, isNativeSol };
-  const aid = deriveAssetId(isNativeSol ? new Uint8Array(32) : asset.mint);
   const minAmount = BigInt(preset.threshold) * 10n ** BigInt(asset.decimals);
   const result = checkPermission({
     prover, cluster, targetAsset, minAmount,
@@ -634,7 +639,7 @@ export function checkBalanceExample({ id, cluster }: PreviewRequest, prover: Aud
     effectiveCadencePreset: preset.cadence ?? "once",
     ttlPreset: "5m",
     snapshotKind: "live",
-  }, sampleSource(targetAsset, minAmount, aid));
+  }, sampleSource(targetAsset, minAmount));
   return {
     verifiedOk: result.verifiedOk && result.checks.every((check) => check.passed),
     checks: result.checks.map(({ label, passed }) => ({ label, passed })),
@@ -643,12 +648,13 @@ export function checkBalanceExample({ id, cluster }: PreviewRequest, prover: Aud
 
 // The two synthetic assets deliberately share a single verifier challenge.
 function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest, prover: AudrenWasmProver): PortfolioReport {
-  const usdcMint = cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT;
+  const sol = NATIVE_SOL_ASSET;
+  const usdc = { mint: cluster === "devnet" ? USDC_MINT_DEVNET : USDC_MINT, decimals: 6 };
   const randomBytes = (size: number) => crypto.getRandomValues(new Uint8Array(size));
   const demoW = AudrenWallet.fromSeed(randomBytes(32));
-  const solAid = deriveAssetId(new Uint8Array(32));
-  const usdcAid = deriveAssetId(usdcMint);
-  const assetVaults = sampleAssetVaults([SYSTEM_PROGRAM_ID, usdcMint]);
+  const solAid = deriveAssetId(sol.mint, sol.decimals);
+  const usdcAid = deriveAssetId(usdc.mint, usdc.decimals);
+  const assetVaults = sampleAssetVaults([sol, usdc]);
   const solAmt = 42_800_000_000n; // 42.8 SOL
   const usdcAmt = 18_400_000_000n; // 18,400 USDC
   const rhoSol = digestFromSeed("AUDR-DUAL-SOL|", randomBytes(32));
@@ -663,15 +669,12 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
   const imt = new ImtClient();
   const inSol = f.witnessFor(demoW.spendSk, demoW.nk, rhoSol, solAmt, solAid, posSol);
   const inUsdc = f.witnessFor(demoW.spendSk, demoW.nk, rhoUsdc, usdcAmt, usdcAid, posUsdc);
-  const nfSol = digestToBytes(hashNullifier(inSol.nk, inSol.rho, posSol));
-  const nfUsdc = digestToBytes(hashNullifier(inUsdc.nk, inUsdc.rho, posUsdc));
-  const shardIds = Array.from(new Set([nfSol[0], nfUsdc[0]]));
   const snapshot: PermissionSnapshot = {
     slot: 1n,
     epoch: 0,
     forestSeq: f.nextSeq,
     forestHash: computeForestSnapshotHash(forestRoots, forestBasePos),
-    imtShards: shardIds.map((s) => ({ shardId: s, nextIdx: imt.shards[s].nextIdx(), root: imt.shards[s].root() })),
+    imtShards: imt.snapshotFor([inSol, inUsdc].map(nullifierOf)),
   };
   const nowSec = Math.floor(Date.now() / 1000);
   const sessionChallenge = randomBytes(32);
@@ -688,7 +691,7 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
     epoch: 0,
     recipient: rec,
     purpose: solPurp,
-    mint: SYSTEM_PROGRAM_ID,
+    ...sol,
     minAmount: 20_000_000_000n,
     validFromSec: nowSec - 10,
     validUntilSec: nowSec + 7 * 86_400,
@@ -704,7 +707,7 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
     epoch: 0,
     recipient: rec,
     purpose: usdcPurp,
-    mint: usdcMint,
+    ...usdc,
     minAmount: 10_000_000_000n,
     validFromSec: nowSec - 10,
     validUntilSec: nowSec + 7 * 86_400,
@@ -717,11 +720,11 @@ function checkPortfolioExample({ cluster, recipient, purpose }: PortfolioRequest
   const dualTerms = { cluster, programId: AUDREN.programId, epoch: 0, recipient: rec };
   verifier.registerGrant(grantSol, {
     ...dualTerms,
-    mint: SYSTEM_PROGRAM_ID,
+    ...sol,
     minAmount: 20_000_000_000n,
     purpose: solPurp,
   });
-  verifier.registerGrant(grantUsdc, { ...dualTerms, mint: usdcMint, minAmount: 10_000_000_000n, purpose: usdcPurp });
+  verifier.registerGrant(grantUsdc, { ...dualTerms, ...usdc, minAmount: 10_000_000_000n, purpose: usdcPurp });
   const reqSol = verifier.issueRequest({ grantId: grantSol.grantId, nowSec, snapshot, requestNonce: solNonce });
   const reqUsdc = verifier.issueRequest({ grantId: grantUsdc.grantId, nowSec, snapshot, requestNonce: usdcNonce });
   const ansSol = controller.answerRequest({

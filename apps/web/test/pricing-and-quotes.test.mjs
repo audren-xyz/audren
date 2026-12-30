@@ -14,10 +14,12 @@ const {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function makeNote(mint, amount, globalPos) {
+const USDC_ASSET_ID = deriveAssetId(USDC_MINT, 6, 0);
+
+function makeNote(amount, globalPos) {
   return {
     globalPos,
-    assetId: deriveAssetId(mint),
+    assetId: USDC_ASSET_ID,
     amount,
     rho: zeroDigest(),
     cm: zeroDigest(),
@@ -115,10 +117,11 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
   assert.equal(expiredSameFeeCheck.status, "reconfirm");
   assert.match(expiredSameFeeCheck.reason, /expired/i);
 
-  const exitNotes = [makeNote(USDC_MINT, 50_000_000n, 0)];
+  const exitNotes = [makeNote(50_000_000n, 0)];
   const mkExitPlan = (expMs, qid) =>
     resolveWithdrawalPlan({
       mint: USDC_MINT,
+      assetId: USDC_ASSET_ID,
       targetAmt: 50_000_000n,
       notes: exitNotes,
       poolPauseState: PAUSE_STATE.LIVE,
@@ -198,6 +201,7 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
   // (7c) Favorable relay-fee drop on withdrawal proceeds cleanly, and custom actionLabel propagates on reconfirm.
   const cheaperExit = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: USDC_ASSET_ID,
     targetAmt: 50_000_000n,
     notes: exitNotes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -225,6 +229,7 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
   // Switching from Gateway preview to Direct Self-Pay (0 fee) must NOT skip confirmation as a favorable fee drop.
   const directExit = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: USDC_ASSET_ID,
     targetAmt: 50_000_000n,
     notes: exitNotes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -268,9 +273,10 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
 
   // (8) Insufficient balance:
   // (8a) Requesting more than spendable balance resolves cleanly to insufficient_balance
-  const smallNotes = [makeNote(USDC_MINT, 10_000_000n, 0)];
+  const smallNotes = [makeNote(10_000_000n, 0)];
   const overPlan = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: USDC_ASSET_ID,
     targetAmt: 10_000_001n,
     notes: smallNotes,
     poolPauseState: PAUSE_STATE.LIVE,
@@ -287,9 +293,10 @@ test("Wallet Quote Consistency: a shown quote is reused only for the same paymen
   assert.equal(overPlan.route, "insufficient_balance");
 
   // (8b) Note smaller than relay fee also resolves to insufficient_balance (0 net payout blocked)
-  const dustNotes = [makeNote(USDC_MINT, 10_000n, 0)];
+  const dustNotes = [makeNote(10_000n, 0)];
   const dustPlan = await resolveWithdrawalPlan({
     mint: USDC_MINT,
+    assetId: USDC_ASSET_ID,
     targetAmt: 10_000n,
     notes: dustNotes,
     poolPauseState: PAUSE_STATE.LIVE,

@@ -65,7 +65,7 @@ export function DemoPrivacyLens({
       ],
       hiddenTitle: "Never leaves your device",
       hidden: [
-        ["32-byte recovery seed", "Restores balances; backup preserves outgoing channels"],
+        ["32-byte recovery seed", "Restores your balance; a backup file also keeps contacts and links"],
         ["Spending key", "Used strictly for local WASM proofs"],
         ["Plaintext balances", "Computed from decrypted notes"],
       ],
@@ -74,7 +74,7 @@ export function DemoPrivacyLens({
       shortHint: "Share one transaction (audtx1…), an Audit Bundle, a balance proof, or optional watch-only keys.",
       title: "What an auditor, recipient, or verifier learns",
       summary:
-        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees those payments and which vault they paid, not your balance or private payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage, mint metadata, and optional StealthDir address if checking a Solana recipient). Only share continuous watch-only keys (audivk1… / audfvk1…) when ongoing visibility is required.",
+        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees those payments and which vault they paid, not your balance or private payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage, mint metadata, and optional StealthDir address if checking a Solana recipient). Share a watch-only key (audivk1… / audfvk1…) only when somebody must follow the vault for good: it shows past and future payments and cannot be taken back.",
       visibleTitle: "Only what you authorize",
       visible: [
         ["TX view key (audtx1…)", "Exact token, amount & on-chain match for one payment, and the vault it paid"],

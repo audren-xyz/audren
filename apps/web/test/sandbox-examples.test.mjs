@@ -181,8 +181,8 @@ test("Custom sample permissions expose a display report and only the current gra
 });
 
 test("The local live worker accepts cloned snapshot data and releases its grant when cleared", async () => {
-  const { createLivePermission, sampleSource } = await loadLib("permission-checks");
-  const { WSOL_MINT, deriveAssetId } = await import("@audren-xyz/sdk");
+  const { createLivePermission, sampleSource, spentShards } = await loadLib("permission-checks");
+  const { WSOL_MINT } = await import("@audren-xyz/sdk");
   const prover = await AudrenWasmProver.fromBytes(await readFile(new URL("../public/wasm/audren_prover.wasm", import.meta.url)));
   const session = createLivePermission();
   const targetAsset = { isNativeSol: true, mint: WSOL_MINT, symbol: "SOL", decimals: 9 };
@@ -192,15 +192,15 @@ test("The local live worker accepts cloned snapshot data and releases its grant 
     ttlPreset: "5m", snapshotKind: "live",
   };
   // Exercise the real worker boundary with synthetic notes only.
-  const { imt, sourceLabel, ...snapshot } = sampleSource(targetAsset, options.minAmount, deriveAssetId(new Uint8Array(32)));
+  const { imt, sourceLabel, ...snapshot } = sampleSource(targetAsset, options.minAmount);
   assert.equal(sourceLabel, "synthetic_fixture");
-  const request = structuredClone({ kind: "prove", id: 42, options, source: { ...snapshot, spentNullifiers: [] } });
+  const request = structuredClone({ kind: "prove", id: 42, options, source: { ...snapshot, spent: spentShards(imt, [snapshot.in1]) } });
   const report = structuredClone(session.evaluate(request, prover));
   assert.equal(report.requestId, 42);
   assert.equal(report.verifiedOk, true);
   assert.ok(report.checks.every((check) => check.passed));
   assert.equal(report.sourceLabel, "live_vault");
-  for (const key of ["in1", "in2", "imt", "presentation", "controller", "verifier", "forestRoots", "spentNullifiers"]) {
+  for (const key of ["in1", "in2", "imt", "presentation", "controller", "verifier", "forestRoots", "spent"]) {
     assert.equal(key in report, false, key);
   }
   assert.throws(() => session.evaluate({ kind: "revoke", id: 43 }, prover), /again/);

@@ -5,16 +5,18 @@ import {
   AudrenWorkerInitError,
   AudrenWorkerProverClient,
   base58Decode,
-  deriveAssetId,
   formatTokenAmount,
   hexToBytes,
+  proveFvk,
   type AssetIdKb,
+  type AudrenWallet,
   type WasmSpendRequest,
   type WasmSpendResult,
 } from "@audren-xyz/sdk";
 import type { DiscoveredAsset } from "@/lib/asset-discovery";
 import { keepOutgoingRecords, type OutgoingRecordOrigin } from "@/lib/outgoing-records";
 import { AUDREN } from "@/lib/protocol";
+import type { SignMessage } from "@/lib/receiving-keys";
 
 export type AppMode = "wallet" | "permissions" | "sandbox";
 export type WalletTab = "deposit" | "send" | "links" | "card" | "defi" | "exit";
@@ -26,6 +28,7 @@ interface BrowserWalletProvider {
   isPhantom?: boolean;
   isSolflare?: boolean;
   publicKey?: { toBase58(): string };
+  signMessage?: SignMessage;
   connect(opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: { toBase58(): string } }>;
   signTransaction?(tx: unknown): Promise<{ serialize(): Uint8Array }>;
   signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
@@ -68,7 +71,7 @@ export interface SavedOutgoingReceiptRecord extends OutgoingRecordOrigin {
   direction: "sent" | "deposit";
 }
 
-const OUTGOING_RECEIPTS_KEY_PREFIX = "audren_outgoing_receipts_v1_";
+const OUTGOING_RECEIPTS_KEY_PREFIX = "audren_outgoing_receipts:";
 
 export function loadOutgoingReceipts(storage: Storage | null, cluster: ClusterId, walletOwnerPkHex?: string): SavedOutgoingReceiptRecord[] {
   if (!storage) return [];
@@ -191,17 +194,6 @@ export function isValidSolanaPubkey(value: string): boolean {
   }
 }
 
-/**
- * Matches on-chain `AssetIdKb`: Native SOL (`isNativeSol` or System Program placeholder) derives from `[0; 32]`,
- * while SPL & Token-2022 mints (including SPL WSOL) derive from the 32-byte mint pubkey.
- */
-export function assetIdForToken(mint: string, isNativeSol = false): AssetIdKb {
-  if (isNativeSol || mint === "11111111111111111111111111111111") {
-    return deriveAssetId(new Uint8Array(32));
-  }
-  return deriveAssetId(mint);
-}
-
 export function assetIdKey(aid: AssetIdKb): string {
   return `${aid[0]}:${aid[1]}`;
 }
@@ -236,12 +228,10 @@ function getWorkerClient(): AudrenWorkerProverClient | null {
   return cachedWorkerClient;
 }
 
-export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<WasmSpendResult> {
+async function withProver<T>(prove: (prover: AudrenWorkerProverClient | AudrenWasmProver) => Promise<T> | T): Promise<T> {
   try {
     const client = getWorkerClient();
-    if (client) {
-      return await client.proveSpend(req);
-    }
+    if (client) return await prove(client);
   } catch (err) {
     // Permit main-thread fallback STRICTLY for pre-dispatch worker constructor, script-load,
     // or initialization failures — NEVER replay a dispatched proving request!
@@ -252,6 +242,14 @@ export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<W
     cachedWorkerClient = null;
   }
   await yieldToPaint();
-  const prover = await loadVerifiedProver();
-  return prover.proveSpend(req);
+  return prove(await loadVerifiedProver());
+}
+
+export function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<WasmSpendResult> {
+  return withProver((prover) => prover.proveSpend(req));
+}
+
+/** The wallet's full viewing key as `audfvk1…` text, with the proof that it is this wallet's. Takes as long as one spend proof. */
+export function proveViewingKeyInWorkerOrMain(wallet: AudrenWallet): Promise<string> {
+  return withProver((prover) => proveFvk(prover, wallet.identity));
 }

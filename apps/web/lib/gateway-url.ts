@@ -1,4 +1,5 @@
 import {
+  AUDREN_ERROR,
   GatewayClientError,
   HttpBoundsError,
   SolanaRpcHttpError,
@@ -107,12 +108,26 @@ const FINAL_TEXT_ERRORS: ReadonlySet<string> = new Set([
   "InDoubtBlockError",
   "RecordNotStoredError",
   "PaymentNotCompletedError",
-  "ChannelFloorNotStoredError",
-  "ChannelFloorUnreadableError",
   "VaultReplacedError",
   "StaleLedgerError",
   "ImplausibleSlotError",
+  "ReceivingKeysError",
+  "ViewingKeyError",
+  "WrongNetworkError",
 ]);
+
+const LEDGER_MOVED_ON = "Other payments changed the ledger first, so Solana refused this transaction. Nothing was spent. Try again.";
+
+/** Sentences for the user in place of the SDK's, which tell a developer what to call. */
+const PLAIN_PROGRAM_ERRORS: ReadonlyMap<string, string> = new Map([
+  [describeAudrenError(AUDREN_ERROR.BadImtWitness), LEDGER_MOVED_ON],
+  [describeAudrenError(AUDREN_ERROR.NullifierQueueFull), LEDGER_MOVED_ON],
+  [describeAudrenError(AUDREN_ERROR.TicketExpired), "The transaction reached Solana after its deadline, so it did nothing. Try again."],
+]);
+
+/** Whether a gateway did not settle a payment only because the ledger moved on. The proof stays good for another request. */
+export const gatewayLedgerMoved = (err: unknown): boolean =>
+  err instanceof GatewayClientError && err.status === 409 && (err.code === "LEDGER_CONTENTION" || err.code === "STALE_LEDGER_ACCOUNTS");
 
 /** One plain sentence for a gateway's error answer, followed by the gateway's own words when it sent any. */
 function explainGatewayAnswer(err: GatewayClientError): string {
@@ -123,6 +138,7 @@ function explainGatewayAnswer(err: GatewayClientError): string {
   if (err.status === 422 && err.code === "UNPRICED_MINT") {
     return "This gateway says it cannot accept fees in this token. Choose another gateway or pay in SOL with Direct Self-Pay.";
   }
+  if (gatewayLedgerMoved(err)) return "The gateway could not settle this, because other payments kept changing the ledger first. Try again.";
   const ownWords = err.gatewayMessage ?? "";
   const base = `The gateway answered with an error (HTTP ${err.status}).`;
   return sanitizeRemoteText(ownWords, 240) ? `${base} ${gatewayReported(ownWords)}` : base;
@@ -170,5 +186,9 @@ export function explainOperationError(err: unknown): string {
   if (/^Solana RPC sendTransaction error \(-32(?:002|602)\):.*\b(?:expired blockhash|blockhash not found|blockhash expired)\b/i.test(raw)) {
     return "The transaction's Solana blockhash expired before broadcast (~45–60 s).";
   }
-  return describeAudrenError(raw);
+  const text = describeAudrenError(raw);
+  return PLAIN_PROGRAM_ERRORS.get(text) ?? text;
 }
+
+/** Whether the program refused a spend only because other payments changed the nullifier tree. The proof stays good. */
+export const isLedgerMovedOn = (err: unknown): boolean => explainOperationError(err) === LEDGER_MOVED_ON;

@@ -11,7 +11,7 @@ test("Nothing is directed to a Vault whose seed exists only in this tab", () => 
   assert.equal(unsavedSeedRefusal({ persisted: false, backedUp: true }, before), null);
 
   const src = readSource("components/DemoExperience.tsx");
-  for (const handler of ["handleRegisterStealthDir", "handleLiveDeposit", "handleClaimBearerLink"]) {
+  for (const handler of ["handleRegisterReceivingKeys", "handleLiveDeposit", "handleClaimBearerLink"]) {
     const at = src.indexOf(`async function ${handler}(`);
     if (at < 0) assert.fail(`${handler} was renamed: point this test at its new name`);
     const body = src.slice(at, src.indexOf("setOpBusy(", at));
@@ -19,7 +19,7 @@ test("Nothing is directed to a Vault whose seed exists only in this tab", () => 
   }
 });
 
-test("No address, check code or viewing key of an unsaved seed is handed out", () => {
+test("No address or viewing key of an unsaved seed is handed out", () => {
   assert.match(handOutRefusal({ persisted: false, backedUp: false }), /only in this tab.*would be lost when the tab closes.*copy the seed or export a backup/);
   assert.equal(handOutRefusal({ persisted: true, backedUp: false }), null);
   assert.equal(handOutRefusal({ persisted: false, backedUp: true }), null);
@@ -28,13 +28,13 @@ test("No address, check code or viewing key of an unsaved seed is handed out", (
   const gated = { "DemoExperience.tsx": 0, "demo/DemoDisclosureViews.tsx": 0 };
   for (const file of Object.keys(gated)) {
     const src = readSource(`components/${file}`);
-    for (const found of src.matchAll(/(?<![\w.])wallet\.(?:fullAddress|compactAddress|exportIvk|exportFvk)\(|payeeFingerprint\(wallet\)/g)) {
+    for (const found of src.matchAll(/(?<![\w.])wallet\.(?:fullAddress|compactAddress|exportIvk|exportFvk)\(|<WatchOnlyKeyExport wallet=/g)) {
       const before = src.slice(Math.max(0, found.index - 520), found.index);
       assert.match(before, /wallet && !keysRefusal|wallet && fullAddr|fullAddr && wallet/, `${file}: ${found[0]}`);
       gated[file]++;
     }
   }
-  assert.deepEqual(gated, { "DemoExperience.tsx": 5, "demo/DemoDisclosureViews.tsx": 3 });
+  assert.deepEqual(gated, { "DemoExperience.tsx": 4, "demo/DemoDisclosureViews.tsx": 3 });
   const src = readSource("components/DemoExperience.tsx");
   assert.match(src, /const keysRefusal = handOutRefusal\(seedState\);/);
   assert.match(src, /\{fullAddr && <div[^>]*>\s*<WalletCopyButton label="Copy receiving address"/);

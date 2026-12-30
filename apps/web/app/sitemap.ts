@@ -2,7 +2,7 @@ import type { MetadataRoute } from "next";
 
 export const dynamic = "force-static";
 
-const LAST_MODIFIED = new Date("2026-12-27T00:00:00.000Z");
+const LAST_MODIFIED = new Date("2026-12-29T00:00:00.000Z");
 
 const ROUTES: Array<{ path: string; priority: number; changeFrequency: "daily" | "weekly" | "monthly" }> = [
   { path: "/", priority: 1.0, changeFrequency: "weekly" },

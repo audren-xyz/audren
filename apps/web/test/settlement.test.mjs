@@ -12,8 +12,6 @@ const {
   applyLedgerSnapshot,
   attemptCannotLand,
   SPENT_NOTE_ONLY_CAVEAT,
-  SWAP_OUTCOME_WAIT_MS,
-  readSwapOutcome,
   createSelfPayGate,
   settleSelfPaidSpend,
   createSessionRecordStore,
@@ -649,8 +647,15 @@ test("A settling transaction refused over a stale witness is replaced until the 
 
   // An RPC that names a lower height cannot shorten the time in which an earlier transaction may still land.
   assert.deepEqual((await run(["stale", null], { heights: [500, 400] })).log.heights, [500n, 500n]);
-  // A preflight refusal has the same code in another notation.
-  assert.equal((await run([new Error("Transaction simulation failed: custom program error: 0x1be5"), null])).outcome.slot, 77);
+  // A preflight refusal has the same code in another notation. A full nullifier queue (7151) is answered the same way:
+  // the replacement comes from the ledger as it is then, and the note stays usable.
+  for (const code of ["0x1be5", "0x1bef"]) {
+    const retried = await run([new Error(`Transaction simulation failed: custom program error: ${code}`), null]);
+    assert.equal(retried.outcome.slot, 77, code);
+    assert.deepEqual(retried.log.builds, [false, true], code);
+  }
+  const other = await run([new Error("Transaction simulation failed: custom program error: 0x1bdd"), null]);
+  assert.equal(other.log.signatures.length, 1, "any other refusal stops the payment");
 
   const expired = await run(Array(9).fill("stale"), { slots: [100, 500, 990] });
   assert.match(expired.outcome.error.message, /7141/);
@@ -1151,7 +1156,7 @@ test("A proof reaches the gateway only after its record is stored", async () => 
   const body = { operationId: "send-1", kind: "spend", suiteId: 1, proofBase64: "AA==", settlementIxBase64: "AA==", settlementAccounts: [], computeUnitLimit: 1 };
   const h = harness();
   const gw = gatewayDouble(h.storage, { status: "confirmed", signatures: [] });
-  const res = await relayAndSettleSpend(h.deps, spend({ send: sendSpendThroughGateway(gw.gateway, body) }));
+  const res = await relayAndSettleSpend(h.deps, spend({ send: sendSpendThroughGateway(gw.gateway, async () => body) }));
   assert.equal(res.outcome, "unconfirmed");
   assert.equal(gw.requests.length, 1);
   assert.equal(gw.requests[0].path, "/v1/relay/vault");
@@ -1163,8 +1168,50 @@ test("A proof reaches the gateway only after its record is stored", async () => 
     throw new Error("QuotaExceededError");
   };
   const blocked = gatewayDouble(full, { status: "confirmed", signatures: [] });
-  await assert.rejects(relayAndSettleSpend(harness(full).deps, spend({ send: sendSpendThroughGateway(blocked.gateway, body) })), RecordNotStoredError);
+  await assert.rejects(relayAndSettleSpend(harness(full).deps, spend({ send: sendSpendThroughGateway(blocked.gateway, async () => body) })), RecordNotStoredError);
   assert.equal(blocked.requests.length, 0, "no request is made without a stored record");
+});
+
+test("A proof goes to the gateway again, with a fresh ledger, only when other payments got ahead of it", async () => {
+  const relay = async ({ answers, build }) => {
+    const h = harness();
+    const sent = [];
+    const gateway = new WalletGateway("https://gateway.example", {
+      fetch: async (_url, init) => {
+        sent.push(JSON.parse(init.body).operationId);
+        const { status, body } = answers[Math.min(sent.length, answers.length) - 1];
+        return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      },
+    });
+    const reads = [];
+    const send = sendSpendThroughGateway(gateway, async (retry) => {
+      reads.push(retry);
+      if (retry && build) await build();
+      return { operationId: `send-${reads.length}`, kind: "spend", suiteId: 1, proofBase64: "AA==", settlementIxBase64: "AA==", settlementAccounts: [], computeUnitLimit: 1 };
+    });
+    let left = 0;
+    const result = await send({ leaving: async () => { left++; }, settling: async () => {}, retract: async () => {} }).then((ok) => ({ ok }), (err) => ({ err }));
+    return { ...result, sent, reads, left };
+  };
+  const refusal = (code, status = 409) => ({ status, body: { error: code, message: "no" } });
+  const done = { status: 200, body: { status: "confirmed", signatures: [] } };
+
+  for (const code of ["LEDGER_CONTENTION", "STALE_LEDGER_ACCOUNTS"]) {
+    const again = await relay({ answers: [refusal(code), done] });
+    assert.equal(again.ok?.status, "confirmed", code);
+    assert.deepEqual(again.sent, ["send-1", "send-2"], "another body needs an operation id of its own");
+    assert.deepEqual(again.reads, [false, true]);
+    assert.equal(again.left, 1, "one proof, one record");
+  }
+  const busy = await relay({ answers: [refusal("LEDGER_CONTENTION")] });
+  assert.equal(busy.sent.length, 3, "it stops");
+  assert.equal(busy.err.code, "LEDGER_CONTENTION");
+  for (const [code, status] of [["NULLIFIER_ALREADY_SPENT", 409], ["LEDGER_CONTENTION", 500], ["SETTLEMENT_FAILED", 422]]) {
+    assert.equal((await relay({ answers: [refusal(code, status), done] })).sent.length, 1, `${status} ${code} is final`);
+  }
+  const offline = await relay({ answers: [refusal("LEDGER_CONTENTION"), done], build: async () => { throw new Error("rpc down"); } });
+  assert.equal(offline.err.code, "LEDGER_CONTENTION", "the gateway's answer is not replaced by the failed read");
+  assert.equal(offline.sent.length, 1);
 });
 
 test("A Card tap reaches the gateway only after it is signed and its record is stored", async () => {
@@ -1549,47 +1596,4 @@ test("A payment that ends without an answer is still reported, whatever was lear
   }));
   assert.equal((await unanswered).outcome, "unconfirmed");
   assert.match((await sync(tab)).announcements[0], /did not land/);
-});
-
-test("A swap whose last step was reported as failed is settled when its ticket is gone before its expiry", async () => {
-  const ask = async (reads, over = {}) => {
-    let t = 0;
-    const asked = [];
-    const outcome = await readSwapOutcome({
-      rpc: {
-        getMultipleAccountsWithContext: async (keys, commitment, opts) => {
-          asked.push([keys, commitment, opts]);
-          const read = reads[Math.min(asked.length, reads.length) - 1];
-          if (read instanceof Error) throw read;
-          return { slot: read.slot, accounts: [read.open ? { owner: "p", data: new Uint8Array(), lamports: 1 } : null] };
-        },
-      },
-      ticketAddress: "ticket",
-      openSlot: 100,
-      expirySlot: 700n,
-      now: () => t,
-      sleep: async (ms) => void (t += ms),
-      ...over,
-    });
-    return { outcome, asked, elapsed: t };
-  };
-  // The confirmation timed out, and the swap landed a moment later.
-  const landed = await ask([{ slot: 101, open: true }, new Error("rpc down"), { slot: 104, open: false }]);
-  assert.equal(landed.outcome, "settled");
-  assert.deepEqual(landed.asked[0], [["ticket"], "confirmed", { minContextSlot: 100 }]);
-  // Still open after the wait: it has not completed.
-  const open = await ask([{ slot: 101, open: true }]);
-  assert.equal(open.outcome, "open");
-  assert.ok(open.elapsed > SWAP_OUTCOME_WAIT_MS - 5_000 && open.elapsed <= SWAP_OUTCOME_WAIT_MS);
-  // Gone, but nothing says it was the swap: past its expiry it may have been refunded, a node that is behind
-  // may not know the ticket yet, and a ticket that was never seen open may never have existed.
-  assert.equal((await ask([{ slot: 701, open: false }])).outcome, "unknown");
-  assert.equal((await ask([{ slot: 700, open: false }])).outcome, "settled");
-  assert.equal((await ask([{ slot: 99, open: false }])).outcome, "unknown");
-  assert.equal((await ask([new Error("rpc down")])).outcome, "unknown");
-  assert.equal((await ask([{ slot: 100, open: false }, { slot: 102, open: true }])).outcome, "open", "the slot that showed it open says no more");
-  assert.equal((await ask([{ slot: 101, open: true }, new Error("rpc down")])).outcome, "unknown", "a read from before the outage is out of date");
-  assert.deepEqual(await ask([], { openSlot: undefined }), { outcome: "unknown", asked: [], elapsed: 0 });
-  const once = await ask([{ slot: 101, open: true }], { waitMs: 0 });
-  assert.deepEqual([once.outcome, once.asked.length, once.elapsed], ["open", 1, 0]);
 });

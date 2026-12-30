@@ -1,5 +1,4 @@
 import {
-  AUDREN_ERROR,
   buildAndSignV1Transaction,
   bytesToHex,
   findLeafCommitmentsOnChain,
@@ -14,7 +13,7 @@ import {
   type SolanaRpcClient,
 } from "@audren-xyz/sdk";
 import { gatewayRelay, type WalletGateway } from "./gateway-fee";
-import { explainOperationError } from "./gateway-url";
+import { gatewayLedgerMoved, isLedgerMovedOn } from "./gateway-url";
 import { slotsToMinutes } from "./slot-clock";
 import { runExclusive } from "./named-lock";
 
@@ -111,8 +110,8 @@ interface InDoubtCardTap {
   createdAtMs: number;
 }
 
-const IN_DOUBT_SPENDS_PREFIX = "audren_in_doubt_spends_v1:";
-const IN_DOUBT_TAPS_PREFIX = "audren_in_doubt_taps_v1:";
+const IN_DOUBT_SPENDS_PREFIX = "audren_in_doubt_spends_v2:";
+const IN_DOUBT_TAPS_PREFIX = "audren_in_doubt_taps_v2:";
 
 /** Records are kept per network and per wallet: another wallet's unresolved payments never block this one. */
 export function recordScope(cluster: string, walletId: string): string {
@@ -1357,10 +1356,6 @@ export function createSelfPayGate(hooks: {
   };
 }
 
-/** Whether the program refused a spend only because its nullifier witness no longer fits the live tree. */
-const isStaleWitness = (err: unknown): boolean =>
-  explainOperationError(err) === explainOperationError(new Error(`Custom(${AUDREN_ERROR.BadImtWitness})`));
-
 /** Slots kept free before the deadline: a retry has to sync, sign and land in them. */
 const SETTLE_RETRY_MARGIN_SLOTS = 20n;
 const MAX_SETTLE_PRIORITY_FEE = 256_000n;
@@ -1372,7 +1367,7 @@ const MAX_SETTLE_RETRY_MS = 120_000;
  * Signs and sends the transaction that settles a self-paid spend, and waits for it.
  *
  * The program checks the spend against the live nullifier tree, and any other payment in the same shard changes
- * that tree. Such a refusal (error 7141) spends nothing and leaves the verified proof in place, so the wallet
+ * that tree. Such a refusal (7141, 7151) spends nothing and leaves the verified proof in place, so the wallet
  * builds the instructions again from a fresh ledger and signs a replacement with a higher priority fee. It stops when
  * the proof is about to expire or after `MAX_SETTLE_TRIES` transactions, and signs none once `MAX_SETTLE_RETRY_MS`
  * are over. Every other failure is the caller's.
@@ -1415,7 +1410,7 @@ export async function settleSelfPaidSpend(p: {
       const { slot } = await p.rpc.confirmTransaction(signature, { commitment: "confirmed" });
       return { signature, slot };
     } catch (err) {
-      if (p.validUntilSlot === undefined || !isStaleWitness(err)) throw err;
+      if (p.validUntilSlot === undefined || !isLedgerMovedOn(err)) throw err;
       refusal = err;
       if (attempt + 1 >= MAX_SETTLE_TRIES || now() - startedAtMs >= MAX_SETTLE_RETRY_MS) throw giveUp(attempt + 1);
       await sleep(Math.min(500 * (attempt + 1), 3_000));
@@ -1429,60 +1424,30 @@ export async function settleSelfPaidSpend(p: {
   }
 }
 
-/** Hands a vault proof to a gateway: the record first, then the request. */
-export function sendSpendThroughGateway(
-  gateway: WalletGateway,
-  body: GatewayRelayVaultRequest,
-): (handOff: SpendHandOff) => Promise<{ status: string; signatures: string[] }> {
-  return async (handOff) => {
-    await handOff.leaving();
-    return gatewayRelay(gateway).relayVault(body);
-  };
-}
-
-// =============================================================================
-// Swaps that stopped after their escrow opened
-// =============================================================================
-
-export const SWAP_OUTCOME_WAIT_MS = 30_000;
+/** How often one proof is handed to a gateway that lost the race for the ledger. */
+const MAX_GATEWAY_SENDS = 3;
 
 /**
- * Asks Solana what became of a swap whose last step was reported as failed. The transaction may have
- * landed all the same (a confirmation that timed out looks like a failure), and the wallet must not call
- * a completed swap incomplete: the user would swap again.
- *
- * The program closes a swap's ticket when the swap settles, which it accepts up to `expirySlot`, or when
- * it is refunded, which it accepts only after. So a ticket that was seen open at `openSlot` and is gone
- * at a later slot not past `expirySlot` was settled. Gone later than that, it may be either. "open" is
- * what the last read showed: when that read failed, an earlier one no longer says how the swap stands.
+ * Hands a vault proof to a gateway: the record first, then the request. When other payments changed the ledger before
+ * the gateway could settle, the same proof goes out again at once, with what `build(true)` reads from the ledger then.
  */
-export async function readSwapOutcome(p: {
-  rpc: Pick<EvidenceRpc, "getMultipleAccountsWithContext">;
-  ticketAddress: string;
-  /** Context slot of a read that showed the ticket open; without one nothing can be concluded. */
-  openSlot: number | undefined;
-  expirySlot: bigint;
-  /** How long to wait for an open ticket to close; 0 reads once. */
-  waitMs?: number;
-  now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
-}): Promise<"settled" | "open" | "unknown"> {
-  if (p.openSlot === undefined) return "unknown";
-  const now = p.now ?? (() => Date.now());
-  const sleep = p.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const deadline = now() + (p.waitMs ?? SWAP_OUTCOME_WAIT_MS);
-  for (;;) {
-    let last: "open" | "unknown" = "unknown";
-    try {
-      const read = await p.rpc.getMultipleAccountsWithContext([p.ticketAddress], "confirmed", { minContextSlot: p.openSlot });
-      if (read.accounts[0]) last = "open";
-      else if (read.slot > p.openSlot) return BigInt(read.slot) <= p.expirySlot ? "settled" : "unknown";
-    } catch {
-      // An unusable RPC answer says nothing about the swap.
+export function sendSpendThroughGateway(
+  gateway: WalletGateway,
+  build: (retry: boolean) => Promise<GatewayRelayVaultRequest>,
+): (handOff: SpendHandOff) => Promise<{ status: string; signatures: string[] }> {
+  return async (handOff) => {
+    let body = await build(false);
+    await handOff.leaving();
+    for (let sends = 1; ; sends++) {
+      try {
+        return await gatewayRelay(gateway).relayVault(body);
+      } catch (err) {
+        if (sends >= MAX_GATEWAY_SENDS || !gatewayLedgerMoved(err)) throw err;
+        // Without a fresh ledger the gateway's answer is what the person has to hear.
+        body = await build(true).catch(() => { throw err; });
+      }
     }
-    if (now() + SETTLEMENT_POLL_MS > deadline) return last;
-    await sleep(SETTLEMENT_POLL_MS);
-  }
+  };
 }
 
 // =============================================================================

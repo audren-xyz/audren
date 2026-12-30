@@ -3,13 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_PROGRAM_ID, checkpointRingPda, maspPoolPda, poolConfigPda, rootHistPda } from "@audren-xyz/sdk";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(__dirname, "..");
 const pubDir = path.join(webDir, "public");
 const repoRoot = path.resolve(webDir, "../..");
 
-test("llms.txt and llms-full.txt match crates/audren-core, the package versions, all 22 opcodes and all 41 errors", () => {
+test("llms.txt and llms-full.txt match crates/audren-core, the package versions, all 23 opcodes and all 43 errors", () => {
   const llms = fs.readFileSync(path.join(pubDir, "llms.txt"), "utf8");
   const llmsFull = fs.readFileSync(path.join(pubDir, "llms-full.txt"), "utf8");
   const sdkPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/sdk/package.json"), "utf8"));
@@ -20,7 +21,7 @@ test("llms.txt and llms-full.txt match crates/audren-core, the package versions,
   assert.equal(gatewayPackages(llmsFull).length, 2, "one version of each gateway package");
   assert.deepEqual(gatewayPackages(llms), gatewayPackages(llmsFull), "both files name the same gateway package versions");
   const [conformance] = gatewayPackages(llmsFull);
-  for (const file of ["README.md", "AGENTS.md", "docs/DEPLOY_YOUR_OWN_RELAY.md"]) {
+  for (const file of ["README.md", "AGENTS.md"]) {
     assert.deepEqual(gatewayPackages(fs.readFileSync(path.join(repoRoot, file), "utf8")), gatewayPackages(llmsFull), file);
   }
   assert.deepEqual(gatewayPackages(fs.readFileSync(path.join(repoRoot, ".github/workflows/verify-production.yml"), "utf8")), [conformance]);
@@ -35,14 +36,16 @@ test("llms.txt and llms-full.txt match crates/audren-core, the package versions,
     ["llms.txt", llms],
     ["llms-full.txt", llmsFull],
   ]) {
-    assert.match(text, /AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt/, `${name} missing Program ID`);
-    assert.match(text, /2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N/, `${name} missing Epoch 0 MaspPool PDA`);
-    assert.match(text, /79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z/, `${name} missing Epoch 0 PoolConfig PDA`);
-    assert.match(text, /9canPMF92peZAcJJkd4qHGrwF7P3hMXXEhuRE2yrB3mh/, `${name} missing Epoch 0 CheckpointRing PDA`);
+    assert.ok(text.includes(DEFAULT_PROGRAM_ID), `${name} missing Program ID`);
+    for (const [account, pda] of [["MaspPool", maspPoolPda], ["PoolConfig", poolConfigPda], ["CheckpointRing", checkpointRingPda]]) {
+      assert.ok(text.includes(pda(DEFAULT_PROGRAM_ID, 0).address), `${name} missing Epoch 0 ${account} PDA`);
+    }
     assert.ok(text.includes(`@audren-xyz/sdk@${sdkPkg.version}`), `${name} must match packages/sdk version ${sdkPkg.version}`);
     assert.match(text, /https:\/\/gateway\.audren\.xyz/, `${name} missing Mainnet Gateway URL`);
     assert.match(text, /https:\/\/devnet-gateway\.audren\.xyz/, `${name} missing Devnet Gateway URL`);
   }
+
+  assert.ok(llmsFull.includes(rootHistPda(DEFAULT_PROGRAM_ID, 0).address), "llms-full.txt missing Epoch 0 RootHistory PDA");
 
   // 2. Canonical WASM digest & DECS soundness framing present in both llms.txt and llms-full.txt
   assert.match(llms, /5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f/);
@@ -58,15 +61,16 @@ test("llms.txt and llms-full.txt match crates/audren-core, the package versions,
   assert.match(protocolSrc, /127\.47 b/);
   assert.match(protocolSrc, /125\.99 b/);
   assert.match(protocolSrc, /126\.07 b/);
+  assert.ok(protocolSrc.includes(maspPoolPda(DEFAULT_PROGRAM_ID, 0).address), "lib/protocol.ts missing Epoch 0 MaspPool PDA");
 
-  // 3. Every single one of the 22 instructions (0x01..=0x16) appears in llms-full.txt
-  for (let tag = 0x01; tag <= 0x16; tag++) {
+  // 3. Every single one of the 23 instructions (0x01..=0x17) appears in llms-full.txt
+  for (let tag = 0x01; tag <= 0x17; tag++) {
     const hex = `0x${tag.toString(16).toUpperCase().padStart(2, "0")}`;
     assert.ok(llmsFull.includes(`\`${hex}\``), `llms-full.txt missing instruction tag ${hex}`);
   }
 
-  // 4. Every single one of the 41 AudrenError codes from Anchor IDL appears in llms-full.txt
-  assert.equal(idl.errors.length, 41);
+  // 4. Every single one of the 43 AudrenError codes from Anchor IDL appears in llms-full.txt
+  assert.equal(idl.errors.length, 43);
   for (const err of idl.errors) {
     assert.ok(llmsFull.includes(`\`${err.code}\``), `llms-full.txt missing error code ${err.code} (${err.name})`);
     assert.ok(llmsFull.includes(`\`${err.name}\``), `llms-full.txt missing error name ${err.name}`);
@@ -136,7 +140,7 @@ test("Pages show no version badge, and every Program ID they show can be copied 
   ];
   for (const rel of uiFiles) {
     const src = fs.readFileSync(path.join(webDir, rel), "utf8");
-    assert.doesNotMatch(src, /\bv1\.(?:0|1)\.0\b|v\{AUDREN\.version\}/, `${rel} must not render release version badge copy`);
+    assert.doesNotMatch(src, /\bv\d+\.\d+\.\d+\b|v\{AUDREN\.version\}/, `${rel} must not render release version badge copy`);
   }
   for (const rel of [
     "components/SiteFooter.tsx",

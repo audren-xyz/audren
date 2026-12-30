@@ -134,7 +134,7 @@ export function HowItWorksExperience() {
                 required; zero transaction fee, with download and scan time growing with ledger history) to restore
                 spendable Vault balances, incoming notes, spent marks, and Spending Card reclaim rights. Compact 24-bit
                 view tags skip ~99.999994% of strangers’ memos before local decryption. Export an encrypted backup to
-                also carry over saved outgoing contact channels and local Card counters.
+                also carry over saved contacts and local Card counters.
               </p>
             </div>
             <ViewTagScanner />
@@ -167,7 +167,8 @@ export function HowItWorksExperience() {
               <p>
                 Audren routes funds through temporary one-time escrows into any compatible Solana program—DEX
                 aggregators, lending markets, yield vaults, or custom contracts—enforcing your minimum output before
-                shielding proceeds and any partial fill back into a new private note. The app defaults to Auto routing
+                shielding proceeds and any partial fill back into a new private note. You can cancel a two-step swap at any
+                time and get the input back into your vault. The app defaults to Auto routing
                 across configured aggregators (using Jupiter out of the box when no extra provider keys are added,
                 alongside selectable bloXroute public testing and plug-in keys for Titan, DFlow, or OKX), while the SDK
                 ships executable multi-aggregator adapters (Jupiter, bloXroute, Titan, DFlow, OKX, Bedrock, or custom

@@ -1,23 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AudrenWallet, CH_DIR_INIT_TO_RESP, ContactChannelBook, ImtClient, MAX_CHANNEL_ROTATIONS, MEMO_FLAG, deriveNativeSolAssetId, encodeCompactAddress, encodeFullAddress, digestToBytes, generateEd25519Signer, pubkeyBytes, sendStealthXwingRandom, sendStealthXwingSeedRecoverable } from "@audren-xyz/sdk";
+import { AudrenWallet, CH_DIR_INIT_TO_RESP, ContactChannelBook, ImtClient, MAX_CHANNEL_ROTATIONS, MEMO_FLAG, bytesToHex, deriveNativeSolAssetId, digestToBytes, encodeCompactAddress, encodeFullAddress, generateEd25519Signer, pubkeyBytes, sealSelfBackupRandom, sendFirstContact } from "@audren-xyz/sdk";
 import { loadLib, memoryStorage, readSource } from "./helpers/load-lib.mjs";
 
-const { addFreshContacts, contactNotSavedNote, firstContactMails, freshContactOf, loadFreshContacts, usableChannel } = await loadLib("contact-channels");
+const { addContactSalts, contactNotSavedNote, contactSalts, firstContactMails, loadContactSalts, usableChannel } = await loadLib("contact-channels");
 const [sender, recipient] = [1, 2].map((b) => AudrenWallet.fromSeed(new Uint8Array(32).fill(b)));
 const scope = { cluster: "devnet", programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt", epoch: 0 };
 const SOL = deriveNativeSolAssetId();
-const pool = () => ({ epoch: 0, leaves: [], mails: [], memos: [] });
-const firstContact = (ledger, minChannelIndex = 0) => {
-  const sent = sendStealthXwingSeedRecoverable(sender.masterSeed, recipient.ownerPk, recipient.xwingPk, 5n, SOL, ledger, { ...scope, minChannelIndex });
-  return { ...sent, land() { ledger.mails.push({ globalPos: ledger.leaves.length, mail: sent.mail1166 }); ledger.leaves.push(sent.cm); } };
+const pool = () => ({ epoch: 0, leaves: [], mails: [], memos: [], salts: [] });
+const firstContact = (ledger) => {
+  const sent = sendFirstContact({ senderSeed: sender.masterSeed, recipient, amount: 5n, assetId: SOL, ...scope });
+  return {
+    ...sent,
+    land() {
+      ledger.mails.push({ globalPos: ledger.leaves.length, mail: sent.mail1166 });
+      ledger.leaves.push(sent.cm);
+      ledger.salts.push(sent.salt);
+    },
+  };
 };
 const pay = (ledger, channel) => {
   const sent = channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 7n, SOL);
   ledger.memos.push({ globalPos: ledger.leaves.length, flags: MEMO_FLAG.CONTACT_CH, viewTag: sent.viewTag, payload: sent.memo55 });
   ledger.leaves.push(sent.cm);
 };
-const use = (book, ledger) => usableChannel({ book, wallet: sender, recipientOwnerPk: recipient.ownerPk, recipientXwingPk: recipient.xwingPk, ledger, scope });
+const use = (book, ledger, salts = ledger.salts) => usableChannel({ book, wallet: sender, recipientOwnerPk: recipient.ownerPk, recipientXwingPk: recipient.xwingPk, ledger, scope, salts });
 const key = (channel) => [channel.rotEpoch, Buffer.from(channel.exportChannelKey()).toString("hex")];
 
 test("A saved contact is paid on its channel only while the pool holds the message that gave them its key", () => {
@@ -35,7 +42,7 @@ test("A saved contact is paid on its channel only while the pool holds the messa
   // A pool that was created again starts without any channel, and the next first contact makes a new one.
   const again = pool();
   assert.equal(use(book, again), null);
-  const second = firstContact(again, 1);
+  const second = firstContact(again);
   second.land();
   assert.deepEqual(key(use(book, again)), key(second.channel), "the saved key is not the one the recipient has");
 });
@@ -72,28 +79,39 @@ test("A first message the recipient cannot open gives them no channel", () => {
   assert.equal(use(book, ledger), null);
 });
 
-test("A first contact sealed with fresh randomness is used again once its note is on chain, also after a restore", () => {
-  const sent = sendStealthXwingRandom(recipient.ownerPk, recipient.xwingPk, 5n, SOL);
-  const record = freshContactOf(sent, recipient.xwingPk);
+test("The seed finds a channel again through the salt in the change note of its first payment, and only then", () => {
+  const ledger = pool();
+  const sent = firstContact(ledger);
+  sent.land();
+  const change = sealSelfBackupRandom(sender.selfBackupKey, sender.ownerPk, 9n, SOL, sent.salt);
+  ledger.memos.push({ globalPos: ledger.leaves.length, flags: MEMO_FLAG.SELF_BACKUP ?? 0, viewTag: change.viewTag, payload: change.backup55 });
+  ledger.leaves.push(change.cm);
+  const { notes } = AudrenWallet.fromSeed(sender.masterSeed).recoverFromLedger({ ...ledger, imt: new ImtClient() });
+  assert.equal(notes.length, 1, "the change note, from the seed alone");
+  assert.deepEqual(key(use(new ContactChannelBook(), ledger, contactSalts(notes, []))), key(sent.channel));
+  assert.equal(use(new ContactChannelBook(), ledger, contactSalts([], [])), null, "without the salt there is nothing to find it by");
+  assert.equal(use(new ContactChannelBook(), ledger, contactSalts([{ ...notes[0], source: "contact_channel" }], [])), null, "a reference somebody else wrote is no salt");
+});
+
+test("The salt of a payment without change stays in this browser and in its backup, per network and wallet", () => {
+  const ledger = pool();
+  const sent = firstContact(ledger);
+  sent.land();
+  const salt = bytesToHex(sent.salt);
   const mine = { cluster: "devnet", walletId: "aa" };
   const store = memoryStorage();
-  assert.equal(addFreshContacts(store, mine, [record, record, { ...record, cm: "zz" }, null]), true);
-  assert.deepEqual(loadFreshContacts(store, mine), [record]);
-  assert.deepEqual(loadFreshContacts(store, { ...mine, cluster: "mainnet-beta" }), [], "a channel belongs to one network");
+  assert.equal(addContactSalts(store, mine, [salt, salt, "zz", null, 7]), true);
+  assert.deepEqual(loadContactSalts(store, mine), [salt]);
+  assert.deepEqual(loadContactSalts(store, { ...mine, cluster: "mainnet-beta" }), []);
+  assert.deepEqual(loadContactSalts(store, { ...mine, walletId: "bb" }), []);
 
-  // What a backup carries is the same list, merged into whatever the browser already has.
   const restored = memoryStorage();
-  assert.equal(addFreshContacts(restored, mine, JSON.parse(JSON.stringify(loadFreshContacts(store, mine)))), true);
-  assert.equal(addFreshContacts(restored, mine, undefined), true, "an older backup has no such list");
+  assert.equal(addContactSalts(restored, mine, JSON.parse(JSON.stringify(loadContactSalts(store, mine)))), true);
+  assert.equal(addContactSalts(restored, mine, undefined), true, "a backup without salts");
+  assert.deepEqual(key(use(new ContactChannelBook(), ledger, contactSalts([], loadContactSalts(restored, mine)))), key(sent.channel));
 
-  const ledger = pool();
-  const use = (xwingPk = recipient.xwingPk) =>
-    usableChannel({ book: new ContactChannelBook(), wallet: sender, recipientOwnerPk: recipient.ownerPk, recipientXwingPk: xwingPk, ledger, scope, freshContacts: loadFreshContacts(restored, mine) });
-  assert.equal(use(), null, "the first message is not in this pool");
-  ledger.mails.push({ globalPos: 0, mail: sent.mail1166 });
-  ledger.leaves.push(sent.cm);
-  assert.deepEqual(key(use()), key(sent.channel));
-  assert.equal(use(sender.xwingPk), null, "the recipient changed their encryption key");
+  assert.equal(addContactSalts({ getItem: () => null, setItem() { throw new Error("full"); } }, mine, [salt]), false);
+  assert.equal(addContactSalts({ getItem: () => null, setItem() {} }, mine, [salt]), false, "a store that keeps nothing is found out by reading back");
 });
 
 test("A channel past the rotations a recipient looks at is left for a new first contact", () => {
@@ -116,7 +134,7 @@ test("A channel past the rotations a recipient looks at is left for a new first 
   book.saveChannel(past);
   assert.equal(use(book, ledger), null, "also when it was saved");
 
-  const second = firstContact(ledger, 1);
+  const second = firstContact(ledger);
   second.land();
   assert.deepEqual(key(use(book, ledger)), key(second.channel), "and the new channel is used from then on");
 });
@@ -152,7 +170,7 @@ test("The fee preview counts what the payment will do, also for an address that 
   const keys = { ownerPk: recipient.ownerPk, xwingPk: recipient.xwingPk };
   const book = new ContactChannelBook();
   const count = (address, resolved = null, over = {}) =>
-    firstContactMails({ recipient: address, resolved: resolved && { recipient: resolved, ...keys }, book, wallet: sender, ledger, scope, freshContacts: () => [], ...over });
+    firstContactMails({ recipient: address, resolved: resolved && { recipient: resolved, ...keys }, book, wallet: sender, ledger, scope, salts: () => ledger.salts, ...over });
 
   const first = firstContact(ledger);
   assert.equal(count(full), 1);
@@ -167,13 +185,13 @@ test("The fee preview counts what the payment will do, also for an address that 
     assert.equal(count(address, "somebody else"), 1);
   }
   // A saved contact whose channel this pool does not hold is a first contact again.
-  book.saveChannel(first.channel);
+  book.saveChannel(first.channel, { address: short });
   assert.equal(count(short), 0);
   assert.equal(count(short, short, { ledger: pool() }), 1);
   assert.equal(count(short, short, { wallet: null }), 0, "without a wallet the saved contact decides");
 
   const src = readSource("components/DemoExperience.tsx");
-  assert.match(src, /setResolvedRecipient\(\{ recipient: rawRecip, \.\.\.entry\.keys \}\);/);
+  assert.match(src, /setResolvedRecipient\(\{ recipient: rawRecip, ownerPk: keys\.ownerPk, xwingPk: keys\.xwingPk \}\);/);
   assert.match(src, /recipient, resolved: resolvedRecipient, book: contactBook/);
 });
 
@@ -183,8 +201,8 @@ test("An unsaved contact is said to come back from the seed only when it does", 
   assert.equal(contactNotSavedNote({ contactSaved: true, channelKept: false }), lost, "the list of contacts does not bring the channel back");
   assert.match(contactNotSavedNote({ contactSaved: false, channelKept: true }), /payment is complete, and the wallet finds the encrypted channel again/);
   assert.equal(contactNotSavedNote({ contactSaved: true, channelKept: true }), "");
+  // The change note carries the salt; a payment without change leaves it to this browser, and the note says if that failed.
   const wallet = readSource("components/DemoExperience.tsx");
-  assert.doesNotMatch(wallet, /recovers from seed/);
-  // A first contact with fresh randomness depends on the record, and the wallet looks at whether it was stored.
-  assert.match(wallet, /channelFromSeed = false;\s*channelRecorded = addFreshContacts\(/);
+  assert.match(wallet, /sealSelfBackupRandom\(wallet\.selfBackupKey, wallet\.ownerPk, chgAmt, activeAsset\.assetId, contactSalt\)/);
+  assert.match(wallet, /!contactSalt \|\| hasChg \|\| addContactSalts\(getRecordStore\(\), \{ cluster, walletId \}, \[bytesToHex\(contactSalt\)\]\)/);
 });
