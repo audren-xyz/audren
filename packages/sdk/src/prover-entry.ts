@@ -2,7 +2,7 @@
  * `@audren-xyz/sdk/prover` — Standalone zero-knowledge `SmallWood+GKR` WASM prover,
  * Verifier, Mode-3 Proof Permissions Prover/Verifier, and Isolated Sandbox (`0 B` proving key!).
  *
- * `fromBytes` and `fromUrl` check the exact byte length (`652,586 B`) and SHA-256 of `audren_prover.wasm` before
+ * `fromBytes` and `fromUrl` check the exact byte length (`654,245 B`) and SHA-256 of `audren_prover.wasm` before
  * instantiating. `fromModule` takes an already compiled module, which cannot be hashed: pass only one you trust.
  * Matches `crates/audren-prover/src/wasm.rs` byte-for-byte.
  */

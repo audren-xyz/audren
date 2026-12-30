@@ -86,7 +86,7 @@ import {
   XWING_CT_LEN,
   XWING_PK_LEN,
 } from "./constants.js";
-import { isNotCreated } from "./internal.js";
+import { isNotCreated, judgeSpend } from "./internal.js";
 import { encodeCompactAddress, encodeFullAddress } from "./address.js";
 import { PqSpendingCard, randomCardNumber, type CardTerms } from "./card.js";
 import {
@@ -95,6 +95,7 @@ import {
   bytesCompare,
   bytesEqual,
   bytesToHex,
+  hexToBytes,
   checkpointRingPda,
   ctPagePda,
   deriveAssetId,
@@ -2477,17 +2478,103 @@ export class AudrenLedgerState {
   }
 }
 
-/** Most NullifierPages one `findNullifiersOnChain` call reads (64 pages = 16,384 spends since the reference point). */
-const MAX_NULLIFIER_PAGES_PER_CHECK = 64;
+/** The two append-only lists of the pool, and how to read the pages at their end. */
+const TAILS = {
+  spends: { count: "nfCount", page: "NullifierPage", pda: nfPagePda, magic: MAGIC.NF_PAGE, size: NF_PAGE_SIZE, header: NF_PAGE_HDR, capacity: NF_PAGE_CAP },
+  notes: { count: "nextSeq", page: "LeafPage", pda: leafPagePda, magic: MAGIC.LEAF, size: LEAF_PAGE_SIZE, header: LEAF_PAGE_HDR, capacity: LEAF_PAGE_CAP },
+} as const;
+/** Most pages one check reads of a list (64 pages = 16,384 entries since the reference point). */
+const MAX_TAIL_PAGES_PER_CHECK = 64;
+
+interface TailReadOptions {
+  programId?: string;
+  epoch?: number;
+  commitment?: string;
+  minContextSlot?: number;
+}
+
+/** Reads the pool, and then which entries its lists got since a reference point. */
+async function openPoolTail(rpc: GmaRpcAccountReader, opts: TailReadOptions) {
+  const pid = opts.programId ?? DEFAULT_PROGRAM_ID;
+  const epoch = opts.epoch ?? 0;
+  const commitment = opts.commitment ?? "confirmed";
+  if (opts.minContextSlot !== undefined && !rpc.getMultipleAccountsWithContext) {
+    throw new Error("minContextSlot needs an RPC client with getMultipleAccountsWithContext");
+  }
+  let oldestSlot: number | undefined;
+  const readOwned = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
+    if (rpc.getMultipleAccountsWithContext) {
+      const res = await rpc.getMultipleAccountsWithContext(keys, commitment, { minContextSlot: opts.minContextSlot });
+      oldestSlot = oldestSlot === undefined ? res.slot : Math.min(oldestSlot, res.slot);
+      return res.accounts.map((a) => (a && a.owner === pid ? a.data : null));
+    }
+    const accounts = rpc.getMultipleAccountsRich
+      ? await rpc.getMultipleAccountsRich(keys, commitment)
+      : await Promise.all(keys.map((k) => rpc.getAccountInfo(k, commitment)));
+    return accounts.map((a) => (a && a.owner === pid ? a.data : null));
+  };
+
+  const [poolData] = await readOwned([maspPoolPda(pid, epoch).address]);
+  if (!poolData) throw new Error(`Audren epoch #${epoch} MaspPool missing on RPC`);
+  const pool = parseMaspPool(poolData);
+  if (pool.epoch !== epoch) throw new Error("MaspPool epoch mismatch");
+
+  return {
+    pool,
+    /** The slot `pool` was read at. */
+    poolSlot: oldestSlot,
+    /** The lowest slot of all reads so far. */
+    asOfSlot: () => oldestSlot,
+    /**
+     * Which of `wanted` the list `name` got since entry `since`. The pages are read after the pool and may hold later entries
+     * already: with `exact` those do not count, so that the answer describes the list as it was at `poolSlot`.
+     */
+    async find(name: keyof typeof TAILS, wanted: readonly Uint8Array[], since: number, exact = false): Promise<boolean[]> {
+      const list = TAILS[name];
+      const total = pool[list.count];
+      if (!Number.isInteger(since) || since < 0) throw new RangeError(`The count of ${name} at the reference point must be a non-negative integer`);
+      if (wanted.some((entry) => entry.length !== 32)) throw new RangeError("Nullifiers and note commitments are 32 bytes");
+      if (total < since) throw new Error("Solana RPC answered from a pool state older than the reference point; retry or use another RPC.");
+      const found = wanted.map(() => false);
+      if (total === since || wanted.length === 0) return found;
+
+      const firstPage = Math.floor(since / list.capacity);
+      const lastPage = Math.floor((total - 1) / list.capacity);
+      if (lastPage - firstPage + 1 > MAX_TAIL_PAGES_PER_CHECK) {
+        throw new Error(`Too many ${name} since the reference point for a tail check; sync the full ledger instead.`);
+      }
+      const pageIds = Array.from({ length: lastPage - firstPage + 1 }, (_, i) => firstPage + i);
+      const pages = await readOwned(pageIds.map((id) => list.pda(pid, epoch, id).address));
+      pageIds.forEach((pageId, i) => {
+        const d = pages[i];
+        if (!d || d.length !== list.size || !magicMatches(d, list.magic)) throw new Error(`${list.page} #${pageId} missing or invalid on RPC`);
+        const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+        if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) throw new Error(`${list.page} #${pageId} epoch/id mismatch`);
+        const held = dv.getUint16(16, true);
+        const expected = Math.min(list.capacity, total - pageId * list.capacity);
+        if (held > list.capacity || held < expected) {
+          throw new Error(`${list.page} #${pageId} is older than MaspPool.${list.count}; retry or use another RPC.`);
+        }
+        const start = Math.max(0, since - pageId * list.capacity);
+        for (let slot = start; slot < (exact ? expected : held); slot++) {
+          const entry = d.subarray(list.header + slot * 32, list.header + (slot + 1) * 32);
+          wanted.forEach((w, n) => {
+            if (!found[n] && bytesEqual(entry, w)) found[n] = true;
+          });
+        }
+      });
+      return found;
+    },
+  };
+}
 
 /**
  * Answers "did these nullifiers land on Solana?" from the chain itself, with a small read that does
  * not depend on which notes a wallet owns: the live `MaspPool` plus the tail `NullifierPage`s written
  * since `sinceNfCount` (the pool's `nfCount` when the spend was built).
  *
- * This is the evidence to use after handing a proof to a gateway — whatever the gateway reports. A
- * `true` means the note is spent. A `false` means it was not spent as of `asOfSlot` (the proof may
- * still land until its `validUntilSlot`): decide "it can no longer land" by comparing `asOfSlot`,
+ * A `true` means the note is spent, by whatever: `findSpendOutcome` says whether it was by a certain payment. A `false`
+ * means it was not spent as of `asOfSlot`. Decide "it can no longer land" by comparing `asOfSlot`,
  * not a separately fetched slot, with `validUntilSlot`. `asOfSlot` is present when the RPC client
  * offers `getMultipleAccountsWithContext` (`SolanaRpcClient` does).
  *
@@ -2499,85 +2586,15 @@ export async function findNullifiersOnChain(
   nullifiers: readonly Uint8Array[],
   opts: { sinceNfCount: number; programId?: string; epoch?: number; commitment?: string; minContextSlot?: number },
 ): Promise<{ spent: boolean[]; nfCount: number; asOfSlot?: number }> {
-  const pid = opts.programId ?? DEFAULT_PROGRAM_ID;
-  const epoch = opts.epoch ?? 0;
-  const commitment = opts.commitment ?? "confirmed";
-  if (!Number.isInteger(opts.sinceNfCount) || opts.sinceNfCount < 0) throw new RangeError("sinceNfCount must be a non-negative integer");
-  for (const nf of nullifiers) if (nf.length !== 32) throw new RangeError("nullifiers must be 32 bytes");
-  if (opts.minContextSlot !== undefined && !rpc.getMultipleAccountsWithContext) {
-    throw new Error("minContextSlot needs an RPC client with getMultipleAccountsWithContext");
-  }
-
-  let asOfSlot: number | undefined;
-  const readOwned = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
-    if (rpc.getMultipleAccountsWithContext) {
-      const res = await rpc.getMultipleAccountsWithContext(keys, commitment, { minContextSlot: opts.minContextSlot });
-      asOfSlot = asOfSlot === undefined ? res.slot : Math.min(asOfSlot, res.slot);
-      return res.accounts.map((a) => (a && a.owner === pid ? a.data : null));
-    }
-    if (rpc.getMultipleAccountsRich) {
-      const res = await rpc.getMultipleAccountsRich(keys, commitment);
-      return res.map((a) => (a && a.owner === pid ? a.data : null));
-    }
-    const res = await Promise.all(keys.map((k) => rpc.getAccountInfo(k, commitment)));
-    return res.map((a) => (a && a.owner === pid ? a.data : null));
-  };
-
-  const [poolData] = await readOwned([maspPoolPda(pid, epoch).address]);
-  if (!poolData) throw new Error(`Audren epoch #${epoch} MaspPool missing on RPC`);
-  const pool = parseMaspPool(poolData);
-  if (pool.epoch !== epoch) throw new Error("MaspPool epoch mismatch");
-  if (pool.nfCount < opts.sinceNfCount) {
-    throw new Error("Solana RPC answered from a pool state older than the reference point; retry or use another RPC.");
-  }
-  const spent = nullifiers.map(() => false);
-  if (pool.nfCount === opts.sinceNfCount) return { spent, nfCount: pool.nfCount, asOfSlot };
-
-  const firstPage = opts.sinceNfCount >>> 8;
-  const lastPage = (pool.nfCount - 1) >>> 8;
-  if (lastPage - firstPage + 1 > MAX_NULLIFIER_PAGES_PER_CHECK) {
-    throw new Error("Too many spends since the reference point for a tail check; sync the full ledger instead.");
-  }
-  const pageIds = Array.from({ length: lastPage - firstPage + 1 }, (_, i) => firstPage + i);
-  const pages = await readOwned(pageIds.map((id) => nfPagePda(pid, epoch, id).address));
-  for (let i = 0; i < pageIds.length; i++) {
-    const d = pages[i];
-    const pageId = pageIds[i];
-    if (!d || d.length !== NF_PAGE_SIZE || !magicMatches(d, MAGIC.NF_PAGE)) {
-      throw new Error(`NullifierPage #${pageId} missing or invalid on RPC`);
-    }
-    const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-    if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
-      throw new Error(`NullifierPage #${pageId} epoch/id mismatch`);
-    }
-    // The pool and its pages are separate reads, so a page may already hold MORE entries than the
-    // pool reported (spends landed in between). Fewer means the page is from an older state.
-    const count = dv.getUint16(16, true);
-    const expected = pageId < lastPage ? NF_PAGE_CAP : pool.nfCount - pageId * NF_PAGE_CAP;
-    if (count > NF_PAGE_CAP || count < expected) {
-      throw new Error(`NullifierPage #${pageId} is older than MaspPool.nfCount; retry or use another RPC.`);
-    }
-    const firstSlot = pageId === firstPage ? opts.sinceNfCount - pageId * NF_PAGE_CAP : 0;
-    for (let slot = firstSlot; slot < count; slot++) {
-      const entry = d.subarray(NF_PAGE_HDR + slot * 32, NF_PAGE_HDR + (slot + 1) * 32);
-      for (let n = 0; n < nullifiers.length; n++) {
-        if (!spent[n] && bytesEqual(entry, nullifiers[n])) spent[n] = true;
-      }
-    }
-  }
-  return { spent, nfCount: pool.nfCount, asOfSlot };
+  const tail = await openPoolTail(rpc, opts);
+  const spent = await tail.find("spends", nullifiers, opts.sinceNfCount);
+  return { spent, nfCount: tail.pool.nfCount, asOfSlot: tail.asOfSlot() };
 }
-
-/** Most LeafPages one `findLeafCommitmentsOnChain` call reads (64 pages = 16,384 notes since the reference point). */
-const MAX_LEAF_PAGES_PER_CHECK = 64;
 
 /**
  * Answers "are these note commitments on Solana?" for notes appended since `sinceNextSeq` (the pool's
  * `nextSeq` when the spend was built), with a small read that does not depend on which notes a wallet
  * owns: the live `MaspPool` plus its tail `LeafPage`s.
- *
- * Together with `findNullifiersOnChain` this tells one spend from another: a spent nullifier says that
- * SOME spend of the note landed; this spend's own output commitments on chain say that it was THIS one.
  *
  * Throws when the RPC answers from a state older than `sinceNextSeq` or `minContextSlot`.
  */
@@ -2586,72 +2603,85 @@ export async function findLeafCommitmentsOnChain(
   commitments: readonly Uint8Array[],
   opts: { sinceNextSeq: number; programId?: string; epoch?: number; commitment?: string; minContextSlot?: number },
 ): Promise<{ found: boolean[]; nextSeq: number; asOfSlot?: number }> {
-  const pid = opts.programId ?? DEFAULT_PROGRAM_ID;
-  const epoch = opts.epoch ?? 0;
-  const commitment = opts.commitment ?? "confirmed";
-  if (!Number.isInteger(opts.sinceNextSeq) || opts.sinceNextSeq < 0) throw new RangeError("sinceNextSeq must be a non-negative integer");
-  for (const cm of commitments) if (cm.length !== 32) throw new RangeError("commitments must be 32 bytes");
-  if (opts.minContextSlot !== undefined && !rpc.getMultipleAccountsWithContext) {
-    throw new Error("minContextSlot needs an RPC client with getMultipleAccountsWithContext");
-  }
+  const tail = await openPoolTail(rpc, opts);
+  const found = await tail.find("notes", commitments, opts.sinceNextSeq);
+  return { found, nextSeq: tail.pool.nextSeq, asOfSlot: tail.asOfSlot() };
+}
 
-  let asOfSlot: number | undefined;
-  const readOwned = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
-    if (rpc.getMultipleAccountsWithContext) {
-      const res = await rpc.getMultipleAccountsWithContext(keys, commitment, { minContextSlot: opts.minContextSlot });
-      asOfSlot = asOfSlot === undefined ? res.slot : Math.min(asOfSlot, res.slot);
-      return res.accounts.map((a) => (a && a.owner === pid ? a.data : null));
-    }
-    if (rpc.getMultipleAccountsRich) {
-      const res = await rpc.getMultipleAccountsRich(keys, commitment);
-      return res.map((a) => (a && a.owner === pid ? a.data : null));
-    }
-    const res = await Promise.all(keys.map((k) => rpc.getAccountInfo(k, commitment)));
-    return res.map((a) => (a && a.owner === pid ? a.data : null));
+/**
+ * What tells later how a payment ended. Store it before the payment leaves the device: after a crash or a timeout nothing else
+ * can. It is plain JSON, and shows nothing that is not public once the payment is on Solana.
+ */
+export interface SpendRecord {
+  programId: string;
+  epoch: number;
+  /** The nullifiers of the notes it spends, in hex. */
+  nullifiers: string[];
+  /** The commitments of the notes it creates, in hex: the change and the recipient's. They tell this payment from another one with the same note. */
+  outputs: string[];
+  validUntilSlot: number;
+  /** How many spends and notes the pool held when the payment was built. */
+  sinceNfCount: number;
+  sinceNextSeq: number;
+}
+
+/** The `SpendRecord` of a spend that was built from `ledger`. `outputs` are its `cmChg` and `cmBob`, as far as it has them. */
+export function recordSpend(
+  ledger: Pick<AudrenLedgerState, "pool" | "epoch">,
+  spend: { nullifiers: readonly Uint8Array[]; outputs: readonly (DigestKb | undefined)[]; validUntilSlot: bigint; programId?: string },
+): SpendRecord {
+  const { nullifiers, outputs, validUntilSlot, programId = DEFAULT_PROGRAM_ID } = spend;
+  const record: SpendRecord = {
+    programId,
+    epoch: ledger.epoch,
+    nullifiers: nullifiers.map(bytesToHex),
+    outputs: outputs.flatMap((cm) => (cm ? [bytesToHex(digestToBytes(cm))] : [])),
+    validUntilSlot: Number(validUntilSlot),
+    sinceNfCount: ledger.pool.nfCount,
+    sinceNextSeq: ledger.pool.nextSeq,
   };
+  checkSpendRecord(record);
+  return record;
+}
 
-  const [poolData] = await readOwned([maspPoolPda(pid, epoch).address]);
-  if (!poolData) throw new Error(`Audren epoch #${epoch} MaspPool missing on RPC`);
-  const pool = parseMaspPool(poolData);
-  if (pool.epoch !== epoch) throw new Error("MaspPool epoch mismatch");
-  if (pool.nextSeq < opts.sinceNextSeq) {
-    throw new Error("Solana RPC answered from a pool state older than the reference point; retry or use another RPC.");
+function checkSpendRecord({ nullifiers, outputs, validUntilSlot }: SpendRecord): void {
+  const isDigestList = (list: unknown, min: number): boolean =>
+    Array.isArray(list) && list.length >= min && list.length <= 2 && list.every((hex) => typeof hex === "string" && /^[0-9a-f]{64}$/.test(hex));
+  if (!isDigestList(nullifiers, 1) || !isDigestList(outputs, 0) || !Number.isSafeInteger(validUntilSlot) || validUntilSlot < 0) {
+    throw new RangeError("This is not the complete record of a spend. It needs 1 or 2 nullifiers, up to 2 outputs and validUntilSlot, as recordSpend writes them.");
   }
-  const found = commitments.map(() => false);
-  if (pool.nextSeq === opts.sinceNextSeq) return { found, nextSeq: pool.nextSeq, asOfSlot };
+}
 
-  const firstPage = Math.floor(opts.sinceNextSeq / LEAF_PAGE_CAP);
-  const lastPage = Math.floor((pool.nextSeq - 1) / LEAF_PAGE_CAP);
-  if (lastPage - firstPage + 1 > MAX_LEAF_PAGES_PER_CHECK) {
-    throw new Error("Too many notes since the reference point for a tail check; sync the full ledger instead.");
+/**
+ * How a payment ended:
+ *
+ * - `"landed"`: it is on Solana. Final.
+ * - `"failed"`: it is not and never will be, because it expired or something else spent the note. Final. Only now is it safe to
+ *   pay again.
+ * - `"open"`: it can still land. Do not pay again; ask again later.
+ * - `"spent"`: the note is spent, and this payment creates no note to recognize it by (it withdraws a whole note). It landed,
+ *   unless you used the same note for something else.
+ */
+export type SpendOutcome = "landed" | "failed" | "open" | "spent";
+
+/**
+ * How a payment ended, from Solana alone: whatever a gateway or a timeout said before. The answer describes the pool at one
+ * slot. Throws when the RPC does not say which one, or is behind the record.
+ */
+export async function findSpendOutcome(
+  rpc: GmaRpcAccountReader,
+  record: SpendRecord,
+  opts?: { commitment?: string },
+): Promise<SpendOutcome> {
+  checkSpendRecord(record);
+  const tail = await openPoolTail(rpc, { programId: record.programId, epoch: record.epoch, commitment: opts?.commitment });
+  const { poolSlot } = tail;
+  if (poolSlot === undefined) {
+    throw new Error("This RPC client does not say which slot an answer describes, so nobody can tell whether the payment has expired. Use SolanaRpcClient, or add getMultipleAccountsWithContext.");
   }
-  const pageIds = Array.from({ length: lastPage - firstPage + 1 }, (_, i) => firstPage + i);
-  const pages = await readOwned(pageIds.map((id) => leafPagePda(pid, epoch, id).address));
-  for (let i = 0; i < pageIds.length; i++) {
-    const d = pages[i];
-    const pageId = pageIds[i];
-    if (!d || d.length !== LEAF_PAGE_SIZE || !magicMatches(d, MAGIC.LEAF)) {
-      throw new Error(`LeafPage #${pageId} missing or invalid on RPC`);
-    }
-    const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-    if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
-      throw new Error(`LeafPage #${pageId} epoch/id mismatch`);
-    }
-    // A page read after the pool may hold more leaves than the pool reported; fewer means an older view.
-    const count = dv.getUint16(16, true);
-    const expected = pageId < lastPage ? LEAF_PAGE_CAP : pool.nextSeq - pageId * LEAF_PAGE_CAP;
-    if (count > LEAF_PAGE_CAP || count < expected) {
-      throw new Error(`LeafPage #${pageId} is older than MaspPool.nextSeq; retry or use another RPC.`);
-    }
-    const firstSlot = pageId === firstPage ? opts.sinceNextSeq - pageId * LEAF_PAGE_CAP : 0;
-    for (let slot = firstSlot; slot < count; slot++) {
-      const entry = d.subarray(LEAF_PAGE_HDR + slot * 32, LEAF_PAGE_HDR + (slot + 1) * 32);
-      for (let n = 0; n < commitments.length; n++) {
-        if (!found[n] && bytesEqual(entry, commitments[n])) found[n] = true;
-      }
-    }
-  }
-  return { found, nextSeq: pool.nextSeq, asOfSlot };
+  const spent = await tail.find("spends", record.nullifiers.map(hexToBytes), record.sinceNfCount, true);
+  const outputs = await tail.find("notes", record.outputs.map(hexToBytes), record.sinceNextSeq, true);
+  return judgeSpend({ spent, outputs, sameView: true, tooLate: poolSlot > record.validUntilSlot });
 }
 
 // =============================================================================
@@ -2929,6 +2959,27 @@ export class AudrenWallet {
   ticketCancelKey(ticket: Pick<ParsedDefiTicket, "defiNonce" | "cancelHash">): Uint8Array | null {
     const key = deriveTicketCancelKey(this.spendSk, ticket.defiNonce);
     return bytesEqual(ticketCancelHash(key), ticket.cancelHash) ? key : null;
+  }
+
+  /**
+   * How a private swap ended: what it `received` and how much of the input was `returned`. A cancelled swap received nothing,
+   * and one that ran may return a rest. `null` while neither is on Solana: the swap is still open, or was never opened.
+   * `ledger` must be loaded after the settlement.
+   */
+  swapResult(ledger: AudrenLedgerState, swap: { defiNonce: Uint8Array }): { received: bigint; returned: bigint } | null {
+    const viewKey = this.defiViewKey;
+    const amountOf = (flag: number, isRefund: boolean): bigint | undefined => {
+      for (const memo of ledger.memos) {
+        const cm = ledger.leaves[memo.globalPos];
+        if (memo.flags !== flag || !cm || !bytesEqual(memo.payload.subarray(0, 12), swap.defiNonce)) continue;
+        const note = openDefiDynMemo(this.spendSk, viewKey, isRefund, memo.viewTag, memo.payload, cm);
+        if (note) return note.amount;
+      }
+      return undefined;
+    };
+    const received = amountOf(MEMO_FLAG.DEFI_DST, false);
+    const returned = amountOf(MEMO_FLAG.DEFI_REFUND, true);
+    return received === undefined && returned === undefined ? null : { received: received ?? 0n, returned: returned ?? 0n };
   }
 
   exportFvk(): FullViewingKey {

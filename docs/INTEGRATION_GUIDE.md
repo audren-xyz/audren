@@ -4,11 +4,11 @@ Audren keeps tokens private on Solana: a public pool of notes that only their ow
 
 | You want to use | Take |
 |---|---|
-| TypeScript, in Node 22+ or a browser | [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk) `2.0.0`, sections 1 to 8 |
-| Rust | [`audren-client`](../crates/audren-client) `2.0.0`: the same steps with the same names in snake case. You bring the RPC client. |
+| TypeScript, in Node 22+ or a browser | [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk) `2.1.0`, sections 1 to 8 |
+| Rust | [`audren-client`](../crates/audren-client): `cargo add audren-client --git https://github.com/audren-xyz/audren --tag v2.0.0`. The same steps with the same names in snake case. You bring the RPC client. |
 | iOS or Android | [`AudrenSDK`](../packages/swift) for Swift and [`xyz.audren.sdk`](../packages/kotlin) for Kotlin, `2.0.0` |
 | No SDK | Section 9: Solana RPC and the published IDLs |
-| Your own Solana program | Section 10: [`audren-cpi`](../crates/audren-cpi) `2.0.0` |
+| Your own Solana program | Section 10: [`audren-cpi`](../crates/audren-cpi) |
 
 Programs in all of these languages are in [`audren-xyz/examples`](https://github.com/audren-xyz/examples). You never need a gateway or an indexer. A gateway only saves your users from paying network fees with their own Solana wallet (section 7).
 
@@ -17,7 +17,7 @@ Programs in all of these languages are in [`audren-xyz/examples`](https://github
 ## 1. Set up
 
 ```bash
-npm install @audren-xyz/sdk@2.0.0
+npm install @audren-xyz/sdk@2.1.0
 ```
 
 ```ts
@@ -200,12 +200,14 @@ import {
   ixWriteProofChunk,
   lookupReceivingKeys,
   proofBufPda,
+  recordSpend,
   recoverOutgoingContactChannel,
   selectSpendableNotes,
   sendFirstContact,
   type AssetIdKb,
   type DigestKb,
   type RecoveredNote,
+  type SpendRecord,
 } from "@audren-xyz/sdk";
 
 interface Sealed { amount: bigint; rho: DigestKb; cm: DigestKb }
@@ -227,10 +229,8 @@ interface Spend {
   relay?: { feePayer: string; fee: bigint; feeDest: string };
 }
 
-/** What tells later whether a payment landed (`hasLanded` in section 7b). */
-interface Sent { nullifiers: Uint8Array[]; validUntilSlot: bigint; sinceNfCount: number }
-/** Stores it. Called before anything is sent, so that a crash or a timeout cannot make you pay twice. */
-type Remember = (sent: Sent) => void | Promise<void>;
+/** Stores the record as JSON before anything is sent, so that a crash or a timeout cannot make you pay twice. */
+type Remember = (sent: SpendRecord) => void | Promise<void>;
 
 /** Chooses one or two notes that cover `amount`, and seals what is left over for `wallet`. */
 function take(ledger: AudrenLedgerState, assetId: AssetIdKb, amount: bigint, opts?: { salt?: Uint8Array; maxInputs?: 1 | 2 }) {
@@ -330,8 +330,8 @@ async function prepareSpend(spend: Spend) {
         })
       : ixSpendMasp({ ...now, proofBuf: { address: proofBuf, autoClose: true }, proofInline: new Uint8Array(0) });
   };
-  const sent: Sent = { nullifiers, validUntilSlot, sinceNfCount: ledger.pool.nfCount };
-  return { proofBytes, nonce, sent, start: start?.instruction, settle };
+  const sent = recordSpend(ledger, { nullifiers, outputs: [change?.cm, payment?.cm], validUntilSlot });
+  return { proofBytes, nonce, nullifiers, sent, start: start?.instruction, settle };
 }
 
 async function uploadProof(proofBytes: Uint8Array, nonce: bigint): Promise<void> {
@@ -342,18 +342,23 @@ async function uploadProof(proofBytes: Uint8Array, nonce: bigint): Promise<void>
   }
 }
 
-async function sendSpend(spend: Spend, remember?: Remember): Promise<string> {
-  const { proofBytes, nonce, sent, start, settle } = await prepareSpend(spend);
-  await remember?.(sent);
-  await uploadProof(proofBytes, nonce);
-  if (start) await send([start], 1_400_000);
+/** Sends `settle` for the pool as it is now, after making room for the nullifiers it spends. */
+async function sendSettlement(nullifiers: Uint8Array[], settle: (ledger: AudrenLedgerState) => SolanaInstruction): Promise<string> {
   let ledger = await syncLedger();
-  const folds = buildFoldInstructions({ epoch, imt: ledger.imt, nullifiers: sent.nullifiers });
+  const folds = buildFoldInstructions({ epoch, imt: ledger.imt, nullifiers });
   if (folds.length > 0) {
     await send(folds);
     ledger = await syncLedger();
   }
   return send([...openPages(ledger), settle(ledger)], 1_400_000);
+}
+
+async function sendSpend(spend: Spend, remember?: Remember): Promise<string> {
+  const { proofBytes, nonce, nullifiers, sent, start, settle } = await prepareSpend(spend);
+  await remember?.(sent);
+  await uploadProof(proofBytes, nonce);
+  if (start) await send([start], 1_400_000);
+  return sendSettlement(nullifiers, settle);
 }
 
 /** The first payment to somebody opens a channel; the change note remembers how to find it again. */
@@ -385,8 +390,8 @@ async function pay(recipient: string, mint: string, amount: bigint, remember: Re
 
 - **Pay only to keys from `lookupReceivingKeys`.** It checks the wallet's signature or the key id inside the address, so neither an RPC nor a website can put its own keys there. When it throws a `ReceivingKeysError`, do not pay; show its message.
 - **Use the `salt` as in the example.** The first payment to a person carries a 1,166-byte message and opens a channel; later ones need a 55-byte memo. The channel is found again from the seed only through the salt in the change note. A first payment without change leaves none, so the next one opens a new channel. That costs a little more rent and loses nothing.
-- **"Did my payment land?"** An error or a timeout does not mean that it failed. Before you pay again, ask `hasLanded` (section 7b) about what `remember` stored. The proof expires at `validUntilSlot`, and after that it can never land.
-- **Error `7141`** means that more than 31 other spends landed in the same shard while you were sending. Nothing was spent: sync and send `settle(ledger)` again with the same proof. **Error `7106`** means that at least 168 notes were added while you were proving: start over.
+- **"Did my payment land?"** An error or a timeout does not mean that it failed. Ask `findSpendOutcome(rpc, sent)` about what `remember` stored, and pay again only when it says `"failed"` (section 7b).
+- **Error `7141`** means that other spends filled the shard of your note while you were sending: it takes 31, less those that already waited there. Nothing was spent: sync and send `settle(ledger)` again with the same proof. **Error `7106`** means that at least 168 notes were added while you were proving: start over.
 - **Two notes:** build both witnesses from the same `ledger`, as `settle` does.
 - **Who can see what:** the pool shows that some note was spent. It shows neither which one, nor payer, recipient, token or amount. The Solana account that pays the network fee is public.
 
@@ -452,14 +457,14 @@ async function showWallet(): Promise<void> {
   for (const b of all.vault.balancesByAsset) console.log(b.symbol ?? b.mint ?? "unknown token", b.totalAtomic);
   console.log(all.cards.active.length, "Spending Cards"); //                  section 5
   console.log(all.claimLinks.claimable.length, "claim links not used yet"); // section 5
-  console.log(all.openDefiEscrows.length, "swaps to finish or cancel"); //    section 6
+  console.log(all.openDefiEscrows?.length ?? "unknown", "swaps to finish or cancel"); // section 6
   console.log("receiving keys:", all.stealthDir?.status);
   for (const warning of all.warnings) console.warn(warning);
 }
 ```
 
-- **Show the `warnings`.** They say what could not be read or was left out. An amount without a warning is complete.
-- `mint` and `symbol` are set only when the on-chain vault proves which token it is. Never name a token yourself from its asset id.
+- **Show the `warnings`.** They say what could not be read or was left out. An amount without a warning is complete, and one that is missing is unknown, not zero.
+- `mint` and `symbol` are set only when the on-chain vault proves which token it is. The SDK knows a few common tokens; pass the others your app handles as `knownAssets`. Never name a token yourself from its asset id.
 - `stealthDir.status` `"wrong_signature"` means that your keys are registered with a signature that does not verify. Registering again repairs it.
 - **What the seed does not bring back:** Spending Cards that are closed (section 5), links made with `createBearerClaimLink`, and `floors`. Store them yourself; `encryptVaultBackup` puts such things into one encrypted file.
 
@@ -526,7 +531,7 @@ async function loadCard(): Promise<PqSpendingCard> {
   const saved = JSON.parse(readFileSync(CARD_FILE, "utf8"));
   const card = wallet.deriveSpendingCard({ ...cardTerms, cardNumber: BigInt(saved.cardNumber) });
   const onChain = await rpc.getAccountInfo(card.address);
-  card.advanceMinTap(selectNextSafeCardTap(onChain?.data ?? null, saved.nextTap));
+  card.advanceMinTap(selectNextSafeCardTap(onChain?.data, saved.nextTap));
   return card;
 }
 
@@ -577,37 +582,39 @@ async function reclaimCards(): Promise<void> {
 A link that holds money. Whoever opens it first can take it, without having an address before.
 
 ```ts
-import {
-  createSenderBearerClaimLink,
-  inspectBearerClaimLink,
-  scanSenderBearerLinks,
-  sealBearerFundingMemo,
-} from "@audren-xyz/sdk";
+import { inspectBearerClaimLink, reserveSenderBearerClaimLink, sealBearerFundingMemo } from "@audren-xyz/sdk";
 
-/** `usedBefore`: how many links you have made so far, from your own records. The scan goes on from there. */
-async function createClaimLink(mint: string, amount: bigint, usedBefore = 0): Promise<string> {
+const LINK_FILE = process.env.LINK_FILE ?? "next-link.json";
+
+async function createClaimLink(mint: string, amount: bigint, remember?: Remember): Promise<string> {
   const token = await loadToken(mint);
   const ledger = await syncLedger();
-  const { nextUnusedIndex } = scanSenderBearerLinks(wallet.masterSeed, ledger, { cluster, startIndex: usedBefore });
-  const link = createSenderBearerClaimLink(wallet.masterSeed, nextUnusedIndex, token.asset, { cluster, epoch });
+  const link = await reserveSenderBearerClaimLink(wallet.masterSeed, ledger, token.asset, {
+    cluster,
+    nextIndex: existsSync(LINK_FILE) ? JSON.parse(readFileSync(LINK_FILE, "utf8")) : 0,
+    persistNextIndex: (next) => writeFileSync(LINK_FILE, JSON.stringify(next), { flush: true }),
+  });
   const { rho, cm, viewTag, backup55 } = sealBearerFundingMemo(link.wallet, amount, token.assetId);
   const payment = { ownerPk: link.wallet.ownerPk, amount, rho, cm, memo: { viewTag, memo55: backup55 } };
-  await sendSpend({ ledger, ...take(ledger, token.assetId, amount), payment });
+  await sendSpend({ ledger, ...take(ledger, token.assetId, amount), payment }, remember);
   return `https://example.com/${link.urlFragment}`;
 }
 
-/** Moves what a link holds into `wallet`. */
-async function claim(link: string): Promise<string> {
-  const ledger = await syncLedger();
-  const { wallet: owner, unspentNotes: [note] } = inspectBearerClaimLink(link, ledger);
-  if (!note) throw new Error("This link is empty or was already claimed");
-  return sendSpend({ ledger, owner, notes: [note], change: toMyself(note.amount, note.assetId) });
+/** Moves everything a link holds into `wallet`. */
+async function claim(link: string): Promise<void> {
+  const { wallet: owner, spends } = inspectBearerClaimLink(link, await syncLedger());
+  if (spends.length === 0) throw new Error("This link is empty or was already claimed");
+  for (const notes of spends) {
+    const total = notes.reduce((sum, n) => sum + n.amount, 0n);
+    await sendSpend({ ledger: await syncLedger(), owner, notes, change: toMyself(total, notes[0].assetId) });
+  }
 }
 ```
 
 - **The link is the money,** for the sender as well, until somebody claims it. Do not treat a link as payment until `claim` is confirmed.
 - **Keep it in the URL fragment** (`#claim=…`), which browsers do not send to the server, and out of analytics and logs.
-- `recoverWalletPortfolio` lists links that were not claimed, and you can claim them back yourself.
+- **Every call makes a new link** and never uses an old one again, whatever happened to its payment. Make the links of a seed on one device.
+- `recoverWalletPortfolio` lists links that were not claimed, also one whose payment landed after `createClaimLink` had thrown. You can claim them back yourself.
 
 ---
 
@@ -620,7 +627,6 @@ import {
   AudrenSwapRouter,
   TKT_FLAGS,
   computeTicketOpenCtx,
-  deriveAssetId,
   deriveDefiEphemeralRandom,
   encodeDefiRecBundle,
   ixOpenDefiEscrow,
@@ -629,106 +635,78 @@ import {
 
 const router = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { jupiter: { apiKey: process.env.JUPITER_API_KEY } });
 
-async function swap(fromMint: string, toMint: string, amount: bigint, slippageBps = 50): Promise<string> {
+/** Resolves only when the output is in `wallet`. `returned` is input that the route did not use. */
+async function swap(fromMint: string, toMint: string, amount: bigint, slippageBps = 50) {
   const ledger = await syncLedger();
-  const { assetId: srcAssetId } = await loadToken(fromMint);
-  const { notes: [note], change } = take(ledger, srcAssetId, amount, { maxInputs: 1 });
-  const nf1 = note.nullifierBytes!;
+  const { assetId } = await loadToken(fromMint);
+  const { notes: [note], change } = take(ledger, assetId, amount, { maxInputs: 1 });
 
   // 1. Find a route and test it against the chain. Nothing is locked yet.
   const keys = deriveDefiEphemeralRandom(wallet.spendSk, wallet.defiViewKey);
-  const { plan, escrowAuthority: { address: owner }, dstAsset, srcTokProg, dstTokProg, dstDepositAttester } =
-    await router.planPrivateSwap({
-      provider: "auto", rpc, epoch, nf1, escrowSalt: keys.escrowSalt,
-      inputMint: fromMint, outputMint: toMint, amount, slippageBps,
-      verifySettlementTxFit: true, settlementPayer: payer.publicKey,
-    });
+  const { terms, accounts, execute } = await router.planPrivateSwap({
+    provider: "auto", rpc, epoch, nf1: note.nullifierBytes!, escrowSalt: keys.escrowSalt,
+    inputMint: fromMint, outputMint: toMint, amount, slippageBps,
+    verifySettlementTxFit: true, settlementPayer: payer.publicKey,
+  });
 
   // 2. Lock the input for this route.
-  const account = (mint: string, tokenProgramId: string) => buildCreateAtaIdempotentIx({ payer: payer.publicKey, owner, mint, tokenProgramId });
-  const src = account(fromMint, srcTokProg);
-  const dst = account(toMint, dstTokProg);
-  const between = plan.intermediateEscrowAtas.map((a) => account(a.mint, a.tokenProgram).instruction);
-  await send([src.instruction, dst.instruction, ...between]);
-  const dstAssetId = deriveAssetId(dstAsset.mint, dstAsset.decimals, dstAsset.attempt);
+  await send(accounts.map(({ owner, mint, tokenProgram: tokenProgramId }) =>
+    buildCreateAtaIdempotentIx({ payer: payer.publicKey, owner, mint, tokenProgramId }).instruction));
   const lock = {
-    epoch,
+    ...terms,
     suiteId: SUITE_1IN_UNION,
-    nRouter: plan.remainingAccounts.length,
     targetSeq: ledger.pool.nextSeq,
-    swapInAmount: amount,
     relayerFee: 0n,
-    minOut: plan.effectiveMinOut,
     expirySlot: BigInt(await rpc.getSlot()) + 600n,
-    escrowSrcAta: src.ata,
-    escrowDstAta: dst.ata,
     recBundle: encodeDefiRecBundle(keys),
-    routerProg: plan.routerProgramId,
-    routerIxHash: plan.routerIxHash,
-    routerAccsHash: plan.routerAccsHash,
-    escrowSalt: keys.escrowSalt,
     cancelHash: keys.cancelHash,
     sb55: change,
   };
   const { proofBytes } = prover.proveSpend({
     suiteId: SUITE_1IN_UNION,
-    domainCtx: computeTicketOpenCtx({
-      ...lock,
-      flags: TKT_FLAGS.REFUND_LEFTOVER | (change ? TKT_FLAGS.HAS_CHG | TKT_FLAGS.HAS_SB55 : 0),
-      srcVault: assetVaultPda(DEFAULT_PROGRAM_ID, epoch, srcAssetId).address,
-      dstVault: assetVaultPda(DEFAULT_PROGRAM_ID, epoch, dstAssetId).address,
-    }),
+    domainCtx: computeTicketOpenCtx({ ...lock, flags: TKT_FLAGS.REFUND_LEFTOVER | (change ? TKT_FLAGS.HAS_CHG | TKT_FLAGS.HAS_SB55 : 0) }),
     forestRoots: ledger.forest.forestRoots(),
     forestBasePos: ledger.forest.forestBasePos(),
     in1: witness(ledger, note, wallet),
     ...(change && { hasChg: true, chgOwnerPk: wallet.ownerPk, chgRho: change.rho, chgAmount: change.amount }),
     pubTotal: amount,
-    pubAsset: srcAssetId,
+    pubAsset: assetId,
   });
   const nonce = crypto.getRandomValues(new BigUint64Array(1))[0];
   await uploadProof(proofBytes, nonce);
-  const now = await syncLedger();
-  const open = ixOpenDefiEscrow({
-    ...lock, nf1, srcAssetId, srcMint: fromMint, srcTokProg, dstAssetId, dstDepositAttester,
+  await sendSettlement([terms.nf1], ({ pool, config, imt }) => ixOpenDefiEscrow({
+    ...lock,
     payer: payer.publicKey,
-    liveNextSeq: now.pool.nextSeq,
-    liveNfCount: now.pool.nfCount,
-    imtWit1: now.imt.buildWitness(nf1),
-    refundLeftover: true,
+    liveNextSeq: pool.nextSeq,
+    liveNfCount: pool.nfCount,
+    imtWit1: imt.buildWitness(terms.nf1),
     cmChg: change?.cm,
-    memoPage: change && now.config.activeMemoPage,
+    memoPage: change && config.activeMemoPage,
     proofBuf: { address: proofBufPda(DEFAULT_PROGRAM_ID, payer.publicKey, nonce).address, autoClose: true },
     proofInline: new Uint8Array(0),
-  });
-  await send([...openPages(now), open], 1_400_000);
+  }));
 
-  // 3. Run the route. If that fails, take the input back at once.
-  const finish = async (how: Pick<Parameters<typeof ixSettleDefiEscrow>[0], "executeRouter" | "cancelKey">) => {
-    const live = await syncLedger();
-    const settle = ixSettleDefiEscrow({
-      ...how, epoch, nf1, srcAssetId, srcMint: fromMint, srcTokProg, dstAssetId, dstMint: toMint, dstTokProg, dstDepositAttester,
+  // 3. Run the route, or else take the input back. The pool says what happened, whatever an error said.
+  type Way = Pick<Parameters<typeof ixSettleDefiEscrow>[0], "executeRouter" | "cancelKey">;
+  let cause: unknown;
+  for (const way of [{ executeRouter: execute }, { cancelKey: keys.cancelKey }] as Way[]) {
+    await sendSettlement([], ({ pool, config }) => ixSettleDefiEscrow({
+      ...terms, ...way,
       payer: payer.publicKey,
-      escrowSalt: keys.escrowSalt,
-      escrowSrcAta: src.ata,
-      escrowDstAta: dst.ata,
-      liveNextSeq: live.pool.nextSeq,
-      refundLeftover: true,
-      memoPage1: live.config.activeMemoPage,
-      memoPage2: how.executeRouter && live.config.authMemoCount % 128 === 127 ? live.config.activeMemoPage + 1 : undefined,
-    });
-    return send([...openPages(live), settle], 1_400_000);
-  };
-  try {
-    return await finish({ executeRouter: { routerProg: plan.routerProgramId, routerAccs: plan.remainingAccounts, routerIxData: plan.routerIxData } });
-  } catch (cause) {
-    await finish({ cancelKey: keys.cancelKey });
-    throw new Error("The swap did not go through. Your tokens are back in your private wallet.", { cause });
+      liveNextSeq: pool.nextSeq,
+      memoPage1: config.activeMemoPage,
+      memoPage2: way.executeRouter && config.authMemoCount % 128 === 127 ? config.activeMemoPage + 1 : undefined,
+    })).catch((error) => { cause ??= error; });
+    const result = wallet.swapResult(await syncLedger(), keys);
+    if (result?.received) return result;
+    if (result) throw new Error("The swap did not go through. Your tokens are back in your private wallet.", { cause });
   }
+  throw new Error("The swap is still open. Your tokens are safe: showWallet lists the swap until it is finished or cancelled.", { cause });
 }
 ```
 
-- **After a crash** `recoverWalletPortfolio(…).openDefiEscrows` lists open swaps. `wallet.ticketCancelKey(swap.ticket)` gives the `cancelKey` again from the seed. After `expirySlot`, at most one day, anyone can trigger the refund, and only you receive it.
-- **No test, no plan.** `planPrivateSwap` runs every route in a simulation and throws when it cannot. The program enforces `minOut`, so a route can fail but not pay less.
+- **After a crash, or when `swap` throws,** `recoverWalletPortfolio(…).openDefiEscrows` lists the swaps that are still open. `wallet.ticketCancelKey(swap.ticket)` gives the `cancelKey` again from the seed. After `expirySlot`, at most one day, anyone can trigger the refund, and only you receive it.
+- **No test, no plan.** `planPrivateSwap` runs every route in a simulation and throws when it cannot. The program enforces `minOut`, so a route can fail but not pay less. A vault with a deposit attester needs that key's signature as well; the message then names the key and the option.
 - **The route is public,** with amounts and time. An aggregator can recognise its own quote by them. The built-in adapters never tell it the escrow address; see `escrowAddressSharedWith` for your own adapters.
 - **Whoever sends the second transaction receives the rent** of the ticket and the escrow accounts. If somebody else sends it for you, that is part of their pay.
 - **Your own aggregator or protocol:** pass an adapter in `customAdapters`, or build the escrow call with `planArbitraryEscrowCpi`. The escrow address signs, read-only, for one instruction. A protocol that needs a writable signer works with a throwaway account instead (`planEphemeralSignerDefi`), whose address is public. `KaminoPrivateClient` and `JupiterLendPrivateClient` show both.
@@ -744,7 +722,7 @@ import { AudrenGatewayClient, bytesToBase64 } from "@audren-xyz/sdk";
 
 const gateway = new AudrenGatewayClient(process.env.GATEWAY_URL ?? "https://gateway.audren.xyz");
 
-async function payThroughGateway(recipient: string, mint: string, amount: bigint, remember: Remember, reference?: string): Promise<Sent> {
+async function payThroughGateway(recipient: string, mint: string, amount: bigint, remember: Remember, reference?: string): Promise<SpendRecord> {
   const { feePayer } = await gateway.info();
   let spend: Spend = await buildPayment(recipient, mint, amount, reference);
   let quoteId: string;
@@ -785,7 +763,7 @@ async function payThroughGateway(recipient: string, mint: string, amount: bigint
 ```
 
 - **What it learns:** your IP address, the time, the token, and whether this is your first payment to that person. Not the person, the amount or your other notes.
-- **It can refuse or be slow.** Then use another gateway, or send the payment yourself as in section 3. First wait until `hasLanded` no longer says `"open"`.
+- **It can refuse or be slow.** Then use another gateway, or send the payment yourself as in section 3. First wait until `findSpendOutcome` says `"failed"`.
 - `gateway.relayCard` sends Spending Card payments. Anyone can run a gateway: [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway).
 
 ## 7b. Using a gateway without trusting it
@@ -793,13 +771,15 @@ async function payThroughGateway(recipient: string, mint: string, amount: bigint
 What a gateway says is a claim. Ask Solana what happened, and check what you load from it:
 
 ```ts
-import { findNullifiersOnChain, syncLedgerFromGateway } from "@audren-xyz/sdk";
+import { findSpendOutcome, syncLedgerFromGateway } from "@audren-xyz/sdk";
 
-/** `"landed"` and `"expired"` are final. While it is `"open"`, do not pay again. */
-async function hasLanded({ nullifiers, validUntilSlot, sinceNfCount }: Sent) {
-  const { spent, asOfSlot } = await findNullifiersOnChain(rpc, nullifiers, { sinceNfCount, epoch });
-  if (spent[0]) return "landed";
-  return asOfSlot !== undefined && BigInt(asOfSlot) > validUntilSlot ? "expired" : "open";
+/** Waits until it is certain how a payment ended. Safe to call again after a restart, with the stored record. */
+async function outcome(sent: SpendRecord) {
+  for (;;) {
+    const answer = await findSpendOutcome(rpc, sent);
+    if (answer !== "open") return answer; // "landed", "failed" or "spent"
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+  }
 }
 
 /** Faster than reading the pool page by page, and checked against your own RPC. */
@@ -810,7 +790,7 @@ async function syncThroughGateway(): Promise<AudrenLedgerState> {
 }
 ```
 
-- **Settlement.** A gateway's `"confirmed"` or `"failed"` proves nothing: it can say `"failed"` and send the proof later. Only the nullifier on chain, or its absence after `validUntilSlot`, decides. Compare with `asOfSlot`, not with a slot you asked for separately. An app with many operations keeps them in a journal and calls `reconcilePendingOperations`, which applies the same rules.
+- **Settlement.** A gateway's `"confirmed"` or `"failed"` proves nothing: it can say `"failed"` and send the proof later. The notes your payment creates decide, or that they are missing after `validUntilSlot`. A spent note alone does not: another payment may have used it. Only a withdrawal of whole notes creates none, so its answer is `"spent"`. An app with many operations keeps a journal and calls `reconcilePendingOperations`, which applies the same rule.
 - **Fees.** `gateway.quote` throws a `GatewayFeeError` for a fee in another token than the one you move, above 0.05 SOL or 10 units of a USD stablecoin, or above 10% of `amountAtomic` for other tokens. `amountAtomic` stays on your side. Change the limits with `feePolicy`.
 - **Ledger pages.** Always pass `rpc`. Then your own RPC supplies the pool's roots and history, and a gateway cannot leave out, change or add a note or memo. Without `rpc` you only know that the gateway agrees with itself.
 - **What stays trusted is your RPC.** One that lies about roots and pages at once can show an old or invented pool. `floors` catches the old one. For large amounts use an RPC you run, or compare two.
@@ -1009,7 +989,7 @@ Your program swaps, pays out or lends, and the result goes straight into a priva
 
 ```toml
 [dependencies]
-audren-cpi = "2.0.0"
+audren-cpi = { git = "https://github.com/audren-xyz/audren", tag = "v2.0.0" }
 pinocchio = { version = "=0.12.0", features = ["cpi"] }
 ```
 

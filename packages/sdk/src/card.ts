@@ -740,7 +740,9 @@ export class PqSpendingCard {
       const boundPayer = pubkeyBytes(params.boundPayer ?? ZERO32);
       const routerIxHash = params.routerIxHash.slice();
       const routerAccsHash = params.routerAccsHash.slice();
-      checkCardSwap({ flags, maxIn, minOut });
+      const programId = this.terms.programId!;
+      const swap = { programId, cardAta: cardAtaPda(programId, this.address).address, routerProg: base58Encode(routerProg), dstAta: base58Encode(dstAta) };
+      checkCardSwap({ ...swap, flags, maxIn, minOut });
       if (this.terms.assetKind === ASSET_KIND.NATIVE_SOL) {
         throw new RangeError("A SOL card cannot swap; only a card that holds a token can. Nothing was signed.");
       }

@@ -198,22 +198,18 @@ export function buildMockLedgerAccounts({
     ctPages.push(page);
   }
 
-  const cfgData = new Uint8Array(POOL_CONFIG_SIZE);
-  cfgData.set(utf8(MAGIC.CFG), 0);
+  const [cfgAddress, { data: cfgData }] = mockPoolConfig({ programId, epoch, clusterId });
   const cdv = new DataView(cfgData.buffer);
-  cdv.setUint32(8, epoch, true);
   cdv.setUint32(160, activeMemoPage, true);
   cdv.setUint32(164, activeCtPage, true);
   cfgData.set(memoHead, POOL_CFG_MEMO_HEAD_OFF);
   cfgData.set(ctHead, POOL_CFG_CT_HEAD_OFF);
   cdv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, memos.length, true);
   cdv.setUint32(POOL_CFG_AUTH_CT_COUNT_OFF, mails.length, true);
-  cfgData[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
-  cfgData.set(clusterId, POOL_CFG_CLUSTER_ID_OFF);
 
   const accounts = new Map();
   accounts.set(maspPoolPda(programId, epoch).address, { data: poolData, owner: programId });
-  accounts.set(poolConfigPda(programId, epoch).address, { data: cfgData, owner: programId });
+  accounts.set(cfgAddress, { data: cfgData, owner: programId });
   leafPages.forEach((d, i) => accounts.set(leafPagePda(programId, epoch, i).address, { data: d, owner: programId }));
   nfPages.forEach((d, i) => accounts.set(nfPagePda(programId, epoch, i).address, { data: d, owner: programId }));
   memoPages.forEach((d, i) => {
@@ -230,6 +226,45 @@ export function buildMockLedgerAccounts({
   }
 
   return { poolData, cfgData, leafPages, nfPages, memoPages, ctPages, accounts, memoHead, ctHead };
+}
+
+/** `[address, account]` of the settings of a new pool, which name the cluster it was made for. */
+export function mockPoolConfig({ programId = DEFAULT_PROGRAM_ID, epoch = 0, clusterId = base58Decode(CLUSTER_ID_MAINNET) } = {}) {
+  const data = new Uint8Array(POOL_CONFIG_SIZE);
+  data.set(utf8(MAGIC.CFG), 0);
+  new DataView(data.buffer).setUint32(8, epoch, true);
+  data[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+  data.set(clusterId, POOL_CFG_CLUSTER_ID_OFF);
+  return [poolConfigPda(programId, epoch).address, { data, owner: programId, lamports: 1n }];
+}
+
+/** The data of a mint. With a fee it is a Token-2022 mint with TransferFeeConfig, whose newer fee applies from epoch 9. */
+export function mockMintData({ decimals, feeBps = 0, laterFeeBps = feeBps }) {
+  const withFee = feeBps > 0 || laterFeeBps > 0;
+  const data = new Uint8Array(withFee ? 278 : 82);
+  const view = new DataView(data.buffer);
+  data[44] = decimals;
+  data[45] = 1;
+  if (!withFee) return data;
+  data[165] = 1;
+  view.setUint16(166, 1, true);
+  view.setUint16(168, 108, true);
+  for (const [at, bps] of [[170 + 72, feeBps], [170 + 90, laterFeeBps]]) {
+    view.setBigUint64(at, 9n, true);
+    view.setBigUint64(at + 8, 10n ** 12n, true);
+    view.setUint16(at + 16, bps, true);
+  }
+  return data;
+}
+
+/** The token account that `owner` has for `mint`. */
+export function mockTokenAccount({ mint, owner, amount, tokenProgram = SPL_TOKEN_PROGRAM_ID }) {
+  const data = new Uint8Array(165);
+  data.set(pubkeyBytes(mint), 0);
+  data.set(pubkeyBytes(owner), 32);
+  new DataView(data.buffer).setBigUint64(64, amount, true);
+  data[108] = 1;
+  return { data, owner: tokenProgram, lamports: 2_039_280n };
 }
 
 /** The account of a shard into which `claims` were spent in this order, the first `folded` of them being in its tree. */
@@ -259,7 +294,7 @@ export const mockAsset = (mint, attempt = 0) => ({ mint, decimals: mint === SYST
  * `[address, account]` of the vault behind the asset id of `mint` (`SYSTEM_PROGRAM_ID` for native SOL). `heldMint` is the
  * mint stored in it: another one than `mint` stands for a vault an RPC made up for that id.
  */
-export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0, attempt = 0, decimals = mockAsset(mint).decimals, heldMint = mint } = {}) {
+export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0, attempt = 0, decimals = mockAsset(mint).decimals, heldMint = mint, tokenProgram = SPL_TOKEN_PROGRAM_ID } = {}) {
   const assetId = deriveAssetId(mint, decimals, attempt);
   const data = new Uint8Array(ASSET_VAULT_SIZE);
   const dv = new DataView(data.buffer);
@@ -267,11 +302,11 @@ export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0
   dv.setUint32(8, epoch, true);
   dv.setUint32(12, assetId[0], true);
   dv.setUint32(16, assetId[1], true);
-  data[20] = heldMint === SYSTEM_PROGRAM_ID ? ASSET_KIND.NATIVE_SOL : ASSET_KIND.SPL_TOKEN;
+  data[20] = heldMint === SYSTEM_PROGRAM_ID ? ASSET_KIND.NATIVE_SOL : tokenProgram === SPL_TOKEN_PROGRAM_ID ? ASSET_KIND.SPL_TOKEN : ASSET_KIND.TOKEN_2022;
   data[21] = decimals;
   data[VAULT_ATTEMPT_OFF] = attempt;
   data.set(pubkeyBytes(heldMint), 32);
-  if (heldMint !== SYSTEM_PROGRAM_ID) data.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 64);
+  if (heldMint !== SYSTEM_PROGRAM_ID) data.set(pubkeyBytes(tokenProgram), 64);
   return [assetVaultPda(programId, epoch, assetId).address, { data, owner: programId, lamports: 1n }];
 }
 

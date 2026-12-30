@@ -25,6 +25,7 @@ import {
   pubkeyBytes,
   randomCardNumber,
   recoverWalletPortfolio,
+  selectNextSafeCardTap,
   sealCardHint,
   sha256Slices,
   u64le,
@@ -262,6 +263,10 @@ test("a card does not sign a payment or swap that the program would refuse, and 
   for (const [what, swap, message] of [
     ["BIND_PAYER without the payer", swapOf({ flags: BIND_PAYER }), /payer/],
     ["a payer that nothing binds", swapOf({ boundPayer: owner }), /BIND_PAYER/],
+    ["the output into the card's own token account", swapOf({ dstAta: cardAtaPda(DEFAULT_PROGRAM_ID, tokenCard.address).address }), /card's own token account/],
+    ["no output account", swapOf({ dstAta: SYSTEM_PROGRAM_ID }), /dstAta is missing/],
+    ["the System Program as router", swapOf({ routerProg: SYSTEM_PROGRAM_ID }), /routerProg/],
+    ["Audren as router", swapOf({ routerProg: pubkeyBytes(DEFAULT_PROGRAM_ID) }), /routerProg/],
   ]) {
     await assert.rejects(tokenCard.signSwapPersisted({ ...swap, persistNextTap }), message, what);
   }
@@ -279,6 +284,17 @@ test("a card does not sign a payment or swap that the program would refuse, and 
     const signed = await tokenCard.signSwapPersisted({ ...swap, persistNextTap() {} });
     assert.equal(verifyCardSwapSig({ ...swap, ...signerOf(tokenCard), ...signed }), true);
   }
+});
+
+test("the next tap is the first one that neither the chain nor this device has used, and is not guessed", () => {
+  const account = cardAccount(mainnetCard).data;
+  new DataView(account.buffer).setUint16(76, 5, true);
+  assert.deepEqual([[account], [account, 3], [account, 9], [5, 5], [0, 1023]].map((args) => selectNextSafeCardTap(...args)), [5, 5, 9, 5, 1023]);
+  for (const unread of [null, undefined]) for (const saved of [0, 7]) assert.throws(() => selectNextSafeCardTap(unread, saved), /account was not found.*Nothing was signed/);
+  for (const saved of [NaN, -1, 1.5, 1025, "3"]) assert.throws(() => selectNextSafeCardTap(account, saved), /Invalid localMinNext/, String(saved));
+  assert.throws(() => selectNextSafeCardTap(NaN), /Invalid on-chain nextTap/);
+  assert.throws(() => selectNextSafeCardTap(new Uint8Array(CARD_ACCOUNT_SIZE)), /Invalid/, "no Card account");
+  assert.throws(() => selectNextSafeCardTap(1024), /exhausted/);
 });
 
 test("a card is not made for a kind of token that the program does not know", () => {

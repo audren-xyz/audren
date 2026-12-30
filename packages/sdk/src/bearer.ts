@@ -12,6 +12,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { hkdfSha256 } from "./aead.js";
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
 import { DEFAULT_PROGRAM_ID, MEMO_FLAG, SELF_BACKUP_LEN, VIEW_TAG_LEN } from "./constants.js";
+import { poolCluster } from "./internal.js";
 import { base58Decode, bytesToHex, canonicalClusterName, deriveAssetId, digestFromSeed, sha256Slices, u16le, u32le, u64le, U64_MAX, utf8, type AssetRef } from "./pda.js";
 import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
@@ -106,6 +107,37 @@ export function createSenderBearerClaimLink(
   const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
   const seed = deriveSenderBearerSeed(masterSeed32, idx, scope);
   return { ...createBearerClaimLink(asset, seed), linkIndex: idx };
+}
+
+/** Per wallet and pool: the index after the highest one this process has given out. Two calls at the same time must not get one index. */
+const reservedLinkIndexes = new Map<string, bigint>();
+
+/**
+ * Makes the next claim link of this wallet, and never gives its index out again. Two payments to one index both belong to
+ * whoever holds that link, and a payment that seems to have failed can still land.
+ *
+ * `nextIndex` is the number `persistNextIndex` stored last, or 0 before the first link. `persistNextIndex` must have stored the
+ * new one for good when it resolves. Links that are on Solana already are skipped, also when that number was lost. Make the
+ * links of a seed on one device at a time: a second one cannot see an index before its payment has landed.
+ */
+export async function reserveSenderBearerClaimLink(
+  masterSeed32: Uint8Array,
+  ledger: AudrenLedgerState,
+  asset: AssetRef,
+  opts: { cluster: string; programId?: string; nextIndex: number; persistNextIndex: (next: number) => void | Promise<void> },
+): Promise<BearerClaimLinkCreated> {
+  const { cluster, programId, nextIndex, persistNextIndex } = opts;
+  if (!Number.isSafeInteger(nextIndex) || nextIndex < 0) {
+    throw new RangeError(`nextIndex must be the whole number that persistNextIndex stored last, or 0 before the first link, got ${nextIndex}. No link was made.`);
+  }
+  const scope: SenderBearerScope = { cluster, programId, epoch: ledger.epoch };
+  const key = bearerCacheScopeKey(masterSeed32, { ...scope, cluster: canonicalClusterName(cluster) });
+  const reserved = reservedLinkIndexes.get(key) ?? 0n;
+  const startIndex = reserved > BigInt(nextIndex) ? reserved : BigInt(nextIndex);
+  const { nextUnusedIndex } = scanSenderBearerLinks(masterSeed32, ledger, { cluster, programId, startIndex });
+  reservedLinkIndexes.set(key, nextUnusedIndex + 1n);
+  await persistNextIndex(Number(nextUnusedIndex + 1n));
+  return createSenderBearerClaimLink(masterSeed32, nextUnusedIndex, asset, scope);
 }
 
 /**
@@ -204,6 +236,7 @@ export function scanSenderBearerLinks(
 ): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint } {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
   const cluster = canonicalClusterName(opts?.cluster);
+  poolCluster(ledger.config, cluster);
   const start = BigInt(opts.startIndex ?? 0);
   if (start < 0n) throw new RangeError("startIndex must be >= 0");
   const gapLimit = opts.gapLimit ?? BEARER_LINK_GAP_LIMIT;
@@ -388,6 +421,8 @@ export interface BearerClaimLinkInspection {
   wallet: AudrenWallet;
   assetHint: Uint8Array;
   unspentNotes: RecoveredNote[];
+  /** The same notes, as one transaction each can take them: one or two of the same token. Take all of them to empty the link. */
+  spends: RecoveredNote[][];
   totalByAssetHex: Record<string, bigint>;
 }
 
@@ -404,9 +439,20 @@ export function inspectBearerClaimLink(
   const { wallet } = deriveBearerNoteKeys(dec.bearerSeed);
   const { unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers });
   const totalByAssetHex: Record<string, bigint> = {};
+  const spends: RecoveredNote[][] = [];
+  const halfFull = new Map<string, RecoveredNote[]>();
   for (const note of unspentNotes) {
     const key = bytesToHex(assetIdToBytes(note.assetId));
     totalByAssetHex[key] = (totalByAssetHex[key] ?? 0n) + note.amount;
+    const pair = halfFull.get(key);
+    if (pair) {
+      pair.push(note);
+      halfFull.delete(key);
+    } else {
+      const spend = [note];
+      spends.push(spend);
+      halfFull.set(key, spend);
+    }
   }
   return {
     status: unspentNotes.length > 0 ? "claimable" : "claimed_or_empty",
@@ -414,6 +460,7 @@ export function inspectBearerClaimLink(
     wallet,
     assetHint: dec.assetHint,
     unspentNotes,
+    spends,
     totalByAssetHex,
   };
 }

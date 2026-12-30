@@ -268,6 +268,13 @@ test("a swap names 1 to 64 router accounts, before anybody makes a proof for it"
   }
 });
 
+test("the upload of a two-part proof stays open for 1 to 3,600 slots", () => {
+  const start = (ttlSlots) => sdk.ixStartResumableSpend({ ...everyField, relayerFee: 0n, proofBuf: key(19), ttlSlots }).instruction.data.slice(13, 21);
+  for (const ttl of [1n, 3_600n]) assert.deepEqual(start(ttl), sdk.u64le(ttl));
+  assert.deepEqual(start(undefined), sdk.u64le(600n));
+  for (const ttl of [0n, -1n, 3_601n, 70_000n]) assert.throws(() => start(ttl), /ttlSlots must be between 1 and 3600/, String(ttl));
+});
+
 test("a pool is not opened with settings that the program refuses", () => {
   const open = (extra) => sdk.ixInitMaspEpoch({ authorityPayer: key(1), epoch: 0, timelockDelaySlots: 100n, guardian: key(2), cluster: "devnet", ...extra });
   refuses(open, [
@@ -300,7 +307,9 @@ test("a card payment or swap that the program always refuses is not built", () =
 
   const swap = (extra) =>
     sdk.ixCardSwap({ ...everyField, cardAta: key(23), dstAta: key(24), routerAccs: router(1), maxIn: 5n, minOut: 1n, flags: 0, ...extra });
-  refuses(swap, [["no route", { routerAccs: [] }, /1\.\.=64 router accounts/], ["nothing to sell", { maxIn: 0n }, /maxIn/], ["no lower limit", { minOut: 0n }, /minOut/], ["no way back into the pool", { flags: RE_SHIELD }, /reShield/]]);
+  refuses(swap, [["no route", { routerAccs: [] }, /1\.\.=64 router accounts/], ["nothing to sell", { maxIn: 0n }, /maxIn/], ["no lower limit", { minOut: 0n }, /minOut/], ["no way back into the pool", { flags: RE_SHIELD }, /reShield/],
+    ["the output into the card's own token account", { dstAta: key(23) }, /card's own token account/], ["the System Program as router", { routerProg: sdk.SYSTEM_PROGRAM_ID }, /routerProg/],
+    ["Audren as router", { routerProg: sdk.DEFAULT_PROGRAM_ID }, /routerProg/], ["a program that is itself the router", { programId: everyField.routerProg }, /routerProg/]]);
   // Closing a Token-2022 account writes to its mint.
   const mintWritable = (extra) => swap(extra).keys.find((k) => k.pubkey === everyField.srcMint).isWritable;
   const token2022 = { srcTokProg: sdk.TOKEN_2022_PROGRAM_ID };

@@ -16,6 +16,7 @@ import {
   MEMO_FLAG,
   POOL_CFG_AUTH_MEMO_COUNT_OFF,
   clearVerifiedLedgerPageCache,
+  clusterId,
   deriveNativeSolAssetId,
   digestFromSeed,
   getVerifiedLedgerPageCacheStats,
@@ -298,6 +299,7 @@ test("syncLedgerFromGateway: a gateway that announces more pages than one sync m
 /** A ledger with first contacts and repeat payments in it, as the scans see it. */
 class ChannelLedger {
   epoch = 0;
+  config = { clusterId: clusterId("mainnet-beta") };
   leaves = [];
   memos = [];
   mails = [];

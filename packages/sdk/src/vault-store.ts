@@ -8,10 +8,11 @@
 
 import { CARD_MAX_TAPS } from "./constants.js";
 import type { AudrenGatewayClient } from "./gateway-client.js";
+import { judgeSpend } from "./internal.js";
 import { bytesToHex, hexToBytes } from "./pda.js";
 import type { SavedContactChannel } from "./planner.js";
 import { base64ToBytes, bytesToBase64 } from "./solana-tx.js";
-import { parseCardState, type ImtClient } from "./trees.js";
+import { parseCardState, type ImtClient, type SpendOutcome } from "./trees.js";
 
 export const VAULT_BACKUP_VERSION = "audren-vault-backup/v2" as const;
 export const MAX_VAULT_BACKUP_BYTES = 2 * 1024 * 1024;
@@ -154,27 +155,40 @@ function isAcceptedIterations(n: number): boolean {
   return Number.isInteger(n) && n >= MIN_KDF_ITERATIONS && n <= MAX_KDF_ITERATIONS;
 }
 
+/**
+ * The part a backup lacks, if any. Such a backup is neither written nor restored: a list that was lost would come back as an
+ * empty one, and a Card without its counter would sign with a key it has used before.
+ */
+function missingBackupPart(p: Partial<Record<keyof VaultBackupPayload, unknown>>): string | undefined {
+  if (typeof p.seedHex !== "string" || !/^[0-9a-f]{64}$/i.test(p.seedHex)) return "seedHex (64 hexadecimal characters)";
+  if (typeof p.createdAtMs !== "number" || !Number.isFinite(p.createdAtMs)) return "createdAtMs";
+  const taps = p.cardNextTap;
+  if (!taps || typeof taps !== "object" || Array.isArray(taps) || !Object.values(taps).every((n) => Number.isInteger(n) && n >= 0 && n <= CARD_MAX_TAPS)) {
+    return `cardNextTap (a whole number from 0 to ${CARD_MAX_TAPS} for every Card)`;
+  }
+  return (["contacts", "pendingOps", "history"] as const).find((name) => !Array.isArray(p[name]));
+}
+
 export async function encryptVaultBackup(
   payload: Omit<VaultBackupPayload, "version" | "createdAtMs"> & { createdAtMs?: number },
   passphrase: string,
   iterations = VAULT_BACKUP_KDF_ITERATIONS,
 ): Promise<EncryptedVaultBackupEnvelope> {
-  if (!/^[0-9a-f]{64}$/i.test(payload.seedHex)) {
-    throw new Error("seedHex must be exactly 64 hexadecimal characters (32 bytes).");
-  }
   if (!isAcceptedIterations(iterations)) {
     throw new RangeError("PBKDF2 iterations must be an integer in 100,000..=2,000,000");
   }
   const full: VaultBackupPayload = {
     version: VAULT_BACKUP_VERSION,
     createdAtMs: payload.createdAtMs ?? Date.now(),
-    seedHex: payload.seedHex.toLowerCase(),
+    seedHex: String(payload.seedHex).toLowerCase(),
     contacts: payload.contacts,
     cardNextTap: payload.cardNextTap,
     pendingOps: payload.pendingOps,
     history: payload.history,
     permissionsState: payload.permissionsState,
   };
+  const missing = missingBackupPart(full);
+  if (missing) throw new Error(`This backup would lack ${missing}. Nothing was written. Pass an empty list for what you do not have.`);
   const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveAesKey(passphrase, salt, iterations);
@@ -244,20 +258,11 @@ export async function decryptVaultBackup(
   } catch {
     throw new Error("Failed to decrypt backup: wrong passphrase or corrupted file.");
   }
-  const parsed = JSON.parse(new TextDecoder().decode(new Uint8Array(plainBuf))) as VaultBackupPayload;
-  if (!parsed || parsed.version !== VAULT_BACKUP_VERSION || !/^[0-9a-f]{64}$/i.test(parsed.seedHex)) {
-    throw new Error("Decrypted backup payload failed structural validation.");
-  }
-  return {
-    version: VAULT_BACKUP_VERSION,
-    createdAtMs: Number(parsed.createdAtMs) || Date.now(),
-    seedHex: parsed.seedHex.toLowerCase(),
-    contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
-    cardNextTap: parsed.cardNextTap && typeof parsed.cardNextTap === "object" ? parsed.cardNextTap : {},
-    pendingOps: Array.isArray(parsed.pendingOps) ? parsed.pendingOps : [],
-    history: Array.isArray(parsed.history) ? parsed.history : [],
-    permissionsState: parsed.permissionsState,
-  };
+  const parsed = JSON.parse(new TextDecoder().decode(new Uint8Array(plainBuf))) as VaultBackupPayload | null;
+  const missing = parsed?.version === VAULT_BACKUP_VERSION ? missingBackupPart(parsed) : "its version";
+  if (!parsed || missing) throw new Error(`The passphrase is right, but this backup is not complete: it lacks ${missing}. Use another backup, or recover from the seed.`);
+  const { createdAtMs, seedHex, contacts, cardNextTap, pendingOps, history, permissionsState } = parsed;
+  return { version: VAULT_BACKUP_VERSION, createdAtMs, seedHex: seedHex.toLowerCase(), contacts, cardNextTap, pendingOps, history, permissionsState };
 }
 
 export interface ReconcileEvidence {
@@ -301,11 +306,11 @@ function normHex(hex: string): string {
  *
  * An operation that was handed off (`"uploading"`, `"submitted"`, or a `"confirmed"` nobody verified)
  * becomes `"confirmed"` only when Solana shows ITS effect:
- *   - its first nullifier is in the spent set AND, when the record lists `outputCommitmentsHex`, its
+ *   - its nullifiers are in the spent set AND, when the record lists `outputCommitmentsHex`, its
  *     own output notes are on chain. A spent nullifier alone says only that SOME spend of that note
  *     landed, so such a record stays pending until `hasLeafCommitment` is supplied. A record without
- *     output commitments is attributed the spend of its note: record them whenever the operation creates
- *     notes;
+ *     output commitments is attributed the spend of its note, unless another record used the same note:
+ *     record them whenever the operation creates notes. `findSpendOutcome` judges one payment by the same rule;
  *   - its Spending Card's on-chain `next_tap` is exactly one past the tap it signed. A higher counter says only that a
  *     later tap landed: this one may have paid before it, or been skipped. The card's transaction history tells which;
  *   - (wallet-broadcast only) its `finalSignature` landed.
@@ -340,36 +345,51 @@ export async function reconcilePendingOperations(
     updatedAtMs: nowMs,
   });
 
+  const nullifiersOf = (op: PendingOperationRecord): string[] =>
+    [op.nullifier1Hex, op.nullifier2Hex].flatMap((nf) => (nf ? [normHex(nf)] : []));
+  /** `undefined` when the record names no note, or something that is not a nullifier: its absence from the spent set says nothing. */
+  const judge = (op: PendingOperationRecord): SpendOutcome | undefined => {
+    if (op.settledBy === "chain" && op.status !== "outcome_unknown") return op.status === "confirmed" ? "landed" : "failed";
+    const nullifiers = nullifiersOf(op);
+    if (!op.nullifier1Hex || !nullifiers.every((nf) => /^[0-9a-f]{64}$/.test(nf))) return undefined;
+    const wanted = (op.outputCommitmentsHex ?? []).map(normHex);
+    const outputs = wanted.length === 0 ? [] : evidence.hasLeafCommitment && wanted.map(evidence.hasLeafCommitment);
+    return judgeSpend({ spent: nullifiers.map(isSpent), outputs, sameView: evidence.oneLedger === true, tooLate: tooLate(op) });
+  };
+  const wasHandedOff = (op: PendingOperationRecord): boolean =>
+    op.settledBy === "chain" || op.status === "uploading" || op.status === "submitted" || op.status === "confirmed";
+
   const out: PendingOperationRecord[] = [];
   for (const op of ops) {
     // Settled from chain evidence, withdrawn locally, failed before hand-off, or never handed off: nothing to learn.
-    const handedOff = op.status === "uploading" || op.status === "submitted" || op.status === "confirmed";
-    if (op.settledBy === "chain" || !handedOff) {
+    if (op.settledBy === "chain" || !wasHandedOff(op)) {
       out.push(op);
       continue;
     }
 
     // 1. The operation's own effect on chain.
     if (op.nullifier1Hex) {
-      const nf = normHex(op.nullifier1Hex);
-      if (!/^[0-9a-f]{64}$/.test(nf)) {
-        // Not a nullifier, so its absence from the spent set says nothing.
-      } else if (isSpent(nf)) {
-        const outputs = (op.outputCommitmentsHex ?? []).map(normHex);
-        const check = evidence.hasLeafCommitment;
-        if (outputs.length === 0 || (check && outputs.every((cm) => check(cm)))) {
-          out.push(settle(op, "confirmed"));
+      let outcome = judge(op);
+      if (outcome === "spent") {
+        // Its note is gone, and it created none to recognize it by. Then it was this one, unless another record took the note.
+        const own = nullifiersOf(op);
+        const rivals = ops.filter((other) => other !== op && wasHandedOff(other) && nullifiersOf(other).some((nf) => own.includes(nf))).map(judge);
+        if (rivals.includes("landed")) outcome = "failed";
+        else if (rivals.every((rival) => rival === "failed")) outcome = "landed";
+        else if (!rivals.includes("open") && (op.gatewayUrl || !op.finalSignature)) {
+          out.push(settle(op, "outcome_unknown", "Its note was spent, but more than one operation used that note and none of them left a note to tell which one landed. Look at the account it pays before you pay again."));
           continue;
         }
-        // The note is spent and the outputs were looked for and are missing. That means another operation
-        // spent it only if the leaf view cannot be older than the spend: it is the same ledger, or it is
-        // newer than the last slot this operation could land in.
-        if (check && (evidence.oneLedger || tooLate(op))) {
-          out.push(settle(op, "failed", "The input note was spent by a different transaction; this one did not land."));
-          continue;
-        }
-      } else if (tooLate(op)) {
-        out.push(settle(op, "failed", "Expired before it landed on Solana; nothing was spent."));
+      }
+      if (outcome === "landed") {
+        out.push(settle(op, "confirmed"));
+        continue;
+      }
+      if (outcome === "failed") {
+        const taken = nullifiersOf(op).some(isSpent);
+        out.push(
+          settle(op, "failed", taken ? "The input note was spent by a different transaction; this one did not land." : "Expired before it landed on Solana; nothing was spent."),
+        );
         continue;
       }
     } else if (op.cardPda && op.cardTapIndex !== undefined && evidence.cardNextTaps?.has(op.cardPda)) {
@@ -448,22 +468,24 @@ export function parseCardAccountNextTap(cardAccountData: Uint8Array): number {
   return parsed.tombstone ? CARD_MAX_TAPS : parsed.nextTap;
 }
 
-/** Safely compute the next monotonic WOTS+ tap index (`0..1023`), NEVER rewinding below `localMinNext`. */
+/**
+ * The next tap (`0..1023`) that neither the Card's account nor this device's own record has used. Two payments signed with one
+ * tap let anyone forge a third, so an account that was not read is refused, not taken for an unused Card.
+ */
 export function selectNextSafeCardTap(
-  cardStateOrNextTap: Uint8Array | number | null,
+  cardStateOrNextTap: Uint8Array | number | null | undefined,
   localMinNext = 0,
 ): number {
-  const localFloor = Math.max(0, Math.trunc(localMinNext));
-  let onChainNext = 0;
-  if (typeof cardStateOrNextTap === "number") {
-    if (!Number.isInteger(cardStateOrNextTap) || cardStateOrNextTap < 0) {
-      throw new RangeError(`Invalid on-chain nextTap: ${cardStateOrNextTap}`);
-    }
-    onChainNext = cardStateOrNextTap;
-  } else if (cardStateOrNextTap instanceof Uint8Array) {
-    onChainNext = parseCardAccountNextTap(cardStateOrNextTap);
+  if (cardStateOrNextTap === null || cardStateOrNextTap === undefined) {
+    throw new Error("The Card's account was not found, so its used taps are not known. Nothing was signed. Check the address and the RPC, then try again.");
   }
-  const nextTap = Math.max(onChainNext, localFloor);
+  const onChainNext = typeof cardStateOrNextTap === "number" ? cardStateOrNextTap : parseCardAccountNextTap(cardStateOrNextTap);
+  for (const [name, tap] of [["on-chain nextTap", onChainNext], ["localMinNext", localMinNext]] as const) {
+    if (!Number.isInteger(tap) || tap < 0 || tap > CARD_MAX_TAPS) {
+      throw new RangeError(`Invalid ${name}: ${tap} is not a whole number from 0 to ${CARD_MAX_TAPS}. Nothing was signed.`);
+    }
+  }
+  const nextTap = Math.max(onChainNext, localMinNext);
   if (nextTap >= CARD_MAX_TAPS) {
     throw new Error("Spending Card exhausted or permanently closed (nextTap >= 1,024); reclaim or open a fresh Card.");
   }

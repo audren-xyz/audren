@@ -1,6 +1,6 @@
 # `packages/sdk/` — `@audren-xyz/sdk` Agent Handbook
 
-Official optional TypeScript ESM SDK (`@audren-xyz/sdk@2.0.0`) exposing `.`, `/prover`, `/idl`, and `/worker`.
+Official optional TypeScript ESM SDK (`@audren-xyz/sdk@2.1.0`) exposing `.`, `/prover`, `/idl`, and `/worker`.
 
 ## Rules
 

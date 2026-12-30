@@ -26,7 +26,7 @@ import {
   WSOL_MINT,
   type ProofSuiteId,
 } from "./constants.js";
-import { isClusterName, isNotCreated } from "./internal.js";
+import { isClusterName, isNotCreated, poolCluster } from "./internal.js";
 import {
   decodeBech32m,
   decodeCompactAddress,
@@ -49,6 +49,7 @@ import {
   imtShardPda,
   leafPagePda,
   maspPoolPda,
+  poolConfigPda,
   pubkeyBytes,
   sha256Slices,
   u32le,
@@ -77,6 +78,7 @@ import {
   parseAssetVaultAccounts,
   parseImtShard,
   parseMaspPool,
+  parsePoolConfig,
   readAssetVaults,
   verifyImtUnspent,
   type AudrenInputWitness,
@@ -658,6 +660,24 @@ function extractVerifiedLeafFromPage(
   };
 }
 
+/** Why a disclosure for `cluster` cannot be checked against the pool this RPC serves, if so. */
+async function poolClusterProblem(
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
+  { programId, epoch, cluster, commitment }: { programId: string; epoch: number; cluster: string; commitment: string },
+): Promise<string | undefined> {
+  const address = poolConfigPda(programId, epoch).address;
+  const account = await rpc.getAccountInfo(address, commitment);
+  if (!account || (account.owner && account.owner !== programId)) {
+    return `The RPC did not return the settings of the Audren pool (${address}), so it is not known which network it serves. Try again, or use another RPC.`;
+  }
+  try {
+    poolCluster(parsePoolConfig(account.data), cluster);
+  } catch (err) {
+    return remoteErrorText(err);
+  }
+  return undefined;
+}
+
 /**
  * Verify a single-transaction disclosure (`audtx1…` Scoped TX View Key, `#verify=audtx1…` URL, or `PaymentReceiptEnvelope` JSON)
  * directly against Solana consensus via direct RPC reads (`LeafPage` PDA + the token's `AssetVault` + mint metadata + optional `StealthDir`; zero Gateway, zero full-pool sync!).
@@ -770,7 +790,8 @@ export async function verifyPaymentReceiptOnChain(
     };
   }
 
-  const [assetVaults, meta, recipientRes] = await Promise.all([
+  const [clusterProblem, assetVaults, meta, recipientRes] = await Promise.all([
+    poolClusterProblem(rpc, { programId: expectedProgramId, epoch: receipt.epoch, cluster: receipt.cluster, commitment }),
     readAssetVaults(rpc, { programId: expectedProgramId, epoch: receipt.epoch, assets: [receipt], commitment }),
     resolveMintDisplayMeta(receipt, receipt.cluster, rpc, commitment),
     recipientChecked
@@ -781,8 +802,8 @@ export async function verifyPaymentReceiptOnChain(
         )
       : Promise.resolve(null),
   ]);
-  const mintProblem = assetMintProblem(assetVaults, receipt.epoch, receipt);
-  if (mintProblem) {
+  const problem = clusterProblem ?? assetMintProblem(assetVaults, receipt.epoch, receipt);
+  if (problem) {
     return {
       ok: false,
       survivedSpend: false,
@@ -792,7 +813,7 @@ export async function verifyPaymentReceiptOnChain(
       leafPageId: pageId,
       localSlot,
       verifiedToken: false,
-      reason: mintProblem,
+      reason: problem,
     };
   }
 
@@ -1010,6 +1031,8 @@ export async function verifySelectiveDisclosureBundleOnChain(
 
   const assetVaults: ParsedAssetVault[] = [];
   for (const epoch of new Set(bundle.receipts.map((r) => r.epoch))) {
+    const clusterProblem = await poolClusterProblem(rpc, { programId, epoch, cluster, commitment });
+    if (clusterProblem) return fail(clusterProblem);
     const assets = bundle.receipts.filter((r) => r.epoch === epoch);
     assetVaults.push(...(await readAssetVaults(rpc, { programId, epoch, assets, commitment })));
   }
@@ -1618,9 +1641,10 @@ const MAX_ACCOUNTS_PER_READ = 100;
 const MAX_SNAPSHOT_ATTEMPTS = 5;
 
 /**
- * Reads the pool, the clock, the nullifier shards `shardIds` and the vaults of `assets` as they were at ONE moment.
+ * Reads the pool, the clock, the nullifier shards `shardIds` and the vaults of `assets` as they were at ONE moment. Throws
+ * when the RPC serves the pool of another network than `cluster` (`"mainnet-beta"` unless given).
  *
- * Solana answers one `getMultipleAccounts` call from one state, and up to 98 shards and vaults fit in one. When more are
+ * Solana answers one `getMultipleAccounts` call from one state, and up to 97 shards and vaults fit in one. When more are
  * asked for, every call also reads the pool: each spend changes the pool's spend counter, so calls that return the same
  * pool also saw the same shards, whichever RPC node answered. Otherwise all of it is read again.
  */
@@ -1639,6 +1663,7 @@ export async function fetchFinalizedPoolSnapshot(
 ): Promise<FinalizedMaspSnapshot> {
   const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
   const epoch = opts?.epoch ?? 0;
+  const cluster = canonicalClusterName(opts?.cluster ?? "mainnet-beta");
   const commitment = opts?.commitment ?? "finalized";
   const pda = maspPoolPda(pid, epoch).address;
   const shardIds = Array.from(new Set(opts?.shardIds ?? []));
@@ -1649,7 +1674,7 @@ export async function fetchFinalizedPoolSnapshot(
     );
   }
 
-  const fixed = [pda, SYSVAR_CLOCK_ID];
+  const fixed = [pda, SYSVAR_CLOCK_ID, poolConfigPda(pid, epoch).address];
   const rest = [
     ...shardIds.map((s) => imtShardPda(pid, epoch, s).address),
     ...assetVaultAddresses(pid, epoch, opts?.assets ?? []),
@@ -1677,7 +1702,7 @@ export async function fetchFinalizedPoolSnapshot(
     }
     reads = await readAll();
   }
-  const [pAcc, cAcc] = reads[0];
+  const [pAcc, cAcc, cfgAcc] = reads[0];
   const others = reads.flatMap((accounts) => accounts.slice(fixed.length));
   const shardAccs = others.slice(0, shardIds.length);
   const assetVaults = parseAssetVaultAccounts(others.slice(shardIds.length), pid);
@@ -1688,6 +1713,8 @@ export async function fetchFinalizedPoolSnapshot(
   if (pAcc.owner !== pid) throw new Error(`MaspPool owner mismatch: expected ${pid}, got ${pAcc.owner}`);
   const pool = parseMaspPool(pAcc.data);
   if (pool.epoch !== epoch) throw new Error(`MaspPool (${pda}) reports another epoch than ${epoch}`);
+  if (!cfgAcc || cfgAcc.owner !== pid) throw new Error(`PoolConfig (${fixed[2]}) missing or invalid on RPC`);
+  poolCluster(parsePoolConfig(cfgAcc.data), cluster);
   const forestBasePos = buildFullBasePos(pool.activeBasePos, pool.sealedCount);
   const forestHash = computeForestSnapshotHash(pool.roots, forestBasePos);
 
@@ -1716,7 +1743,7 @@ export async function fetchFinalizedPoolSnapshot(
   }
 
   return {
-    cluster: canonicalClusterName(opts?.cluster ?? "mainnet-beta"),
+    cluster,
     programId: pid,
     poolPda: pda,
     epoch,

@@ -1135,3 +1135,33 @@ test("ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FLAGS.RE_SHIELD w
   });
   assert.equal(depZeroAtt.keys.length, 9, "zero attester must not append System Program signer");
 });
+
+test("A prover file that differs from the one the SDK knows is never run, on the page or in the worker", async (t) => {
+  const genuine = new Uint8Array(wasmBytes);
+  const changed = genuine.slice();
+  changed[changed.length - 1] ^= 1;
+  const files = { "/genuine.wasm": genuine, "/changed.wasm": changed, "/longer.wasm": new Uint8Array([...genuine, 0]), "/shorter.wasm": genuine.slice(0, -1) };
+  const realFetch = globalThis.fetch;
+  const compiled = t.mock.method(WebAssembly, "compile");
+  globalThis.fetch = async (url) => new Response(files[new URL(String(url), "https://app.example").pathname]);
+  const heard = [];
+  globalThis.self = { postMessage: (message) => heard.push(message) };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    delete globalThis.self;
+  });
+  await import("../dist/prover-worker.js");
+  const inWorker = async (wasmUrl) => {
+    await globalThis.self.onmessage({ data: { type: "init", gen: 1, wasmUrl } });
+    return heard.pop();
+  };
+
+  for (const name of ["/changed.wasm", "/longer.wasm", "/shorter.wasm"]) {
+    await assert.rejects(AudrenWasmProver.fromBytes(files[name]), /mismatch/, name);
+    await assert.rejects(AudrenWasmProver.fromUrl(`https://app.example${name}`), name);
+    assert.equal((await inWorker(`https://app.example${name}`)).type, "init_error", name);
+  }
+  assert.equal(compiled.mock.callCount(), 0);
+  assert.ok(await AudrenWasmProver.fromBytes(genuine));
+  assert.equal((await inWorker("https://app.example/genuine.wasm")).type, "ready");
+});

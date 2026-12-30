@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import * as sdk from "../dist/index.js";
-import { buildMockLedgerAccounts } from "./mock-ledger.mjs";
+import { buildMockLedgerAccounts, mockAsset, mockAssetVault } from "./mock-ledger.mjs";
 
 const fill = (byte, length = 32) => new Uint8Array(length).fill(byte);
 const SPELLINGS = {
@@ -76,6 +76,68 @@ test("receipts and disclosure bundles are compared by the cluster, not by its sp
   assert.doesNotMatch(check("mainnet-beta", "Mainnet"), /Cluster/);
   assert.match(check("mainnet", "devnet"), /Cluster/);
   assert.match(check(" ", "mainnet-beta"), /Malformed/);
+});
+
+test("a cluster is named only for the pool that was made for it", async () => {
+  const note = sdk.sealSelfBackupDeterministic(wallet.selfBackupKey, wallet.ownerPk, 5n, sdk.deriveNativeSolAssetId(), fill(1, 12));
+  /** An honest RPC of a pool that was made for `cluster`. */
+  const serve = (cluster) => {
+    const { accounts } = buildMockLedgerAccounts({
+      leaves: [note.cm],
+      memos: [{ globalPos: 0, flags: sdk.MEMO_FLAG.DEPOSIT_SB, viewTag: note.viewTag, payload: note.backup55 }],
+      clusterId: sdk.clusterId(cluster),
+    });
+    const time = new Uint8Array(40);
+    new DataView(time.buffer).setBigInt64(32, 1_700_000_000n, true);
+    accounts.set(sdk.SYSVAR_CLOCK_ID, { data: time, owner: sdk.SYSVAR_OWNER_ID });
+    accounts.set(...mockAssetVault(sdk.SYSTEM_PROGRAM_ID));
+    return { getAccountInfo: async (k) => accounts.get(k) ?? null, getMultipleAccountsRich: async (keys) => keys.map((k) => accounts.get(k) ?? null) };
+  };
+  const [mainnet, devnet] = [serve("mainnet-beta"), serve("devnet")];
+  const wrongNetwork = /another Solana network than (mainnet-beta|devnet)/;
+  const key = wallet.ivkBech32();
+  const receipt = (cluster) => sdk.createPaymentReceipt({ cluster, globalPos: 0, asset: NATIVE_SOL_ASSET, amount: 5n, ownerPk: wallet.ownerPk, rho: note.rho });
+
+  const onDevnet = await sdk.inspectReadOnlyViewingKeyOnChain(key, devnet, { cluster: "devnet" });
+  assert.deepEqual([onDevnet.ok, onDevnet.cluster], [true, "devnet"]);
+  const byExpectation = await sdk.verifyAudrenDisclosure(key, devnet, { expectedCluster: "devnet" });
+  assert.deepEqual([byExpectation.ok, byExpectation.cluster], [true, "devnet"]);
+  for (const [what, result] of Object.entries({
+    "a viewing key, default options": sdk.inspectReadOnlyViewingKeyOnChain(key, devnet),
+    "a viewing key, expected on mainnet": sdk.verifyAudrenDisclosure(key, devnet, { expectedCluster: "mainnet-beta" }),
+    "a receipt": sdk.verifyAudrenDisclosure(receipt("mainnet-beta"), devnet),
+    "a bundle": sdk.verifyAudrenDisclosure(sdk.createSelectiveDisclosureBundle({ label: "x", receipts: [receipt("mainnet-beta")] }), devnet),
+    "a receipt of devnet on mainnet": sdk.verifyAudrenDisclosure(receipt("devnet"), mainnet),
+  })) {
+    const { ok, reason } = await result;
+    assert.equal(ok, false, what);
+    assert.match(reason, wrongNetwork, what);
+  }
+  assert.equal((await sdk.verifyAudrenDisclosure(receipt("devnet"), devnet)).ok, true);
+  const torn = await sdk.verifyAudrenDisclosure(key, devnet, { cluster: "devnet", expectedCluster: "mainnet-beta" });
+  assert.deepEqual([torn.ok, /name two networks/.test(torn.reason)], [false, true]);
+  assert.equal((await sdk.verifyAudrenDisclosure(key, devnet, { cluster: "devnet", expectedCluster: " Devnet" })).ok, true);
+
+  assert.equal((await sdk.fetchFinalizedPoolSnapshot(devnet, { cluster: "devnet" })).cluster, "devnet");
+  await assert.rejects(sdk.fetchFinalizedPoolSnapshot(devnet), wrongNetwork);
+  await assert.rejects(sdk.fetchFinalizedPoolSnapshot(mainnet, { cluster: "devnet" }), wrongNetwork);
+  const ledger = await sdk.AudrenLedgerState.syncFromRpc(devnet);
+  assert.throws(() => sdk.scanSenderBearerLinks(seed, ledger, { cluster: "mainnet-beta" }), wrongNetwork, "no index is free on a network nobody looked at");
+});
+
+test("a snapshot taken without the clock of the chain is refused when the clock is required", async () => {
+  const { accounts } = buildMockLedgerAccounts({ leaves: [] });
+  const rpc = { getMultipleAccountsRich: async (keys) => keys.map((k) => accounts.get(k) ?? null) };
+  const without = await sdk.fetchFinalizedPoolSnapshot(rpc);
+  assert.deepEqual([without.slot, without.unixTimestamp], [undefined, undefined]);
+  await assert.rejects(sdk.fetchFinalizedPoolSnapshot(rpc, { requireOnChainClock: true }), /Clock|C1ock/);
+  // Bytes at that address that the clock's owner did not write are no clock.
+  const time = new Uint8Array(40);
+  new DataView(time.buffer).setBigInt64(32, 1_700_000_000n, true);
+  accounts.set(sdk.SYSVAR_CLOCK_ID, { data: time, owner: sdk.SYSTEM_PROGRAM_ID });
+  await assert.rejects(sdk.fetchFinalizedPoolSnapshot(rpc, { requireOnChainClock: true }), /Clock|C1ock/);
+  accounts.set(sdk.SYSVAR_CLOCK_ID, { data: time, owner: sdk.SYSVAR_OWNER_ID });
+  assert.equal((await sdk.fetchFinalizedPoolSnapshot(rpc, { requireOnChainClock: true })).unixTimestamp, 1_700_000_000);
 });
 
 test("a permission grant is the same grant however either side writes the cluster", () => {

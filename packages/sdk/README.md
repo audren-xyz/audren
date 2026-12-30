@@ -1,9 +1,9 @@
-# `@audren-xyz/sdk` (`v2.0.0`)
+# `@audren-xyz/sdk` (`v2.1.0`)
 
 TypeScript SDK for [Audren](https://audren.xyz), private payments on Solana. It runs in Node 22+ and in browsers, makes its proofs on the user's own device, and needs nothing but a Solana RPC: no account, no indexer, no gateway.
 
 ```bash
-npm install @audren-xyz/sdk@2.0.0
+npm install @audren-xyz/sdk@2.1.0
 ```
 
 ```ts

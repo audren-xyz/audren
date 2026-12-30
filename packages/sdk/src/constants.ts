@@ -40,7 +40,7 @@ export const UNOCCUPIED_BASE_POS = 1 << 30;
 export const IMT_DEPTH = 30;
 export const IMT_SHARDS = 64;
 export const IMT_MAX_LEAVES_PER_SHARD = 1 << IMT_DEPTH;
-/** Tree roots and claimed nullifiers a shard remembers. A witness stays usable while up to `IMT_RING - 1` other spends land in its shard. */
+/** Tree roots and claimed nullifiers a shard remembers. A witness stays usable while up to `IMT_RING - 1` other spends land in its shard, less the nullifiers that already waited there when it was made. */
 export const IMT_RING = 32;
 /** Fixed part of a nullifier witness, before its siblings. */
 export const IMT_WITNESS_HDR = 76;
@@ -64,8 +64,8 @@ export type ProofSuiteId = (typeof PROOF_SUITE)[keyof typeof PROOF_SUITE];
 export const MAX_ROUTER_ACCOUNTS = 64;
 
 /** Canonical `audren_prover.wasm` integrity pins (`0 B` proving key — zero trusted setup!). */
-export const CANONICAL_WASM_BYTES = 652_586;
-export const CANONICAL_WASM_SHA256 = "5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f";
+export const CANONICAL_WASM_BYTES = 654_245;
+export const CANONICAL_WASM_SHA256 = "e7fc2efa6d02c98bcc2519505ff62aa55754133ba18d3c467cc9d41d44fe6043";
 export const CANONICAL_PROVING_KEY_BYTES = 0;
 
 /** Canonical 19 PDA seeds (`audren2_*`, 100% disjoint). */

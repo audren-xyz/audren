@@ -56,7 +56,7 @@ import {
   vaultAtaPda,
   vaultAuthPda,
 } from "../dist/index.js";
-import { mockAsset, mockAssetVault, mockDefiTicket } from "./mock-ledger.mjs";
+import { mockAsset, mockAssetVault, mockDefiTicket, mockMintData } from "./mock-ledger.mjs";
 
 const NF1 = sha256Slices(new TextEncoder().encode("audren-defi-test-nf1"));
 const SALT = sha256Slices(new TextEncoder().encode("audren-defi-test-salt"));
@@ -89,16 +89,19 @@ const ata = (owner, mint, program = SPL_TOKEN_PROGRAM_ID) => associatedTokenAddr
 
 /**
  * Solana as `planPrivateSwap` sees it, with a vault for both tokens of a swap. `delivers` is what a route pays out: one
- * amount for all of them, or a map from adapter ids to an amount or an error. A transaction that uses one of the accounts
- * in `absent` fails, and those in `programOwned` belong to Audren.
+ * amount for all of them, or a map from adapter ids to an amount or an error. `leaves` is what it does not take of its
+ * input, the same way. A transaction that uses one of the accounts in `absent` fails, and those in `programOwned` belong to
+ * Audren.
  */
 function fakeSolana({
   input = WSOL, output = USDC, inProgram = SPL_TOKEN_PROGRAM_ID, delivers = 10n ** 17n, attester, vaultHolds = 10n ** 17n, minDeposit = 0n, feeBps = 0, laterFeeBps = feeBps,
+  inFeeBps = 0, laterInFeeBps = inFeeBps, leaves = 0n, srcAttester, srcMinDeposit = 0n, vaultAccount, outputAccount, fundingFails,
   outProgram = feeBps ? TOKEN_2022_PROGRAM_ID : SPL_TOKEN_PROGRAM_ID, epoch = 5, simulates = true, leader = LEADER, absent = [], programOwned = [], registered = [input, output],
 } = {}) {
   const srcAsset = deriveAssetId(input.mint, input.decimals);
   const standIn = vaultAuthPda(DEFAULT_PROGRAM_ID, 0, srcAsset).address;
   const out = associatedTokenAddress(standIn, output.mint, outProgram).address;
+  const held = associatedTokenAddress(standIn, input.mint, inProgram).address;
   const account = (owner, data, lamports = 1n) => ({ owner, data, lamports, executable: false });
   const token = (mint, amount) => {
     const data = new Uint8Array(165);
@@ -108,36 +111,20 @@ function fakeSolana({
     return data;
   };
   const vaults = registered.map((token) => mockAssetVault(token.mint));
-  const outVault = vaults.find(([address]) => address === assetVaultPda(DEFAULT_PROGRAM_ID, 0, deriveAssetId(output.mint, output.decimals)).address);
-  if (outVault) {
-    new DataView(outVault[1].data.buffer).setBigUint64(128, minDeposit, true);
-    if (attester) outVault[1].data.set(base58Decode(attester), 208);
-  }
-  const plainMint = new Uint8Array(82);
-  plainMint[44] = input.decimals;
-  plainMint[45] = 1;
-  const mint = new Uint8Array(feeBps ? 278 : 82);
-  mint[44] = output.decimals;
-  mint[45] = 1;
-  if (feeBps) {
-    // A Token-2022 mint with one extension, TransferFeeConfig, whose newer fee applies from epoch 9.
-    const view = new DataView(mint.buffer);
-    mint[165] = 1;
-    view.setUint16(166, 1, true);
-    view.setUint16(168, 108, true);
-    for (const [at, bps] of [[170 + 72, feeBps], [170 + 90, laterFeeBps]]) {
-      view.setBigUint64(at, 9n, true);
-      view.setBigUint64(at + 8, 10n ** 12n, true);
-      view.setUint16(at + 16, bps, true);
-    }
+  for (const [side, min, signer] of [[input, srcMinDeposit, srcAttester], [output, minDeposit, attester]]) {
+    const vault = vaults.find(([address]) => address === assetVaultPda(DEFAULT_PROGRAM_ID, 0, deriveAssetId(side.mint, side.decimals)).address);
+    if (!vault) continue;
+    new DataView(vault[1].data.buffer).setBigUint64(128, min, true);
+    if (signer) vault[1].data.set(base58Decode(signer), 208);
   }
   const accounts = new Map([
     ...programOwned.map((key) => [key, account(DEFAULT_PROGRAM_ID, new Uint8Array(8))]),
     ...vaults,
-    [vaultAtaPda(DEFAULT_PROGRAM_ID, 0, srcAsset).address, account(inProgram, token(input.mint, vaultHolds))],
-    [out, account(outProgram, token(output.mint, 7n))],
-    [input.mint, account(inProgram, plainMint)],
-    [output.mint, account(outProgram, mint)],
+    [vaultAtaPda(DEFAULT_PROGRAM_ID, 0, srcAsset).address, vaultAccount ?? account(inProgram, token(input.mint, vaultHolds))],
+    [out, outputAccount ?? account(outProgram, token(output.mint, 7n))],
+    [held, account(inProgram, token(input.mint, 3n))],
+    [input.mint, account(inProgram, mockMintData({ decimals: input.decimals, feeBps: inFeeBps, laterFeeBps: laterInFeeBps }))],
+    [output.mint, account(outProgram, mockMintData({ decimals: output.decimals, feeBps, laterFeeBps }))],
     [LEADER, account(SYS_PROG, new Uint8Array(0), 10n ** 9n)],
   ]);
   const sent = [];
@@ -157,15 +144,18 @@ function fakeSolana({
       if (method === "getEpochInfo") return { epoch };
       assert.equal(method, "simulateTransaction");
       if (!simulates) throw new Error("HTTP 403: method not allowed");
-      assert.deepEqual([params[1].sigVerify, params[1].replaceRecentBlockhash, params[1].accounts.addresses], [false, true, [out]]);
+      assert.deepEqual([params[1].sigVerify, params[1].replaceRecentBlockhash, params[1].accounts.addresses], [false, true, [out, held]]);
       const wire = Buffer.from(base64ToBytes(params[0]));
       sent.push(wire.toString("latin1"));
       if (absent.some((key) => wire.includes(Buffer.from(base58Decode(key))))) return { value: { err: { InstructionError: [1, { Custom: 3012 }] }, accounts: null } };
-      const id = Object.keys(delivers).find((name) => wire.includes(Buffer.from(name)));
+      if (fundingFails) return { value: { err: fundingFails, accounts: null } };
+      const id = [...Object.keys(delivers), ...Object.keys(leaves)].find((name) => wire.includes(Buffer.from(name)));
       const result = typeof delivers === "bigint" ? delivers : id === undefined ? 0n : delivers[id];
       if (result instanceof Error) throw result;
       if (typeof result !== "bigint") return { value: { err: result, accounts: null } };
-      return { value: { err: null, accounts: [{ owner: outProgram, lamports: 1, executable: false, data: [bytesToBase64(token(output.mint, 7n + result)), "base64"] }] } };
+      const rest = typeof leaves === "bigint" ? leaves : leaves[id] === undefined ? 0n : leaves[id];
+      const after = (owner, data) => ({ owner, lamports: 1, executable: false, data: [bytesToBase64(data), "base64"] });
+      return { value: { err: null, accounts: [after(outProgram, token(output.mint, 7n + result)), rest === null ? null : after(inProgram, token(input.mint, 3n + rest))] } };
     },
   };
 }
@@ -2147,6 +2137,83 @@ test("An output token that takes a transfer fee is planned and tested net of tha
   await assert.rejects(plan(10_000n, { outFeeAtomic: 0n }), /delivers 10000 in a test run, less than the 10422/);
 });
 
+test("An input token that takes a transfer fee is quoted, routed and tested for what reaches the escrow", async () => {
+  const asked = claiming("honest", 10_000n);
+  const chain = (more) => fakeSolana({ inProgram: TOKEN_2022_PROGRAM_ID, inFeeBps: 100, delivers: { honest: 10_000n }, ...more });
+  const plan = (rpc, request = {}) => routerWith([asked]).planPrivateSwap({ ...SWAP, amount: 1_000n, rpc, ...request });
+  const rpc = chain();
+  const { quote, terms, accounts, execute, plan: route } = await plan(rpc);
+  // 1% of 1,000 stays behind: the vault pays 1,000 and the route may take 990.
+  assert.deepEqual([asked.seen.flatMap((req) => req.amount ?? []), quote.inAmount, terms.swapInAmount], [[990n], 990n, 1_000n]);
+
+  // The test run moves the input out of the vault as the program does, so the token takes its fee there too.
+  const srcAsset = deriveAssetId(WSOL_MINT, 9);
+  const standIn = vaultAuthPda(DEFAULT_PROGRAM_ID, 0, srcAsset).address;
+  const transferChecked = Buffer.from([12, 0xe8, 3, 0, 0, 0, 0, 0, 0, 9]).toString("latin1");
+  const ran = rpc.sent.filter((text) => text.includes(transferChecked));
+  assert.equal(ran.length, 1);
+  for (const key of [vaultAtaPda(DEFAULT_PROGRAM_ID, 0, srcAsset).address, ata(standIn, WSOL_MINT, TOKEN_2022_PROGRAM_ID), ata(standIn, USDC_MINT)]) {
+    assert.ok(ran[0].includes(Buffer.from(base58Decode(key)).toString("latin1")), key);
+  }
+
+  // What the plan says is what the ticket, its context and the settlement take.
+  assert.deepEqual(accounts, [
+    { ata: ata(ESCROW, WSOL_MINT, TOKEN_2022_PROGRAM_ID), owner: ESCROW, mint: WSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID },
+    { ata: ata(ESCROW, USDC_MINT), owner: ESCROW, mint: USDC_MINT, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  ]);
+  assert.deepEqual([terms.escrowSrcAta, terms.escrowDstAta], accounts.map((a) => a.ata));
+  assert.deepEqual([terms.minOut, terms.nRouter, terms.routerProg], [route.effectiveMinOut, route.remainingAccounts.length, route.routerProgramId]);
+  assert.deepEqual(hashRouterSpec(execute.routerIxData, execute.routerAccs), { routerIxHash: terms.routerIxHash, routerAccsHash: terms.routerAccsHash });
+
+  // Nothing is planned on a fee nobody knows, or for an amount that the fee eats.
+  asked.seen.length = 0;
+  await assert.rejects(plan(chain({ laterInFeeBps: 900, epoch: null })), /did not return the transfer fee of the input token.*funds have not moved/);
+  await assert.rejects(plan(chain({ inFeeBps: 10_000 })), /takes the whole amount.*larger amount.*funds have not moved/);
+  // The vault pays the whole amount, not only what arrives.
+  await assert.rejects(plan(chain({ vaultHolds: 999n })), /holds less than 1000/);
+  assert.equal(asked.seen.length, 0);
+});
+
+test("Input that a route leaves over must be able to go back to its vault", async () => {
+  const attester = pubkey(31);
+  const race = (chain, request = {}) =>
+    routerWith([claiming("wasteful", 1_010n), claiming("thorough", 1_000n)]).planPrivateSwap({ ...SWAP, rpc: fakeSolana({ leaves: { wasteful: 100n }, ...chain }), ...request });
+
+  // An open vault takes any rest that is not below its minimum deposit.
+  assert.equal((await race({ srcMinDeposit: 100n })).quote.provider, "wasteful");
+  const tooSmall = await race({ srcMinDeposit: 101n });
+  assert.equal(tooSmall.quote.provider, "thorough");
+  assert.match(tooSmall.candidates.find((c) => c.provider === "wasteful").error, /too small for the vault to take back.*another amount/);
+  // The minimum counts after the token's own fee: 100 less 1%.
+  const fee = { inProgram: TOKEN_2022_PROGRAM_ID, inFeeBps: 100 };
+  assert.equal((await race({ ...fee, srcMinDeposit: 99n })).quote.provider, "wasteful");
+  assert.equal((await race({ ...fee, srcMinDeposit: 100n })).quote.provider, "thorough");
+
+  // A vault with an attester takes it back only when that key signs too.
+  const unsigned = await race({ srcAttester: attester });
+  assert.deepEqual([unsigned.quote.provider, unsigned.terms.srcDepositAttester], ["thorough", undefined]);
+  assert.match(unsigned.candidates.find((c) => c.provider === "wasteful").error, new RegExp(`only go back to its vault when ${attester} co-signs. Pass that key as srcDepositAttester`));
+  const signed = await race({ srcAttester: attester }, { srcDepositAttester: attester, verifySettlementTxFit: true });
+  assert.deepEqual([signed.quote.provider, signed.terms.srcDepositAttester], ["wasteful", attester]);
+  await assert.rejects(race({ srcAttester: attester }, { srcDepositAttester: pubkey(32) }), new RegExp(`srcDepositAttester is not the key.*${attester}.*funds have not moved`));
+  await assert.rejects(race({}, { srcDepositAttester: LURE }), /srcDepositAttester is not a valid address$/);
+  assert.equal((await race({}, { srcDepositAttester: attester })).terms.srcDepositAttester, undefined, "an open vault needs none");
+
+  // The program reads the input account after the route ran, so a route that closes it cannot settle.
+  assert.equal((await race({ leaves: { wasteful: null } })).quote.provider, "thorough");
+});
+
+test("What the RPC does not show is not taken for an empty account, and a refused transfer is not blamed on the RPC", async () => {
+  const plan = (chain) => routerWith([claiming("honest", 1_000n)]).planPrivateSwap({ ...SWAP, rpc: fakeSolana(chain) });
+  const unreadable = { owner: SPL_TOKEN_PROGRAM_ID, data: new Uint8Array(10), lamports: 1n };
+  await assert.rejects(plan({ vaultAccount: unreadable }), /no readable token account of the Audren vault.*another RPC endpoint/);
+  await assert.rejects(plan({ outputAccount: unreadable }), /no readable token account of the Audren vault/);
+  // Somebody sent lamports to an address where no token account is yet.
+  const onlyLamports = { owner: SYS_PROG, data: new Uint8Array(0), lamports: 5n };
+  assert.equal((await plan({ outputAccount: onlyLamports, delivers: { honest: 1_000n } })).testedOutAmount, 1_007n);
+  await assert.rejects(plan({ fundingFails: { InstructionError: [1, { Custom: 17 }] } }), (err) => /refuses to move the input token out of its vault/.test(err.message) && !/did not run the test/.test(err.message));
+});
+
 test("A transfer fee that changes with the epoch is read for the current one, or the plan is refused", async () => {
   const plan = (chain, request = {}) => routerWith([claiming("honest", 10_000n)]).planPrivateSwap({ ...SWAP, rpc: fakeSolana({ feeBps: 500, laterFeeBps: 900, ...chain }), ...request });
   assert.equal((await plan({ epoch: 5 })).plan.effectiveMinOut, 9_405n);
@@ -2183,11 +2250,12 @@ test("A swap whose route fails to settle is cancelled with the owner's key and p
   const { data } = mockDefiTicket({ nf: NF1, srcVault: pubkey(51), dstVault: pubkey(52), keys: first, amount: 1_000n, expirySlot: 10n ** 9n });
   const cancelKey = wallet.ticketCancelKey(parseDefiTicket(data));
   const cancel = ixSettleDefiEscrow({
-    payer: pubkey(41), epoch: 0, nf1: NF1, escrowSalt: first.escrowSalt, srcAssetId: deriveAssetId(WSOL_MINT, 9), srcMint: WSOL_MINT, srcTokProg: failed.srcTokProg,
+    payer: pubkey(41), epoch: 0, nf1: NF1, escrowSalt: first.escrowSalt, srcAssetId: deriveAssetId(WSOL_MINT, 9), srcMint: WSOL_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: ata(failed.escrowAuthority.address, WSOL_MINT), escrowDstAta: ata(failed.escrowAuthority.address, USDC_MINT),
-    dstAssetId: deriveAssetId(USDC_MINT, 6), dstMint: USDC_MINT, dstTokProg: failed.dstTokProg, liveNextSeq: 1, refundLeftover: true, memoPage1: 0, cancelKey,
+    dstAssetId: deriveAssetId(USDC_MINT, 6), dstMint: USDC_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, liveNextSeq: 1, refundLeftover: true, memoPage1: 0, cancelKey,
   });
   assert.deepEqual([...cancel.data], [IX_TAG.SettleDefiEscrow, 2, ...first.cancelKey]);
+  assert.deepEqual(ixSettleDefiEscrow({ payer: pubkey(41), ...failed.terms, liveNextSeq: 1, memoPage1: 0, cancelKey }), cancel, "the plan's terms describe the same settlement");
   assert.ok(cancel.keys.some((k) => k.pubkey === failed.escrowAuthority.address));
 
   const again = await plan(deriveDefiEphemeralRandom(wallet.spendSk, wallet.defiViewKey), { excludeProviders: ["flaky"] });
@@ -2209,10 +2277,10 @@ test("A swap into a vault with a deposit attester stops before any aggregator is
   assert.equal(asked.seen.length, 0);
 
   const attested = await plan({ dstDepositAttester: attester, verifySettlementTxFit: true });
-  assert.deepEqual([attested.testedOutAmount, attested.dstDepositAttester], [1_000n, attester]);
+  assert.deepEqual([attested.testedOutAmount, attested.terms.dstDepositAttester], [1_000n, attester]);
   // A vault without an attester needs none, whatever the caller passes, and the zero key counts as none.
   const open = fakeSolana({ delivers: { honest: 1_000n } });
-  for (const given of [undefined, SYS_PROG, attester]) assert.equal((await plan({ dstDepositAttester: given }, open)).dstDepositAttester, undefined);
+  for (const given of [undefined, SYS_PROG, attester]) assert.equal((await plan({ dstDepositAttester: given }, open)).terms.dstDepositAttester, undefined);
   await assert.rejects(plan({ dstDepositAttester: SYS_PROG }), /no dstDepositAttester was given/);
 });
 
@@ -2332,8 +2400,8 @@ test("A swap with a Token-2022 mint settles under the hash it was opened with, a
       const answer = (user) => ({ swapInstruction: { programId: JUPITER_V6_PROGRAM_ID, accounts: [acc(user), ...listed(user)], data: MOCK_IX_DATA } });
       const router = jupiterAnswering(answer);
       const rpc = fakeSolana({ inProgram, outProgram });
-      const { plan, srcTokProg, dstTokProg } = await router.planPrivateSwap({ ...SWAP, rpc });
-      assert.deepEqual([srcTokProg, dstTokProg], [inProgram, outProgram]);
+      const { plan, terms } = await router.planPrivateSwap({ ...SWAP, rpc });
+      assert.deepEqual([terms.srcTokProg, terms.dstTokProg], [inProgram, outProgram]);
       const plans = {
         jupiter: plan,
         custom: (await routerWith([routing((req) => listed(req.userAuthority))]).planPrivateSwap({ ...SWAP, rpc })).plan,

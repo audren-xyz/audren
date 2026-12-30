@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as sdk from "../dist/index.js";
-import { buildMockLedgerAccounts, mockAsset, mockAssetVault } from "./mock-ledger.mjs";
+import { buildMockLedgerAccounts, mockAsset, mockAssetVault, mockStealthDir, mockTokenAccount } from "./mock-ledger.mjs";
 
 const PID = sdk.DEFAULT_PROGRAM_ID;
 const SOL = sdk.SYSTEM_PROGRAM_ID;
@@ -62,9 +62,7 @@ test("a card scan that could not be made says so, and does not look like a walle
 test("a token card is found with its balance, and a portfolio lists every card whatever tokens it is told about", async () => {
   const seed = fill(4);
   const cards = [openCard(seed), openCard(seed, key(77))];
-  const tokenAccount = new Uint8Array(165);
-  new DataView(tokenAccount.buffer).setBigUint64(64, 2_500_000n, true);
-  const accounts = new Map([...cards.map((c) => [c.pubkey, c]), [cards[1].ata, { data: tokenAccount, owner: sdk.SPL_TOKEN_PROGRAM_ID, lamports: 1n }]]);
+  const accounts = new Map([...cards.map((c) => [c.pubkey, c]), [cards[1].ata, mockTokenAccount({ mint: key(77), owner: cards[1].pubkey, amount: 2_500_000n })]]);
   const rpc = {
     getAccountInfo: async (k) => accounts.get(k) ?? null,
     getMultipleAccountsRich: async (keys) => keys.map((k) => accounts.get(k) ?? null),
@@ -81,6 +79,122 @@ test("a token card is found with its balance, and a portfolio lists every card w
     [cards[0].pubkey, sdk.WSOL_MINT, 10_000_000n - RENT],
     [cards[1].pubkey, key(77), 2_500_000n],
   ]);
+});
+
+test("a token card whose account was not read has no balance, not a balance of zero", async () => {
+  const seed = fill(4);
+  const [mint, other] = [key(77), key(78)];
+  const card = openCard(seed, mint);
+  const good = { mint, owner: card.pubkey, amount: 5_000_000n };
+  const find = (tokenAccount) =>
+    sdk.discoverSpendingCards(seed, {
+      getAccountInfo: async () => null,
+      getMultipleAccountsRich: async (keys) => keys.map((k) => (k === card.ata ? tokenAccount : null)),
+      getProgramAccounts: async () => [card],
+      getMinimumBalanceForRentExemption: async () => RENT,
+    });
+  assert.equal((await find(mockTokenAccount(good))).active[0].balance, 5_000_000n);
+  assert.equal((await find(mockTokenAccount({ ...good, amount: 0n }))).active[0].balance, 0n);
+  for (const [what, account] of Object.entries({
+    missing: null,
+    "10 bytes long": { ...mockTokenAccount(good), data: new Uint8Array(10) },
+    "of another program": { ...mockTokenAccount(good), owner: SOL },
+    "of another token": mockTokenAccount({ ...good, mint: other }),
+    "of somebody else": mockTokenAccount({ ...good, owner: other }),
+  })) {
+    const found = await find(account);
+    assert.deepEqual([found.searched, found.active.length, found.active[0].balance], [true, 1, undefined], what);
+    assert.match(found.warnings.join("\n"), new RegExp(`balance of Card ${card.pubkey} could not be read.*funds on it are safe`), what);
+  }
+});
+
+/** A JSON-RPC server that gives `results[method]`, or `null` for a method it is not told about. */
+const rpcAnswering = (results) =>
+  new sdk.SolanaRpcClient("https://rpc.example", async (_url, init) => Response.json({ jsonrpc: "2.0", id: 1, result: results[JSON.parse(init.body).method] ?? null }));
+
+test("an RPC answer without a result is an error for every read, never zero and never none", async () => {
+  const wire = (owner, data) => ({ lamports: 1, owner, executable: false, data: [Buffer.from(data).toString("base64"), "base64"] });
+  const reads = {
+    getSlot: (rpc) => rpc.getSlot(),
+    getBlockHeight: (rpc) => rpc.getBlockHeight(),
+    getBalance: (rpc) => rpc.getBalance(key(1)),
+    getMinimumBalanceForRentExemption: (rpc) => rpc.getMinimumBalanceForRentExemption(165),
+    getAccountInfo: (rpc) => rpc.getAccountInfo(key(1)),
+    getProgramAccounts: (rpc) => rpc.getProgramAccounts(PID),
+    getTokenAccountsByOwner: (rpc) => rpc.getTokenAccountsByOwner(key(1)),
+  };
+  for (const [method, read] of Object.entries(reads)) {
+    for (const answer of [null, {}, { value: undefined }, { value: "?" }, "?", -1, [{ pubkey: key(1) }]]) {
+      await assert.rejects(read(rpcAnswering({ [method]: answer })), new RegExp(`Solana RPC ${method} returned a malformed result`), `${method}: ${JSON.stringify(answer)}`);
+    }
+  }
+  await assert.rejects(rpcAnswering({ getMultipleAccounts: { context: { slot: 1 }, value: [{}] } }).getMultipleAccountsRich([key(1)]), /malformed result/);
+  // The RPC's own words for "there is none" stay what they are.
+  assert.deepEqual(await rpcAnswering({ getProgramAccounts: [] }).getProgramAccounts(PID), []);
+  assert.deepEqual(await rpcAnswering({ getTokenAccountsByOwner: { value: [] } }).getTokenAccountsByOwner(key(1)), []);
+  assert.equal(await rpcAnswering({ getAccountInfo: { value: null } }).getAccountInfo(key(1)), null);
+  // A list for one owner that holds an account of another is not that owner's list.
+  const mine = mockTokenAccount({ mint: key(5), owner: key(1), amount: 3n });
+  const listed = rpcAnswering({ getTokenAccountsByOwner: { value: [{ pubkey: key(2), account: wire(mine.owner, mine.data) }] } });
+  assert.equal((await listed.getTokenAccountsByOwner(key(1)))[0].amount, 3n);
+  await assert.rejects(listed.getTokenAccountsByOwner(key(9)), /not a token account of this owner/);
+
+  // What is built on these reads says that it does not know.
+  const seed = fill(4);
+  const silent = rpcAnswering({});
+  const cards = await sdk.discoverSpendingCards(seed, silent);
+  assert.deepEqual([cards.searched, cards.active], [false, []]);
+  await assert.rejects(sdk.discoverOpenDefiEscrows([fill(1)], silent), /malformed result/);
+  await assert.rejects(silent.discoverPoolMints(), /malformed result/);
+  const found = await sdk.recoverWalletPortfolio(seed, silent, { ledger: emptyLedger() });
+  assert.equal(found.openDefiEscrows, undefined);
+  assert.match(found.warnings.join("\n"), /Open swaps could not be looked up.*funds in them are safe/);
+  const wallet = await silent.discoverWalletAssets(key(1));
+  assert.deepEqual([wallet.partialTokens, wallet.solUnavailable, wallet.tokens], [true, true, []]);
+});
+
+test("a wallet's token list says when a part of it could not be read", async () => {
+  const [mint, owner] = [key(5), key(1)];
+  const token = mockTokenAccount({ mint, owner, amount: 3n });
+  const wire = ({ owner: program, data }) => ({ lamports: 1, owner: program, executable: false, data: [Buffer.from(data).toString("base64"), "base64"] });
+  const discover = (failing) =>
+    new sdk.SolanaRpcClient("https://rpc.example", async (_url, init) => {
+      const { method, params } = JSON.parse(init.body);
+      if (method === "getTokenAccountsByOwner" && params[1].programId === failing) return new Response("busy", { status: 503 });
+      const listed = params[1]?.programId === sdk.SPL_TOKEN_PROGRAM_ID ? [{ pubkey: key(2), account: wire(token) }] : [];
+      const value = method === "getMultipleAccounts" ? params[0].map(() => null) : method === "getBalance" ? 7 : listed;
+      const result = method === "getEpochInfo" ? { epoch: 1, slotIndex: 1, slotsInEpoch: 9, absoluteSlot: 1, blockHeight: 1 } : { context: { slot: 1 }, value };
+      return Response.json({ jsonrpc: "2.0", id: 1, result });
+    }).discoverWalletAssets(owner);
+  const all = await discover();
+  assert.deepEqual([all.partialTokens, all.solUnavailable, all.solLamports, all.tokens.map((t) => t.amount)], [false, false, 7n, [3n]]);
+  const withoutToken2022 = await discover(sdk.TOKEN_2022_PROGRAM_ID);
+  assert.deepEqual([withoutToken2022.partialTokens, withoutToken2022.tokens.map((t) => t.amount)], [true, [3n]]);
+  const withoutSpl = await discover(sdk.SPL_TOKEN_PROGRAM_ID);
+  assert.deepEqual([withoutSpl.partialTokens, withoutSpl.tokens], [true, []]);
+});
+
+test("a directory entry is called not genuine only when it was read", async () => {
+  const seed = fill(4);
+  const wallet = sdk.AudrenWallet.fromSeed(seed);
+  const owner = key(31);
+  const [address, entry] = mockStealthDir({ owner, ownerPk: wallet.ownerPk, xwingPk: wallet.xwingPk, signature: fill(1, 64) });
+  const inspect = async (answers) => {
+    const rpc = {
+      getAccountInfo: async (k) => (k === address ? answers.shift()() : null),
+      getMultipleAccountsRich: async (keys) => keys.map(() => null),
+    };
+    const { stealthDir, warnings } = await sdk.recoverWalletPortfolio(seed, rpc, { ledger: emptyLedger(), ownerPubkey: owner, includeCards: false, includeOpenDefiEscrows: false });
+    return [stealthDir.status, warnings.join("\n")];
+  };
+  const read = () => entry;
+  const fails = () => { throw new Error("HTTP 503"); };
+  assert.equal((await inspect([read, read]))[0], "wrong_signature");
+  for (const answers of [[read, fails], [fails]]) {
+    const [status, warnings] = await inspect(answers);
+    assert.equal(status, "unavailable");
+    assert.match(warnings, /could not be read \(HTTP 503\).*state is not known/);
+  }
 });
 
 /** Alice pays the shop once by mail, and `pay` adds repeat payments, rotating after each. */

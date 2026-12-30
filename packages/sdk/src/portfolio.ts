@@ -26,7 +26,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
 } from "./constants.js";
-import { TimeSlice } from "./internal.js";
+import { TimeSlice, poolCluster, tokenBalance } from "./internal.js";
 import {
   MAX_PROOF_ENVELOPE_BYTES,
   PAYMENT_RECEIPT_VERSION,
@@ -555,7 +555,8 @@ export interface DiscoveredSpendingCard {
   mint: string;
   tokenProgram: string;
   decimals: number;
-  balance: bigint;
+  /** What the Card can spend. Left out when its token account could not be read: that is not zero, and `warnings` says so. */
+  balance?: bigint;
   nextTap: number;
   remainingTaps: number;
   reclaimDest: string;
@@ -588,11 +589,6 @@ export interface CardDiscoveryResult {
   /** `false` when Cards were not looked for, or the RPC could not list them: `active` then says nothing. */
   searched: boolean;
   warnings: string[];
-}
-
-function readSplTokenAmount(data: Uint8Array | null | undefined): bigint {
-  if (!data || data.length < 72) return 0n;
-  return new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(64, true);
 }
 
 async function readAccountsBatched(
@@ -685,7 +681,7 @@ export async function discoverSpendingCards(
   const warnings: string[] = [];
   const masterSeed = masterSeed32.slice();
 
-  const describe = (address: string, parsed: ParsedCardAccount, cardNumber: bigint, balance: bigint): DiscoveredSpendingCard => {
+  const describe = (address: string, parsed: ParsedCardAccount, cardNumber: bigint, balance: bigint | undefined): DiscoveredSpendingCard => {
     const isNativeSol = parsed.assetKind === ASSET_KIND.NATIVE_SOL;
     const mint = isNativeSol ? WSOL_MINT : parsed.mintKey;
     const terms: CardTerms = {
@@ -710,7 +706,7 @@ export async function discoverSpendingCards(
       mint,
       tokenProgram: isNativeSol ? SPL_TOKEN_PROGRAM_ID : parsed.tokProgKey,
       decimals: registryDecimals(mint) ?? parsed.decimals,
-      balance,
+      ...(balance === undefined ? {} : { balance }),
       nextTap: parsed.nextTap,
       remainingTaps: Math.max(0, CARD_MAX_TAPS - parsed.nextTap),
       reclaimDest: parsed.reclaimDest,
@@ -788,13 +784,21 @@ export async function discoverSpendingCards(
       readCardRent(rpc, warnings),
       readAccountsBatched(rpc, tokenCardAtas, commitment),
     ]);
-    const ataBalances = new Map(tokenCardAtas.map((ata, i) => [ata, readSplTokenAmount(ataInfos[i]?.data)]));
-    const balanceOf = ({ parsed, lamports }: (typeof own)[number]): bigint =>
-      parsed.assetKind !== ASSET_KIND.NATIVE_SOL
-        ? (ataBalances.get(parsed.cardAtaKey) ?? 0n)
-        : lamports > cardRent
-          ? lamports - cardRent
-          : 0n;
+    const ataInfoOf = new Map(tokenCardAtas.map((ata, i) => [ata, ataInfos[i]]));
+    const balanceOf = ({ address, parsed, lamports }: (typeof own)[number]): bigint | undefined => {
+      if (parsed.assetKind === ASSET_KIND.NATIVE_SOL) return lamports > cardRent ? lamports - cardRent : 0n;
+      const info = ataInfoOf.get(parsed.cardAtaKey);
+      const tokenProgram = parsed.tokProgKey;
+      // A reader that returns no owners leaves the mint and the authority to check.
+      const balance = tokenBalance(info && { ...info, owner: info.owner || tokenProgram }, { mint: parsed.mintKey, owner: address, tokenProgram });
+      if (balance === undefined) {
+        warnings.push(
+          `The balance of Card ${address} could not be read, because the RPC did not return its token account ${parsed.cardAtaKey}. ` +
+            "The funds on it are safe. Try again, or use another RPC.",
+        );
+      }
+      return balance;
+    };
 
     const active = own
       .map((c) => describe(c.address, c.parsed, c.cardNumber, balanceOf(c)))
@@ -1057,7 +1061,8 @@ export interface WalletPortfolioSnapshot {
     /** The index for the next link. Left out with `includeClaimLinks: false`: without a scan no index is known to be free. */
     nextUnusedIndex?: bigint;
   };
-  openDefiEscrows: DiscoveredDefiEscrow[];
+  /** Left out when open swaps were not looked for or could not be listed (`warnings` says so): that is not "none". */
+  openDefiEscrows?: DiscoveredDefiEscrow[];
   /** The receiving directory entry of `ownerPubkey`, as a sender sees it. */
   stealthDir?: {
     address: string;
@@ -1077,15 +1082,6 @@ export interface WalletPortfolioSnapshot {
     keys?: ReceivingKeys;
   };
   warnings: string[];
-}
-
-/** The cluster id of a pool. A cluster with a name must be the one the pool was made for; a local one has only the pool's. */
-function poolCluster(ledger: AudrenLedgerState, cluster: AudrenClusterId): Uint8Array {
-  const own = ledger.config.clusterId;
-  if (cluster !== "localnet" && !bytesEqual(clusterId(cluster), own)) {
-    throw new Error(`This RPC serves an Audren pool of another Solana network than ${cluster}. Nothing was changed; check the RPC address and try again.`);
-  }
-  return own;
 }
 
 /**
@@ -1169,7 +1165,7 @@ export async function recoverWalletPortfolio(
     ledgerSource = "rpc";
   }
 
-  const network = poolCluster(ledger, cluster);
+  const network = poolCluster(ledger.config, cluster);
   const vaultRec = wallet.recoverFromLedger(ledger, {
     maxChannelRotations: opts?.maxChannelRotations,
     maxChannelChecks: opts?.maxChannelChecks,
@@ -1202,17 +1198,15 @@ export async function recoverWalletPortfolio(
       ? Promise.resolve<CardDiscoveryResult>({ active: [], searched: false, warnings: [] })
       : discoverSpendingCards(wallet.masterSeed, rpc, { programId, cluster: network, commitment }),
     opts?.includeOpenDefiEscrows === false
-      ? Promise.resolve<DiscoveredDefiEscrow[]>([])
+      ? Promise.resolve(undefined)
       : discoverOpenDefiEscrows(spentNotes, rpc, {
           programId,
           epoch: ledger.epoch,
           commitment,
           mode: opts?.defiEscrowMode ?? "gpa",
         }).catch((err) => {
-          warnings.push(
-            `Open DeFi escrow discovery unavailable (${remoteErrorText(err)}).`,
-          );
-          return [] as DiscoveredDefiEscrow[];
+          warnings.push(`Open swaps could not be looked up (${remoteErrorText(err)}). The funds in them are safe. Try again.`);
+          return undefined;
         }),
     opts?.ownerPubkey
       ? inspectDirectoryEntry(wallet, opts.ownerPubkey, rpc, { programId, cluster: network, commitment }, warnings)
@@ -1241,7 +1235,7 @@ export async function recoverWalletPortfolio(
       claimed: claimLinksRaw.links.filter((l) => l.status === "claimed"),
       nextUnusedIndex: claimLinksRaw.nextUnusedIndex,
     },
-    openDefiEscrows,
+    ...(openDefiEscrows ? { openDefiEscrows } : {}),
     ...(stealthDir ? { stealthDir } : {}),
     warnings,
   };
@@ -1255,6 +1249,10 @@ async function inspectDirectoryEntry(
   warnings: string[],
 ): Promise<NonNullable<WalletPortfolioSnapshot["stealthDir"]>> {
   const address = stealthDirPda(scope.programId, owner).address;
+  const unavailable = (err: unknown): { address: string; status: "unavailable" } => {
+    warnings.push(`The directory entry of ${owner} could not be read (${remoteErrorText(err)}), so its state is not known. Try again, or use another RPC.`);
+    return { address, status: "unavailable" };
+  };
   try {
     const keys = await lookupReceivingKeys(owner, rpc, scope);
     if (bytesEqual(keys.keyId, wallet.keyId)) return { address, status: "matched", compactAddress: wallet.compactAddress(owner), keys };
@@ -1270,7 +1268,12 @@ async function inspectDirectoryEntry(
     if (code === "KEYS_NOT_GENUINE") {
       // The short address names this Vault's keys, so its lookup succeeds exactly when only the signature is wrong.
       const compactAddress = wallet.compactAddress(owner);
-      const keys = await lookupReceivingKeys(compactAddress, rpc, scope).catch(() => null);
+      let keys: ReceivingKeys | undefined;
+      try {
+        keys = await lookupReceivingKeys(compactAddress, rpc, scope);
+      } catch (failure) {
+        if (!(failure instanceof ReceivingKeysError)) return unavailable(failure);
+      }
       if (keys) {
         warnings.push(
           `The directory entry of ${owner} holds your keys but a wrong signature, so nobody can pay you at that Solana address. ` +
@@ -1284,7 +1287,7 @@ async function inspectDirectoryEntry(
       );
       return { address, status: "not_genuine" };
     }
-    return { address, status: "unavailable" };
+    return unavailable(err);
   }
 }
 
@@ -1337,6 +1340,7 @@ export async function inspectReadOnlyViewingKeyOnChain(
   opts?: {
     /** Checks the proof inside an `audfvk1…` key. Required for one: without the check its spent status would mean nothing. */
     prover?: Pick<AudrenWasmProver, "verifyMode3">;
+    /** The network whose vault is meant, `"mainnet-beta"` unless given. An RPC of another network gives `ok: false`. */
     cluster?: AudrenClusterId;
     epoch?: number;
     programId?: string;
@@ -1433,6 +1437,12 @@ export async function inspectReadOnlyViewingKeyOnChain(
     ledgerSource = "rpc";
   }
 
+  try {
+    poolCluster(ledger.config, cluster);
+  } catch (err) {
+    return failed(remoteErrorText(err), identity);
+  }
+
   const naming = { programId, epoch: ledger.epoch, cluster, commitment, knownAssets: opts?.knownAssets, warnings };
   const { maxChannelRotations, maxChannelChecks } = opts ?? {};
   if (fvk) {
@@ -1513,6 +1523,7 @@ export async function verifyAudrenDisclosure(
   opts?: {
     /** Needed for an `audfvk1…` key, as in `inspectReadOnlyViewingKeyOnChain`. */
     prover?: Pick<AudrenWasmProver, "verifyMode3">;
+    /** The network the disclosure must be for. It has the same meaning as `expectedCluster`: give one of the two. */
     cluster?: AudrenClusterId;
     epoch?: number;
     programId?: string;
@@ -1531,12 +1542,16 @@ export async function verifyAudrenDisclosure(
   },
 ): Promise<AudrenDisclosureVerification> {
   const effectiveProgramId = opts?.expectedProgramId ?? opts?.programId ?? DEFAULT_PROGRAM_ID;
+  const expectedCluster = opts?.expectedCluster ?? opts?.cluster;
+  if (opts?.cluster && expectedCluster && canonicalClusterName(opts.cluster) !== canonicalClusterName(expectedCluster)) {
+    return { kind: "unknown", ok: false, reason: `cluster (${opts.cluster}) and expectedCluster (${expectedCluster}) name two networks. Give one of the two.` };
+  }
   const verifyOpts = {
     ...opts,
     expectedProgramId: effectiveProgramId,
     programId: effectiveProgramId,
-    // The cluster the verifier is connected to is the cluster a disclosure must be for.
-    expectedCluster: opts?.expectedCluster ?? opts?.cluster,
+    expectedCluster,
+    cluster: expectedCluster as AudrenClusterId | undefined,
   };
 
   if (typeof input === "object" && input !== null) {
@@ -1576,7 +1591,7 @@ export async function verifyAudrenDisclosure(
           "This is a viewing key, which does not prove that the expected token or amount was paid. Ask for the payment's own key (audtx1…) or its receipt.",
         spentStatusAvailable: false,
         canSpend: false,
-        cluster: canonicalClusterName(opts.cluster ?? "mainnet-beta") as AudrenClusterId,
+        cluster: canonicalClusterName(expectedCluster ?? "mainnet-beta") as AudrenClusterId,
         epoch: opts.epoch ?? 0,
         programId: effectiveProgramId,
         recipientChecked: false,

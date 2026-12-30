@@ -235,12 +235,12 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.EpochMismatch: return "Account epoch does not match the instruction epoch.";
     case AUDREN_ERROR.BadLeafPage: return "Sequential LeafPage account missing or mismatched — initialize the next LeafPage and retry.";
     case AUDREN_ERROR.CardReplay: return "Spending Card tap index was already used, expired, or signature failed verification.";
-    case AUDREN_ERROR.TicketExpired: return "Proof or Heavy-DeFi Ticket expired (validUntilSlot / expirySlot passed) — regenerate a fresh proof for spends, or refund an expired swap ticket (ixSettleDefiEscrow without a route) to return its funds to the vault.";
+    case AUDREN_ERROR.TicketExpired: return "The time limit does not fit. Usually a proof, Card signature or swap ticket was used after its last slot: make a new one, and get the tokens of an expired swap back with ixSettleDefiEscrow without a route. If exactly that refund was refused, the swap has not expired yet: pass its cancelKey to end it now, or wait for its expirySlot. If opening a swap was refused, its expirySlot has passed or is more than a day ahead.";
     case AUDREN_ERROR.Unauthorized: return "Not authorized: the signer may not do this governance action, or the cancel key is not the one of this swap ticket.";
     case AUDREN_ERROR.PoolPaused: return "Pool is currently paused (under Soft Pause, full public exits with zero private change stay open within the mint's withdrawal cap).";
     case AUDREN_ERROR.TimelockNotReady: return "Governance timelock delay has not elapsed yet.";
     case AUDREN_ERROR.SuiteDisabled: return "Unsupported or disabled proof suite — use zero-conjecture SUITE_1IN_UNION (1) or SUITE_2IN_UNION (3).";
-    case AUDREN_ERROR.BadImtWitness: return "More than 32 other payments landed in this nullifier shard since the witness was made. Sync, build a new witness with ledger.imt.buildWitness, and send the same proof again; nothing was spent.";
+    case AUDREN_ERROR.BadImtWitness: return "Too many other spends landed in this nullifier shard since the witness was made. It allows 31, less those that already waited there. Sync, build a new witness with ledger.imt.buildWitness, and send the same proof again; nothing was spent.";
     case AUDREN_ERROR.BadMemoPage: return "CompactMemoPage or CiphertextPage ID mismatch — refresh PoolConfig active page IDs.";
     case AUDREN_ERROR.CardReclaimTooEarly: return "Spending Card inactivity timeout has not elapsed yet; use instant 576 B cold-seed reclaim (mode=0) instead.";
     case AUDREN_ERROR.TimelockExpired: return "Governance timelock 24-hour execution grace window has expired; re-schedule.";

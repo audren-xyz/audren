@@ -38,7 +38,7 @@ import {
 } from "./constants.js";
 import { computeCardConfigHash, type PqSpendingCard } from "./card.js";
 import { verifyDirectoryEntry, type DirectoryKeys } from "./directory.js";
-import { checkCardPayment, checkCardSwap, checkPoolSwap, checkRouterCount } from "./internal.js";
+import { checkCardPayment, checkCardSwap, checkPoolSwap, checkProofStateTtl, checkRouterCount } from "./internal.js";
 import {
   assetVaultPda,
   base58Encode,
@@ -1535,12 +1535,12 @@ export function ixCardSwap(p: {
   };
 }): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B CardSwap proof`);
-  checkCardSwap(p);
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  checkCardSwap({ ...p, programId: pid });
   checkRouterCount(p.routerAccs.length);
   if (p.routerIxData.length > 0xffff) {
     throw new RangeError(`ixCardSwap routerIxData exceeds u16 max (${p.routerIxData.length} B)`);
   }
-  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const rs = p.reShield;
   const hasReShieldFlag = (p.flags & 0x04) !== 0;
   if (hasReShieldFlag !== Boolean(rs)) {
@@ -1620,6 +1620,7 @@ export function ixStartResumableSpend(p: {
   epoch: number;
   suiteId: number;
   pstateNonce: bigint;
+  /** Slots until the second transaction is due, `1..=MAX_PSTATE_TTL_SLOTS`. Defaults to 600, about four minutes. */
   ttlSlots?: bigint;
   targetSeq?: number;
   useCheckpoint?: boolean;
@@ -1644,6 +1645,8 @@ export function ixStartResumableSpend(p: {
   const is2In = p.suiteId === SUITE_2IN_UNION;
   const pubAmount = p.pubAmount ?? 0n;
   const relayerFee = p.relayerFee ?? 0n;
+  const ttlSlots = p.ttlSlots ?? 600n;
+  checkProofStateTtl(ttlSlots);
   const hasChg = Boolean(p.cmChg);
   const hasBob = Boolean(p.cmBob);
   const hasSb55 = Boolean(p.sb55);
@@ -1682,7 +1685,7 @@ export function ixStartResumableSpend(p: {
     new Uint8Array([IX_TAG.StartResumableSpend, p.suiteId & 0xff, flags, extFlags]),
     u64le(p.pstateNonce),
     new Uint8Array([pstate.bump]),
-    u64le(p.ttlSlots ?? 600n),
+    u64le(ttlSlots),
     p.nf1,
   ];
   if (p.targetSeq !== undefined) parts.push(u32le(p.targetSeq));

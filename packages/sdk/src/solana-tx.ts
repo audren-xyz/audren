@@ -57,6 +57,7 @@ import {
   type ParsedMintInfo,
   type TokenDescriptor,
 } from "./tokens.js";
+import { readTokenAccount } from "./internal.js";
 import { parseAssetVault, type ParsedAssetVault } from "./trees.js";
 import { describeTransactionError } from "./tx-error.js";
 
@@ -1279,6 +1280,31 @@ function rpcAddress(value: unknown): string {
   return value;
 }
 
+// What an RPC answered, checked: `undefined` for anything that does not have the promised shape.
+const asCount = (v: unknown): number | undefined => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : undefined);
+const asLamports = (v: unknown): bigint | undefined => (Number.isInteger(v) && (v as number) >= 0 ? BigInt(v as number) : undefined);
+
+/** `null` is the RPC's own word for "no such account". */
+function asAccount(raw: any): RichAccountInfo | null | undefined {
+  if (raw === null) return null;
+  const lamports = asLamports(raw?.lamports);
+  if (lamports === undefined || !Array.isArray(raw.data) || typeof raw.data[0] !== "string") return undefined;
+  return { lamports, owner: rpcAddress(raw.owner), executable: raw.executable === true, data: base64ToBytes(raw.data[0]) };
+}
+
+type ListedAccount = RichAccountInfo & { pubkey: string };
+
+function asAccountList(raw: unknown): ListedAccount[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list: ListedAccount[] = [];
+  for (const item of raw) {
+    const account = asAccount(item?.account);
+    if (!account) return undefined;
+    list.push({ pubkey: rpcAddress(item.pubkey), ...account });
+  }
+  return list;
+}
+
 /**
  * The descriptor of a mint read from an RPC. The registry pins the decimals and token program of the tokens it
  * verifies, and an amount scaled with other decimals would be a power of ten off. So the pinned values always
@@ -1428,12 +1454,19 @@ export class SolanaRpcClient {
     if (typeof slot === "number" && Number.isSafeInteger(slot) && slot > this.restsOnSlot) this.restsOnSlot = slot;
   }
 
+  /** One read whose answer has its promised shape. An empty or odd answer is an error, never "nothing found" or zero. */
+  private async read<T>(method: string, params: unknown[], decode: (result: any) => T | undefined): Promise<T> {
+    const decoded = decode(await this.call<unknown>(method, params));
+    if (decoded === undefined) throw new Error(`Solana RPC ${method} returned a malformed result`);
+    return decoded;
+  }
+
   async getSlot(commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<number> {
-    return this.call<number>("getSlot", [{ commitment }]);
+    return this.read("getSlot", [{ commitment }], asCount);
   }
 
   async getBlockHeight(commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<number> {
-    return this.call<number>("getBlockHeight", [{ commitment }]);
+    return this.read("getBlockHeight", [{ commitment }], asCount);
   }
 
   async getEpochInfo(
@@ -1450,29 +1483,18 @@ export class SolanaRpcClient {
   }
 
   async getBalance(pubkey: string, commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<bigint> {
-    const r = await this.call<{ value: number }>("getBalance", [pubkey, { commitment }]);
-    return BigInt(r.value);
+    return this.read("getBalance", [pubkey, { commitment }], (r) => asLamports(r?.value));
   }
 
   async getMinimumBalanceForRentExemption(dataLen: number): Promise<bigint> {
-    const v = await this.call<number>("getMinimumBalanceForRentExemption", [dataLen]);
-    return BigInt(v);
+    return this.read("getMinimumBalanceForRentExemption", [dataLen], asLamports);
   }
 
   async getAccountInfo(
     pubkey: string,
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
-  ): Promise<{ lamports: bigint; owner: string; executable: boolean; data: Uint8Array } | null> {
-    const r = await this.call<{
-      value: { lamports: number; owner: string; executable: boolean; data: [string, string] } | null;
-    }>("getAccountInfo", [pubkey, { encoding: "base64", commitment }]);
-    if (!r.value) return null;
-    return {
-      lamports: BigInt(r.value.lamports),
-      owner: rpcAddress(r.value.owner),
-      executable: r.value.executable,
-      data: base64ToBytes(r.value.data[0]),
-    };
+  ): Promise<RichAccountInfo | null> {
+    return this.read("getAccountInfo", [pubkey, { encoding: "base64", commitment }], (r) => asAccount(r?.value));
   }
 
   async getMultipleAccounts(
@@ -1511,10 +1533,7 @@ export class SolanaRpcClient {
     let slot = Number.MAX_SAFE_INTEGER;
     for (let i = 0; i < pubkeys.length; i += 100) {
       const batch = pubkeys.slice(i, i + 100);
-      const r = await this.call<{
-        context?: { slot?: unknown };
-        value: Array<{ lamports: number; owner: string; executable: boolean; data: [string, string] } | null>;
-      }>("getMultipleAccounts", [batch, config]);
+      const r = await this.call<{ context?: { slot?: unknown }; value: unknown[] }>("getMultipleAccounts", [batch, config]);
       const entries = Array.isArray(r?.value) ? r.value.length : 0;
       if (entries !== batch.length) {
         throw new Error(`Solana RPC getMultipleAccounts returned ${entries} entries for ${batch.length} requested keys`);
@@ -1527,17 +1546,10 @@ export class SolanaRpcClient {
         throw new Error("Solana RPC getMultipleAccounts answered from before the requested minContextSlot");
       }
       slot = Math.min(slot, ctxSlot);
-      for (const acc of r.value) {
-        out.push(
-          acc
-            ? {
-                lamports: BigInt(acc.lamports),
-                owner: rpcAddress(acc.owner),
-                executable: acc.executable,
-                data: base64ToBytes(acc.data[0]),
-              }
-            : null,
-        );
+      for (const value of r.value) {
+        const acc = asAccount(value);
+        if (acc === undefined) throw new Error("Solana RPC getMultipleAccounts returned a malformed result");
+        out.push(acc);
       }
     }
     return { slot: pubkeys.length === 0 ? 0 : slot, accounts: out };
@@ -1550,24 +1562,13 @@ export class SolanaRpcClient {
       filters?: Array<{ dataSize: number } | { memcmp: { offset: number; bytes: string } }>;
       commitment?: "processed" | "confirmed" | "finalized";
     },
-  ): Promise<Array<{ pubkey: string; lamports: bigint; owner: string; executable: boolean; data: Uint8Array }>> {
-    const r = await this.call<
-      Array<{ pubkey: string; account: { lamports: number; owner: string; executable: boolean; data: [string, string] } }>
-    >("getProgramAccounts", [
-      programId,
-      {
-        encoding: "base64",
-        commitment: opts?.commitment ?? "confirmed",
-        ...(opts?.filters && opts.filters.length > 0 ? { filters: opts.filters } : {}),
-      },
-    ]);
-    return (r ?? []).map((item) => ({
-      pubkey: item.pubkey,
-      lamports: BigInt(item.account.lamports),
-      owner: item.account.owner,
-      executable: item.account.executable,
-      data: base64ToBytes(item.account.data[0]),
-    }));
+  ): Promise<ListedAccount[]> {
+    const config = {
+      encoding: "base64",
+      commitment: opts?.commitment ?? "confirmed",
+      ...(opts?.filters && opts.filters.length > 0 ? { filters: opts.filters } : {}),
+    };
+    return this.read("getProgramAccounts", [programId, config], asAccountList);
   }
 
   /** Reads all SPL or Token-2022 accounts owned by `owner` using raw base64 layout (works on every standard Solana RPC!). */
@@ -1576,20 +1577,15 @@ export class SolanaRpcClient {
     tokenProgramId: string = SPL_TOKEN_PROGRAM_ID,
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
   ): Promise<Array<{ pubkey: string; mint: string; amount: bigint; state: "initialized" | "frozen" | "uninitialized"; tokenProgram: string }>> {
-    const r = await this.call<{
-      value: Array<{ pubkey: string; account: { owner: string; data: [string, string] } }>;
-    }>("getTokenAccountsByOwner", [owner, { programId: tokenProgramId }, { encoding: "base64", commitment }]);
-    const out: Array<{ pubkey: string; mint: string; amount: bigint; state: "initialized" | "frozen" | "uninitialized"; tokenProgram: string }> = [];
-    for (const item of r?.value ?? []) {
-      const raw = base64ToBytes(item.account.data[0]);
-      if (raw.length < 165) continue;
-      const mint = base58Encode(raw.subarray(0, 32));
-      const amount = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(64, true);
-      const stByte = raw[108];
-      const state = stByte === 1 ? "initialized" : stByte === 2 ? "frozen" : "uninitialized";
-      out.push({ pubkey: item.pubkey, mint, amount, state, tokenProgram: item.account.owner });
-    }
-    return out;
+    const params = [owner, { programId: tokenProgramId }, { encoding: "base64", commitment }];
+    const listed = await this.read("getTokenAccountsByOwner", params, (r) => asAccountList(r?.value));
+    return listed.map((account) => {
+      const token = readTokenAccount(account, tokenProgramId);
+      if (token?.owner !== owner) {
+        throw new Error("Solana RPC getTokenAccountsByOwner returned an account that is not a token account of this owner");
+      }
+      return { pubkey: account.pubkey, mint: token.mint, amount: token.amount, state: token.state, tokenProgram: tokenProgramId };
+    });
   }
 
   /**
@@ -1787,38 +1783,29 @@ export class SolanaRpcClient {
     extraMints: readonly string[] = [],
     epoch = 0,
   ): Promise<{ mints: string[]; poolAccounts: DiscoveredPoolMint[]; classicSplMints: string[] }> {
-    type VaultRow = { pubkey: string; account: { owner: string; data: [string, string] } };
     // Offset 32 is the vault's mint: one byte of it splits the vaults evenly.
-    const r = await scanProgramAccountsInRanges<VaultRow>(
-      async (range) => {
-        const rows = await this.call<VaultRow[]>("getProgramAccounts", [
-          programId,
-          {
-            encoding: "base64",
-            commitment: "confirmed",
-            filters: [
-              { dataSize: ASSET_VAULT_SIZE },
-              { memcmp: { offset: 0, bytes: base58Encode(utf8(MAGIC.VAULT)) } },
-              ...(range ? [range] : []),
-            ],
-          },
-        ]);
-        if (!Array.isArray(rows)) throw new Error("Solana RPC getProgramAccounts returned a malformed result");
-        return rows.filter((row) => typeof row?.pubkey === "string");
-      },
-      { prefixOffset: 32, key: (row) => row.pubkey, memo: this },
+    const listed = await scanProgramAccountsInRanges(
+      (range) =>
+        this.getProgramAccounts(programId, {
+          filters: [
+            { dataSize: ASSET_VAULT_SIZE },
+            { memcmp: { offset: 0, bytes: base58Encode(utf8(MAGIC.VAULT)) } },
+            ...(range ? [range] : []),
+          ],
+        }),
+      { prefixOffset: 32, key: (item) => item.pubkey, memo: this },
     );
 
     const poolAccounts: DiscoveredPoolMint[] = [];
     const seen = new Set<string>([WSOL_MINT]);
     const classicSplSet = new Set<string>([WSOL_MINT]);
 
-    for (const item of r) {
+    for (const item of listed) {
       // An RPC can return any bytes: keep only accounts the program owns, at the vault PDA of the mint they name.
-      if (item?.account?.owner !== programId || !Array.isArray(item.account.data)) continue;
+      if (item.owner !== programId) continue;
       let vault: ParsedAssetVault;
       try {
-        vault = parseAssetVault(base64ToBytes(item.account.data[0], ASSET_VAULT_SIZE));
+        vault = parseAssetVault(item.data);
       } catch {
         continue;
       }
@@ -1837,12 +1824,6 @@ export class SolanaRpcClient {
       poolAccounts,
       classicSplMints: Array.from(classicSplSet),
     };
-  }
-
-  async getTokenAccountBalance(pubkey: string): Promise<bigint> {
-    const info = await this.getAccountInfo(pubkey);
-    if (!info || info.data.length < 72) return 0n;
-    return new DataView(info.data.buffer, info.data.byteOffset, info.data.byteLength).getBigUint64(64, true);
   }
 
   /**
