@@ -9,13 +9,13 @@ All on-chain CU measurements executed against `audren.so` (sBPFv3, 0 warnings, 0
 | Flow | Proof Size | On-Chain CU | Margin under `1.4M` | Single-Thread V8 WASM |
 |---|---:|---:|---:|---:|
 | `0x03 DepositMasp` (at most 1 hash, `O(1)`) | — | `42k–74k CU` | `> 1.32M CU` | — |
-| `0x04 SpendMasp` (`SUITE_1IN_UNION`, 0-conjecture, `act_d = 30`) | `~15,103 B` | `1,222k–1,271k CU` | `129k–178k CU` | `~1.17–1.21 s` (`~37.6 MiB`) |
-| `0x13 StartResumableSpend` (`SUITE_2IN_UNION`, TX A, 0-conjecture) | `~18,293 B` | `1,156k–1,164k CU` | `236k–244k CU` | `~1.66 s` (`~40.4 MiB`) |
-| `0x14 FinishResumableSpend` (`SUITE_2IN_UNION`, TX B, `2× act_d = 30`) | — | `819k–848k CU` | `552k–581k CU` | — |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`, 0-conjecture, `act_d = 30`) | `~15,103 B` | `1,214k–1,260k CU` | `140k–186k CU` | `~1.17–1.21 s` (`~37.6 MiB`) |
+| `0x13 StartResumableSpend` (`SUITE_2IN_UNION`, TX A, 0-conjecture) | `~18,293 B` | `1,159k–1,163k CU` | `237k–241k CU` | `~1.66 s` (`~40.4 MiB`) |
+| `0x14 FinishResumableSpend` (`SUITE_2IN_UNION`, TX B, `2× act_d = 30`) | — | `812k–846k CU` | `554k–588k CU` | — |
 | `0x16 PinCheckpoint` (permissionless `CheckpointRing`) | — | `5.4k–5.8k CU` | `> 1.39M CU` | — |
-| `0x0F CardPay` (`1,024`-tap WOTS+) | `896 B` | `45k–57k CU` | `> 1.34M CU` | `0.157 ms` |
-| `0x0E SettleDefiEscrow` (TX 2 Heavy-DeFi overhead) | — | `53k–99k CU` | **`~1.3M CU` free for the router** | — |
-| `0x0E SettleDefiEscrow` (`mode=1`/`mode=2` refund) | — | `52,579 CU` | `> 1.34M CU` | — |
+| `0x0F CardPay` (`1,024`-tap WOTS+) | `896 B` | `~50k CU` | `> 1.34M CU` | `0.157 ms` |
+| `0x0E SettleDefiEscrow` (TX 2 Heavy-DeFi overhead) | — | `61k–99k CU` | **`~1.3M CU` free for the router** | — |
+| `0x0E SettleDefiEscrow` (`mode=1`/`mode=2` refund) | — | `~61k CU` | `> 1.34M CU` | — |
 
 ## 2. Scaling, Concurrency & Capacity
 

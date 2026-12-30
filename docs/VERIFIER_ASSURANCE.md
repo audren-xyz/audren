@@ -32,7 +32,7 @@ Static audit of all non-test `unsafe` sites in `crates/audren-stark-core/src/` (
 | `poseidon2.rs` | 4 | `472`, `476`, `479`, `482` | `Poseidon2Trace::drop` — `core::ptr::write_volatile` secret-trace zeroization. |
 | `smallwood.rs` | 4 | `801`, `804`, `920`, `923` | `SwCommitState::drop` & prover chunk-buffer wipe — `core::ptr::write_volatile` witness/mask polynomial zeroization. |
 | `gkr.rs` | 16 | `1821`, `1827`, `1865`, `1891`, `1918`, `3042`, `3045`, `3048`, `3081`, `3084`, `3112`, `3131`, `3152`, `3171`, `3179`, `3375` | 5 zero-copy little-endian byte-slice views (`from_raw_parts` over `#[repr(transparent)] Kb(u32)` / `Kb4([Kb; 4])` under `#[cfg(target_endian = "little")]`) + 11 `core::ptr::write_volatile` prover witness/trace zeroizers. |
-| `wallet.rs` | 3 | `1107`, `1115`, `2584` | `zeroize_bytes`, `zeroize_kb_slice`, and WOTS+ secret key wipe (`core::ptr::write_volatile`). |
+| `wallet.rs` | 3 | `1343`, `1351`, `2830` | `zeroize_bytes`, `zeroize_kb_slice`, and WOTS+ secret key wipe (`core::ptr::write_volatile`). |
 
 ---
 
@@ -81,4 +81,17 @@ python3 scripts/mutate-verifier.py \
 
 `scripts/upgrade-program.sh test-elf` runs both LiteSVM suites, `crates/audren-client/tests/litesvm_e2e.rs` and `crates/audren-ffi/tests/cross_sdk_litesvm.rs`, complete, against the ELF of the deterministic Docker build (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`). Only after both have passed does it write `program/target/deploy/audren.tested.json`, bound to that ELF and commit, which the same script requires before any Devnet or Mainnet deploy.
 
-@@CU_TABLE@@
+Compute units measured in those suites. The number depends a little on the proof and on the addresses involved.
+
+| Instruction | Measured | Limit the SDKs request |
+|---|---:|---:|
+| `0x03` deposit, SOL / token | 45,004 / 47,760 | 120,000 |
+| `0x04` spend, shard trees 30 levels deep, 0 / 31 spends waiting | 1,231,122 / 1,215,040 | 1,380,000 |
+| `0x04` spend with a first-contact mail / a repeat payment | 1,260,225 / 1,224,854 | 1,380,000 |
+| `0x05` swap in one transaction, with a refund and a transfer fee | 1,353,630 | 1,400,000 |
+| `0x0D` open a swap / `0x0E` settle it (without the router) | 1,249,833 / 67,496 | 1,390,000 / 1,400,000 |
+| `0x13` + `0x14` spend of two notes, both shard trees 30 levels deep | 1,158,964 + 845,563 | 1,300,000 + 950,000 |
+| `0x06` register receiving keys / revoke them | 11,680 / 2,081 | 40,000 |
+| `0x0C` open a Card / `0x0F` pay / `0x12` swap / `0x11` cold reclaim | 12,156 / 50,022 / 57,685 / 49,307 | 60,000 / 90,000 / 120,000 + route / 90,000 |
+| `0x16` pin a checkpoint | 5,770 | 25,000 |
+| `0x17` fold 1 / 2 / 3 / 8 spends into a tree 30 levels deep | 20,316 / 38,783 / 57,250 / 149,545 | 25,000 each |

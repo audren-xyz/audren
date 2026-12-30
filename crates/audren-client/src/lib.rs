@@ -646,8 +646,7 @@ impl KeyScope<'_> {
     }
 }
 
-/// Domain tag of the seed of the sender's `n`-th claim link. Protocol version 1 used the `V2` tag, and a claim link key must
-/// never be used twice.
+/// Domain tag of the seed of the sender's `n`-th claim link.
 pub const DOM_BEARER_SENDER_SEED: &[u8] = b"AUDR-BEARER-SENDER-V3|";
 
 /// The 32-byte `bearer_seed` of a sender's `link_index`-th claim link in `scope`, from the wallet seed alone.

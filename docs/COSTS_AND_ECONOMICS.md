@@ -9,14 +9,15 @@ The table below lists **protocol execution transactions** (as relayed by a Gatew
 | Operation | Measured CU (`audren.so`) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | If `12 kB` (Ed25519 / `ML-DSA-44`) | Permanent Per-Op Rent |
 |---|---:|---:|---:|---:|---|
 | `0x03 DepositMasp` (at most 1 hash, `O(1)`) | `42k–74k CU` | `1` | `1` / `1` | `1` / `1` | Amortized `LeafPage` + `CompactMemoPage` (~`0.00025 SOL`) |
-| `0x0F CardPay` (1,024-tap WOTS+) | `45k–57k CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (no permanent rent) |
-| `0x12 CardSwap` (SPL/T22 WOTS+ DEX swap / `+0x04` atomic re-shield) | `55k` / `99k–138k CU` (`~1.26M–1.34M CU` free) | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** plain; amortized `LeafPage` + `CompactMemoPage` when `CARD_FLAG_RE_SHIELD = 0x04` |
-| `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,222k–1,271k CU` | `5` | `2` / `4` | `2` / `2` | **`$0` nullifier PDA rent**; default 1-in/2-out amortized page rent at `2,575 lpb` (`~0.00059 SOL` / `590,322` lamports repeat Contact Channel vs `~0.00355 SOL` / `3,552,859` lamports first-contact X-Wing = **`83.38%`** reduction) |
-| `0x05 ExecViaEscrowMasp` (1-step DeFi escrow CPI) | `1,235k–1,354k CU` | `5` | `3` / `4` | `2` / `2` | `ProofBuf` refunded; amortized output `LeafPage` + `CompactMemoPage` |
-| `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `1,156k–1,164k` · TX B `819k–848k CU` | `7` | `5` / `7` | `4` / `5` | `~0.00067 SOL` (`674,654` lamports) repeat Contact Channel vs `~0.00364 SOL` (`3,637,191` lamports) first-contact X-Wing (`2×` `32 B` `NullifierPage` slots; `ProofBuf` + `ProofState` rent refunded) |
-| `0x0D` + `0x0E` Heavy-DeFi Ticket | `1,237k–1,241k` + `53k–99k CU` (`~1.3M CU` free for the router) | `6` | `3` / `5` | `3` / `3` | `DefiTicket` (`544 B`) refunded on settle/refund |
+| `0x0F CardPay` (1,024-tap WOTS+) | `~50k CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (no permanent rent) |
+| `0x12 CardSwap` (SPL/T22 WOTS+ DEX swap / `+0x04` atomic re-shield) | `58k` / `109k–138k CU` (`~1.26M–1.34M CU` free) | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** plain; amortized `LeafPage` + `CompactMemoPage` when `CARD_FLAG_RE_SHIELD = 0x04` |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,214k–1,260k CU` | `5` | `2` / `4` | `2` / `2` | **`$0` nullifier PDA rent**; default 1-in/2-out amortized page rent at `2,575 lpb` (`~0.00059 SOL` / `590,322` lamports repeat Contact Channel vs `~0.00355 SOL` / `3,552,859` lamports first-contact X-Wing = **`83.38%`** reduction) |
+| `0x05 ExecViaEscrowMasp` (1-step DeFi escrow CPI) | `1,286k–1,354k CU` | `5` | `3` / `4` | `2` / `2` | `ProofBuf` refunded; amortized output `LeafPage` + `CompactMemoPage` |
+| `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `1,159k–1,163k` · TX B `812k–846k CU` | `7` | `5` / `7` | `4` / `5` | `~0.00067 SOL` (`674,654` lamports) repeat Contact Channel vs `~0.00364 SOL` (`3,637,191` lamports) first-contact X-Wing (`2×` `32 B` `NullifierPage` slots; `ProofBuf` + `ProofState` rent refunded) |
+| `0x0D` + `0x0E` Heavy-DeFi Ticket | `1,250k` + `61k–99k CU` (`~1.3M CU` free for the router) | `6` | `3` / `5` | `3` / `3` | `DefiTicket` (`544 B`) refunded on settle/refund |
 | `0x11 CardReclaim` (`576 B` cold-seed) | `35k–59k CU` (`~35k` SOL; `48k–59k` SPL/T22) | `1` | `1` / `1` | `1` / `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDC2` tombstone) |
 | `0x16 PinCheckpoint` (permissionless) | `5.4k–5.8k CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (in-place ring overwrite) |
+| `0x17 FoldNullifiers` (permissionless, up to 3 spends per transaction) | `20k CU` + `18.5k` per further spend | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | Off-chain (`0` on-chain CU) | **`0`** | **`0`** | **`0`** | **`0 lamports`** |
 
 ## 2. Why Nullifier Rent Is `$0` Per Spend
