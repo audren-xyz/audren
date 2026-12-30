@@ -12,14 +12,17 @@ const [RECIPIENT, FEE_DEST, MERCHANT, MINT] = [key(), key(), key(), key()];
 const nf = (byte) => new Uint8Array(32).fill(byte);
 const hex = (byte) => Buffer.from(nf(byte)).toString("hex");
 const digest = Array(8).fill(7);
-const common = { payer: signer.publicKey, epoch: 0, assetId: [5, 6], pubAmount: 10_778_803n, relayerFee: 221_197n, recipient: RECIPIENT, feeDest: FEE_DEST };
+const SOL_ID = sdk.deriveAssetId(sdk.NATIVE_SOL_ASSET.mint, 9, 0);
+const common = { payer: signer.publicKey, epoch: 0, assetId: SOL_ID, pubAmount: 10_778_803n, relayerFee: 221_197n, recipient: RECIPIENT, feeDest: FEE_DEST };
 
 const one = (over = {}) =>
   sdk.ixSpendMasp({
     ...common, suiteId: sdk.SUITE_1IN_UNION, targetSeq: 9, validUntilSlot: 700n, liveNextSeq: 9, liveNfCount: 3, nf1: nf(1), imtWit1: new Uint8Array(40).fill(3),
     assetKind: sdk.ASSET_KIND.NATIVE_SOL, proofInline: new Uint8Array(90).fill(4), boundRelayer: signer.publicKey, ...over,
   });
-const token = { assetKind: sdk.ASSET_KIND.SPL_TOKEN, mint: MINT, tokenProg: sdk.SPL_TOKEN_PROGRAM_ID };
+const token = { assetKind: sdk.ASSET_KIND.SPL_TOKEN, assetId: sdk.deriveAssetId(MINT, 6, 0), mint: MINT, tokenProg: sdk.SPL_TOKEN_PROGRAM_ID };
+const token2022 = { ...token, assetKind: sdk.ASSET_KIND.TOKEN_2022, tokenProg: sdk.TOKEN_2022_PROGRAM_ID };
+const ASSETS = { SOL: {}, SPL: token, "Token-2022": token2022 };
 const start = (over = {}) =>
   sdk.ixStartResumableSpend({
     ...common, suiteId: sdk.SUITE_2IN_UNION, pstateNonce: 1n, targetSeq: 9, validUntilSlot: 700n, nf1: nf(1), nf2: nf(2), proofBuf: key(), boundRelayer: signer.publicKey, ...over,
@@ -35,6 +38,9 @@ const cardPay = (over = {}) =>
     expirySlot: 900n, proof: new Uint8Array(sdk.CARD_PROOF_LEN), ...over,
   });
 const CARD = key();
+const CARD_ATA = sdk.cardAtaPda(PID, CARD).address;
+/** The same instruction with more accounts behind its own. The program ignores them. */
+const withMore = (ix, ...accounts) => ({ ...ix, keys: [...ix.keys, ...accounts.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true }))] });
 
 const wire = (instructions, config = {}) =>
   sdk.buildAndSignV1Transaction({
@@ -120,9 +126,66 @@ test("A withdrawal of two notes is recognized by both of its transactions", asyn
   assert.equal(await find({ first: first.instruction, settling }, ONE), null, "it spends one note more than was asked for");
 });
 
+test("Every real withdrawal is found: SOL, SPL and Token-2022, one and two notes, self-paid and through a gateway", async () => {
+  const nullifier = (byte, shard) => { const n = nf(byte); for (let i = 0; i < 256; i++) { n[0] = i; if (sdk.imtShardOf(n) === shard) return n; } };
+  const shard = sdk.imtShardOf(nf(1));
+  const routes = {
+    "self-paid": { relayerFee: 0n, feeDest: undefined },
+    gateway: {},
+    "gateway without a deadline": { validUntilSlot: undefined, targetSeq: undefined },
+  };
+  let found = 0;
+  for (const [name, asset] of Object.entries(ASSETS)) {
+    for (const [route, over] of Object.entries(routes)) {
+      for (const proof of [{}, { proofBuf: { address: key(), autoClose: true }, proofInline: new Uint8Array(0) }]) {
+        assert.equal(await find({ settling: one({ ...asset, ...over, ...proof }) }, ONE), "settling", `one note, ${name}, ${route}`);
+        found++;
+      }
+      // Whether both nullifiers are in one shard, and whether the page of nullifiers is full, moves the accounts.
+      for (const second of [nullifier(2, shard), nullifier(2, (shard + 1) % 64)]) {
+        for (const liveNfCount of [3, 255]) {
+          const nf2 = second;
+          const first = start({ ...asset, ...over, nf2 });
+          const settling = finish(first.proofStateAddress, { ...asset, ...over, nf2: { nf: nf2, imtWit: new Uint8Array(40) }, liveNfCount });
+          const terms = { ...TWO, nullifiersHex: [hex(1), Buffer.from(nf2).toString("hex")] };
+          assert.equal(await find({ first: first.instruction, settling }, terms), "settling", `two notes, ${name}, ${route}, ${liveNfCount}`);
+          found++;
+        }
+      }
+    }
+  }
+  assert.equal(found, 54);
+});
+
+test("A transaction that pays somebody else is not this withdrawal, wherever it also names the recipient", async () => {
+  // SOL goes to the account right behind the vault's. The place of a token's recipient is three further on.
+  const paysOther = one({ recipient: key(), relayerFee: 0n, feeDest: undefined });
+  assert.equal(await find({ settling: withMore(paysOther, key(), RECIPIENT) }, ONE), null);
+  for (let more = 0; more < 6; more++) {
+    assert.equal(await find({ settling: withMore(paysOther, ...Array(more).fill(RECIPIENT)) }, ONE), null, `${more} more`);
+    assert.equal(await find({ settling: withMore(one({ ...token, recipient: key() }), ...Array(more).fill(RECIPIENT)) }, ONE), null, `token, ${more} more`);
+  }
+  assert.equal(await find({ settling: one({ ...token, recipient: key(), feeDest: RECIPIENT }) }, ONE), null, "the recipient gets only the fee");
+  // A gateway can make the same proof state again for another payment of the same notes, and settle that.
+  const first = start();
+  for (const asset of Object.values(ASSETS)) {
+    const other = finish(first.proofStateAddress, { ...asset, recipient: key() });
+    assert.equal(await find({ first: first.instruction, settling: other }, TWO), null);
+    assert.equal(await find({ first: first.instruction, settling: withMore(other, ...Array(6).fill(RECIPIENT)) }, TWO), null);
+  }
+});
+
 test("A Card payment is recognized by Card, tap number, recipient and amount", async () => {
   assert.equal(await find({ tap: cardPay() }, TAP), "tap");
-  assert.equal(await find({ tap: cardPay({ ...token, cardAta: key() }) }, TAP), "tap");
+  for (const [name, asset] of Object.entries(ASSETS)) {
+    for (const over of [{}, { fee: 0n, flags: sdk.CARD_FLAGS.BIND_PAYER }, { flags: 1 }]) {
+      assert.equal(await find({ tap: cardPay({ ...asset, cardAta: CARD_ATA, ...over }) }, TAP), "tap", `${name} ${Object.keys(over)}`);
+    }
+  }
+  // Somebody else is paid, and the merchant stands where the recipient of the other kind of token would.
+  const paid = cardPay({ recipient: key(), fee: 0n });
+  assert.equal(await find({ tap: withMore(paid, key(), key(), MERCHANT) }, TAP), null, "SOL");
+  assert.equal(await find({ tap: cardPay({ ...token, cardAta: CARD_ATA, recipient: key(), feeDest: MERCHANT }) }, TAP), null, "a token");
   const others = { card: { cardPda: key() }, tap: { leafIdx: 301 }, recipient: { recipient: key() }, "fee only": { recipient: key(), feeDest: MERCHANT }, amount: { amount: 1n } };
   for (const [why, over] of Object.entries(others)) assert.equal(await find({ tap: cardPay(over) }, TAP), null, why);
   assert.equal(await find({ tap: { failed: cardPay() } }, TAP), null);

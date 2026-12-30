@@ -31,6 +31,7 @@ const {
   reconcileInDoubtSpends,
   reconcileInDoubtTaps,
   recordLists,
+  recentlySpent,
   recordScope,
   relayAndSettleSpend,
   relayAndSettleTap,
@@ -961,6 +962,41 @@ test("The same withdrawal from two tabs: what one of them read from Solana stand
     assert.deepEqual([res.outcome, res.signatures], [outcome, outcome === "landed" ? ["settling"] : undefined]);
     assert.match(newsOf(h)[0], finalNews);
   }
+});
+
+test("A payment with one attempt is never said to have landed through another one", async () => {
+  const pays = { to: "recipient", amount: "5000000" };
+  const terms = JSON.stringify({ nullifiersHex: [NF_A], ...pays });
+  for (const [named, told] of [[["settling"], ["settling"]], [[], []]]) {
+    const h = harness();
+    h.deps.now = Date.now;
+    const res = await relayAndSettleSpend(h.deps, spend({
+      label: "Withdrawal of 5 USDC", outputCommitmentsHex: [], pays,
+      send: async (handOff) => {
+        await handOff.leaving();
+        h.chain.spent.add(NF_A);
+        // Another tab reads the transaction and ends the record. The server this page asks does not have it yet.
+        h.chain.transactions.set(terms, ["settling"]);
+        const list = loadInDoubtSpends(h.storage, SCOPE);
+        saveInDoubtSpends(h.storage, SCOPE, list.map((e) => ({ ...e, attempts: e.attempts.map((a) => ({ ...a, signatures: ["settling"] })) })));
+        await reconcileInDoubtSpends(h.deps, null);
+        h.chain.transactions.clear();
+        if (named.length === 0) throw new Error("HTTP 504");
+        return { status: "confirmed", signatures: named };
+      },
+    }));
+    assert.deepEqual([res.outcome, res.confirmedBy, res.signatures], ["landed", "own_transaction", ["settling"]], `gateway named ${told.length}`);
+    assert.deepEqual(newsOf(h), ["Withdrawal of 5 USDC went through: Solana shows it. Do not send it again."]);
+  }
+});
+
+test("A note counts as recently spent only while an older proof for it could still go out", () => {
+  const h = harness();
+  const now = Date.now();
+  const outcome = (nf, atMs) => ({ id: `spend:${nf}`, state: "landed", news: { text: "x", stopsNext: true }, todo: [], spentHex: [nf], atMs });
+  h.storage.setItem(recordLists(SCOPE)[2].key, JSON.stringify([outcome(NF_A, now - PROOF_LIFE_MS + 60_000), outcome(NF_B, now - 24 * 3_600_000)]));
+  assert.equal(loadOutcomes(h.storage, SCOPE).length, 2);
+  assert.deepEqual([...recentlySpent(h.storage, SCOPE, now)], [NF_A]);
 });
 
 test("A gateway's Card payment is told as paid when its transaction shows this payment, and as a used tap when not", async () => {

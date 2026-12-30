@@ -1,13 +1,18 @@
 import {
   IX_TAG,
+  NATIVE_SOL_ASSET,
   SOLANA_TX_V1_PREFIX,
   SOLANA_TX_V2_PREFIX,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
   SUITE_2IN_UNION,
+  assetVaultPda,
   base58Encode,
   base64ToBytes,
   bytesToHex,
+  cardAtaPda,
+  deriveAssetId,
+  imtShardOf,
 } from "@audren-xyz/sdk";
 
 /**
@@ -78,32 +83,44 @@ export function transactionInstructions(wire: Uint8Array): Instruction[] {
   });
 }
 
-/** Whether `SpendMasp`, or `StartResumableSpend` for two notes, makes exactly this payment: these notes, no new ones, this payout. */
-function isVaultPayment({ accounts, data }: Instruction, p: VaultPayment): boolean {
-  const start = data[0] === IX_TAG.StartResumableSpend;
+const SOL_ASSET_ID = deriveAssetId(NATIVE_SOL_ASSET.mint, NATIVE_SOL_ASSET.decimals, NATIVE_SOL_ASSET.attempt);
+
+/**
+ * The account that got a payout. Behind the vault come its authority, for a token three more accounts, and then the
+ * recipient. The program ignores accounts it does not expect, so an address in any other place says nothing.
+ */
+const paidAccount = (programId: string, accounts: readonly string[], vaultAt: number): string | undefined =>
+  accounts[vaultAt + (accounts[vaultAt] === assetVaultPda(programId, 0, SOL_ASSET_ID).address ? 2 : 5)];
+
+/**
+ * Whether `SpendMasp`, or `StartResumableSpend` together with the `finish` that settled it, makes exactly this payment:
+ * these notes, no new ones, this payout.
+ */
+function isVaultPayment(programId: string, { accounts, data }: Instruction, p: VaultPayment, finish?: Instruction): boolean {
   const [, suite, flags, options] = data;
   if ((flags & (SPEND_FLAGS.HAS_CHG | SPEND_FLAGS.HAS_BOB)) !== 0 || (options & SPEND_EXT_FLAGS.HAS_PUB_AMOUNT) === 0) return false;
-  const nullifiers = [data.slice(start ? 21 : 6, start ? 53 : 38)];
-  let at = start ? 53 : 40;
+  const nullifiers = [data.slice(finish ? 21 : 6, finish ? 53 : 38)];
+  let at = finish ? 53 : 40;
   if ((options & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0) at += 4;
   if ((options & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0) at += 8;
   if (u64(data, at) !== p.amount) return false;
   at += (options & SPEND_EXT_FLAGS.HAS_RELAYER_FEE) !== 0 ? 16 : 8;
   if (suite === SUITE_2IN_UNION) nullifiers.push(data.slice(at, (at += 32)));
-  // The first transaction for two notes states the recipient. Otherwise it is an account, behind three more for a token.
-  const first = (options & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0 ? 9 : 8;
-  const paid = start ? base58Encode(data.slice(at, at + 32)) === p.to : [accounts[first], accounts[first + 3]].includes(p.to);
   const spent = nullifiers.map(bytesToHex);
-  return paid && spent.length === p.nullifiersHex.length && p.nullifiersHex.every((nf) => spent.includes(nf));
+  if (spent.length !== p.nullifiersHex.length || !p.nullifiersHex.every((nf) => spent.includes(nf))) return false;
+  if (!finish) return paidAccount(programId, accounts, (options & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0 ? 7 : 6) === p.to;
+  // The first transaction states the recipient, the second pays it. Nullifiers in two shards take one account more there.
+  const shards = new Set(nullifiers.map((nf) => imtShardOf(nf))).size;
+  return base58Encode(data.slice(at, at + 32)) === p.to && paidAccount(programId, finish.accounts, 7 + shards) === p.to;
 }
 
-/** The recipient of `CardPay` is the third account, behind three more for a token. */
-const isCardPayment = ({ accounts, data }: Instruction, p: CardPayment): boolean =>
+/** The recipient of `CardPay` follows the Card, and for a token the Card's token account and two more. */
+const isCardPayment = (programId: string, { accounts, data }: Instruction, p: CardPayment): boolean =>
   data[0] === IX_TAG.CardPay &&
   accounts[1] === p.cardPda &&
   data[2] + data[3] * 256 === p.leafIdx &&
   u64(data, 4) === p.amount &&
-  [accounts[2], accounts[5]].includes(p.to);
+  accounts[accounts[2] === cardAtaPda(programId, p.cardPda).address ? 5 : 2] === p.to;
 
 /**
  * The transaction among `signatures`, in the order they were sent, that made this payment, or `null`: none did, it failed,
@@ -118,8 +135,8 @@ export async function findPaymentTransaction(
 ): Promise<string | null> {
   for (let attempt = 1; ; attempt++) {
     let unread = false;
-    /** Transactions that settled a spend of two notes, by the proof state they used up. */
-    const settledBy = new Map<string, string>();
+    /** What settled a spend of two notes, by the proof state it used up. */
+    const settledBy = new Map<string, { signature: string; finish: Instruction }>();
     for (const signature of signatures.slice(-MAX_NAMED).reverse()) {
       const tx = await rpc
         .call<{ meta?: { err?: unknown } | null; transaction?: unknown } | null>("getTransaction", [
@@ -137,13 +154,15 @@ export async function findPaymentTransaction(
         for (const ix of transactionInstructions(base64ToBytes((tx.transaction as [string])[0]))) {
           if (ix.programId !== programId) continue;
           if ("cardPda" in terms) {
-            if (isCardPayment(ix, terms)) return signature;
+            if (isCardPayment(programId, ix, terms)) return signature;
           } else if (ix.data[0] === IX_TAG.FinishResumableSpend) {
-            settledBy.set(ix.accounts[4], signature);
-          } else if (ix.data[0] === IX_TAG.SpendMasp || ix.data[0] === IX_TAG.StartResumableSpend) {
+            settledBy.set(ix.accounts[4], { signature, finish: ix });
+          } else if (ix.data[0] === IX_TAG.SpendMasp) {
+            if (isVaultPayment(programId, ix, terms)) return signature;
+          } else if (ix.data[0] === IX_TAG.StartResumableSpend) {
             // The proof state a first transaction creates is the one its second transaction settles.
-            const settled = ix.data[0] === IX_TAG.SpendMasp ? signature : settledBy.get(ix.accounts[5]);
-            if (settled && isVaultPayment(ix, terms)) return settled;
+            const settled = settledBy.get(ix.accounts[5]);
+            if (settled && isVaultPayment(programId, ix, terms, settled.finish)) return settled.signature;
           }
         }
       } catch {

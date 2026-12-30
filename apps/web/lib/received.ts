@@ -23,6 +23,9 @@ export function markReceivedRead(store: ListStore, cluster: string, nextSeq: num
   }
 }
 
+/** Forgets that position. It says nothing about a pool that was created again with a shorter history. */
+export const forgetReceivedRead = (store: ListStore, cluster: string): void => store.removeItem(receivedKey(cluster));
+
 /** What arrived at an address of this wallet since `read`. Change, claimed links and swaps come back from other sources. */
 export const receivedSince = <T extends Pick<RecoveredNote, "globalPos" | "source" | "amount">>(notes: readonly T[], read: number | null): T[] =>
   read === null ? [] : notes.filter((n) => n.globalPos >= read && n.amount > 0n && (n.source === "xwing" || n.source === "contact_channel"));

@@ -1,4 +1,5 @@
 import { SYSTEM_PROGRAM_ID, computeToken2022TransferFee, deriveDefiEphemeral, digestEqual, formatTokenAmount, type AudrenWallet, type RecoveredNote } from "@audren-xyz/sdk";
+import { loadOutcomes, type SettlementDeps } from "./settlement";
 import type { PendingDefiTicketRecord } from "./withdrawal-plan";
 
 /** Prices move: after this long a swap quote is fetched again before the user commits to it. */
@@ -127,21 +128,42 @@ export async function awaitSwapResult(
   }
 }
 
-/** The notice about a swap that has not ended. `unsettled`: it is not known yet whether the payment that opens its escrow landed. */
+/**
+ * Whether a swap that Solana listed, and that has no record here, ended while the refresh was waiting for that list.
+ * `before` is what was stored when the refresh began, and when that was. A swap whose note was spent here longer ago
+ * has lost its record some other way, and is shown.
+ */
+export const swapEndedSince = (
+  { storage, scope }: Pick<SettlementDeps, "storage" | "scope">,
+  before: { atMs: number; tickets: readonly PendingDefiTicketRecord[] },
+  found: PendingDefiTicketRecord,
+): boolean =>
+  before.tickets.some((t) => t.cluster === found.cluster && t.ticketAddress === found.ticketAddress) ||
+  // A time that has not come yet is from before the clock was set back.
+  loadOutcomes(storage, scope).some((o) => o.atMs >= before.atMs && o.atMs <= Date.now() && o.spentHex?.includes(found.nf1Hex));
+
+/**
+ * The notice about a swap that has not ended. `unsettled`: it is not known yet whether the payment that opens its escrow
+ * landed. A swap that is still only prepared when nothing follows that payment any more was never seen open.
+ */
 export function swapNoticeText(swap: Pick<PendingDefiTicketRecord, "status" | "failure">, unsettled: boolean): string {
   const failure = swap.failure ? ` What stopped it: ${swap.failure}` : "";
   if (swap.status === "open") {
     return `holds the funds of this swap. Cancel it to get them back into your Vault now. If you leave it open, an Audren gateway returns the funds after the swap expires.${failure}`;
   }
   if (unsettled) return "is not on Solana yet. The wallet keeps checking. If the swap never opens, its funds have not moved.";
+  if (swap.status === "prepared") {
+    return "may not have opened, and the wallet no longer follows the payment that opens it. If it opens before it expires, you can cancel it here. If you swap again before then, both swaps can go through.";
+  }
   return `took the funds of this swap, but Solana does not show it open right now. The wallet keeps checking how it ended. Do not swap again until then.${failure}`;
 }
 
-/** What to tell the owner of a swap whose escrow is closed. `result` is what the Vault shows, `decimals` those of the token paid in. */
-export function closedSwapText(swap: { srcSymbol: string; dstSymbol: string }, result: SwapResult | null, decimals: number | undefined): string {
+/** What to tell the owner of a swap that has ended. `result` is what the Vault shows, `decimals` those of the token paid in. */
+export function closedSwapText(swap: Pick<PendingDefiTicketRecord, "srcSymbol" | "dstSymbol" | "status">, result: SwapResult | null, decimals: number | undefined): string {
   const name = `Your ${swap.srcSymbol} → ${swap.dstSymbol} swap`;
   if (result?.outcome === "completed") return `${name} completed. The ${swap.dstSymbol} is in your Vault.`;
   if (result) return `${name} did not go through. ${returnedText(swap.srcSymbol, result.amount, decimals)}`;
+  if (swap.status === "prepared") return `${name} has expired. The wallet never saw it open on Solana. Your balance shows whether you still have the ${swap.srcSymbol}.`;
   return `${name} is closed. Your balance shows the ${swap.dstSymbol} if it completed, or your ${swap.srcSymbol} if not.`;
 }
 

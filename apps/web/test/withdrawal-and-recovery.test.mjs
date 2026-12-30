@@ -2152,7 +2152,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, durable Claim
     ]),
   ]);
   const lockedLinks = loadBearerLinks(lockStorage);
-  assert.deepEqual(["pending", "outstanding", "claimed"].map((status) => claimLinkIsFunded({ status, archived: true })), [false, true, true]);
+  assert.deepEqual(["pending", "unknown", "outstanding", "claimed"].map((status) => claimLinkIsFunded({ status, archived: true })), [false, false, true, true]);
   assert.equal(lockedLinks.length, 2, "Locked concurrent mutations MUST preserve both links");
   const exportMerged = mergeBearerLinkLists(
     [],
@@ -2627,13 +2627,15 @@ test("A refresh does not bring back a swap that ended while it waited for Solana
   assert.deepEqual(loadPendingDefiTickets(storage), [open]);
 
   const wallet = readSource("components/DemoExperience.tsx");
-  const sync = wallet.slice(wallet.indexOf("const syncAll = useCallback("), wallet.indexOf("const watched = useRef"));
+  const sync = wallet.slice(wallet.indexOf("const syncAll = useCallback("), wallet.indexOf("// What others paid into this Vault is news"));
   const afterFailure = wallet.slice(wallet.indexOf("await awaitSwapResult("), wallet.indexOf("async function handleCancelSwap("));
   for (const part of [sync, afterFailure]) {
     assert.match(part, /refreshPendingDefiTicketLocked\(walletRecords\(\), /);
     assert.doesNotMatch(part, /upsertPendingDefiTicket/, "by then another tab can have ended the swap");
   }
-  assert.match(sync, /recentlySpent\(getRecordStore\(\), recordScope\(reqCluster, walletId\)\)\.has\(found\.nf1Hex\)/);
+  // Whether it ended meanwhile is judged from the moment this refresh began, before it asked for anything.
+  assert.ok(sync.indexOf("const swapsBefore = ") > 0 && sync.indexOf("const swapsBefore = ") < sync.indexOf("discoverDynamicAssets("));
+  assert.match(sync, /swapEndedSince\(\{ storage: getRecordStore\(\), scope: recordScope\(reqCluster, walletId\) \}, swapsBefore, found\)/);
 });
 
 test("A merge quotes only two notes and one output, separately from the unfinished payment", async () => {

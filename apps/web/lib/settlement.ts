@@ -152,6 +152,8 @@ export interface PaymentOutcome {
   todo: FollowUpTask[];
   /** What a stored record of the payment may say about its confirmation. */
   confirmation?: StoredConfirmation;
+  /** `createdAtMs` of the attempt that landed, so that the page that made it knows it for its own. */
+  landedAttemptMs?: number;
   /** Nullifiers of the notes it spent, kept for `PROOF_LIFE_MS`. */
   spentHex?: string[];
   atMs: number;
@@ -314,8 +316,8 @@ function addOutcomes(storage: ListStore, scope: string, added: readonly PaymentO
 }
 
 /** Nullifiers of the notes that payments of this browser spent in the last `PROOF_LIFE_MS`. */
-export const recentlySpent = (storage: ListStore, scope: string): Set<string> =>
-  new Set(loadOutcomes(storage, scope).flatMap((o) => o.spentHex ?? []));
+export const recentlySpent = (storage: ListStore, scope: string, nowMs: number): Set<string> =>
+  new Set(loadOutcomes(storage, scope).flatMap((o) => (nowMs - o.atMs < PROOF_LIFE_MS && o.spentHex) || []));
 
 /** Ids of every unresolved record of a wallet. */
 export function liveRecordIds(storage: ListStore, scope: string): Set<string> {
@@ -607,6 +609,7 @@ function outcomeOfSpend(entry: InDoubtSpend, res: DecidedSpend, atMs: number): P
     ...(goesOn && (state === "landed" || state === "unknown") ? {} : { news }),
     todo: tasksOf(entry.attempts, (a) => (state === "unknown" ? null : a === winner)),
     ...(res.state === "landed" ? { confirmation: confirmationOf(res) } : {}),
+    ...(winner ? { landedAttemptMs: winner.createdAtMs } : {}),
     ...(spender ? { spentHex: spender.nullifiersHex } : {}),
     atMs,
   };
@@ -1405,7 +1408,7 @@ export async function relayAndSettleSpend(
         const existing = list.find((e) => e.nfHex === nfHex);
         // How a payment of another tab ended may have become known since as well, and its notes may be those of this one.
         assertNewsRead(deps);
-        const used = recentlySpent(deps.storage, deps.scope);
+        const used = recentlySpent(deps.storage, deps.scope, now());
         if (nullifiers.some((h) => used.has(h))) throw new InDoubtBlockError(FUNDS_USED_TEXT, "funds_used", []);
         const foreign = [
           ...list.filter((e) => !nullifiers.includes(e.nfHex) || e.intentKey !== p.intentKey).map((e) => spendRecordId(e.nfHex)),
@@ -1434,18 +1437,19 @@ export async function relayAndSettleSpend(
   /**
    * Ends the record as `end` says for the attempts it holds. When another tab has ended it already, that the funds were
    * spent is told once more from here: only this page knows its transaction, or that the payment was refused. A doubt
-   * does not replace that the other tab saw this payment land; then this returns true. The answer to the user does not
-   * depend on whether the outcome is stored.
+   * does not replace that the other tab saw this payment land; then this returns what that tab stored. The answer to
+   * the user does not depend on whether the outcome is stored.
    */
-  const endMine = (end: (entry: InDoubtSpend) => PaymentOutcome): Promise<boolean> =>
+  const endMine = (end: (entry: InDoubtSpend) => PaymentOutcome): Promise<PaymentOutcome | null> =>
     locked(deps, () => {
       const stored = readMine();
       const outcome = end(lastSeen);
+      const seenLanded = loadOutcomes(deps.storage, deps.scope).find((o) => o.id === id && o.state === "landed");
       if (stored) endRecords(deps, [{ record: stored, outcome }], []);
-      else if (outcome.state === "unknown" && loadOutcomes(deps.storage, deps.scope).some((o) => o.id === id && o.state === "landed")) return true;
+      else if (outcome.state === "unknown" && seenLanded) return seenLanded;
       else if (outcome.spentHex) addOutcomes(deps.storage, deps.scope, [outcome]);
-      return false;
-    }).catch(() => false);
+      return null;
+    }).catch(() => null);
   /** Takes this attempt off the record: only this wallet could have submitted it, and it never will. */
   const abandonMine = (): Promise<unknown> =>
     locked(deps, () => {
@@ -1501,9 +1505,14 @@ export async function relayAndSettleSpend(
       const res: SpendResolution | null = read && resolveSpend(entry, (await withTransactions(deps, [entry], read.evidence))[0], read.view);
       spentUnattributed = res?.state === "spent_unattributed" ? spentUnattributed + 1 : 0;
       if (res && res.state !== "alive" && res.state !== "spent_unattributed") {
-        const landedInOtherTab = await endMine((ended) => outcomeOfSpend(ended, res, now()));
+        const seenLanded = await endMine((ended) => outcomeOfSpend(ended, res, now()));
         if (res.state === "expired" || res.state === "spent_elsewhere") return { id, outcome: "not_paid" };
-        if (landedInOtherTab) return { id, outcome: "earlier_landed", earlierLabel: p.label };
+        if (seenLanded) {
+          const { confirmedBy, txSignature } = seenLanded.confirmation ?? confirmationOf({});
+          return seenLanded.landedAttemptMs === attempt.createdAtMs
+            ? { id, outcome: "landed", confirmedBy, signatures: txSignature ? [txSignature] : [] }
+            : { id, outcome: "earlier_landed", earlierLabel: p.label };
+        }
         if (res.state === "spent_unattributable") return { id, outcome: "unattributable", refused: !report.accepted };
         const winner = entry.attempts[res.attemptIndex];
         if (!isMine(winner)) return { id, outcome: "earlier_landed", earlierLabel: winner.label };

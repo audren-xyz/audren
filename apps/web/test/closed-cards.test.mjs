@@ -80,7 +80,9 @@ test("A search that failed leaves the Cards already listed where they are, and s
   const source = readSource("components/DemoExperience.tsx");
   const from = source.indexOf("void discoverSpendingCards(");
   const search = source.slice(from, source.indexOf("} else {", from));
-  const steps = ["if (!cardRes.searched) return setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);", "setDiscoveredActiveCards(cardRes.active);", "setClosedCards("].map((step) => search.indexOf(step));
+  const steps = ["if (!cardRes.searched) throw new Error(CARDS_NOT_LOOKED_UP);", "setDiscoveredActiveCards(cardRes.active);", "setClosedCards("].map((step) => search.indexOf(step));
   assert.ok(steps.every((at, i) => at > 0 && (i === 0 || at > steps[i - 1])), `steps out of order: ${steps}`);
+  // Unless the page started the search by itself: then the Cards it shows are still those of the last good one.
+  assert.match(search, /\.catch\(\(\) => \{\n\s+if \(!superseded\(\) && !quiet\) setCardDiscoveryWarnings\(\[CARDS_NOT_LOOKED_UP\]\);/);
   assert.doesNotMatch(search, /setDiscoveredActiveCards\(\[\]\)/);
 });

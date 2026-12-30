@@ -200,6 +200,7 @@ import {
   isSendQuoteReusable,
   lamportsPerByteFromRent1024,
   claimLinkIsFunded,
+  hiddenClaimLinkText,
   loadBearerLinks,
   loadPendingDefiTickets,
   markCardLocalCreated,
@@ -256,6 +257,7 @@ import {
   MintAdditions,
   assetsByNoteId,
   assetsForWallet,
+  knowsLess,
   assetIdOf,
   assetRef,
   type AssetSnapshot,
@@ -289,12 +291,12 @@ import { accountSwitchRefusal, CARD_CHANGED, isReviewedCard, isReviewedNote, sco
 import { handOutRefusal, restoredSeedMessage, unsavedSeedRefusal } from "@/lib/seed-gate";
 import { PASSPHRASE_LIMIT_NOTE } from "@/lib/sealed-storage";
 import { networkStatement } from "@/lib/network-label";
-import { SwapRouteFailure, awaitSwapResult, closedSwapText, planFailure, priceImpactText, returnedText, routeCredit, swapDestinationRefusal, swapQuoteExpired, swapNoticeText, swapResult, swapRouteRequest, type SwapResult } from "@/lib/swap-check";
+import { SwapRouteFailure, awaitSwapResult, closedSwapText, planFailure, priceImpactText, returnedText, routeCredit, swapDestinationRefusal, swapQuoteExpired, swapEndedSince, swapNoticeText, swapResult, swapRouteRequest, type SwapResult } from "@/lib/swap-check";
 import { shieldNote } from "@/lib/shield-note";
 import { addContactSalts, contactSalts, contactsKey, firstContactMails, loadContactSalts, loadContacts, restoreContacts, usableChannel, type ResolvedRecipient } from "@/lib/contact-channels";
 import { claimLinkText, lookInLedger, readClaimLink, watchClaimLink, type ClaimLinkLook } from "@/lib/claim-link-check";
 import { damagedListNotices, dismissDamagedList } from "@/lib/damaged-lists";
-import { RECEIVED_NOTICE_ID, loadReceivedRead, markReceivedRead, receivedKey, receivedSince, receivedText, reviewReceived } from "@/lib/received";
+import { RECEIVED_NOTICE_ID, forgetReceivedRead, loadReceivedRead, markReceivedRead, receivedKey, receivedSince, receivedText, reviewReceived } from "@/lib/received";
 import { forgottenClaimLinks, runFollowUps, type FollowUp } from "@/lib/follow-ups";
 import { loadOutgoingReceipts, outgoingReceiptsKey, saveOutgoingReceipts, type SavedOutgoingReceiptRecord } from "@/lib/outgoing-records";
 import {
@@ -343,7 +345,6 @@ import {
   readCardView,
   readSpendEvidence,
   recordHex,
-  recentlySpent,
   recordLists,
   recordScope,
   relayAndSettleSpend,
@@ -1533,7 +1534,7 @@ export function DemoExperience() {
   );
   /** Up to where the user has read about payments that arrived (see `lib/received.ts`). */
   const [receivedRead, setReceivedRead] = useScopedState<number | null>(seedScope, null);
-  const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<AudrenLedgerState | null | undefined>) | null>(null);
+  const syncAllRef = useRef<((opts?: { force?: boolean; auto?: boolean }) => Promise<AudrenLedgerState | null | undefined>) | null>(null);
   const liveBeforeRef = useRef<{ scope: string; ids: readonly string[] }>({ scope: "", ids: [] });
   // The guard message currently on screen, with the records it is about. It is removed the moment one of those
   // records is resolved or the news it points to was read, so it never contradicts a notice.
@@ -1568,7 +1569,7 @@ export function DemoExperience() {
     // in this tab refreshes at its own end.
     const ended = before.scope === scope && before.ids.some((id) => !live.includes(id));
     if (ended && !inRefresh && operationStartedAt.current === null) {
-      void syncAllRef.current?.({ force: true });
+      void syncAllRef.current?.({ force: true, auto: true });
       setClaimLookAttempt((n) => n + 1);
     }
   }, [cluster, walletId, listStores, setNotices, dropResolvedGuardMessage]);
@@ -1888,7 +1889,7 @@ export function DemoExperience() {
       if (swapLookups.current.wallet !== wallet) swapLookups.current = { wallet, spent: new Set() };
       const { read, lookForSwaps } = continueVaultScan(wallet, ledger, swapLookups.current.spent);
       publishVaultRead(ledger, read, lastSyncedAt);
-      if (lookForSwaps) void syncAllRef.current?.({ force: true });
+      if (lookForSwaps) void syncAllRef.current?.({ force: true, auto: true });
     }, 30);
     return () => window.clearTimeout(timer);
   }, [wallet, ledger, vaultScan, lastSyncedAt, publishVaultRead]);
@@ -1916,14 +1917,32 @@ export function DemoExperience() {
   const refreshWallet = useCallback((opts?: { force?: boolean }) => syncAllRef.current?.(opts) ?? Promise.resolve(null), []);
   const refreshShownCard = useCallback(() => refreshCardInfoRef.current?.() ?? Promise.resolve(), []);
 
+  /** The page as it is now, for what runs by itself: the last good read, if it is still what the page shows, and whether anything runs. */
+  const watched = useRef<{ pool: AudrenLedgerState["pool"] | null; balanceReady: boolean; busy: boolean }>({ pool: null, balanceReady: false, busy: false });
+  useEffect(() => {
+    watched.current = { pool: ledger?.pool ?? null, balanceReady: vaultBalanceReady, busy: syncing || Boolean(operationBusy) || mode !== "wallet" };
+  }, [ledger, vaultBalanceReady, syncing, operationBusy, mode]);
+  /** Whether the user waits for the refresh that is running. A newer one that takes its place answers them as well. */
+  const refreshAsked = useRef(false);
+  /** A refresh that started by itself failed. The watch tries again, also when the pool has not moved on. */
+  const refreshDue = useRef(false);
+
+  /** `auto`: nobody asked for it. If it fails while a good read is shown, that read stays, with its time and without an error. */
   const syncAll = useCallback(
-    async (opts?: { force?: boolean }) => {
+    async (opts?: { force?: boolean; auto?: boolean }) => {
       if (!modeResolved || mode === "sandbox" || balancePreview) return null;
       if (!opts?.force && mode === "permissions" && permissionsSubView === "verify") return null;
       const reqCluster = cluster;
       if (reqCluster !== activeClusterRef.current) return null;
       const { customMints: checkedMints, assetSnapshot: previous } = discoveryRef.current;
       const seq = ++syncSeqRef.current;
+      const quiet = Boolean(opts?.auto) && watched.current.balanceReady && !refreshAsked.current;
+      refreshAsked.current = !quiet;
+      const failQuietly = () => {
+        refreshDue.current = true;
+        return null;
+      };
+      const swapsBefore = { atMs: Date.now(), tickets: walletId ? loadPendingDefiTickets(walletRecords()) : [] };
       /** Another refresh, network or wallet took over: what this one still learns is not shown. */
       const superseded = () => seq !== syncSeqRef.current || !isActiveWallet();
       const closedBefore = new Set(closedSwapsRef.current);
@@ -1959,14 +1978,14 @@ export function DemoExperience() {
             programId: AUDREN.programId,
             epoch: 0,
           }).catch((error: unknown) => {
-            if (!superseded()) {
+            if (!superseded() && !quiet) {
               mintAdditions.accept(checkedMints, []);
               setSyncError(explainOperationError(error));
             }
             return null;
           }),
           syncLedger().catch((err: unknown) => {
-            if (!superseded()) {
+            if (!superseded() && !quiet) {
               if (err instanceof StaleLedgerError) {
                 // The balances already shown come from a newer state and stay as they are.
                 setStaleLedgerSeen(true);
@@ -2010,7 +2029,9 @@ export function DemoExperience() {
           await runFollowUps(refreshDeps, { cluster: reqCluster, walletId, records: walletRecords(), ledger: syncedLedger });
           readLists();
         }
-        if (!assets || superseded()) return null;
+        if (superseded()) return null;
+        if (quiet && (!assets || !syncedLedger || (previous.cluster === reqCluster && knowsLess(previous.assets, assets)))) return failQuietly();
+        if (!assets) return null;
         const finalAssets = assets;
         setAssetSnapshot({ cluster: reqCluster, owner: effectivePubkey, assets: finalAssets });
         mintAdditions.accept(checkedMints, finalAssets);
@@ -2028,10 +2049,12 @@ export function DemoExperience() {
             try {
               rec = readVaultNotes(wallet, syncedLedger);
             } catch {
+              if (quiet) return failQuietly();
               setSyncError("Couldn’t read this Vault’s notes. Retry sync before making a payment.");
               return null;
             }
             publishVaultRead(syncedLedger, rec);
+            refreshDue.current = false;
             setSyncError(null);
             // Silent seed-only Claim Link auto-discovery (fast view-tag prefilter; zero ML-KEM keygen on empty slots!)
             try {
@@ -2097,14 +2120,14 @@ export function DemoExperience() {
             .then((cardRes) => {
               if (superseded()) return;
               // A search that failed says nothing about the Cards: those already listed stay.
-              if (!cardRes.searched) return setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);
+              if (!cardRes.searched) throw new Error(CARDS_NOT_LOOKED_UP);
               setCardDiscoveryWarnings(cardRes.warnings);
               setDiscoveredActiveCards(cardRes.active);
               const { cards } = rememberCards(walletStore(), { cluster: reqCluster, programId: AUDREN.programId }, cardRes.active);
               setClosedCards(cards.filter((known) => !cardRes.active.some((open) => open.address === known.address)));
             })
             .catch(() => {
-              if (!superseded()) setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);
+              if (!superseded() && !quiet) setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);
             });
         } else {
           setDiscoveredActiveCards([]);
@@ -2114,7 +2137,7 @@ export function DemoExperience() {
           // Keyed by the connected public wallet address, which this session already shows to the RPC provider.
           const state = await readDirectoryState(rpc, { owner: effectivePubkey, keyId: wallet.keyId, programId: AUDREN.programId, cluster: reqCluster });
           if (superseded()) return;
-          setDirectoryState(state);
+          if (!quiet || state !== "unknown") setDirectoryState(state);
         }
 
         // A Direct Self-Pay session that did not finish: forget it once it is provably empty, else offer to recover it.
@@ -2173,15 +2196,17 @@ export function DemoExperience() {
         const liveSlot = BigInt(liveSlotNum);
         const surviving: PendingDefiTicketRecord[] = [];
         const seenTicketAddrs = new Set<string>();
+        let readAgain = false;
         const storeSwap = async (read: PendingDefiTicketRecord | null, found: PendingDefiTicketRecord) => {
-          const openedHere = () => recentlySpent(getRecordStore(), recordScope(reqCluster, walletId)).has(found.nf1Hex);
-          const kept = await refreshPendingDefiTicketLocked(walletRecords(), read, found, openedHere).catch(() => found);
+          const ended = () => swapEndedSince({ storage: getRecordStore(), scope: recordScope(reqCluster, walletId) }, swapsBefore, found);
+          const kept = await refreshPendingDefiTicketLocked(walletRecords(), read, found, ended).catch(() => found);
           if (kept) surviving.push(kept);
+          // Solana listed it as open, so whether it has ended is asked once more.
+          else if (found.status === "open") readAgain = true;
           seenTicketAddrs.add(found.ticketAddress);
         };
         const unsettled = liveRecordIds(getRecordStore(), recordScope(reqCluster, walletId));
         const decimalsOf = (ticket: PendingDefiTicketRecord) => finalAssets.find((a) => a.mint === ticket.srcMint)?.decimals;
-        let readAgain = false;
         for (const ticket of clusterTickets) {
           // The note a swap leaves proves that it is closed, whatever the listing says.
           const result = wallet ? swapResult(wallet, hexToBytes(ticket.defiNonceHex), notesNow) : null;
@@ -2192,7 +2217,8 @@ export function DemoExperience() {
           }
           const listed = onchainDiscoveredEscrows.find((e) => e.ticketAddress === ticket.ticketAddress);
           // While the payment that opens the escrow is unsettled, nothing is known about the swap. One that never
-          // opened loses its record with that payment, so whatever is left here did open.
+          // opened loses its record with that payment, so whatever is left here did open, unless the user discarded
+          // the record of that payment: such a swap is still only prepared, and its texts say so.
           if (!listed && openEscrows.ok && !unsettled.has(spendRecordId(ticket.nf1Hex)) && liveSlot > BigInt(ticket.expirySlot)) {
             if (syncedLedger && closedBefore.has(ticket.ticketAddress)) {
               await endSwap(ticket, null, undefined);
@@ -2201,7 +2227,7 @@ export function DemoExperience() {
             }
             // Closed, but the balance read above may be from before that: it is read once more first.
             closedSwapsRef.current.add(ticket.ticketAddress);
-            readAgain = syncedLedger !== null;
+            readAgain ||= syncedLedger !== null;
           }
           // A swap is called open only when this refresh saw its ticket. Of two attempts with the same note the ticket
           // on Solana says which one opened it.
@@ -2245,10 +2271,13 @@ export function DemoExperience() {
         }
         if (superseded()) return;
         setPendingDefiTickets(surviving);
-        if (readAgain) window.setTimeout(() => void syncAllRef.current?.({ force: true }), 0);
+        if (readAgain) window.setTimeout(() => void syncAllRef.current?.({ force: true, auto: true }), 0);
         return syncedLedger;
       } finally {
-        if (seq === syncSeqRef.current) setSyncing(false);
+        if (seq === syncSeqRef.current) {
+          refreshAsked.current = false;
+          setSyncing(false);
+        }
       }
     },
     [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, mintAdditions, wallet, walletId, walletStore, walletRecords, readLists, readNotices, settlementDeps, endSwap, publishVaultRead, syncLedger, slotClock,
@@ -2264,15 +2293,10 @@ export function DemoExperience() {
   // An RPC server that is busy usually answers a little later. One that refuses this list never does.
   useEffect(() => {
     if (syncing || failedSwapLookups === 0 || failedSwapLookups > SWAP_LOOKUP_RETRIES) return;
-    const timer = window.setTimeout(() => void syncAllRef.current?.({ force: true }), SWAP_LOOKUP_RETRY_MS * failedSwapLookups);
+    const timer = window.setTimeout(() => void syncAllRef.current?.({ force: true, auto: true }), SWAP_LOOKUP_RETRY_MS * failedSwapLookups);
     return () => window.clearTimeout(timer);
   }, [syncing, failedSwapLookups]);
 
-  /** The page as it is now, for the watch: what the pool showed at the last refresh, and whether anything runs. */
-  const watched = useRef<{ pool: AudrenLedgerState["pool"] | null; busy: boolean }>({ pool: null, busy: false });
-  useEffect(() => {
-    watched.current = { pool: ledger?.pool ?? null, busy: syncing || Boolean(operationBusy) || mode !== "wallet" };
-  }, [ledger, syncing, operationBusy, mode]);
   // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read. How it ended is
   // stored, which `readNotices` then shows. A new payment to this wallet shows after a refresh, which starts only when
   // the pool has moved on. Nothing is scheduled after this effect is torn down.
@@ -2284,7 +2308,7 @@ export function DemoExperience() {
         for (const slot of found.slots) slotClock.observe(Number(slot));
         dropResolvedGuardMessage(found.evidenceRead);
         // Only a full sync can attribute a spent note the short read could not.
-        if (found.needsFullLedger) void syncAllRef.current?.({ force: true });
+        if (found.needsFullLedger) void syncAllRef.current?.({ force: true, auto: true });
       },
       {
         allowed: () => !document.hidden && !watched.current.busy && watched.current.pool !== null,
@@ -2293,8 +2317,8 @@ export function DemoExperience() {
           const [account] = await rpc.getMultipleAccounts([maspPoolPda(AUDREN.programId, 0).address], "confirmed");
           if (!account || !shown) return false;
           const { nextSeq, nfCount } = parseMaspPool(account);
-          if (nextSeq <= shown.nextSeq && nfCount <= shown.nfCount) return true;
-          return (await syncAllRef.current?.()) !== null;
+          if (!refreshDue.current && nextSeq <= shown.nextSeq && nfCount <= shown.nfCount) return true;
+          return (await syncAllRef.current?.({ auto: true })) !== null;
         },
         onVisible: (fn) => {
           const changed = () => void (document.hidden || fn());
@@ -2330,7 +2354,7 @@ export function DemoExperience() {
       try {
         const slot = BigInt(await rpc.getSlot("confirmed"));
         const expired = pending.filter((t) => slot > BigInt(t.expirySlot));
-        if (expired.length > 0 && (await findClosedSwaps(expired)).length > 0) await syncAllRef.current?.({ force: true });
+        if (expired.length > 0 && (await findClosedSwaps(expired)).length > 0) await syncAllRef.current?.({ force: true, auto: true });
       } catch {
         // The next tick asks again.
       } finally {
@@ -4463,7 +4487,7 @@ export function DemoExperience() {
       }
       const grossAmount = parseStrictWebAmount(depositAmount, activeAsset.decimals);
       if (grossAmount <= 0n) throw new WalletDraftError("Enter an amount greater than 0.");
-      const accounts = await readDepositAccounts(ledger, activeAsset);
+      const accounts = await readDepositAccounts(await syncLedger(), activeAsset);
       if (grossAmount > accounts.maxDeposit) {
         const available = `${formatBalance(accounts.maxDeposit, activeAsset.decimals)} ${tokenLabel(activeAsset)} available`;
         const hasSplitTokenAccounts = !activeAsset.isNativeSol && activeAsset.publicBalance > activeAsset.canonicalPublicBalance;
@@ -6975,10 +6999,11 @@ export function DemoExperience() {
       const [open] = await discoverOpenDefiEscrows([hexToBytes(swap.nf1Hex)], rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" });
       const live = await syncLedger();
       if (!open) {
-        if (liveRecordIds(getRecordStore(), recordScope(cluster, walletId)).has(spendRecordId(swap.nf1Hex))) {
+        const result = swapResult(wallet, hexToBytes(swap.defiNonceHex), readVaultNotes(wallet, live).notes);
+        const unsettled = liveRecordIds(getRecordStore(), recordScope(cluster, walletId)).has(spendRecordId(swap.nf1Hex));
+        if (!result && (unsettled || swap.status === "prepared")) {
           return showDraftError(`Solana does not show this ${swap.srcSymbol} → ${swap.dstSymbol} swap open yet, so there is nothing to cancel. The wallet keeps checking and tells you how it ended.`);
         }
-        const result = swapResult(wallet, hexToBytes(swap.defiNonceHex), readVaultNotes(wallet, live).notes);
         await endSwap(swap, result, assetsWithShielded.find((a) => a.mint === swap.srcMint)?.decimals);
         return void (await pointToNotices());
       }
@@ -7629,7 +7654,8 @@ export function DemoExperience() {
   // A payment that another notice is about, a swap or a record that can no longer be judged, is not listed twice.
   const toldElsewhere = new Set([...unjudgeable, ...pendingDefiTickets.map((t) => ({ nfHex: t.nf1Hex }))].map((r) => spendRecordId(r.nfHex)));
   const openNotices = notices.open.filter((n) => !toldElsewhere.has(n.id));
-  const received = receivedSince(allVaultNotes, receivedRead);
+  // Reading the notice counts for everything up to the last note of the pool, so it waits until all of that was searched.
+  const received = vaultScan?.complete ? receivedSince(allVaultNotes, receivedRead) : [];
   const receivedAmount = (assetId: RecoveredNote["assetId"], amount: bigint) => {
     const asset = noteAssets.get(assetId);
     return asset ? `${formatBalance(amount, asset.decimals)} ${tokenLabel(asset)}` : null;
@@ -7959,6 +7985,8 @@ export function DemoExperience() {
                 disabled={syncing || Boolean(opBusy)}
                 onClick={() => {
                   resetLedgerFloor(getVaultStorage(), cluster, AUDREN.programId, 0);
+                  forgetReceivedRead(walletRecords(), cluster);
+                  readLists();
                   staleRetryRef.current.attempts = 0;
                   setStaleLedgerSeen(false);
                   setOpError(null);
@@ -9666,10 +9694,11 @@ export function DemoExperience() {
                             live === "claimable" ? "Outstanding"
                               : live === "claimed" || item.status === "claimed" ? "Claimed"
                               : item.status === "pending" ? "Waiting for its payment"
+                              : item.status === "unknown" ? "Payment not confirmed"
                               : live ? "Not seen on Solana yet"
                               : "Not checked yet";
                           const isStillClaimable = live === "claimable";
-                          const isFunded = isStillClaimable || claimLinkIsFunded(item);
+                          const isFunded = isStillClaimable || live === "claimed" || claimLinkIsFunded(item);
                           const needsArchiveConfirm = live !== "claimed" && item.status !== "claimed";
                           return (
                             <div key={item.link} style={{ padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5 }}>
@@ -9684,7 +9713,7 @@ export function DemoExperience() {
                               {isFunded ? (
                                 <code style={{ display: "block", wordBreak: "break-all", marginTop: 4, fontSize: 11.5 }}>{item.link}</code>
                               ) : (
-                                <div style={{ marginTop: 4, color: "var(--muted)" }}>The link appears here once its payment is on Solana.</div>
+                                <div style={{ marginTop: 4, color: "var(--muted)" }}>{hiddenClaimLinkText(item)}</div>
                               )}
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
                                 {isFunded && (
@@ -9788,7 +9817,7 @@ export function DemoExperience() {
                               {claimLinkIsFunded(item) ? (
                                 <code style={{ display: "block", wordBreak: "break-all", marginTop: 4, fontSize: 11, color: "var(--muted)" }}>{item.link}</code>
                               ) : (
-                                <div style={{ marginTop: 4, color: "var(--muted)" }}>The link appears here once its payment is on Solana.</div>
+                                <div style={{ marginTop: 4, color: "var(--muted)" }}>{hiddenClaimLinkText(item)}</div>
                               )}
                             </div>
                           ))}

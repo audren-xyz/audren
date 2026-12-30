@@ -1611,7 +1611,8 @@ export function reserveCardTapFloor(
   }
 }
 
-export type BearerLinkStatus = "outstanding" | "pending" | "claimed";
+/** "unknown": the wallet no longer follows the payment into the link and never saw it on Solana. */
+export type BearerLinkStatus = "outstanding" | "pending" | "unknown" | "claimed";
 
 export interface SavedBearerLinkRecord {
   link: string;
@@ -1626,7 +1627,13 @@ export interface SavedBearerLinkRecord {
 }
 
 /** Until its payment is on Solana a link is worth nothing, and a payment that never leaves frees it for reuse, so it is not shown. */
-export const claimLinkIsFunded = (record: Pick<SavedBearerLinkRecord, "status">): boolean => record.status !== "pending";
+export const claimLinkIsFunded = (record: Pick<SavedBearerLinkRecord, "status">): boolean => record.status !== "pending" && record.status !== "unknown";
+
+/** What stands in the place of a link that is not shown. */
+export const hiddenClaimLinkText = (record: Pick<SavedBearerLinkRecord, "status">): string =>
+  record.status === "unknown"
+    ? "The wallet does not know whether the payment into this link went through. The link appears here if Solana shows it."
+    : "The link appears here once its payment is on Solana.";
 
 export function isSavedBearerLink(value: unknown): value is SavedBearerLinkRecord {
   const r = value as SavedBearerLinkRecord | null;
@@ -1840,20 +1847,33 @@ export const upsertPendingDefiTicketLocked = (storage: ListStore | null, record:
 
 /**
  * Stores what a refresh found out about a swap, unless its record changed or went away since the refresh read it
- * (`read`; null for a swap it found on Solana alone). A swap this browser opened has a record until it ends, so without
- * one it ended while the refresh waited for Solana. Returns the record that holds now, or null when the swap has ended.
+ * (`read`; null for a swap it found on Solana alone). `ended` tells of one without a record whether it ended while the
+ * refresh waited for Solana. Returns the record that holds now, or null when the swap has ended.
  */
 export const refreshPendingDefiTicketLocked = (
   storage: ListStore | null,
   read: PendingDefiTicketRecord | null,
   found: PendingDefiTicketRecord,
-  openedHere: () => boolean,
+  ended: () => boolean,
 ): Promise<PendingDefiTicketRecord | null> =>
   runExclusive(DEFI_TICKETS_LOCK, () => {
     const stored = loadPendingDefiTickets(storage).find((r) => sameTicket(r, found)) ?? null;
-    if (JSON.stringify(stored) !== JSON.stringify(read) || (!stored && openedHere())) return stored;
+    if (JSON.stringify(stored) !== JSON.stringify(read) || (!stored && ended())) return stored;
     if (JSON.stringify(found) !== JSON.stringify(read)) upsertPendingDefiTicket(storage, found);
     return found;
+  });
+
+/**
+ * Notes which attempt opened the escrow of a swap. Of two attempts with the same note the record is that of the later
+ * one, and it would go with the later one.
+ */
+export const markSwapOpenedLocked = (
+  storage: ListStore | null,
+  opened: Pick<PendingDefiTicketRecord, "cluster" | "ticketAddress" | "defiNonceHex">,
+): Promise<void> =>
+  runExclusive(DEFI_TICKETS_LOCK, () => {
+    const stored = loadPendingDefiTickets(storage).find((r) => sameTicket(r, opened));
+    if (stored && stored.status !== "open") upsertPendingDefiTicket(storage, { ...stored, defiNonceHex: opened.defiNonceHex, status: "submitted" });
   });
 
 /**

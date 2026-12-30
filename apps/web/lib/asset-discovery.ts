@@ -182,6 +182,12 @@ export function assetsForWallet(snapshot: AssetSnapshot, connected: string | nul
   }));
 }
 
+const partlyRead = (a: DiscoveredAsset): boolean => Boolean(a.balanceUnavailable || a.detailsUnavailable || a.transferFeeEpochUnknown);
+
+/** Whether a token that was read completely before could be read only in part now. */
+export const knowsLess = (before: readonly DiscoveredAsset[], now: readonly DiscoveredAsset[]): boolean =>
+  now.some((a) => partlyRead(a) && before.some((b) => b.assetKey === a.assetKey && !partlyRead(b)));
+
 const CONTRADICTED_MINT_REASON =
   "The Solana RPC reports other decimals or another token program for this mint than the ones it is known to have, so an amount could be wrong by a large factor. Your funds are not affected. Reload the page, or use another RPC provider if this stays.";
 

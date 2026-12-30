@@ -14,7 +14,7 @@ import {
 import { assetVaultData } from "./helpers/accounts.mjs";
 import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
-const { NATIVE_SOL_ASSET_KEY, assetIdOf, assetRef, assetsByNoteId, discoverDynamicAssets, tokenLabel } = await loadLib("asset-discovery");
+const { NATIVE_SOL_ASSET_KEY, assetIdOf, assetRef, assetsByNoteId, discoverDynamicAssets, knowsLess, tokenLabel } = await loadLib("asset-discovery");
 
 const PID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 const FAKE_USDC = base58Encode(new Uint8Array(32).fill(21));
@@ -72,6 +72,27 @@ function metaplex(name, symbol) {
   d.set(s, 73 + n.length);
   return d;
 }
+
+test("A refresh that could read a token only in part is told apart from one that read all of them", async () => {
+  const OWNER = base58Encode(new Uint8Array(32).fill(23));
+  const down = async () => { throw new Error("HTTP 503"); };
+  const read = async (over = {}, previous) =>
+    await discoverDynamicAssets({ rpc: { ...fakeRpc(), ...over }, cluster: "mainnet-beta", walletAddress: OWNER, previous, programId: PID });
+  const before = await read();
+  const snapshot = { cluster: "mainnet-beta", owner: OWNER, assets: before };
+  assert.equal(knowsLess(before, await read({}, snapshot)), false);
+  assert.equal(knowsLess([], await read({ call: down })), false, "the first read shows what it can");
+  for (const name of ["getBalance", "call", "getMultipleAccountsRich"]) {
+    const now = await read({ [name]: down }, snapshot);
+    assert.equal(knowsLess(before, now), true, name);
+    // An RPC that never answers this keeps nothing back.
+    assert.equal(knowsLess(now, now), false, name);
+  }
+  // Anyone can register a token whose mint nobody can read. It does not stop the refresh.
+  const broken = { ...before[0], assetKey: "new", detailsUnavailable: true };
+  assert.equal(knowsLess(before, [...before, broken]), false);
+  assert.equal(knowsLess(before, before.map((a, i) => (i === 1 ? { ...a, transferFeeEpochUnknown: true } : a))), true, "its fee blocks payments");
+});
 
 function fakeRpc() {
   const accounts = new Map([

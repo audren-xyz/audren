@@ -4,10 +4,11 @@ import { AudrenWallet, INV_REF_LEN, createPaymentReceipt, digestFromBytes } from
 import { loadLib, memoryStorage, readSource } from "./helpers/load-lib.mjs";
 
 const { forgottenClaimLinks, runFollowUps } = await loadLib("follow-ups");
-const { announceOutcome, discardInDoubtSpends, loadInDoubtSpends, loadOutcomes, markNewsRead, reconcileInDoubtSpends, recordScope, relayAndSettleSpend, spendIntentKey } = await loadLib("settlement");
+const { announceOutcome, discardInDoubtSpends, loadInDoubtSpends, loadOutcomes, markNewsRead, reconcileInDoubtSpends, recordLists, recordScope, relayAndSettleSpend, spendIntentKey } = await loadLib("settlement");
 const { loadContactSalts, loadContacts } = await loadLib("contact-channels");
 const { loadOutgoingReceipts } = await loadLib("outgoing-records");
-const { loadBearerLinks, loadPendingDefiTickets, mutateBearerLinksLocked, reserveNextBearerLinkIndexLocked, upsertPendingDefiTicket } = await loadLib("withdrawal-plan");
+const { swapEndedSince } = await loadLib("swap-check");
+const { claimLinkIsFunded, hiddenClaimLinkText, loadBearerLinks, loadPendingDefiTickets, mutateBearerLinksLocked, refreshPendingDefiTicketLocked, removePendingDefiTicketLocked, reserveNextBearerLinkIndexLocked, upsertPendingDefiTicket } = await loadLib("withdrawal-plan");
 const { walletRecordStore } = await loadLib("wallet-scope");
 
 const WALLET_ID = "aa".repeat(32);
@@ -115,7 +116,12 @@ test("A payment the user stops watching can still land, so its claim link and it
   const p = await openPayment();
   await discardInDoubtSpends(p.deps, [NF]);
   await p.run(null);
-  assert.deepEqual(p.left(), { contacts: [], salts: [], receipts: [], links: ["outstanding"], swaps: 1 });
+  assert.deepEqual(p.left(), { contacts: [], salts: [], receipts: [], links: ["unknown"], swaps: 1 });
+  assert.equal(claimLinkIsFunded(loadBearerLinks(p.records)[0]), false, "nobody knows whether there is anything in it");
+  assert.match(hiddenClaimLinkText(loadBearerLinks(p.records)[0]), /does not know whether the payment into this link went through/);
+  assert.match(hiddenClaimLinkText(LINK), /^The link appears here once its payment is on Solana\.$/);
+  assert.equal(loadPendingDefiTickets(p.records)[0].status, "prepared", "nobody knows whether the swap opened");
+  assert.deepEqual([...forgottenClaimLinks(p.deps, loadBearerLinks(p.records), { cluster: "devnet", nowMs: LINK.createdAtMs + 90 * 60_000 })], []);
   assert.deepEqual(loadOutcomes(p.deps.storage, SCOPE), []);
   const next = await reserveNextBearerLinkIndexLocked(p.records, {
     cluster: "devnet",
@@ -124,6 +130,66 @@ test("A payment the user stops watching can still land, so its claim link and it
     buildForIndex: (index) => ({ payload: null, record: { ...LINK, link: `audb1-${index}` } }),
   });
   assert.equal(next.linkIndex, 5n, "a second payment into link 4 would go to whoever holds that link");
+});
+
+/** What a refresh does with a swap that Solana lists. `before`: what was stored, and when, as the refresh began. */
+const refreshSwap = (p, before, found) =>
+  refreshPendingDefiTicketLocked(p.records, loadPendingDefiTickets(p.records).find((t) => t.ticketAddress === found.ticketAddress) ?? null, found, () => swapEndedSince(p.deps, before, found));
+const refreshBegins = (p) => ({ atMs: Date.now(), tickets: loadPendingDefiTickets(p.records) });
+const settle = () => new Promise((r) => setTimeout(r, 3));
+
+test("A swap that is open on Solana is shown, whichever of its attempts opened it and whatever became of its record", async () => {
+  const p = await openPayment();
+  // The first attempt got no answer. The same swap is started again from the same note, and then the first one lands.
+  const second = { ...TICKET, defiNonceHex: "22".repeat(12) };
+  let t = 0;
+  const again = await relayAndSettleSpend({ ...p.deps, now: Date.now, sleep: async (ms) => void (t += ms) }, {
+    assertFeeAllowed: () => {}, nullifiersHex: [NF], recipientIds: ["bob"], outputCommitmentsHex: ["0d".repeat(32)], sinceNfCount: 0, sinceNextSeq: 0,
+    intentKey: spendIntentKey({ kind: "send", assetMint: "SOL", amountAtomic: 5n, recipient: "bob" }), validUntilSlot: 700n, label: "Private payment of 5 SOL",
+    viaGateway: false, signerBound: true, describeFailure: (e) => e.message,
+    followUps: [{ kind: "swap", cluster: "devnet", ticketAddress: "ticket", defiNonceHex: second.defiNonceHex }],
+    send: async (handOff) => {
+      await handOff.leaving();
+      upsertPendingDefiTicket(p.records, second);
+      await handOff.settling({ signature: "second", lastValidBlockHeight: 200n });
+      Object.assign(p.solana, { spent: true, landed: true });
+      throw new Error("RPC timeout");
+    },
+  });
+  assert.equal(again.outcome, "earlier_landed");
+  await p.run(null);
+  const [kept] = loadPendingDefiTickets(p.records);
+  assert.deepEqual([kept?.defiNonceHex, kept?.status], [TICKET.defiNonceHex, "submitted"], "the record is that of the attempt that opened it");
+
+  // The list of swaps was damaged or cleared. The note was used here, long before this refresh.
+  for (const t of loadPendingDefiTickets(p.records)) await removePendingDefiTicketLocked(p.records, t);
+  await settle();
+  const open = { ...TICKET, status: "open" };
+  assert.deepEqual(await refreshSwap(p, refreshBegins(p), open), open);
+  assert.deepEqual(loadPendingDefiTickets(p.records), [open]);
+});
+
+test("A swap that ended while a refresh ran is not brought back by it", async () => {
+  // Another tab opens the swap and ends it, both between the two reads of this refresh.
+  const p = await openPayment();
+  for (const t of loadPendingDefiTickets(p.records)) await removePendingDefiTicketLocked(p.records, t);
+  const open = { ...TICKET, status: "open" };
+  const before = refreshBegins(p);
+  await settle();
+  Object.assign(p.solana, { spent: true, landed: true });
+  await reconcileInDoubtSpends({ ...p.deps, now: Date.now }, null, { background: true });
+  await p.run(null);
+  assert.equal(await refreshSwap(p, before, open), null);
+  // One that had a record when the refresh began ended since, whenever its note was used.
+  await settle();
+  assert.equal(await refreshSwap(p, { atMs: Date.now(), tickets: [open] }, open), null);
+  assert.deepEqual(loadPendingDefiTickets(p.records), []);
+  // With the next refresh Solana has the last word again, also when the clock was set back meanwhile.
+  assert.deepEqual(await refreshSwap(p, refreshBegins(p), open), open);
+  await removePendingDefiTicketLocked(p.records, open);
+  p.deps.storage.setItem(recordLists(SCOPE)[2].key, JSON.stringify(loadOutcomes(p.deps.storage, SCOPE).map((o) => ({ ...o, atMs: Date.now() + 3_600_000 }))));
+  assert.equal(loadOutcomes(p.deps.storage, SCOPE).length, 1);
+  assert.deepEqual(await refreshSwap(p, refreshBegins(p), open), open);
 });
 
 test("A receipt that another tab stored first gets the transaction from the page that sent it", async () => {
@@ -181,5 +247,5 @@ test("Every payment hands over what it leaves behind before it goes out", () => 
   assert.match(body("handleExecutePrivateSwap"), /followUps: \[\{ kind: "swap",/);
   // They are carried out by every refresh, whoever made the payment, and before a newer refresh can cut this one short.
   const sync = wallet.slice(wallet.indexOf("const syncAll = useCallback("));
-  assert.ok(sync.indexOf("await runFollowUps(") > 0 && sync.indexOf("await runFollowUps(") < sync.indexOf("if (!assets || superseded()) return null;"));
+  assert.ok(sync.indexOf("await runFollowUps(") > 0 && sync.indexOf("await runFollowUps(") < sync.indexOf("if (superseded()) return null;"));
 });

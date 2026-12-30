@@ -4,6 +4,8 @@ import { loadOutgoingReceipts, saveOutgoingReceipts, type SavedOutgoingReceiptRe
 import { PROOF_LIFE_MS, loadInDoubtSpends, loadOutcomes, markFollowUpDone, type FollowUpTask, type PaymentOutcome, type SettlementDeps } from "./settlement";
 import type { ListStore } from "./stored-list";
 import {
+  claimLinkIsFunded,
+  markSwapOpenedLocked,
   mutateBearerLinksLocked,
   removePendingDefiTicketLocked,
   type PendingDefiTicketRecord,
@@ -54,13 +56,14 @@ async function carryOut(deps: Pick<SettlementDeps, "storage">, ctx: FollowUpCont
       await mutateBearerLinksLocked(ctx.records, (links) => {
         const known = links.find((l) => l.link === f.link.link);
         // Only a link whose funding is still open changes: a scan of the pool may already know more.
-        if (known && known.status !== "pending") return links;
+        if (known && claimLinkIsFunded(known)) return links;
         const others = links.filter((l) => l !== known);
-        return landed === false ? others : [{ ...f.link, status: "outstanding" }, ...others];
+        return landed === false ? others : [{ ...f.link, status: landed ? "outstanding" : "unknown" }, ...others];
       });
       return true;
     case "swap":
       if (landed === false) await removePendingDefiTicketLocked(ctx.records, f);
+      else if (landed) await markSwapOpenedLocked(ctx.records, f);
       return true;
   }
 }

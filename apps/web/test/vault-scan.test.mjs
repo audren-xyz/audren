@@ -73,7 +73,7 @@ test("A spent note that a later step finds has its unfinished swap looked up, on
   assert.equal(continueVaultScan(wallet, ledger, lookedUp).lookForSwaps, false, "not a second time");
 
   const src = readSource("components/DemoExperience.tsx");
-  assert.match(src, /continueVaultScan\(wallet, ledger, swapLookups\.current\.spent\);[\s\S]{0,120}if \(lookForSwaps\) void syncAllRef\.current\?\.\(\{ force: true \}\);/);
+  assert.match(src, /continueVaultScan\(wallet, ledger, swapLookups\.current\.spent\);[\s\S]{0,120}if \(lookForSwaps\) void syncAllRef\.current\?\.\(\{ force: true, auto: true \}\);/);
   assert.match(src, /const notesNow = wallet && syncedLedger \? readVaultNotes\(wallet, syncedLedger\)\.notes : \[\];/);
   assert.match(src, /const spentNotesForDefi = syncedLedger \? spentVaultNotes\(notesNow, syncedLedger\) : \[\];/);
 });

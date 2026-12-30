@@ -101,6 +101,11 @@ test("What came back from a swap is named as it arrived, not as it was sent", ()
   assert.equal(closedSwapText(swap, { outcome: "completed", amount: 5n }, 6), "Your FEE → USDC swap completed. The USDC is in your Vault.");
   assert.match(closedSwapText(swap, { outcome: "returned", amount: 98_010_000n }, undefined), /Your FEE is back in your Vault\.$/, "without the decimals no amount is made up");
   assert.match(closedSwapText(swap, null, 6), /is closed\. Your balance shows the USDC if it completed, or your FEE if not\.$/);
+  // Its record was discarded, and Solana never showed it.
+  const unseen = closedSwapText({ ...swap, status: "prepared" }, null, 6);
+  assert.match(unseen, /^Your FEE → USDC swap has expired\. The wallet never saw it open on Solana/);
+  assert.doesNotMatch(unseen, /closed|completed/);
+  assert.match(closedSwapText({ ...swap, status: "prepared" }, { outcome: "completed", amount: 5n }, 6), /swap completed/, "what the Vault shows comes first");
   const handler = readSource("components/DemoExperience.tsx").match(/async function handleExecutePrivateSwap[\s\S]*?\n  \}\n/)[0];
   assert.match(handler, /returnedText\(tokenLabel\(activeAsset\), result\.amount, activeAsset\.decimals\)/);
 });
@@ -111,6 +116,10 @@ test("The notice about a swap says its escrow holds the funds only when Solana s
     for (const unsettled of [true, false]) assert.doesNotMatch(swapNoticeText({ status }, unsettled), /holds the funds/);
     assert.match(swapNoticeText({ status }, true), /If the swap never opens, its funds have not moved\.$/);
   }
+  assert.match(swapNoticeText({ status: "submitted" }, false), /^took the funds of this swap/);
+  const unknown = swapNoticeText({ status: "prepared" }, false);
+  assert.match(unknown, /^may not have opened/, "nobody watches the payment that opens it any more");
+  assert.doesNotMatch(unknown, /took the funds|have not moved/);
   assert.match(swapNoticeText({ status: "open", failure: "The price moved." }, false), /What stopped it: The price moved\.$/);
 });
 
@@ -329,4 +338,12 @@ test("A swap that fails is cancelled in the same session, tried again without it
   const cancel = between("async function handleCancelSwap(", "// TAB 6: PUBLIC WITHDRAWAL");
   assert.match(cancel, /wallet\.ticketCancelKey\(open\.ticket\)/);
   assert.doesNotMatch(cancel, /expirySlot|getSlot/, "nothing waits for the expiry");
+});
+
+test("Cancel does not end a swap that the wallet never saw open", () => {
+  const wallet = readSource("components/DemoExperience.tsx");
+  const cancel = wallet.slice(wallet.indexOf("async function handleCancelSwap("), wallet.indexOf("async function handleWithdrawOrExit("));
+  // What the swap left in the Vault comes first: that ends it, whatever its record says.
+  assert.match(cancel, /if \(!result && \(unsettled \|\| swap\.status === "prepared"\)\) \{\n\s+return showDraftError\(/);
+  assert.ok(cancel.indexOf("const result = swapResult(") < cancel.indexOf("if (!result && (unsettled") && cancel.indexOf("if (!result && (unsettled") < cancel.indexOf("await endSwap("));
 });
