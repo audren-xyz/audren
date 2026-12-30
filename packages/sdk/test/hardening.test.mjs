@@ -605,7 +605,7 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
   assert.equal(cold150.links.length, 1);
   assert.equal(warm150.nextUnusedIndex, cold150.nextUnusedIndex);
 
-  // Partial-window fixture: certify index 0 empty -> fund index 0 -> scan startIndex=1, maxScan=1 -> scan startIndex=0!
+  // Partial-window fixture: certify index 0 empty -> fund index 0 -> scan startIndex=1 -> scan startIndex=0!
   const sb0 = sealBearerFundingMemo(link0.wallet, 9_000n, asset, new Uint8Array(12).fill(1));
   const ledgerWith0 = AudrenLedgerState.fromGmaVerified(
     buildMockLedgerAccounts({
@@ -617,7 +617,7 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
       mails: [],
     }),
   );
-  scanSenderBearerLinks(masterSeed, ledgerWith0, { cluster: "mainnet-beta", startIndex: 1n, maxScan: 1 });
+  scanSenderBearerLinks(masterSeed, ledgerWith0, { cluster: "mainnet-beta", startIndex: 1n, gapLimit: 1 });
   const found0 = scanSenderBearerLinks(masterSeed, ledgerWith0, { cluster: "mainnet-beta", startIndex: 0n, gapLimit: 5 });
   assert.equal(found0.links.length, 1);
   assert.equal(found0.links[0].linkIndex, 0n);

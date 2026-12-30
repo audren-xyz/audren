@@ -8,6 +8,8 @@
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  ASSET_KIND,
+  CARD_FLAGS,
   CARD_HINT_LEN,
   CARD_MAX_TAPS,
   CARD_PROOF_LEN,
@@ -18,11 +20,12 @@ import {
   WOTS_N,
   WOTS_SIG_LEN,
 } from "./constants.js";
-import { TimeSlice } from "./internal.js";
+import { TimeSlice, checkCardPayment, checkCardSwap } from "./internal.js";
 import {
   base58Encode,
   bytesEqual,
   bytesToHex,
+  cardAtaPda,
   cardPda as deriveCardPda,
   clusterId,
   pubkeyBytes,
@@ -49,8 +52,14 @@ const CARD_NUMBER_LEN = 8;
 /** Bounded retries inside `signTapPersisted` / `signSwapPersisted` if `advanceMinTap` races with persistence. */
 const MAX_SIGN_FLOOR_RETRIES = 4;
 
+const isCardAssetKind = (kind: number): boolean =>
+  kind === ASSET_KIND.NATIVE_SOL || kind === ASSET_KIND.SPL_TOKEN || kind === ASSET_KIND.TOKEN_2022;
+
 function canonicalCardMintBytes(assetKind: number, mintKey: string | Uint8Array): Uint8Array {
-  return assetKind === 0 ? ZERO32 : pubkeyBytes(mintKey);
+  if (!isCardAssetKind(assetKind)) {
+    throw new RangeError(`assetKind of a card must be ASSET_KIND.NATIVE_SOL, SPL_TOKEN or TOKEN_2022, got ${assetKind}`);
+  }
+  return assetKind === ASSET_KIND.NATIVE_SOL ? ZERO32 : pubkeyBytes(mintKey);
 }
 
 /** What a Card was opened with. All of it is part of the Card's address and of everything the Card signs. */
@@ -59,6 +68,7 @@ export interface CardTerms {
   programId?: string;
   /** The cluster the Card is on. A Card with the same number on another cluster has other keys and another address. */
   cluster: ClusterRef;
+  /** `ASSET_KIND.NATIVE_SOL`, `SPL_TOKEN` or `TOKEN_2022`. */
   assetKind: number;
   mintKey: string | Uint8Array;
   /** The Solana account a lost Card pays back to, for good. */
@@ -297,7 +307,8 @@ export function verifyCardSig(params: {
   leafIdx: number;
   expirySlot: bigint;
   recipient: string | Uint8Array;
-  relayer: string | Uint8Array;
+  /** As it was signed (`signTapPersisted`): the account that receives the fee, the bound payer, or left out. */
+  relayer?: string | Uint8Array;
   amount: bigint;
   fee: bigint;
   flags: number;
@@ -313,7 +324,7 @@ export function verifyCardSig(params: {
     params.expirySlot,
     rand16,
     pubkeyBytes(params.recipient),
-    pubkeyBytes(params.relayer),
+    pubkeyBytes(params.relayer ?? ZERO32),
     params.amount,
     params.fee,
     params.flags,
@@ -363,7 +374,8 @@ export function verifyCardSwapSig(params: {
   expirySlot: bigint;
   dstAta: string | Uint8Array;
   routerProg: string | Uint8Array;
-  boundPayer: string | Uint8Array;
+  /** As it was signed (`signSwapPersisted`): the bound payer, or left out. */
+  boundPayer?: string | Uint8Array;
   maxIn: bigint;
   minOut: bigint;
   flags: number;
@@ -382,7 +394,7 @@ export function verifyCardSwapSig(params: {
     rand16,
     pubkeyBytes(params.dstAta),
     pubkeyBytes(params.routerProg),
-    pubkeyBytes(params.boundPayer),
+    pubkeyBytes(params.boundPayer ?? ZERO32),
     params.maxIn,
     params.minOut,
     params.flags,
@@ -465,7 +477,7 @@ export async function matchCardAccountToMasterSeed(
   ownConfigHashes: Map<string, Uint8Array> = new Map(),
 ): Promise<{ cardNumber: bigint; cardSeed: Uint8Array; recoverySeed: Uint8Array; nonce32: Uint8Array } | null> {
   const cardNumber = openCardHint(masterSeed32, parsedCard.cardId, parsedCard.hint);
-  if (cardNumber === null) return null;
+  if (cardNumber === null || !isCardAssetKind(parsedCard.assetKind)) return null;
   const terms: CardTerms = {
     programId: scope.programId,
     cluster: scope.cluster,
@@ -654,13 +666,22 @@ export class PqSpendingCard {
     );
   }
 
-  /** Signs a payment (`0x0F CardPay`), the same one always alike. `persistNextTap` must have saved the new counter for good when it resolves. */
+  /**
+   * Signs a payment (`0x0F CardPay`), the same one always alike. `persistNextTap` must have saved the new counter for good
+   * when it resolves. A payment that the program would refuse whatever happens is refused here, before it uses up a tap.
+   */
   signTapPersisted(params: {
     leafIdx?: number;
     recipient: string | Uint8Array;
-    relayer: string | Uint8Array;
+    /**
+     * Whom the signature names besides the recipient. With a fee: the account that receives it (`feeDest` of the gateway's
+     * quote; for a token card a token account, not the gateway's wallet). Without a fee and with `CARD_FLAGS.BIND_PAYER`: the
+     * payer, and nobody else can then send the payment. Otherwise leave it out: anyone may send the payment.
+     */
+    relayer?: string | Uint8Array;
     amount: bigint;
     fee: bigint;
+    /** `CARD_FLAGS.CLOSE_CARD`, `CARD_FLAGS.BIND_PAYER` (only without a fee), both, or `0`. */
     flags: number;
     expirySlot: bigint;
     persistNextTap: (newNextTap: number) => void | Promise<void>;
@@ -669,18 +690,16 @@ export class PqSpendingCard {
       // Everything is checked before a tap key is taken out of use.
       const { amount, fee, flags, expirySlot } = params;
       const recipient = pubkeyBytes(params.recipient);
-      const relayer = pubkeyBytes(params.relayer);
-      if (!Number.isInteger(flags) || flags < 0 || flags > 0xff) {
-        throw new RangeError(`Card flags out of u8 range: ${flags}`);
+      const relayer = pubkeyBytes(params.relayer ?? ZERO32);
+      checkCardPayment({ flags, amount, fee });
+      if (isZero(recipient)) throw new RangeError("recipient is missing: the account that gets the money. Nothing was signed.");
+      if (fee > 0n && isZero(relayer)) {
+        throw new RangeError("relayer is missing: with a fee it is the account that receives the fee, `feeDest` of the gateway's quote. Nothing was signed.");
       }
-      if (amount < 0n || amount > MAX_U64 || fee < 0n || fee > MAX_U64 || amount + fee > MAX_U64) {
-        throw new RangeError("Card tap amount and fee must be valid u64 values whose sum does not overflow u64");
-      }
-      if (fee > 0n && (flags & 0x02) !== 0) {
-        throw new RangeError("Card tap cannot combine CARD_FLAGS.BIND_PAYER (0x02) with fee > 0");
-      }
-      if (amount === 0n && fee === 0n && (flags & 0x01) === 0) {
-        throw new RangeError("Non-closing Card tap requires amount > 0 or fee > 0");
+      if (fee === 0n) checkBoundPayer("relayer", relayer, flags);
+      const own = [this.address, cardAtaPda(this.terms.programId!, this.address).address];
+      if ((amount > 0n && own.includes(base58Encode(recipient))) || (fee > 0n && own.includes(base58Encode(relayer)))) {
+        throw new RangeError("A card cannot pay the card itself. Pass the account of the person who gets the money. Nothing was signed.");
       }
       if (expirySlot < 0n || expirySlot > MAX_U64) {
         throw new RangeError("Card tap expirySlot must be a valid u64");
@@ -694,12 +713,17 @@ export class PqSpendingCard {
     });
   }
 
-  /** Signs a swap (`0x12 CardSwap`), the same one always alike. `persistNextTap` must have saved the new counter for good when it resolves. */
+  /**
+   * Signs a swap (`0x12 CardSwap`), the same one always alike. `persistNextTap` must have saved the new counter for good when
+   * it resolves. A swap that the program would refuse whatever happens is refused here, before it uses up a tap.
+   */
   signSwapPersisted(params: {
     leafIdx?: number;
+    /** The token account that gets the output. With `CARD_FLAGS.RE_SHIELD`: what `computeCardSwapReshieldDst` returns. */
     dstAta: string | Uint8Array;
     routerProg: string | Uint8Array;
-    boundPayer: string | Uint8Array;
+    /** With `CARD_FLAGS.BIND_PAYER`: the payer, and nobody else can then send the swap. Otherwise leave it out. */
+    boundPayer?: string | Uint8Array;
     maxIn: bigint;
     minOut: bigint;
     flags: number;
@@ -713,15 +737,14 @@ export class PqSpendingCard {
       const { maxIn, minOut, flags, expirySlot } = params;
       const dstAta = pubkeyBytes(params.dstAta);
       const routerProg = pubkeyBytes(params.routerProg);
-      const boundPayer = pubkeyBytes(params.boundPayer);
+      const boundPayer = pubkeyBytes(params.boundPayer ?? ZERO32);
       const routerIxHash = params.routerIxHash.slice();
       const routerAccsHash = params.routerAccsHash.slice();
-      if (!Number.isInteger(flags) || (flags & ~0x07) !== 0) {
-        throw new RangeError(`Card swap flags out of supported bitmask (0x00..0x07): ${flags}`);
+      checkCardSwap({ flags, maxIn, minOut });
+      if (this.terms.assetKind === ASSET_KIND.NATIVE_SOL) {
+        throw new RangeError("A SOL card cannot swap; only a card that holds a token can. Nothing was signed.");
       }
-      if (maxIn <= 0n || maxIn > MAX_U64 || minOut <= 0n || minOut > MAX_U64) {
-        throw new RangeError("Card swap maxIn and minOut must be positive u64 values");
-      }
+      checkBoundPayer("boundPayer", boundPayer, flags);
       if (expirySlot < 0n || expirySlot > MAX_U64) {
         throw new RangeError("Card swap expirySlot must be a valid u64");
       }
@@ -759,6 +782,19 @@ export class PqSpendingCard {
   signReclaim(): Uint8Array {
     const { recoverySeed, cardId, configHash } = this.own;
     return signColdReclaim(recoverySeed, cardId, configHash, pubkeyBytes(this.terms.reclaimDest));
+  }
+}
+
+function isZero(key: Uint8Array): boolean {
+  return key.every((b) => b === 0);
+}
+
+/** The program puts the payer into the message when `BIND_PAYER` is set, and zeros otherwise. */
+function checkBoundPayer(name: string, key: Uint8Array, flags: number): void {
+  const binds = (flags & CARD_FLAGS.BIND_PAYER) !== 0;
+  if (binds && isZero(key)) throw new RangeError(`${name} is missing: CARD_FLAGS.BIND_PAYER needs the payer of the transaction. Nothing was signed.`);
+  if (!binds && !isZero(key)) {
+    throw new RangeError(`${name} names a payer, but the flags do not bind one. Set CARD_FLAGS.BIND_PAYER, or leave out ${name} so that anyone can send it. Nothing was signed.`);
   }
 }
 

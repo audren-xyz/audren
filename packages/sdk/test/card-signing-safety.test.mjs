@@ -7,6 +7,7 @@ import {
   ASSET_KIND,
   AudrenWallet,
   CARD_ACCOUNT_SIZE,
+  CARD_FLAGS,
   CLUSTER_ID_DEVNET,
   DEFAULT_PROGRAM_ID,
   MAGIC,
@@ -14,6 +15,7 @@ import {
   USDC_MINT,
   base58Decode,
   base58Encode,
+  cardAtaPda,
   cardPda,
   computeCardConfigHash,
   discoverSpendingCards,
@@ -29,6 +31,7 @@ import {
   utf8,
   verifyCardReclaimSig,
   verifyCardSig,
+  verifyCardSwapSig,
 } from "../dist/index.js";
 import { buildMockLedgerAccounts } from "./mock-ledger.mjs";
 
@@ -231,4 +234,58 @@ test("portfolio on devnet lists the devnet card, no copy of a mainnet card and n
   assert.deepEqual(portfolio.cards.active.map((c) => c.address), [devnetCard.address]);
   assert.deepEqual(portfolio.warnings, []);
   await assert.rejects(recoverWalletPortfolio(wallet, rpc, { cluster: "mainnet-beta" }), /another Solana network/);
+});
+
+// What the program accepts (`card.rs`): the fee account when there is a fee, the payer when BIND_PAYER is set, nobody otherwise.
+// Anything else would use up a tap for a payment that can never land.
+const { BIND_PAYER, CLOSE_CARD, RE_SHIELD } = CARD_FLAGS;
+const tapOf = (extra) => ({ recipient: USDC_MINT, amount: 5n, fee: 0n, flags: 0, expirySlot: 9n, ...extra });
+const swapOf = (extra) => ({
+  dstAta: USDC_MINT, routerProg: owner, maxIn: 5n, minOut: 1n, flags: 0, expirySlot: 9n, routerIxHash: new Uint8Array(32), routerAccsHash: new Uint8Array(32), ...extra,
+});
+
+test("a card does not sign a payment or swap that the program would refuse, and uses up no tap for it", async () => {
+  const card = wallet.deriveSpendingCard({ cardNumber: NUMBER, ...terms });
+  const tokenCard = wallet.deriveSpendingCard({ cardNumber: NUMBER, ...terms, assetKind: ASSET_KIND.SPL_TOKEN, mintKey: USDC_MINT });
+  const persistNextTap = () => assert.fail("a tap was used up");
+  const refused = {
+    "a fee without the account that receives it": [tapOf({ fee: 1n }), /feeDest/],
+    "a fee and a zero account": [tapOf({ fee: 1n, relayer: SYSTEM_PROGRAM_ID }), /feeDest/],
+    "a fee together with BIND_PAYER": [tapOf({ fee: 1n, relayer: owner, flags: BIND_PAYER }), /BIND_PAYER/],
+    "BIND_PAYER without the payer": [tapOf({ flags: BIND_PAYER }), /payer/],
+    "a payer that nothing binds": [tapOf({ relayer: owner }), /BIND_PAYER/],
+    "a swap flag on a payment": [tapOf({ flags: RE_SHIELD }), /flags/],
+    "a payment to the card itself": [tapOf({ recipient: card.address }), /card itself/],
+    "no recipient": [tapOf({ recipient: SYSTEM_PROGRAM_ID }), /recipient/],
+  };
+  for (const [what, [tap, message]] of Object.entries(refused)) await assert.rejects(card.signTapPersisted({ ...tap, persistNextTap }), message, what);
+  for (const [what, swap, message] of [
+    ["BIND_PAYER without the payer", swapOf({ flags: BIND_PAYER }), /payer/],
+    ["a payer that nothing binds", swapOf({ boundPayer: owner }), /BIND_PAYER/],
+  ]) {
+    await assert.rejects(tokenCard.signSwapPersisted({ ...swap, persistNextTap }), message, what);
+  }
+  await assert.rejects(card.signSwapPersisted({ ...swapOf({}), persistNextTap }), /SOL card/);
+  const tokenAccount = cardAtaPda(DEFAULT_PROGRAM_ID, tokenCard.address).address;
+  await assert.rejects(tokenCard.signTapPersisted({ ...tapOf({ fee: 1n, relayer: tokenAccount }), persistNextTap }), /card itself/);
+  assert.deepEqual([card.nextTap, tokenCard.nextTap], [0, 0]);
+
+  const signerOf = (card) => ({ cardId: card.cardId, configHash: card.configHash, expectedRoot: card.root });
+  for (const tap of [tapOf({}), tapOf({ relayer: SYSTEM_PROGRAM_ID }), tapOf({ fee: 1n, relayer: owner }), tapOf({ relayer: owner, flags: BIND_PAYER | CLOSE_CARD })]) {
+    const signed = await card.signTapPersisted({ ...tap, persistNextTap() {} });
+    assert.equal(verifyCardSig({ ...tap, ...signerOf(card), ...signed }), true);
+  }
+  for (const swap of [swapOf({ flags: RE_SHIELD }), swapOf({ boundPayer: owner, flags: BIND_PAYER })]) {
+    const signed = await tokenCard.signSwapPersisted({ ...swap, persistNextTap() {} });
+    assert.equal(verifyCardSwapSig({ ...swap, ...signerOf(tokenCard), ...signed }), true);
+  }
+});
+
+test("a card is not made for a kind of token that the program does not know", () => {
+  for (const assetKind of [3, 7, -1, 256, 0.5, undefined]) {
+    assert.throws(() => wallet.deriveSpendingCard({ cardNumber: NUMBER, ...terms, assetKind, mintKey: USDC_MINT }), /assetKind/, String(assetKind));
+  }
+  // An account can claim any kind. It is not ours then, and must not end the search for the others.
+  const odd = { ...parseCardState(cardAccount(mainnetCard).data), assetKind: 7 };
+  return matchCardAccountToMasterSeed(seed, odd, terms).then((match) => assert.equal(match, null));
 });

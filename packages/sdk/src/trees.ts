@@ -1372,6 +1372,11 @@ export interface ParsedCardAccount {
   hint: Uint8Array;
 }
 
+/**
+ * `tombstone` stands for a closed Card: a payment or swap with `CARD_FLAGS.CLOSE_CARD` emptied it, or it was reclaimed with
+ * the recovery key or after its inactivity period. The account no longer says whose it was, which taps were used or what they
+ * paid.
+ */
 export type ParsedCardState = { tombstone: true } | ParsedCardAccount;
 
 export function parseCardState(data: Uint8Array): ParsedCardState {

@@ -47,6 +47,7 @@ import {
   bytesEqual,
   bytesToHex,
   cardAtaPda,
+  canonicalClusterName,
   cardPda,
   checkpointRingPda,
   clusterId,
@@ -579,7 +580,10 @@ export interface DiscoveredSpendingCard {
 }
 
 export interface CardDiscoveryResult {
-  /** The wallet's own open Cards, every one safe to load. Closed ones are gone from the chain's list; keep their number and terms to sweep them later. */
+  /**
+   * The wallet's own open Cards, every one safe to load. A closed Card cannot be found from the seed: to sweep SOL that
+   * reaches it later (`ixCardSweepClosed`), an app must have stored its number and terms.
+   */
   active: DiscoveredSpendingCard[];
   /** `false` when Cards were not looked for, or the RPC could not list them: `active` then says nothing. */
   searched: boolean;
@@ -1050,8 +1054,8 @@ export interface WalletPortfolioSnapshot {
     links: DiscoveredSenderBearerLink[];
     claimable: DiscoveredSenderBearerLink[];
     claimed: DiscoveredSenderBearerLink[];
-    nextUnusedIndex: bigint;
-    truncated: boolean;
+    /** The index for the next link. Left out with `includeClaimLinks: false`: without a scan no index is known to be free. */
+    nextUnusedIndex?: bigint;
   };
   openDefiEscrows: DiscoveredDefiEscrow[];
   /** The receiving directory entry of `ownerPubkey`, as a sender sees it. */
@@ -1112,7 +1116,6 @@ export async function recoverWalletPortfolio(
     includeClaimLinks?: boolean;
     /** Defaults to `BEARER_LINK_GAP_LIMIT`. */
     claimLinkGapLimit?: number;
-    claimLinkMaxScan?: number;
     includeOpenDefiEscrows?: boolean;
     /** Defaults to privacy-preserving `"gpa"` (never reveals spent nullifiers to RPC). */
     defiEscrowMode?: "gpa" | "gma";
@@ -1123,7 +1126,7 @@ export async function recoverWalletPortfolio(
   },
 ): Promise<WalletPortfolioSnapshot> {
   const wallet = walletOrSeed instanceof AudrenWallet ? walletOrSeed : AudrenWallet.fromSeed(walletOrSeed);
-  const cluster = opts?.cluster ?? "mainnet-beta";
+  const cluster = canonicalClusterName(opts?.cluster ?? "mainnet-beta") as AudrenClusterId;
   const programId = opts?.programId ?? DEFAULT_PROGRAM_ID;
   const epoch = opts?.epoch ?? opts?.ledger?.epoch ?? 0;
   const commitment = opts?.commitment ?? "confirmed";
@@ -1182,15 +1185,14 @@ export async function recoverWalletPortfolio(
     warnings,
   });
 
-  const claimLinksRaw =
+  const claimLinksRaw: { links: DiscoveredSenderBearerLink[]; nextUnusedIndex?: bigint } =
     opts?.includeClaimLinks === false
-      ? { links: [] as DiscoveredSenderBearerLink[], nextUnusedIndex: 0n, truncated: false }
+      ? { links: [] }
       : scanSenderBearerLinks(wallet.masterSeed, ledger, {
           cluster,
           programId,
           spentNullifiers: ledger.imt,
           gapLimit: opts?.claimLinkGapLimit,
-          maxScan: opts?.claimLinkMaxScan ?? 4096,
         });
 
   const spentNotes = vaultRec.notes.filter((n) => n.nullifierBytes && ledger.imt.contains(n.nullifierBytes));
@@ -1238,7 +1240,6 @@ export async function recoverWalletPortfolio(
       claimable: claimLinksRaw.links.filter((l) => l.status === "claimable"),
       claimed: claimLinksRaw.links.filter((l) => l.status === "claimed"),
       nextUnusedIndex: claimLinksRaw.nextUnusedIndex,
-      truncated: claimLinksRaw.truncated,
     },
     openDefiEscrows,
     ...(stealthDir ? { stealthDir } : {}),
@@ -1353,7 +1354,7 @@ export async function inspectReadOnlyViewingKeyOnChain(
     expectedRecipientAddress?: string;
   },
 ): Promise<ReadOnlyViewingKeyInspection> {
-  const cluster: AudrenClusterId = opts?.cluster ?? "mainnet-beta";
+  const cluster = canonicalClusterName(opts?.cluster ?? "mainnet-beta") as AudrenClusterId;
   const epoch = opts?.epoch ?? 0;
   const programId = opts?.programId ?? DEFAULT_PROGRAM_ID;
   const commitment = opts?.commitment ?? "confirmed";
@@ -1575,7 +1576,7 @@ export async function verifyAudrenDisclosure(
           "This is a viewing key, which does not prove that the expected token or amount was paid. Ask for the payment's own key (audtx1…) or its receipt.",
         spentStatusAvailable: false,
         canSpend: false,
-        cluster: opts.cluster ?? "mainnet-beta",
+        cluster: canonicalClusterName(opts.cluster ?? "mainnet-beta") as AudrenClusterId,
         epoch: opts.epoch ?? 0,
         programId: effectiveProgramId,
         recipientChecked: false,

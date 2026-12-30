@@ -12,7 +12,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { hkdfSha256 } from "./aead.js";
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
 import { DEFAULT_PROGRAM_ID, MEMO_FLAG, SELF_BACKUP_LEN, VIEW_TAG_LEN } from "./constants.js";
-import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, u16le, u32le, u64le, U64_MAX, utf8, type AssetRef } from "./pda.js";
+import { base58Decode, bytesToHex, canonicalClusterName, deriveAssetId, digestFromSeed, sha256Slices, u16le, u32le, u64le, U64_MAX, utf8, type AssetRef } from "./pda.js";
 import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
 import { sealSelfBackupDeterministic, sealSelfBackupRandom } from "./xwing.js";
@@ -25,7 +25,7 @@ const SELF_BK_TAG = utf8("AUDR-SELF-BK|");
 export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER-V3|";
 
 export interface SenderBearerScope {
-  /** Canonical Solana cluster identifier (e.g. "mainnet-beta", "devnet", "localnet"). Required to isolate Claim Links across clusters. */
+  /** Cluster name (`"mainnet-beta"`, `"devnet"`, `"localnet"`), taken as `canonicalClusterName` gives it. Links of one cluster do not exist on another. */
   cluster: string;
   /** Audren program ID (Base58 or 32 bytes; defaults to canonical `DEFAULT_PROGRAM_ID`). */
   programId?: string | Uint8Array;
@@ -75,10 +75,7 @@ export function deriveSenderBearerSeed(
   scope: SenderBearerScope,
 ): Uint8Array {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
-  if (!scope || typeof scope.cluster !== "string" || scope.cluster.trim().length === 0) {
-    throw new RangeError('scope.cluster must be a non-empty string (e.g. "mainnet-beta" or "devnet")');
-  }
-  const clBytes = utf8(scope.cluster.trim());
+  const clBytes = utf8(canonicalClusterName(scope?.cluster));
   if (clBytes.length > 0xffff) throw new RangeError("scope.cluster is too long");
   const epoch = scope.epoch ?? 0;
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffff_ffff) {
@@ -131,7 +128,7 @@ const bearerNegCache = new Map<string, BearerNegCacheEntry>();
 function bearerCacheScopeKey(masterSeed32: Uint8Array, scope: SenderBearerScope): string {
   const seedHash = bytesToHex(sha256(masterSeed32));
   const pidHex = bytesToHex(resolveProgramIdBytes(scope.programId));
-  return `${seedHash}|${scope.cluster.trim()}|${pidHex}|${scope.epoch ?? 0}`;
+  return `${seedHash}|${scope.cluster}|${pidHex}|${scope.epoch ?? 0}`;
 }
 
 function hashCandidateMemoPrefix(
@@ -175,11 +172,12 @@ export function getSenderBearerScanCacheStats(): { scopes: number; emptyEntries:
 /** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links funded via zero-KEM
  * `55 B` `SelfBackup` memos (`DEPOSIT_SB`, `SPEND_CHG_SB`, `CONTACT_CH`) using BIP-44 gap scanning,
  * scoped to `(programId, cluster, ledger.epoch)`.
- * Claimed links reset the gap counter so later unclaimed links are always found, and `truncated`
- * reports whether `maxScan` was reached before encountering `gapLimit` empty slots.
+ * The scan ends when `gapLimit` indices in a row were never funded, and for no other reason: a scan cut short could name
+ * an index as unused that is in use, and two payments to one index both belong to whoever holds the link. Claimed links
+ * count as used.
  *
  * Uses a dispensable session-only per-index negative-only view-tag prefilter cache that preserves
- * exact cold-scan equivalence across arbitrary `startIndex`, `minNextIndex`, `gapLimit`, `maxScan`,
+ * exact cold-scan equivalence across arbitrary `startIndex`, `minNextIndex`, `gapLimit`,
  * and `spentNullifiers` calls. */
 export function scanSenderBearerLinks(
   masterSeed32: Uint8Array,
@@ -188,8 +186,8 @@ export function scanSenderBearerLinks(
     cluster: string;
     programId?: string | Uint8Array;
     spentNullifiers?: ReadonlySet<string> | ImtClient;
+    /** Where to begin. Links before it are not listed. To get only the next free index, begin at your own record's. */
     startIndex?: number | bigint;
-    maxScan?: number;
     /** Defaults to `BEARER_LINK_GAP_LIMIT`. */
     gapLimit?: number;
     /**
@@ -203,19 +201,16 @@ export function scanSenderBearerLinks(
     /** Enable session-only per-index negative-only prefilter cache (default `true`; set `false` for forced cold scan). */
     useSessionCache?: boolean;
   },
-): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint; truncated: boolean } {
+): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint } {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
-  if (!opts || typeof opts.cluster !== "string" || opts.cluster.trim().length === 0) {
-    throw new RangeError('opts.cluster must be a non-empty string (e.g. "mainnet-beta" or "devnet")');
-  }
+  const cluster = canonicalClusterName(opts?.cluster);
   const start = BigInt(opts.startIndex ?? 0);
   if (start < 0n) throw new RangeError("startIndex must be >= 0");
-  const maxScan = Math.min(Math.max(1, opts.maxScan ?? 4096), 16_384);
-  const gapLimit = Math.max(1, opts.gapLimit ?? BEARER_LINK_GAP_LIMIT);
-  const scope: SenderBearerScope = { cluster: opts.cluster, programId: opts.programId, epoch: ledger.epoch };
+  const gapLimit = opts.gapLimit ?? BEARER_LINK_GAP_LIMIT;
+  if (!Number.isSafeInteger(gapLimit) || gapLimit < 1) throw new RangeError("gapLimit must be a whole number from 1");
+  const scope: SenderBearerScope = { cluster, programId: opts.programId, epoch: ledger.epoch };
   const links: DiscoveredSenderBearerLink[] = [];
   let gap = 0;
-  let hitGap = false;
   let nextUnusedIndex = start;
   const floor = opts.minNextIndex !== undefined ? BigInt(opts.minNextIndex) : 0n;
   const spent: ReadonlySet<string> | ImtClient =
@@ -269,8 +264,7 @@ export function scanSenderBearerLinks(
     cacheEntry = existing;
   }
 
-  for (let off = 0; off < maxScan; off++) {
-    const linkIndex = start + BigInt(off);
+  for (let linkIndex = start; gap < gapLimit; linkIndex++) {
     const bearerSeed = deriveSenderBearerSeed(masterSeed32, linkIndex, scope);
     const idSeed = sha256Slices(BEARER_ID_TAG, bearerSeed);
     const selfBackupKey = sha256Slices(SELF_BK_TAG, idSeed);
@@ -293,10 +287,6 @@ export function scanSenderBearerLinks(
         cacheEntry.emptyIndices.set(linkIndex, candidateMemos.length);
       }
       if (linkIndex >= floor) gap += 1;
-      if (gap >= gapLimit) {
-        hitGap = true;
-        break;
-      }
       continue;
     }
     // Positive hit (including false-positive view tag): NEVER cache `linkIndex`!
@@ -305,10 +295,6 @@ export function scanSenderBearerLinks(
     const { notes: allNotes, unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers: spent });
     if (allNotes.length === 0) {
       if (linkIndex >= floor) gap += 1;
-      if (gap >= gapLimit) {
-        hitGap = true;
-        break;
-      }
       continue;
     }
     gap = 0;
@@ -333,7 +319,7 @@ export function scanSenderBearerLinks(
       totalUnspentByAssetHex,
     });
   }
-  return { links, nextUnusedIndex: nextUnusedIndex > floor ? nextUnusedIndex : floor, truncated: !hitGap };
+  return { links, nextUnusedIndex: nextUnusedIndex > floor ? nextUnusedIndex : floor };
 }
 
 /** Deterministic bearer key + note `rho` derivation matching Rust `derive_bearer_keys`. */

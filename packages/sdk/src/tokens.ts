@@ -12,7 +12,7 @@ import {
   WSOL_MINT,
 } from "./constants.js";
 import { stripUnsafeText } from "./http.js";
-import { base58Decode, base58Encode, findProgramAddress, U64_MAX, utf8 } from "./pda.js";
+import { base58Decode, base58Encode, canonicalClusterName, findProgramAddress, U64_MAX, utf8 } from "./pda.js";
 
 export const METAPLEX_METADATA_PROGRAM_ID = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
 export const USDT_MINT_MAINNET = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -100,7 +100,7 @@ export const WELL_KNOWN_TOKENS_DEVNET: ReadonlyArray<{
 ];
 
 export function getWellKnownTokens(cluster: "mainnet-beta" | "devnet" | "localnet"): TokenDescriptor[] {
-  const list = cluster === "mainnet-beta" ? WELL_KNOWN_TOKENS_MAINNET : WELL_KNOWN_TOKENS_DEVNET;
+  const list = canonicalClusterName(cluster) === "mainnet-beta" ? WELL_KNOWN_TOKENS_MAINNET : WELL_KNOWN_TOKENS_DEVNET;
   return list.map((t) => ({
     ...t,
     verified: true,

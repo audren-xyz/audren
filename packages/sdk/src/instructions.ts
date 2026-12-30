@@ -20,8 +20,11 @@ import {
   IX_TAG,
   KB_P,
   KEM_MODE_XWING,
-  MAX_ROUTER_ACCOUNTS,
+  MAX_TIMELOCK_SLOTS,
+  MIN_TIMELOCK_SLOTS,
   MLKEM768_EK_LEN,
+  PROOF_ASM_CAP,
+  SLOTS_PER_DAY,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
   SPL_TOKEN_PROGRAM_ID,
@@ -35,6 +38,7 @@ import {
 } from "./constants.js";
 import { computeCardConfigHash, type PqSpendingCard } from "./card.js";
 import { verifyDirectoryEntry, type DirectoryKeys } from "./directory.js";
+import { checkCardPayment, checkCardSwap, checkPoolSwap, checkRouterCount } from "./internal.js";
 import {
   assetVaultPda,
   base58Encode,
@@ -178,6 +182,9 @@ export function computeSpendCtx(params: {
   /** Optional user-set on-chain proof expiry slot (`SPEND_EXT_FLAGS.HAS_VALID_UNTIL = 0x20`). */
   validUntilSlot?: bigint;
 }): Uint8Array {
+  if (params.bobCh55 && params.bobXwing) {
+    throw new Error("A payment cannot carry both bobCh55 and bobXwing. Use bobXwing for the first payment to a person, bobCh55 for later ones.");
+  }
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
   const pubTotal = params.pubAmount + params.relayerFee;
   const recipK = params.pubAmount > 0n ? pubkeyBytes(needed("recipient", params.recipient)) : ZERO32;
@@ -235,6 +242,7 @@ export function computeDefiCtx(params: {
   validUntilSlot?: bigint;
   escrowSalt: Uint8Array;
 }): Uint8Array {
+  checkPoolSwap({ ...params, nRouter: params.routerAccs.length });
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
   const feeK = params.relayerFee > 0n ? pubkeyBytes(needed("feeDest", params.feeDest)) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
@@ -297,6 +305,7 @@ export function computeTicketOpenCtx(params: {
   escrowSalt: Uint8Array;
   cancelHash: Uint8Array;
 }): Uint8Array {
+  checkPoolSwap(params);
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
   const feeK = params.relayerFee > 0n ? pubkeyBytes(needed("feeDest", params.feeDest)) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
@@ -355,11 +364,8 @@ export function planProofChunks(
   }
   const tailLen = Math.min(proof.length, maxInlineBytes);
   const bufLen = proof.length - tailLen;
-  const MAX_PROOF_BUF_BYTES = 32_768;
-  if (bufLen > MAX_PROOF_BUF_BYTES) {
-    throw new RangeError(
-      `Buffered proof length (${bufLen} B) exceeds on-chain MAX_PROOF_BUF_BYTES (${MAX_PROOF_BUF_BYTES} B)`,
-    );
+  if (bufLen > PROOF_ASM_CAP) {
+    throw new RangeError(`Buffered proof length (${bufLen} B) exceeds on-chain PROOF_ASM_CAP (${PROOF_ASM_CAP} B)`);
   }
   const chunks: Array<{ offset: number; data: Uint8Array }> = [];
   let off = 0;
@@ -384,12 +390,24 @@ export function ixInitMaspEpoch(params: {
   programId?: string;
   authorityPayer: string;
   epoch: number;
+  /** Slots between scheduling and executing a change: `MIN_TIMELOCK_SLOTS` to `MAX_TIMELOCK_SLOTS`. */
   timelockDelaySlots: bigint;
+  /** 1 to `SLOTS_PER_DAY`; 60 by default. */
   minCkptIntervalSlots?: bigint;
+  /** The account that can pause the pool at once. */
   guardian: string;
   /** The cluster this pool is on. It can never be changed, and every Spending Card is bound to it. */
   cluster: ClusterRef;
 }): SolanaInstruction {
+  const { timelockDelaySlots, minCkptIntervalSlots = 60n } = params;
+  const guardian = pubkeyBytes(params.guardian);
+  if (guardian.every((b) => b === 0)) throw new RangeError("guardian is missing: the account that can pause the pool at once");
+  if (timelockDelaySlots < MIN_TIMELOCK_SLOTS || timelockDelaySlots > MAX_TIMELOCK_SLOTS) {
+    throw new RangeError(`timelockDelaySlots must be ${MIN_TIMELOCK_SLOTS}..=${MAX_TIMELOCK_SLOTS}, got ${timelockDelaySlots}`);
+  }
+  if (minCkptIntervalSlots < 1n || minCkptIntervalSlots > SLOTS_PER_DAY) {
+    throw new RangeError(`minCkptIntervalSlots must be 1..=${SLOTS_PER_DAY}, got ${minCkptIntervalSlots}`);
+  }
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const pool = maspPoolPda(pid, params.epoch);
   const hist = rootHistPda(pid, params.epoch);
@@ -400,9 +418,9 @@ export function ixInitMaspEpoch(params: {
     new Uint8Array([IX_TAG.InitMaspEpoch]),
     u32le(params.epoch),
     new Uint8Array([pool.bump, hist.bump, ckpt.bump, cfg.bump]),
-    u64le(params.timelockDelaySlots),
-    u64le(params.minCkptIntervalSlots ?? 60n),
-    pubkeyBytes(params.guardian),
+    u64le(timelockDelaySlots),
+    u64le(minCkptIntervalSlots),
+    guardian,
     clusterId(params.cluster),
   );
   return {
@@ -803,6 +821,7 @@ export function ixExecViaEscrowMasp(p: {
   if (p.useCheckpoint && p.targetSeq === 0xffff_ffff) {
     throw new Error("0x05 ExecViaEscrowMasp useCheckpoint requires an explicit non-sentinel targetSeq.");
   }
+  checkPoolSwap({ ...p, nRouter: p.routerAccs.length });
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const escAuth = escrowAuthPda(pid, p.epoch, p.nf1, p.escrowSalt);
   let flags = EXEC_FLAGS.PRIVATE_OUT;
@@ -998,6 +1017,13 @@ export function ixWriteProofChunk(params: {
   totalLen: number;
   chunk: Uint8Array;
 }): SolanaInstruction {
+  const { offset, totalLen, chunk } = params;
+  if (!Number.isInteger(totalLen) || totalLen < 1 || totalLen > PROOF_ASM_CAP) {
+    throw new RangeError(`totalLen must be the length of the whole buffered part, 1..=${PROOF_ASM_CAP}, got ${totalLen}`);
+  }
+  if (!Number.isInteger(offset) || offset < 0 || offset + chunk.length > totalLen) {
+    throw new RangeError(`The chunk covers bytes ${offset} to ${offset + chunk.length}, but totalLen is ${totalLen}`);
+  }
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const pbuf = proofBufPda(pid, params.authority, params.nonce);
   return {
@@ -1172,6 +1198,7 @@ export function ixOpenDefiEscrow(p: {
   if (p.useCheckpoint && p.targetSeq === 0xffff_ffff) {
     throw new Error("0x0D OpenDefiEscrow useCheckpoint requires an explicit non-sentinel targetSeq.");
   }
+  checkPoolSwap(p);
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const ticket = defiTicketPda(pid, p.epoch, p.nf1);
   const esc = escrowAuthPda(pid, p.epoch, p.nf1, p.escrowSalt);
@@ -1354,6 +1381,7 @@ export function ixCardPay(p: {
   proof: Uint8Array;
 }): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B Card proof`);
+  checkCardPayment(p);
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const keys: [AccountMeta, ...AccountMeta[]] = [
     { pubkey: p.payer, isSigner: true, isWritable: true },
@@ -1507,12 +1535,8 @@ export function ixCardSwap(p: {
   };
 }): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B CardSwap proof`);
-  if (!Number.isInteger(p.flags) || (p.flags & ~0x07) !== 0) {
-    throw new RangeError(`ixCardSwap flags out of supported bitmask (0x00..0x07): ${p.flags}`);
-  }
-  if (p.routerAccs.length === 0 || p.routerAccs.length > MAX_ROUTER_ACCOUNTS) {
-    throw new RangeError(`ixCardSwap requires 1..=${MAX_ROUTER_ACCOUNTS} router accounts, got ${p.routerAccs.length}`);
-  }
+  checkCardSwap(p);
+  checkRouterCount(p.routerAccs.length);
   if (p.routerIxData.length > 0xffff) {
     throw new RangeError(`ixCardSwap routerIxData exceeds u16 max (${p.routerIxData.length} B)`);
   }

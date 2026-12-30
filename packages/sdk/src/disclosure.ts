@@ -26,7 +26,7 @@ import {
   WSOL_MINT,
   type ProofSuiteId,
 } from "./constants.js";
-import { isNotCreated } from "./internal.js";
+import { isClusterName, isNotCreated } from "./internal.js";
 import {
   decodeBech32m,
   decodeCompactAddress,
@@ -38,6 +38,7 @@ import {
   base58Encode,
   bytesEqual,
   bytesToHex,
+  canonicalClusterName,
   deriveAssetId,
   hexToBytes,
   isByteArray,
@@ -146,7 +147,7 @@ export function createPaymentReceipt(params: {
   const normInv = params.invRef !== undefined ? normalizeInvRef(params.invRef) : undefined;
   return {
     version: PAYMENT_RECEIPT_VERSION,
-    cluster: params.cluster ?? "mainnet-beta",
+    cluster: canonicalClusterName(params.cluster ?? "mainnet-beta"),
     programId: pid,
     epoch: params.epoch ?? 0,
     globalPos: params.globalPos,
@@ -209,7 +210,7 @@ function checkReceiptPreimage(
     if (!RECEIPT_KEYS.has(key)) return { ok: false, reason: `Receipt carries an unknown field "${key.slice(0, 32)}"` };
   }
   if (
-    typeof receipt.cluster !== "string" ||
+    !isClusterName(receipt.cluster) ||
     !isPubkeyString(receipt.programId) ||
     !isPubkeyString(receipt.mint) ||
     typeof receipt.assetIdHex !== "string" ||
@@ -235,7 +236,7 @@ function checkReceiptPreimage(
   ) {
     return { ok: false, reason: "Malformed receipt fields" };
   }
-  if (expect?.expectedCluster && receipt.cluster !== expect.expectedCluster) {
+  if (expect?.expectedCluster && canonicalClusterName(receipt.cluster) !== canonicalClusterName(expect.expectedCluster)) {
     return { ok: false, reason: "Cluster mismatch" };
   }
   if (expect?.expectedProgramId && receipt.programId !== expect.expectedProgramId) {
@@ -334,10 +335,10 @@ function checkReceiptAnchor(
 const TX_VIEW_BASE_LEN = 116;
 
 function clusterToCode(cluster: string): number {
-  const norm = cluster.trim().toLowerCase();
-  if (norm === "mainnet-beta" || norm === "mainnet") return 0;
-  if (norm === "devnet") return 1;
-  if (norm === "localnet" || norm === "localhost") return 2;
+  const name = canonicalClusterName(cluster);
+  if (name === "mainnet-beta") return 0;
+  if (name === "devnet") return 1;
+  if (name === "localnet") return 2;
   throw new RangeError(`Unsupported cluster for audtx1 key: ${cluster}`);
 }
 
@@ -610,7 +611,7 @@ async function resolveMintDisplayMeta(
   const known = { isNativeSol: mint === SYSTEM_PROGRAM_ID, isWrappedSol: mint === WSOL_MINT, decimals };
   if (known.isNativeSol) return { ...known, symbol: "SOL", verifiedToken: true };
   if (known.isWrappedSol) return { ...known, symbol: "WSOL", verifiedToken: true };
-  const registry = cluster === "devnet" ? "devnet" : "mainnet-beta";
+  const registry = canonicalClusterName(cluster) === "devnet" ? "devnet" : "mainnet-beta";
   const wk = lookupWellKnownToken(mint, registry);
   if (wk?.verified) return { ...known, symbol: wk.symbol, verifiedToken: true };
 
@@ -936,7 +937,7 @@ export async function verifySelectiveDisclosureBundleOnChain(
   }
 
   const commitment = opts?.commitment ?? "confirmed";
-  const cluster = bundle.receipts[0].cluster;
+  const cluster = canonicalClusterName(bundle.receipts[0].cluster);
   const programId = expectedProgramId;
 
   let expectedRecipientOwnerPkHex: string | undefined;
@@ -1189,14 +1190,15 @@ function checkBundle(
   const seen = new Set<string>();
   const seenCommitments = new Set<string>();
   const totalsByMint: Record<string, bigint> = {};
-  const bundleCluster = bundle.receipts[0]?.cluster;
+  const clusterOf = (r: PaymentReceiptEnvelope): string => (isClusterName(r?.cluster) ? canonicalClusterName(r.cluster) : "");
+  const bundleCluster = clusterOf(bundle.receipts[0]);
   const bundleProgramId = bundle.receipts[0]?.programId;
   for (let i = 0; i < bundle.receipts.length; i++) {
     const r = bundle.receipts[i];
     if (!r || !Number.isInteger(r.epoch) || r.epoch < 0 || !Number.isInteger(r.globalPos) || r.globalPos < 0) {
       return fail(`Invalid epoch or globalPos at index ${i}`, i);
     }
-    if (r.cluster !== bundleCluster || r.programId !== bundleProgramId) {
+    if (clusterOf(r) !== bundleCluster || r.programId !== bundleProgramId) {
       return fail(`Receipts in a disclosure bundle must share the same cluster and programId (mismatch at index ${i})`, i);
     }
     const dedupKey = `${r.epoch}|${r.globalPos}`;
@@ -1714,7 +1716,7 @@ export async function fetchFinalizedPoolSnapshot(
   }
 
   return {
-    cluster: opts?.cluster ?? "mainnet-beta",
+    cluster: canonicalClusterName(opts?.cluster ?? "mainnet-beta"),
     programId: pid,
     poolPda: pda,
     epoch,

@@ -309,6 +309,27 @@ export function deriveKeyId(ownerPk: DigestKb | Uint8Array, xwingPk: Uint8Array)
   return sha256Slices(utf8("AUDR-KEY-ID|"), owner, xwingPk);
 }
 
+const CLUSTER_NAMES: ReadonlyMap<string, string> = new Map([
+  ["mainnet-beta", "mainnet-beta"],
+  ["mainnet", "mainnet-beta"],
+  ["devnet", "devnet"],
+  ["localnet", "localnet"],
+]);
+
+/**
+ * The one name of a cluster, for everything that is derived from a name or compared with one: `"mainnet-beta"` for
+ * `"mainnet"`, `" Mainnet-Beta"` or mainnet's genesis hash, and the same for devnet. Every other text is only trimmed, so
+ * always write the name of a cluster of your own in the same way. The SDK calls this itself wherever it takes a name.
+ */
+export function canonicalClusterName(cluster: string): string {
+  // `trim` of Rust, which removes other characters than the one of JavaScript: both clients must derive the same keys.
+  const text = typeof cluster === "string" ? cluster.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") : "";
+  if (text === "") throw new RangeError('Name the cluster: "mainnet-beta", "devnet" or "localnet".');
+  if (text === CLUSTER_ID_MAINNET) return "mainnet-beta";
+  if (text === CLUSTER_ID_DEVNET) return "devnet";
+  return CLUSTER_NAMES.get(text.toLowerCase()) ?? text;
+}
+
 /** A cluster by name (`"mainnet-beta"`, `"devnet"`), or by its genesis hash as 32 bytes or as `getGenesisHash` returns it. */
 export type ClusterRef = string | Uint8Array;
 
@@ -317,12 +338,12 @@ export type ClusterRef = string | Uint8Array;
  * name here: pass what `getGenesisHash` returns.
  */
 export function clusterId(cluster: ClusterRef): Uint8Array {
+  let id: ClusterRef = cluster;
   if (typeof cluster === "string") {
-    const name = cluster.trim().toLowerCase();
-    if (name === "mainnet-beta" || name === "mainnet") return base58Decode(CLUSTER_ID_MAINNET);
-    if (name === "devnet") return base58Decode(CLUSTER_ID_DEVNET);
+    const name = canonicalClusterName(cluster);
+    const hash = name === "mainnet-beta" ? CLUSTER_ID_MAINNET : name === "devnet" ? CLUSTER_ID_DEVNET : name;
+    if (isPubkeyString(hash)) id = base58Decode(hash);
   }
-  const id = typeof cluster === "string" && isPubkeyString(cluster) ? base58Decode(cluster) : cluster;
   if (!isByteArray(id, 32) || id.every((b) => b === 0)) {
     throw new RangeError(
       'Name the cluster as "mainnet-beta" or "devnet", or pass its genesis hash (32 bytes, or the text getGenesisHash returns). ' +

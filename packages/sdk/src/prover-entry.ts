@@ -155,10 +155,12 @@ export interface WasmSpendRequest {
   domainCtx: Uint8Array;
   in1: AudrenInputWitness;
   in2?: AudrenInputWitness;
+  /** The change note. With `hasChg`, its owner, `rho` and amount are all needed. */
   chgOwnerPk?: DigestKb;
   chgRho?: DigestKb;
   chgAmount?: bigint;
   hasChg?: boolean;
+  /** The recipient's note. With `hasBob`, its owner, `rho` and amount are all needed. */
   bobOwnerPk?: DigestKb;
   bobRho?: DigestKb;
   bobAmount?: bigint;
@@ -238,10 +240,32 @@ export interface WasmMode3VerifyRequest {
 }
 
 /**
+ * A new note needs its owner, its `rho` and its amount. The wire carries zeros for a field that is missing, and a note made
+ * with zeros in place of `rho` or the owner is one that nobody can find or spend.
+ */
+function checkOutput(
+  req: WasmSpendRequest,
+  has: "hasChg" | "hasBob",
+  owner: "chgOwnerPk" | "bobOwnerPk",
+  rho: "chgRho" | "bobRho",
+  amount: "chgAmount" | "bobAmount",
+): void {
+  if (!req[has]) {
+    if (req[amount]) throw new RangeError(`${amount} is given, but ${has} is not set, so no note would hold it. Set ${has}, or leave out ${amount}.`);
+    return;
+  }
+  for (const field of [owner, rho, amount]) {
+    if (req[field] === undefined) throw new RangeError(`${field} is missing. With ${has} the proof makes a note, which needs ${owner}, ${rho} and ${amount}.`);
+  }
+}
+
+/**
  * Serializes a spend witness directly into one owned buffer with zero intermediate secret buffers.
  * On any serialization error the allocated buffer is wiped before rethrowing; caller inputs are never mutated.
  */
 export function serializeSpendWitnessWire(req: WasmSpendRequest): Uint8Array {
+  checkOutput(req, "hasChg", "chgOwnerPk", "chgRho", "chgAmount");
+  checkOutput(req, "hasBob", "bobOwnerPk", "bobRho", "bobAmount");
   const ctxLen = req.domainCtx.length;
   const totalLen =
     FOREST_SNAPSHOT_WIRE_LEN +

@@ -62,7 +62,7 @@ test("a vault is registered under its attempt, and brings the vaults that were t
 });
 
 test("a pool is opened for one cluster, written at the end of the instruction", () => {
-  const open = (cluster) => sdk.ixInitMaspEpoch({ authorityPayer: key(1), epoch: 0, timelockDelaySlots: 1n, guardian: key(2), cluster });
+  const open = (cluster) => sdk.ixInitMaspEpoch({ authorityPayer: key(1), epoch: 0, timelockDelaySlots: 100n, guardian: key(2), cluster });
   assert.deepEqual(open("devnet").data.slice(-32), sdk.base58Decode(sdk.CLUSTER_ID_DEVNET));
   assert.deepEqual(open(bytes(9)).data.slice(-32), bytes(9));
   assert.deepEqual(open("mainnet-beta").data, open(sdk.CLUSTER_ID_MAINNET).data);
@@ -207,7 +207,7 @@ const everyField = {
   epoch: 0, suiteId: sdk.SUITE_1IN_UNION, flags: 0, targetSeq: 5, liveNextSeq: 5, liveNfCount: 0, payer: key(1), nf1: bytes(2), imtWit1: bytes(3, 76),
   assetKind: sdk.ASSET_KIND.NATIVE_SOL, assetId: [1, 2], pubAmount: 0n, relayerFee: 7n, fee: 7n, amount: 100n, swapInAmount: 100n, minOut: 50n, expirySlot: 1_000n,
   srcVault: key(4), dstVault: key(5), assetVault: key(4), escrowSrcAta: key(6), escrowDstAta: key(7), srcAssetId: [1, 2], dstAssetId: [3, 4], srcMint: key(8), dstMint: key(9),
-  srcTokProg: sdk.SPL_TOKEN_PROGRAM_ID, dstTokProg: sdk.SPL_TOKEN_PROGRAM_ID, routerProg: key(10), routerIxData: bytes(1, 4), routerAccs: [], nRouter: 0,
+  srcTokProg: sdk.SPL_TOKEN_PROGRAM_ID, dstTokProg: sdk.SPL_TOKEN_PROGRAM_ID, routerProg: key(10), routerIxData: bytes(1, 4), routerAccs: [{ pubkey: key(22), isSigner: false, isWritable: true }], nRouter: 1,
   routerIxHash: bytes(11), routerAccsHash: bytes(12), recBundle: bytes(13, 146), escrowSalt: bytes(14), cancelHash: bytes(15), refundLeftover: true, memoPage1: 0,
   proofInline: new Uint8Array(0), pstateNonce: 1n, proofState: key(16), proofBuf: undefined, cardPda: key(17), leafIdx: 0, proof: bytes(18, sdk.CARD_PROOF_LEN),
 };
@@ -239,3 +239,70 @@ for (const [name, build] of Object.entries({
     if (name === "computeSpendCtx") assert.throws(() => build({ ...withdrawal, recipient: RECIPIENT, assetVault: undefined }), /^Error: assetVault is missing.*assetVaultPda/);
   });
 }
+
+const refuses = (build, cases) => {
+  build({});
+  for (const [what, extra, message] of cases) assert.throws(() => build(extra), message, what);
+};
+const router = (count) => Array.from({ length: count }, () => ({ pubkey: key(22), isSigner: false, isWritable: true }));
+
+test("a payment carries one kind of message for its recipient, in the proof as in the instruction", () => {
+  const spend = { ...everyField, relayerFee: 0n, cmBob: sdk.digestFromSeed("t", bytes(1)) };
+  const both = { bobCh55: { viewTag: bytes(1, 3), memo55: bytes(2, 55) }, bobXwing: bytes(3, 1166) };
+  for (const build of [sdk.computeSpendCtx, sdk.ixSpendMasp, (p) => sdk.ixStartResumableSpend({ ...p, proofBuf: key(19) }), (p) => sdk.ixFinishResumableSpend({ ...p, hasBob: true, proofBuf: key(19) })]) {
+    assert.throws(() => build({ ...spend, ...both, memoPage1: 0, ctPage: 0 }), /both bobCh55 and bobXwing/);
+  }
+});
+
+test("a swap names 1 to 64 router accounts, before anybody makes a proof for it", () => {
+  const swap = { ...everyField, relayerFee: 0n };
+  const counts = [["none", 0], ["too many", 65], ["one that wraps around to 1", 257]];
+  for (const build of [sdk.computeTicketOpenCtx, sdk.ixOpenDefiEscrow]) {
+    refuses((extra) => build({ ...swap, ...extra }), counts.map(([what, nRouter]) => [what, { nRouter }, /1\.\.=64 router accounts/]));
+  }
+  for (const build of [sdk.computeDefiCtx, sdk.ixExecViaEscrowMasp]) {
+    refuses((extra) => build({ ...swap, ...extra }), counts.map(([what, n]) => [what, { routerAccs: router(n) }, /1\.\.=64 router accounts/]));
+  }
+  for (const build of [sdk.computeTicketOpenCtx, sdk.computeDefiCtx, sdk.ixOpenDefiEscrow, sdk.ixExecViaEscrowMasp]) {
+    refuses((extra) => build({ ...swap, ...extra }), [["nothing to sell", { swapInAmount: 0n }, /swapInAmount/], ["no lower limit", { minOut: 0n }, /minOut/]]);
+  }
+});
+
+test("a pool is not opened with settings that the program refuses", () => {
+  const open = (extra) => sdk.ixInitMaspEpoch({ authorityPayer: key(1), epoch: 0, timelockDelaySlots: 100n, guardian: key(2), cluster: "devnet", ...extra });
+  refuses(open, [
+    ["no guardian", { guardian: sdk.SYSTEM_PROGRAM_ID }, /guardian/],
+    ["a time lock that is too short", { timelockDelaySlots: 99n }, /timelockDelaySlots/],
+    ["one that is too long", { timelockDelaySlots: sdk.MAX_TIMELOCK_SLOTS + 1n }, /timelockDelaySlots/],
+    ["no time between checkpoints", { minCkptIntervalSlots: 0n }, /minCkptIntervalSlots/],
+    ["more than a day between them", { minCkptIntervalSlots: sdk.SLOTS_PER_DAY + 1n }, /minCkptIntervalSlots/],
+  ]);
+});
+
+test("a piece of a proof lies inside the proof", () => {
+  const write = (extra) => sdk.ixWriteProofChunk({ authority: key(1), nonce: 1n, offset: 60, totalLen: 64, chunk: bytes(1, 4), ...extra });
+  refuses(write, [
+    ["past the end", { offset: 61 }, /64/],
+    ["an empty proof", { offset: 0, totalLen: 0, chunk: bytes(1, 0) }, /totalLen/],
+    ["a proof larger than the program stores", { totalLen: sdk.PROOF_ASM_CAP + 1 }, /totalLen/],
+  ]);
+});
+
+test("a card payment or swap that the program always refuses is not built", () => {
+  const { BIND_PAYER, CLOSE_CARD, RE_SHIELD } = sdk.CARD_FLAGS;
+  const pay = (extra) => sdk.ixCardPay({ ...everyField, fee: 0n, flags: 0, recipient: RECIPIENT, ...extra });
+  refuses(pay, [
+    ["a fee together with BIND_PAYER", { fee: 1n, feeDest: FEE_DEST, flags: BIND_PAYER }, /BIND_PAYER/],
+    ["nothing to pay", { amount: 0n }, /amount/],
+    ["a swap flag", { flags: RE_SHIELD }, /flags/],
+  ]);
+  pay({ amount: 0n, flags: CLOSE_CARD });
+
+  const swap = (extra) =>
+    sdk.ixCardSwap({ ...everyField, cardAta: key(23), dstAta: key(24), routerAccs: router(1), maxIn: 5n, minOut: 1n, flags: 0, ...extra });
+  refuses(swap, [["no route", { routerAccs: [] }, /1\.\.=64 router accounts/], ["nothing to sell", { maxIn: 0n }, /maxIn/], ["no lower limit", { minOut: 0n }, /minOut/], ["no way back into the pool", { flags: RE_SHIELD }, /reShield/]]);
+  // Closing a Token-2022 account writes to its mint.
+  const mintWritable = (extra) => swap(extra).keys.find((k) => k.pubkey === everyField.srcMint).isWritable;
+  const token2022 = { srcTokProg: sdk.TOKEN_2022_PROGRAM_ID };
+  assert.deepEqual([{ ...token2022, flags: CLOSE_CARD }, token2022, { flags: CLOSE_CARD }].map(mintWritable), [true, false, false]);
+});

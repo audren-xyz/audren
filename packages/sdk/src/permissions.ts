@@ -21,6 +21,7 @@ import {
   base58Decode,
   bytesEqual,
   bytesToHex,
+  canonicalClusterName,
   deriveAssetId,
   imtShardOf,
   isByteArray,
@@ -32,6 +33,7 @@ import {
   U64_MAX,
   utf8,
 } from "./pda.js";
+import { isClusterName } from "./internal.js";
 import type { DigestKb } from "./poseidon2.js";
 import type { AudrenWasmProver } from "./prover-entry.js";
 import {
@@ -265,7 +267,7 @@ export function computePermissionChallenge(
   return sha256Slices(
     utf8(DOM_PERMISSION_CHALLENGE),
     u32le(grant.epoch),
-    ...lenPrefixedUtf8(grant.cluster),
+    ...lenPrefixedUtf8(canonicalClusterName(grant.cluster)),
     base58Decode(grant.programId),
     base58Decode(grant.poolPda),
     grant.grantId,
@@ -396,7 +398,7 @@ export class WalletPermissionController {
     const epoch = input.epoch ?? 0;
     const grant: ProofPermissionGrant = {
       grantId: input.grantId ? input.grantId.slice() : rand32(),
-      cluster: input.cluster ?? "mainnet-beta",
+      cluster: canonicalClusterName(input.cluster ?? "mainnet-beta"),
       programId,
       poolPda: input.poolPda ?? maspPoolPda(programId, epoch).address,
       epoch,
@@ -569,7 +571,7 @@ export class PermissionProofVerifier {
     if (!pastShards) return reject("terms_mismatch", "Grant carries a malformed historical snapshot");
     const grant: ProofPermissionGrant = {
       grantId: received.grantId.slice(),
-      cluster: received.cluster,
+      cluster: isClusterName(received.cluster) ? canonicalClusterName(received.cluster) : "",
       programId: received.programId,
       poolPda: received.poolPda,
       epoch: received.epoch,
@@ -609,7 +611,7 @@ export class PermissionProofVerifier {
     }
     if (grant.maxUses !== null && !isTime(grant.maxUses)) reject("terms_mismatch", "Grant maxUses must be a number or null");
     const programId = expected.programId ?? DEFAULT_PROGRAM_ID;
-    const cluster = expected.cluster ?? "mainnet-beta";
+    const cluster = canonicalClusterName(expected.cluster ?? "mainnet-beta");
     const epoch = expected.epoch ?? 0;
     if (grant.grantId.length !== 32) reject("terms_mismatch", "grantId must be 32 bytes");
     if (grant.programId !== programId) reject("program_mismatch", "Grant is for a different program");

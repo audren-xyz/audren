@@ -461,7 +461,7 @@ async function showWallet(): Promise<void> {
 - **Show the `warnings`.** They say what could not be read or was left out. An amount without a warning is complete.
 - `mint` and `symbol` are set only when the on-chain vault proves which token it is. Never name a token yourself from its asset id.
 - `stealthDir.status` `"wrong_signature"` means that your keys are registered with a signature that does not verify. Registering again repairs it.
-- **What the seed does not bring back:** the terms of closed Spending Cards, links made with `createBearerClaimLink`, and `floors`. `encryptVaultBackup` puts such things into one encrypted file.
+- **What the seed does not bring back:** Spending Cards that are closed (section 5), links made with `createBearerClaimLink`, and `floors`. Store them yourself; `encryptVaultBackup` puts such things into one encrypted file.
 
 **A shop's server** needs to see payments, not to spend them. Give it the incoming viewing key (`wallet.ivkBech32()`, `audivk1…`):
 
@@ -568,7 +568,9 @@ async function reclaimCards(): Promise<void> {
 - **Load a card only at an address that `card.address` or `discoverSpendingCards` gives you.** Anyone can create an account that repeats everything public about your card but answers to their key. The SDK leaves such copies out.
 - **A card's payments are public** and linked to each other. `reclaimDest` is public too: use an address that may be linked to the card.
 - **Token cards** also need `mint`, `tokenProg` and `cardAta` in the last two builders. `ixCardSwap` (`0x12`) swaps a token card's balance through a Solana DEX; `AudrenSwapRouter.planCardSwap` plans it.
-- SOL that reaches a card after it was closed is not lost: `ixCardSweepClosed` sends it to `reclaimDest`. It needs the card's number and terms, so keep them.
+- **Did a card payment land?** Read the card's account (`parseCardState`) at a slot after the payment's `expirySlot` and compare `nextTap` with the `leafIdx` you signed. Not higher: it did not pay and never will. Exactly one higher: it paid. More than one higher: it can no longer land, but **the counter does not say whether it paid before that**. Look in the card's transaction history before you pay again.
+- **When a gateway sends the payment for a fee,** sign with `relayer: feeDest` from its quote and without `BIND_PAYER`, and give `ixCardPay` the same `feeDest`. For a token card `feeDest` is a token account, not the gateway's wallet.
+- **A closed card cannot be found from the seed.** A card closes when a payment or swap with `CLOSE_CARD` empties it, or when it is reclaimed. SOL that reaches its address later is not lost: `ixCardSweepClosed` sends it to `reclaimDest`, but it needs the card's number and terms. If that can happen in your app, store both for every card you open, and keep them after it is closed.
 
 ### A claim link
 
@@ -582,11 +584,11 @@ import {
   sealBearerFundingMemo,
 } from "@audren-xyz/sdk";
 
-/** `usedBefore`: how many links you have made so far, from your own records. */
+/** `usedBefore`: how many links you have made so far, from your own records. The scan goes on from there. */
 async function createClaimLink(mint: string, amount: bigint, usedBefore = 0): Promise<string> {
   const token = await loadToken(mint);
   const ledger = await syncLedger();
-  const { nextUnusedIndex } = scanSenderBearerLinks(wallet.masterSeed, ledger, { cluster, minNextIndex: usedBefore });
+  const { nextUnusedIndex } = scanSenderBearerLinks(wallet.masterSeed, ledger, { cluster, startIndex: usedBefore });
   const link = createSenderBearerClaimLink(wallet.masterSeed, nextUnusedIndex, token.asset, { cluster, epoch });
   const { rho, cm, viewTag, backup55 } = sealBearerFundingMemo(link.wallet, amount, token.assetId);
   const payment = { ownerPk: link.wallet.ownerPk, amount, rho, cm, memo: { viewTag, memo55: backup55 } };
@@ -949,7 +951,7 @@ async function inspect(shown: string, owner: string) {
 }
 ```
 
-- **What it shows is real, but may not be all.** The key proves itself, so spent notes cannot be passed off as unspent. A holder can still hand out a key that does not open every note: read the balance as "at least".
+- **Read the balance as "at least".** The key proves only that its parts belong together: the notes it shows are real, and spent ones cannot be passed off as unspent. It does not prove that it opens every note of the wallet, so there can be more.
 - Outputs and refunds of swaps are listed with `commitmentAuthenticated: false` and not counted.
 - It can never spend, and it cannot be taken back.
 
@@ -995,7 +997,7 @@ What a wallet must derive exactly as below to find everything again (`H` is SHA-
 | Asset id | first two limbs of `digest_from_seed("AUDR-ASSET-ID2\|", mint ‖ decimals ‖ attempt)`; the mint of SOL is 32 zero bytes, `attempt` is 0 unless that id was taken |
 | Unspent | the nullifier is neither in its shard's tree nor in the shard's list of waiting claims; the shard is its first byte `& 63` |
 | Receiving keys | read the `StealthDir` of the Solana address, then check its signature over the directory text before you pay |
-| Claim links | `bearerSeed = H("AUDR-BEARER-SENDER-V3\|" ‖ program ‖ LE2(length of cluster name) ‖ cluster name ‖ LE4(epoch) ‖ seed ‖ LE8(index))` |
+| Claim links | `bearerSeed = H("AUDR-BEARER-SENDER-V3\|" ‖ program ‖ LE2(length of cluster name) ‖ cluster name ‖ LE4(epoch) ‖ seed ‖ LE8(index))`. The cluster name is `mainnet-beta` or `devnet`, in lower case and never an alias (`canonicalClusterName`) |
 | Open swaps | read **all** `DefiTicket` accounts and compare `nf1` with your nullifiers on your side. Asking for your own tickets tells the RPC which notes are yours |
 | Spending Cards | read all `CardAccount`s, open each `hint` with the seed, derive the card again, and compare **every** field, `wots_root` included |
 

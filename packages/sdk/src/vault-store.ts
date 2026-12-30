@@ -50,6 +50,7 @@ export type PendingOpStatus =
  */
 export interface PendingOperationRecord {
   operationId: string;
+  /** As `canonicalClusterName` gives it, so that records can be compared. */
   cluster: string;
   kind: PendingOpKind;
   label: string;
@@ -85,6 +86,7 @@ export interface PendingOperationRecord {
 
 export interface SettledPaymentHistoryItem {
   id: string;
+  /** As `canonicalClusterName` gives it, so that records can be compared. */
   cluster: string;
   kind: PendingOpKind;
   label: string;
@@ -304,8 +306,8 @@ function normHex(hex: string): string {
  *     landed, so such a record stays pending until `hasLeafCommitment` is supplied. A record without
  *     output commitments is attributed the spend of its note: record them whenever the operation creates
  *     notes;
- *   - its Spending Card's on-chain `next_tap` is exactly one past the tap it signed (the program lets a
- *     tap skip indices, so a later tap landing says nothing about an earlier one);
+ *   - its Spending Card's on-chain `next_tap` is exactly one past the tap it signed. A higher counter says only that a
+ *     later tap landed: this one may have paid before it, or been skipped. The card's transaction history tells which;
  *   - (wallet-broadcast only) its `finalSignature` landed.
  * It becomes `"failed"` only when its effect is absent AND can no longer happen: `validUntilSlot` had
  * passed as of `asOfSlot`, one ledger (`oneLedger`) shows the input note spent without this operation's
@@ -373,7 +375,7 @@ export async function reconcilePendingOperations(
     } else if (op.cardPda && op.cardTapIndex !== undefined && evidence.cardNextTaps?.has(op.cardPda)) {
       const nextTap = evidence.cardNextTaps.get(op.cardPda) as number | "closed";
       if (nextTap === "closed") {
-        out.push(settle(op, "outcome_unknown", "The card was closed; this tap can no longer land, and a closed card does not say which taps did."));
+        out.push(settle(op, "outcome_unknown", "The card was closed, so this tap can no longer land, and a closed card does not say which taps did. Look for it in the card's transaction history before you pay again."));
         continue;
       }
       if (nextTap === op.cardTapIndex + 1) {
@@ -381,7 +383,7 @@ export async function reconcilePendingOperations(
         continue;
       }
       if (nextTap > op.cardTapIndex + 1) {
-        out.push(settle(op, "outcome_unknown", "A later tap moved the card's counter past this one; it can no longer land, and Solana's card state does not say whether it did."));
+        out.push(settle(op, "outcome_unknown", "The card's counter is past this tap, so it can no longer land, but the counter does not say whether it did. Look for it in the card's transaction history before you pay again."));
         continue;
       }
       if (tooLate(op)) {

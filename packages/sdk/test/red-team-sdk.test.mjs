@@ -53,12 +53,12 @@ test("Alpha #3: computeSpendCtx, computeDefiCtx, and computeTicketOpenCtx normal
   const dBase = computeDefiCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 5, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     srcVault: fakeKey(1), dstVault: fakeKey(2), escrowSrcAta: fakeKey(3), escrowDstAta: fakeKey(4),
-    recBundle: new Uint8Array(146), routerProg: fakeKey(5), routerIxData: new Uint8Array([1]), routerAccs: [], escrowSalt: fill(6),
+    recBundle: new Uint8Array(146), routerProg: fakeKey(5), routerIxData: new Uint8Array([1]), routerAccs: [{ pubkey: fakeKey(7), isSigner: false, isWritable: false }], escrowSalt: fill(6),
   });
   const dWithInactiveFee = computeDefiCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 5, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     srcVault: fakeKey(1), dstVault: fakeKey(2), escrowSrcAta: fakeKey(3), escrowDstAta: fakeKey(4),
-    recBundle: new Uint8Array(146), feeDest: someAddr, routerProg: fakeKey(5), routerIxData: new Uint8Array([1]), routerAccs: [], escrowSalt: fill(6),
+    recBundle: new Uint8Array(146), feeDest: someAddr, routerProg: fakeKey(5), routerIxData: new Uint8Array([1]), routerAccs: [{ pubkey: fakeKey(7), isSigner: false, isWritable: false }], escrowSalt: fill(6),
   });
   assert.equal(bytesEqual(dBase, dWithInactiveFee), true, "0x05 feeDest with relayerFee=0 must normalize to ZERO32");
 
@@ -147,6 +147,7 @@ test("Alpha #5: fromGmaVerified treats zero-length active memo/ct pages as absen
 });
 
 const cardTerms = { cluster: "mainnet-beta", assetKind: ASSET_KIND.NATIVE_SOL, mintKey: SYSTEM_PROGRAM_ID, reclaimDest: fakeKey(0x99), inactivitySlots: 432_000n };
+const tokenTerms = { assetKind: ASSET_KIND.SPL_TOKEN, mintKey: WSOL_MINT };
 const newCard = (seed, terms = {}) => PqSpendingCard.fromSeed({ masterSeed: fill(seed), cardNumber: 5n, terms: { ...cardTerms, ...terms } });
 
 test("Alpha #6 & Low #9: PqSpendingCard never regresses nextTap during concurrent advanceMinTap and validates amounts before persisting", async () => {
@@ -217,6 +218,17 @@ test("Alpha #8: WASM proving serializers reject overflowing and negative integer
   assert.throws(() => serializeSpendWitnessWire({ ...baseSpend, in1: { ...dummyIn, amount: -1n } }), RangeError);
   assert.throws(() => serializeSpendWitnessWire({ ...baseSpend, pubTotal: 1n << 64n }), RangeError);
   assert.throws(() => serializeSpendWitnessWire({ ...baseSpend, chgAmount: 1n << 64n }), RangeError);
+
+  // The wire has zeros where a field is missing, and nobody can find a note that was made with zeros for `rho`.
+  const digest = new Uint32Array(8).fill(1);
+  for (const [has, owner, rho, amount] of [["hasChg", "chgOwnerPk", "chgRho", "chgAmount"], ["hasBob", "bobOwnerPk", "bobRho", "bobAmount"]]) {
+    const output = { [has]: true, [owner]: digest, [rho]: digest, [amount]: 5n };
+    const build = (extra) => () => serializeSpendWitnessWire({ ...baseSpend, ...output, ...extra });
+    build({})();
+    for (const missing of [owner, rho, amount]) assert.throws(build({ [missing]: undefined }), new RegExp(missing), `${has} without ${missing}`);
+    assert.throws(build({ [has]: false }), new RegExp(has), `an amount without ${has}`);
+    assert.throws(build({ [has]: undefined, [owner]: undefined, [rho]: undefined }), new RegExp(has), "an amount for nobody");
+  }
 
   const baseMode3 = {
     programId: DEFAULT_PROGRAM_ID, epoch: 0,
@@ -320,7 +332,7 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, s
   assert.equal(raceTapCard.nextTap, 2);
 
   // Same guarantee for signSwapPersisted!
-  const raceSwapCard = newCard(0x54);
+  const raceSwapCard = newCard(0x54, tokenTerms);
   let releaseSwapPersist;
   const pendingSwap = raceSwapCard.signSwapPersisted({
     dstAta: fakeKey(2),
@@ -423,10 +435,10 @@ test("Round 2 & 3 Blue Team: strict consumed-leaf prevention, bounded retries, s
   assert.throws(
     () => planProofChunks(new Uint8Array(32_769).fill(9), 10_240, 0),
     RangeError,
-    "buffered proof > 32,768 B MAX_PROOF_BUF_BYTES must throw RangeError",
+    "buffered proof > 32,768 B PROOF_ASM_CAP must throw RangeError",
   );
 
-  const resumedCanon = newCard(0x74);
+  const resumedCanon = newCard(0x74, tokenTerms);
   // Round 4 LOW #1: invalid card tap/swap operations must reject BEFORE consuming a persisted tap index!
   let badPersists = 0;
   await assert.rejects(

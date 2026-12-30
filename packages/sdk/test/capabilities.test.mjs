@@ -803,7 +803,7 @@ test("DeFi ix builders reject SUITE_2IN_UNION and waitForOperation retains last 
         nf1: z32, imtWit1: new Uint8Array(76), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
         refundLeftover: true, srcAssetId: dummyAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset, dstMint: WSOL_MINT,
-        dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: dummyPk, routerAccs: [], routerIxData: new Uint8Array(0),
+        dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: dummyPk, routerAccs: [{ pubkey: DEFAULT_PROGRAM_ID, isSigner: false, isWritable: false }], routerIxData: new Uint8Array(0),
         recBundle: new Uint8Array(146), escrowSalt: z32, memoPage1: 0, proofInline: new Uint8Array(0),
       }),
     /SUITE_1IN_UNION/,
@@ -1028,9 +1028,10 @@ test("A gateway is untrusted: responses are validated, fees are capped, and sett
   assert.equal((await tapAt(3, { validUntilSlot: 800 }, { asOfSlot: undefined })).status, "submitted");
   const skipped = await tapAt(9, { validUntilSlot: 800 });
   assert.deepEqual([skipped.status, skipped.settledBy], ["outcome_unknown", "chain"]);
+  assert.match(skipped.errorMessage, /transaction history before you pay again/);
   // A closed card takes no more taps and no longer says which ones landed.
   const closed = await tapAt("closed", { validUntilSlot: 800 });
-  assert.deepEqual([closed.status, closed.settledBy, /closed/.test(closed.errorMessage)], ["outcome_unknown", "chain", true]);
+  assert.deepEqual([closed.status, closed.settledBy, /closed.*transaction history before you pay again/.test(closed.errorMessage)], ["outcome_unknown", "chain", true]);
   // A card that could not be read is left out of the evidence: nothing is concluded.
   assert.equal((await run(cardOp, new Set(), { gatewayClient: liar("confirmed"), asOfSlot: 900 })).status, "submitted");
 
@@ -1107,7 +1108,7 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
     refundLeftover: true, srcAssetId: solAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID, dstAssetId: solAsset,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: DEFAULT_PROGRAM_ID,
-    routerAccs: [], routerIxData: new Uint8Array(4), recBundle: new Uint8Array(146), escrowSalt: nf1, memoPage1: 0,
+    routerAccs: [{ pubkey: DEFAULT_PROGRAM_ID, isSigner: false, isWritable: false }], routerIxData: new Uint8Array(4), recBundle: new Uint8Array(146), escrowSalt: nf1, memoPage1: 0,
     proofInline: new Uint8Array(16), validUntilSlot: 777_888n,
   });
   assert.equal((ix05.data[3] & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0, true);
@@ -1115,12 +1116,12 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   const dc0 = computeDefiCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 0xffffffff, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     srcVault: DEFAULT_PROGRAM_ID, dstVault: DEFAULT_PROGRAM_ID, escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID,
-    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [], escrowSalt: nf1,
+    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [{ pubkey: DEFAULT_PROGRAM_ID, isSigner: false, isWritable: false }], escrowSalt: nf1,
   });
   const dc1 = computeDefiCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 0xffffffff, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     srcVault: DEFAULT_PROGRAM_ID, dstVault: DEFAULT_PROGRAM_ID, escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID,
-    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [], escrowSalt: nf1,
+    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [{ pubkey: DEFAULT_PROGRAM_ID, isSigner: false, isWritable: false }], escrowSalt: nf1,
     validUntilSlot: 777_888n,
   });
   assert.equal(bytesEqual(dc0, dc1), false);
@@ -1188,7 +1189,6 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   const scanned = scanSenderBearerLinks(masterSeed, ledger, { cluster: "mainnet-beta", spentNullifiers: new Set([nf0Hex]), gapLimit: 5 });
   assert.equal(scanned.links.length, 2);
   assert.equal(scanned.nextUnusedIndex, 2n);
-  assert.equal(scanned.truncated, false);
   assert.equal(scanned.links[0].status, "claimed");
   assert.equal(scanned.links[1].status, "claimable");
   assert.equal(scanned.links[1].unspentNotes[0].amount, 50_000_000n);
@@ -1202,10 +1202,14 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   assert.equal(scanSenderBearerLinks(masterSeed, sparse, { cluster: "mainnet-beta", gapLimit: 5 }).links.length, 0);
   assert.equal(scanSenderBearerLinks(masterSeed, sparse, { cluster: "mainnet-beta", gapLimit: 5, minNextIndex: 58 }).links.length, 1, "indices known to be handed out are no gap");
 
-  // Truncated pagination signal when maxScan hits before gapLimit
-  const paged = scanSenderBearerLinks(masterSeed, ledger, { cluster: "mainnet-beta", maxScan: 2, gapLimit: 5 });
-  assert.equal(paged.truncated, true);
-  assert.equal(paged.nextUnusedIndex, 2n);
+  // The scan ends only behind the last link, however many there are: cut short, it could name an index that is in use.
+  const far = createSenderBearerClaimLink(masterSeed, 5_000, NATIVE_SOL_ASSET, mainScope);
+  const farMemo = sealBearerFundingMemo(far.wallet, 7n, solAsset, new Uint8Array(12).fill(4));
+  const long = { epoch: 0, leaves: [farMemo.cm], memos: [{ globalPos: 0, flags: MEMO_FLAG.DEPOSIT_SB, viewTag: farMemo.viewTag, payload: farMemo.backup55 }], mails: [] };
+  const all = scanSenderBearerLinks(masterSeed, long, { cluster: "mainnet-beta", minNextIndex: 4_990 });
+  assert.deepEqual([all.links.map((l) => l.linkIndex), all.nextUnusedIndex], [[5_000n], 5_001n]);
+  assert.equal(scanSenderBearerLinks(masterSeed, long, { cluster: "mainnet-beta", startIndex: 4_990 }).nextUnusedIndex, 5_001n, "the next index alone needs no scan from 0");
+  for (const gapLimit of [0, NaN, Infinity]) assert.throws(() => scanSenderBearerLinks(masterSeed, long, { cluster: "mainnet-beta", gapLimit }), /gapLimit/);
 
   // 4. Multi-TX SelectiveDisclosureBundle (`audren-disclosure-bundle/v1`)
   const r0 = createPaymentReceipt({ globalPos: 0, asset: NATIVE_SOL_ASSET, amount: 200_000_000n, ownerPk: l0.wallet.ownerPk, rho: m0.rho });
@@ -1792,7 +1796,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         dstMint: USDC_MINT,
         dstTokProg: SPL_TOKEN_PROGRAM_ID,
         routerProg: DEFAULT_PROGRAM_ID,
-        routerAccs: [],
+        routerAccs: [{ pubkey: DEFAULT_PROGRAM_ID, isSigner: false, isWritable: false }],
         routerIxData: new Uint8Array(1),
         recBundle: new Uint8Array(146),
         escrowSalt: z32,

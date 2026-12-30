@@ -37,7 +37,7 @@ import {
   XWING_PK_LEN,
 } from "./constants.js";
 import { stripUnsafeText } from "./http.js";
-import { base58Decode, bytesEqual, bytesToHex, concatBytes, digestFromSeed, sha256Slices, u32le, utf8 } from "./pda.js";
+import { base58Decode, bytesEqual, bytesToHex, canonicalClusterName, concatBytes, digestFromSeed, sha256Slices, u32le, utf8 } from "./pda.js";
 import {
   digestEqual,
   digestFromBytes,
@@ -1037,7 +1037,7 @@ export function openDefiDynMemoWatchOnly(
 }
 
 export interface OutgoingContactChannelScope {
-  /** Cluster name (`"mainnet-beta"`, `"devnet"`, `"localnet"`). Always write it the same way: recovery needs the same text. */
+  /** Cluster name (`"mainnet-beta"`, `"devnet"`, `"localnet"`), taken as `canonicalClusterName` gives it. */
   cluster: string;
   /** Audren program ID (Base58 or 32 bytes; defaults to canonical `DEFAULT_PROGRAM_ID`). */
   programId?: string | Uint8Array;
@@ -1051,10 +1051,7 @@ function encodeChannelScopeParts(scope: OutgoingContactChannelScope): {
   clBytes: Uint8Array;
   epBuf: Uint8Array;
 } {
-  if (!scope || typeof scope.cluster !== "string" || scope.cluster.trim().length === 0) {
-    throw new RangeError('scope.cluster must be a non-empty string (e.g. "mainnet-beta" or "devnet")');
-  }
-  const clBytes = utf8(scope.cluster.trim());
+  const clBytes = utf8(canonicalClusterName(scope?.cluster));
   if (clBytes.length > 0xffff) throw new RangeError("scope.cluster is too long");
   const epoch = scope.epoch ?? 0;
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffff_ffff) {
