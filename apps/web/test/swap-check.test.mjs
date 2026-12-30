@@ -53,14 +53,17 @@ test("A swap into a vault whose operator must co-sign is stopped, in words that 
   assert.doesNotMatch(text, /attester|simulat/i);
 });
 
-test("A route whose own minimum is below the agreed one is refused, with the output's transfer fee taken off once", () => {
+test("A route is refused only when its test run delivers less than the agreed minimum, after the output's transfer fee", () => {
   const route = (testedOutAmount, minOut) => ({ quote: { minOut }, testedOutAmount });
   assert.equal(routeCredit(route(995n, 990n), NO_FEE, 990n), 995n, "what the test run delivered, not what was promised");
-  assert.equal(routeCredit(route(1_000n, 989n), NO_FEE, 990n), null);
-  // 5 %: 9,900 reach the escrow at least, 9,405 the Vault.
+  // The price fell a little after the quote, and with it the minimum the new route names: 1 % below 607,050 instead of 607,966.
+  assert.equal(routeCredit(route(607_050n, 600_980n), NO_FEE, 601_887n), 607_050n);
+  assert.equal(routeCredit(route(990n, 980n), NO_FEE, 990n), 990n);
+  assert.equal(routeCredit(route(989n, 980n), NO_FEE, 990n), null);
+  // 5 %: 9,500 of the 10,000 that reach the escrow come into the Vault.
   const fee = { bps: 500, max: 1_000_000n };
-  assert.equal(routeCredit(route(10_000n, 9_900n), fee, 9_405n), 9_500n);
-  assert.equal(routeCredit(route(10_000n, 9_900n), fee, 9_406n), null);
+  assert.equal(routeCredit(route(10_000n, 9_900n), fee, 9_500n), 9_500n);
+  assert.equal(routeCredit(route(10_000n, 9_900n), fee, 9_501n), null);
 });
 
 test("The note a swap leaves says whether it completed or came back, and only this swap's own note counts", () => {

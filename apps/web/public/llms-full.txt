@@ -8,7 +8,7 @@
 - **Epoch 0 `CheckpointRing` PDA:** `BEgKqAvPz3TLjLrzmNN1LqGf4a45rzPrWd3MsZUa6GWb`
 - **On-Chain Program Metadata PDAs:** `idl` = `EeUffYRhnMo1ewWmeQLGVrRDoon5QuEh6NQc5CnV7Xk4`, `security` = `4paoPtQ9i7sQAaYCwrmEAKrQbasMhWXdB2QzoZSsTeRc`
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
-- **sBPFv3 Program ELF (`audren.so`):** `641,600 B`, SHA-256 `281c5e70ec9afab49d3e766d3f8be40ee61b936ac5973dcb102d5ab6f3945434`, `solana-verify` executable hash `b6eaaacb5f6d16b76acd2be6cde80991a855692a6e7a2ea1dfba39f06a7499ef`, verified commit `0e9e11227b17f244108e702c96ed139c1993830e`
+- **sBPFv3 Program ELF (`audren.so`):** `641,600 B`, SHA-256 `281c5e70ec9afab49d3e766d3f8be40ee61b936ac5973dcb102d5ab6f3945434`, `solana-verify` executable hash `b6eaaacb5f6d16b76acd2be6cde80991a855692a6e7a2ea1dfba39f06a7499ef`, verified commit `1d5aa3e766f686b959a2a7448ad550eae9ddd7e1`
 - **Browser WASM Prover (`audren_prover.wasm`):** `654,245 B`, SHA-256 `e7fc2efa6d02c98bcc2519505ff62aa55754133ba18d3c467cc9d41d44fe6043`, `0 B` proving key
 - **Published npm Packages:** `@audren-xyz/sdk@2.1.0`, `@audren-xyz/gateway-core@2.1.0`, `@audren-xyz/gateway-conformance@2.1.0`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)

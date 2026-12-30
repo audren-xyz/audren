@@ -79,15 +79,13 @@ function netOfFee(amount: bigint, fee: TransferFeeTerms): bigint {
 }
 
 /**
- * What the route built for this swap credits to the Vault, from its test run on Solana. Null when the route's own
- * minimum is below the one the user agreed to: the swap's escrow enforces that one, so such a route would only fail.
+ * What the route built for this swap credits to the Vault, from its test run on Solana. Null when that is below the
+ * minimum the user agreed to. The swap signs that minimum and its escrow enforces it, so the route's own minimum,
+ * which follows a price that is a few seconds newer, may lie a little below it.
  */
-export function routeCredit(
-  route: { quote: { minOut: bigint }; testedOutAmount: bigint },
-  fee: TransferFeeTerms,
-  agreedMinimum: bigint,
-): bigint | null {
-  return netOfFee(route.quote.minOut, fee) < agreedMinimum ? null : netOfFee(route.testedOutAmount, fee);
+export function routeCredit(route: { testedOutAmount: bigint }, fee: TransferFeeTerms, agreedMinimum: bigint): bigint | null {
+  const credit = netOfFee(route.testedOutAmount, fee);
+  return credit < agreedMinimum ? null : credit;
 }
 
 /** How a swap ended, and how much came into the Vault with it. */
