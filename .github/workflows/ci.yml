@@ -119,13 +119,14 @@ jobs:
 
   swift-sdk:
     name: Swift (iOS/macOS) SDK & Canonical WASM Parity
-    runs-on: macos-15
+    # GitHub often has no free ARM Mac and cancels the job after 15 minutes in the queue.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: wasm32-unknown-unknown
-      - name: Rebuild canonical WASM prover (darwin-arm64) & verify byte-for-bit mirror parity
+      - name: Rebuild canonical WASM prover (macOS) & verify byte-for-bit mirror parity
         run: |
           CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
           CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
