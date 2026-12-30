@@ -322,6 +322,7 @@ import { hasOriginWebLocks, holdLock, runExclusive, runIfFree } from "@/lib/name
 function monotonicNowMs(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
+import { standardSigner } from "@/lib/standard-wallet";
 import { confirmSentTransaction, replaceCardInTwoSteps, sendSignedWalletTransaction, signatureFromSignedWire, signInTime, wireUsesBlockhash } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
@@ -3070,7 +3071,8 @@ export function DemoExperience() {
   ): Promise<string> {
     if (!connectedPubkey) throw new WalletDraftError("Connect your Solana wallet first.");
     const inj = getInjectedWallet();
-    if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
+    const standard = inj && standardSigner(inj.name, connectedPubkey, cluster);
+    if (!inj || (!standard && !inj.provider.signTransaction && !inj.provider.signAndSendTransaction)) {
       throw new Error("Connected wallet does not expose signTransaction.");
     }
     const COMPUTE_BUDGET_PID = "ComputeBudget111111111111111111111111111111";
@@ -3109,14 +3111,15 @@ export function DemoExperience() {
       const bh = await rpc.getLatestBlockhash("confirmed");
       const { wire, messageBytes, useV1 } = compile(bh.blockhash);
       refuseAnotherAccount();
-      return { ...bh, useV1, txShim: { serialize: () => wire, serializeMessage: () => messageBytes } };
+      return { ...bh, useV1, wire, txShim: { serialize: () => wire, serializeMessage: () => messageBytes } };
     };
     let sig: string;
     let signedBytes: Uint8Array | null = null;
-    if (inj.provider.signTransaction) {
-      const { prepared: bh, signed } = await signInTime(rpc, prepare, async ({ txShim, useV1 }) => {
+    if (standard || inj.provider.signTransaction) {
+      const { prepared: bh, signed } = await signInTime(rpc, prepare, async ({ wire, txShim, useV1 }) => {
+        if (useV1 && standard?.signsV1 === false) throw new Error(WALLET_CANNOT_SIGN_V1);
         try {
-          return (await inj.provider.signTransaction!(txShim)).serialize();
+          return standard ? await standard.sign(wire) : (await inj.provider.signTransaction!(txShim)).serialize();
         } catch (signErr) {
           if (isWalletPromptUserRejection(signErr)) throw new WalletRequestCanceled(signErr);
           if (useV1) throw new Error(WALLET_CANNOT_SIGN_V1);
@@ -4030,8 +4033,11 @@ export function DemoExperience() {
     if (!wallet || !connectedPubkey) return;
     const unsavedSeed = unsavedSeedRefusal(seedState, "registering an address that others will pay");
     if (unsavedSeed) return setOpError(unsavedSeed);
-    const provider = getInjectedWallet()?.provider;
+    const inj = getInjectedWallet();
+    const provider = inj?.provider;
     if (!provider?.signMessage) return setOpError(NO_SIGN_MESSAGE);
+    // The registration is too large for the older transaction formats. Said before the user signs anything.
+    if (standardSigner(inj!.name, connectedPubkey, cluster)?.signsV1 === false) return setOpError(WALLET_CANNOT_REGISTER);
     setOpBusy("Sign the message in your Solana wallet. It names your receiving keys and costs nothing…");
     setOpError(null);
     setOpSuccess(null);
