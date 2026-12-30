@@ -260,10 +260,16 @@ function depositIx({ wallet, asset, amount, invRef, seal, seq, ledger }) {
 const inputOf = (wallet, note, ledger) =>
   ledger.forest.witnessFor(note.ephemSpendSk ?? wallet.spendSk, note.ephemNk ?? wallet.nk, note.rho, note.amount, note.assetId, note.globalPos);
 
-/** What the gateway charges for an operation, or `null` when this run pays its own transactions. */
-async function relayQuote(operation, suiteId, extra = {}) {
+/** What the gateway charges to spend `notes`, or `null` when this run pays its own transactions. */
+async function relayQuote(operation, notes, extra = {}) {
   if (!gw) return null;
-  const quote = await gw.quote({ operation, mint: SYSTEM_PROGRAM_ID, suiteId, ...extra });
+  const quote = await gw.quote({
+    operation,
+    mint: SYSTEM_PROGRAM_ID,
+    suiteId: notes.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION,
+    newImtShards: ledger.imt.countNewShards(notes.map((n) => n.nullifierBytes)),
+    ...extra,
+  });
   return { quote, fee: BigInt(quote.totalFeeAtomic), payer: gwInfo.feePayer };
 }
 
@@ -620,7 +626,8 @@ if (!onlyJupiterSwap) {
   // -------------------------------------------------------------------------
   // 3. Deposit
   // -------------------------------------------------------------------------
-  const depositAmount = isMainnet ? 12_000_000n : 20_000_000n;
+  // Through a gateway, the fee of step 6 can hold the rent of two new `ImtShard`s, 0.0165 SOL.
+  const depositAmount = gw ? 40_000_000n : isMainnet ? 12_000_000n : 20_000_000n;
   const deposit = depositIx({ wallet: alice, asset: sol, amount: depositAmount, invRef: "DEP-E2E", seq: ledger.pool.nextSeq, ledger });
   record("3. 0x03 deposit", await send([deposit.instruction]), inSol(depositAmount));
   ledger = await syncLedger(ledger.pool.nextSeq + 1, 0, (l) => l.leaves.some((cm) => digestEqual(cm, deposit.cm)));
@@ -641,7 +648,7 @@ if (!onlyJupiterSwap) {
   // 4. First payment to Bob
   // -------------------------------------------------------------------------
   const firstAmount = depositAmount / 3n;
-  const relay = await relayQuote("spend", SUITE_1IN_UNION, { hasXwing: true });
+  const relay = await relayQuote("spend", [deposited], { hasXwing: true });
   const changeAmount = deposited.amount - firstAmount - (relay?.fee ?? 0n);
   const contact = sendFirstContact({
     senderSeed: alice.masterSeed,
@@ -711,7 +718,7 @@ if (!onlyJupiterSwap) {
   // -------------------------------------------------------------------------
   const [n1, n2] = bobNotes;
   const gross = n1.amount + n2.amount;
-  const mergeRelay = await relayQuote("exit", SUITE_2IN_UNION);
+  const mergeRelay = await relayQuote("exit", bobNotes);
   const fee = mergeRelay?.fee ?? 0n;
   const sender = mergeRelay?.payer ?? payer.publicKey;
   const merge = {
