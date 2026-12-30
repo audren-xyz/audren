@@ -695,8 +695,8 @@ pub extern "C" fn wasm_prove_suite(
             chg_rho: [Kb(301); 8],
             chg_amount: chg_amt,
             has_chg,
-            bob_owner_pk: st.bob.owner_pk,
-            bob_rho: [Kb(401); 8],
+            bob_owner_pk: if has_bob { st.bob.owner_pk } else { [Kb::ZERO; 8] },
+            bob_rho: if has_bob { [Kb(401); 8] } else { [Kb::ZERO; 8] },
             bob_amount: bob_amt,
             has_bob,
             pub_total,
@@ -905,6 +905,16 @@ pub extern "C" fn wasm_wallet_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_sandbox_payment_is_proven_and_verified() {
+        assert_eq!(wasm_init(), 1);
+        for (suite, to_somebody) in [(SUITE_1IN_UNION, 0), (SUITE_1IN_UNION, 1), (SUITE_2IN_UNION, 0), (SUITE_2IN_UNION, 1)] {
+            assert_ne!(wasm_prove_suite(suite, 0, to_somebody, 1, 2, 3, 4, 5, 6, 7, 8), 0, "suite {suite}, {to_somebody}");
+            assert_eq!(wasm_verify_last(), 1, "suite {suite}, {to_somebody}");
+        }
+        assert_eq!(wasm_prove_suite(2, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8), 0, "there is no suite 2");
+    }
 
     #[test]
     fn every_sandbox_wallet_operation_works() {
