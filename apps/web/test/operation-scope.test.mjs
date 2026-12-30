@@ -57,7 +57,10 @@ test("The wallet extension is not asked to sign for an account the person moved 
   const sign = handler("signAndSendWithExtension");
   const check = sign.indexOf("accountSwitchRefusal(");
   assert.ok(check > sign.lastIndexOf("compileV1Message("), "after everything that waits");
-  assert.ok(check > 0 && check < sign.indexOf(".signTransaction(") && check < sign.indexOf(".signAndSendTransaction!("));
+  assert.ok(check > 0 && check < sign.indexOf(".signTransaction!(") && check < sign.indexOf(".signAndSendTransaction!("));
+  // Each time the wallet is asked, also when an approval came too late and it is asked again.
+  assert.match(sign, /const prepare = async \(\) => \{[^}]*\} = compile\(bh\.blockhash\);\s*refuseAnotherAccount\(\);/);
+  assert.match(sign, /signInTime\(rpc, prepare, /);
   // Writing the record before a wallet that sends by itself can wait too. A refusal after it says that nothing was
   // sent, which is what makes both callers take the record back.
   assert.match(sign, /await callbacks\?\.onBeforeBroadcast\?\.\(\);[\s/\w,.]*refuseAnotherAccount\(\);\s*try \{\s*const sent = await inj\.provider\.signAndSendTransaction!/);

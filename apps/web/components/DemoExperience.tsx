@@ -322,7 +322,7 @@ import { hasOriginWebLocks, holdLock, runExclusive, runIfFree } from "@/lib/name
 function monotonicNowMs(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
-import { confirmSentTransaction, replaceCardInTwoSteps, sendSignedWalletTransaction, signatureFromSignedWire, wireUsesBlockhash } from "@/lib/tx-signature";
+import { confirmSentTransaction, replaceCardInTwoSteps, sendSignedWalletTransaction, signatureFromSignedWire, signInTime, wireUsesBlockhash } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
   NOTICE_NOT_STORED,
@@ -3073,83 +3073,59 @@ export function DemoExperience() {
     if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
       throw new Error("Connected wallet does not expose signTransaction.");
     }
-    const bh = await rpc.getLatestBlockhash("confirmed");
     const COMPUTE_BUDGET_PID = "ComputeBudget111111111111111111111111111111";
     const hasCb = instructions.some((ix) => ix.programId === COMPUTE_BUDGET_PID);
     const prioMicro = cluster === "mainnet-beta" ? 25_000n : 2_000n;
-    let finalInstructions = instructions;
-    let useV1 = false;
-    let unsignedWire: Uint8Array;
-    let messageBytes: Uint8Array;
-
-    const tryCompileLegacy = (ixs: SolanaInstruction[]) => {
-      const c = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: bh.blockhash, instructions: ixs });
-      const w = serializeLegacyTransaction(c, [new Uint8Array(64)]);
-      return { compiled: c, wire: w };
-    };
-
-    try {
-      if (!hasCb) {
-        const withPrio = [buildSetComputeUnitPriceIx(prioMicro), ...instructions];
-        const probe = tryCompileLegacy(withPrio);
-        if (probe.wire.length <= 1_232) {
-          finalInstructions = withPrio;
+    const compile = (recentBlockhash: string): { wire: Uint8Array; messageBytes: Uint8Array; useV1: boolean } => {
+      const legacy = (ixs: SolanaInstruction[]) => {
+        const legacyTx = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash, instructions: ixs });
+        return { wire: serializeLegacyTransaction(legacyTx, [new Uint8Array(64)]), messageBytes: legacyTx.messageBytes, useV1: false };
+      };
+      try {
+        for (const ixs of hasCb ? [instructions] : [[buildSetComputeUnitPriceIx(prioMicro), ...instructions], instructions]) {
+          const tx = legacy(ixs);
+          if (tx.wire.length <= 1_232) return tx;
         }
+      } catch {
+        // Too large for the older format; version 1 carries it.
       }
-      const leg = tryCompileLegacy(finalInstructions);
-      if (leg.wire.length <= 1_232) {
-        unsignedWire = leg.wire;
-        messageBytes = leg.compiled.messageBytes;
-      } else {
-        useV1 = true;
-        const v1 = compileV1Message({
-          feePayer: connectedPubkey,
-          recentBlockhash: bh.blockhash,
-          instructions,
-          config: {
-            computeUnitLimit: callbacks?.computeUnitLimit ?? 200_000,
-            priorityFeeLamports: cluster === "mainnet-beta" ? 5_000n : 1_000n,
-          },
-        });
-        unsignedWire = serializeV1Transaction(v1, [new Uint8Array(64)]);
-        messageBytes = v1.messageBytes;
-      }
-    } catch {
-      useV1 = true;
       const v1 = compileV1Message({
         feePayer: connectedPubkey,
-        recentBlockhash: bh.blockhash,
+        recentBlockhash,
         instructions,
         config: {
           computeUnitLimit: callbacks?.computeUnitLimit ?? 200_000,
           priorityFeeLamports: cluster === "mainnet-beta" ? 5_000n : 1_000n,
         },
       });
-      unsignedWire = serializeV1Transaction(v1, [new Uint8Array(64)]);
-      messageBytes = v1.messageBytes;
-    }
-
-    // Everything above was prepared for the account shown on the page. The extension may be on another one by now.
+      return { wire: serializeV1Transaction(v1, [new Uint8Array(64)]), messageBytes: v1.messageBytes, useV1: true };
+    };
+    // Everything was prepared for the account shown on the page. The extension may be on another one by now.
     const refuseAnotherAccount = () => {
       const switched = accountSwitchRefusal(connectedPubkey, inj.provider.publicKey?.toBase58() ?? null);
       if (switched) throw new AccountSwitchedError(switched);
     };
-    refuseAnotherAccount();
-    const txShim = { serialize: () => unsignedWire, serializeMessage: () => messageBytes };
+    const prepare = async () => {
+      const bh = await rpc.getLatestBlockhash("confirmed");
+      const { wire, messageBytes, useV1 } = compile(bh.blockhash);
+      refuseAnotherAccount();
+      return { ...bh, useV1, txShim: { serialize: () => wire, serializeMessage: () => messageBytes } };
+    };
     let sig: string;
     let signedBytes: Uint8Array | null = null;
     if (inj.provider.signTransaction) {
-      let signed: { serialize(): Uint8Array };
-      try {
-        signed = await inj.provider.signTransaction(txShim);
-      } catch (signErr) {
-        if (isWalletPromptUserRejection(signErr)) throw new WalletRequestCanceled(signErr);
-        if (useV1) throw new Error(WALLET_CANNOT_SIGN_V1);
-        const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
-        (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
-        throw tagged;
-      }
-      signedBytes = signed.serialize();
+      const { prepared: bh, signed } = await signInTime(rpc, prepare, async ({ txShim, useV1 }) => {
+        try {
+          return (await inj.provider.signTransaction!(txShim)).serialize();
+        } catch (signErr) {
+          if (isWalletPromptUserRejection(signErr)) throw new WalletRequestCanceled(signErr);
+          if (useV1) throw new Error(WALLET_CANNOT_SIGN_V1);
+          const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
+          (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
+          throw tagged;
+        }
+      }, () => setOpBusy("That approval came after the transaction had expired, so it was not sent. Approve it once more in your wallet…"));
+      signedBytes = signed;
       // The id the wallet tracks is read from the bytes it is about to send; a wallet that returns bytes without
       // a signature has not signed, and nothing is sent.
       const expectedSignature = signatureFromSignedWire(signedBytes);
@@ -3160,6 +3136,7 @@ export function DemoExperience() {
       if (!acknowledged) signedBytes = null;
       await callbacks?.onSignature?.(sig);
     } else {
+      const { txShim, useV1 } = await prepare();
       await callbacks?.onBeforeBroadcast?.();
       // Writing the record can take a while, for example while another tab holds its lock.
       refuseAnotherAccount();

@@ -106,6 +106,29 @@ test("Lost send acknowledgement still tracks the signed payment. A rejected pref
   assert.deepEqual(await sendSignedWalletTransaction(ok, bytes, "known-payment"), { acknowledged: true });
 });
 
+test("An approval given after the transaction expired is not sent: the wallet is asked again with a fresh one", async () => {
+  const { signInTime, ApprovedTooLateError } = await loadLib("tx-signature");
+  const hashes = [1, 2, 3, 4].map((b) => new Uint8Array(32).fill(b));
+  // Each ask takes `tookMs`; the chain is at `height` afterwards. Blockhash n expires after block n * 1000.
+  async function run(tookMs, heights, signedWith = (hash) => hash) {
+    let clock = 0, asked = 0, looked = 0, askedAgain = 0;
+    const rpc = { getBlockHeight: async () => { const h = heights[looked++]; if (h === undefined) throw new Error("rpc down"); return h; } };
+    const prepare = async () => ({ blockhash: base58Encode(hashes[asked]), lastValidBlockHeight: (asked + 1) * 1000, n: ++asked });
+    const sign = async ({ n }) => { clock += tookMs[n - 1]; return new Uint8Array([7, ...signedWith(hashes[n - 1]), 7]); };
+    const result = await signInTime(rpc, prepare, sign, () => { askedAgain++; }, () => clock).catch((e) => e);
+    return { used: result.prepared?.n ?? result.constructor, asked, looked, askedAgain };
+  }
+  assert.deepEqual(await run([5_000], []), { used: 1, asked: 1, looked: 0, askedAgain: 0 }, "a quick approval costs no request");
+  assert.deepEqual(await run([50_000], [1000]), { used: 1, asked: 1, looked: 1, askedAgain: 0 }, "still valid in its last block");
+  assert.deepEqual(await run([90_000, 5_000], [1001]), { used: 2, asked: 2, looked: 1, askedAgain: 1 });
+  assert.deepEqual(await run([90_000, 90_000, 90_000], [1001, 2001, 3001]), { used: ApprovedTooLateError, asked: 3, looked: 3, askedAgain: 2 });
+  assert.deepEqual(await run([90_000], []), { used: 1, asked: 1, looked: 1, askedAgain: 0 }, "no answer about the height: Solana decides");
+  assert.deepEqual(await run([90_000], [9999], () => new Uint8Array(32).fill(99)), { used: 1, asked: 1, looked: 0, askedAgain: 0 }, "the wallet put in its own blockhash");
+  const late = new ApprovedTooLateError();
+  assert.match(late.message, /was not sent.*start again and approve within a minute/);
+  assert.equal(late.__audrenWalletPromptRejected, true, "callers take back what they recorded for it");
+});
+
 test("Card replacement keeps the confirmed reclaim separate from a cancelled or uncertain second approval", async () => {
   const { replaceCardInTwoSteps } = await loadLib("tx-signature");
   let replaceCalls = 0;
