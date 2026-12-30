@@ -72,11 +72,21 @@ jobs:
           fi
           python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
           python3 idl/verify-idl.py --require-elf target/deploy/audren.so
-      - name: Build WASM prover (Linux x86_64) & verify cross-suite prove/verify parity against canonical mirror
+      - name: Rebuild canonical WASM prover, verify byte-for-byte mirror parity & cross-suite prove/verify
         run: |
+          set -euo pipefail
+          # The published file was built on an ARM Mac, and Cargo mixes the host line of `rustc -vV` into every symbol
+          # name. With that one line the same, Linux builds the same bytes.
+          cat > "$RUNNER_TEMP/rustc-as-mac" <<'SH'
+          #!/bin/sh
+          if [ "$*" = "-vV" ]; then rustc -vV | sed 's/^host: .*/host: aarch64-apple-darwin/'; else exec rustc "$@"; fi
+          SH
+          chmod +x "$RUNNER_TEMP/rustc-as-mac"
           CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
-          CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
+          RUSTC="$RUNNER_TEMP/rustc-as-mac" CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
             cargo build -p audren-prover --target wasm32-unknown-unknown --release --no-default-features --features wasm
+          cmp target/wasm32-unknown-unknown/release/audren_prover.wasm packages/sdk/wasm/audren_prover.wasm
+          python3 idl/verify-idl.py
           node -e '
             const fs = require("fs");
             const assert = require("assert");
@@ -118,20 +128,12 @@ jobs:
       - run: cd packages/kotlin && gradle test
 
   swift-sdk:
-    name: Swift (iOS/macOS) SDK & Canonical WASM Parity
+    name: Swift (iOS/macOS) SDK & Mobile Bindings
     # GitHub often has no free ARM Mac and cancels the job after 15 minutes in the queue.
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Rebuild canonical WASM prover (macOS) & verify byte-for-bit mirror parity
-        run: |
-          CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
-          CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
-            cargo build -p audren-prover --target wasm32-unknown-unknown --release --no-default-features --features wasm
-          python3 idl/verify-idl.py
       - name: Regenerate the Swift & Kotlin bindings & verify that they are the committed ones
         run: |
           bash scripts/build-mobile-sdks.sh
