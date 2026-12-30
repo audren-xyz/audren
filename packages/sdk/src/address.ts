@@ -1,5 +1,5 @@
 /**
- * BIP-350 Bech32m Addresses & Portable Bearer Links for Audren (`ver = 0x01`).
+ * BIP-350 Bech32m Addresses & Portable Bearer Links for Audren (payload version byte `0x02`).
  */
 
 import {
@@ -11,8 +11,10 @@ import {
   HRP_FVK,
   HRP_IVK,
   IVK_BYTES_LEN,
+  PROOF_ASM_CAP,
   XWING_PK_LEN,
 } from "./constants.js";
+import { base58Encode, pubkeyBytes } from "./pda.js";
 
 const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32M_CONST = 0x2bc830a3;
@@ -88,21 +90,25 @@ export function decodeBech32m(s: string): { hrp: string; payload: Uint8Array } |
   return { hrp, payload: Uint8Array.from(payload) };
 }
 
-export function encodeCompactAddress(spendPk: Uint8Array, kemId: Uint8Array): string {
-  if (spendPk.length !== 32 || kemId.length !== 32) throw new Error("Invalid compact address inputs");
+/**
+ * Short address (`aud1…`): the id of the wallet's receiving keys (`deriveKeyId`) and the Solana address under which they
+ * are registered. It commits to both keys, so whoever pays it only has to compare the registered keys with `keyId`.
+ */
+export function encodeCompactAddress(keyId: Uint8Array, solanaOwner: string | Uint8Array): string {
+  if (keyId.length !== 32) throw new RangeError("keyId must be 32 bytes");
   const buf = new Uint8Array(65);
   buf[0] = ADDRESS_PAYLOAD_VERSION;
-  buf.set(spendPk, 1);
-  buf.set(kemId, 33);
+  buf.set(keyId, 1);
+  buf.set(pubkeyBytes(solanaOwner), 33);
   return encodeBech32m(HRP_ADDRESS_COMPACT, buf);
 }
 
-export function decodeCompactAddress(addr: string): { spendPk: Uint8Array; kemId: Uint8Array } | null {
+export function decodeCompactAddress(addr: string): { keyId: Uint8Array; solanaOwner: string } | null {
   const dec = decodeBech32m(addr);
   if (!dec || dec.hrp !== HRP_ADDRESS_COMPACT || dec.payload.length !== 65 || dec.payload[0] !== ADDRESS_PAYLOAD_VERSION) {
     return null;
   }
-  return { spendPk: dec.payload.slice(1, 33), kemId: dec.payload.slice(33, 65) };
+  return { keyId: dec.payload.slice(1, 33), solanaOwner: base58Encode(dec.payload.subarray(33, 65)) };
 }
 
 export function encodeFullAddress(spendPk: Uint8Array, xwingPk: Uint8Array): string {
@@ -139,25 +145,50 @@ export function decodeBearerLink(link: string): { bearerSeed: Uint8Array; assetH
   return { bearerSeed: dec.payload.slice(1, 33), assetHint: dec.payload.slice(33, 35) };
 }
 
-/** Encode a 192-byte Watch-Only `FullViewingKey` (`audfvk1…`, BIP-350 Bech32m, `ver = 0x01`). */
-export function encodeFvk(fvkBytes192: Uint8Array): string {
-  if (fvkBytes192.length !== FVK_BYTES_LEN) throw new RangeError(`Expected ${FVK_BYTES_LEN} B FVK`);
-  const buf = new Uint8Array(1 + FVK_BYTES_LEN);
+/** Shows that a full viewing key belongs to its vault (`proveFvk`, `verifyFvk`). */
+export interface FvkProof {
+  /** Surplus commitment of the proof. */
+  remCm: Uint8Array; // 32 B
+  proofBytes: Uint8Array;
+}
+
+/** Encode a 192-byte full viewing key and the proof about it as `audfvk1…`. */
+export function encodeFvk(fvkBytes: Uint8Array, proof: FvkProof): string {
+  if (fvkBytes.length !== FVK_BYTES_LEN) throw new RangeError(`Expected ${FVK_BYTES_LEN} B FVK`);
+  if (proof?.remCm?.length !== 32 || !(proof.proofBytes?.length > 0) || proof.proofBytes.length > PROOF_ASM_CAP) {
+    throw new RangeError("A full viewing key is written together with its proof. Make one with proveFvk.");
+  }
+  const buf = new Uint8Array(1 + FVK_BYTES_LEN + 32 + proof.proofBytes.length);
   buf[0] = ADDRESS_PAYLOAD_VERSION;
-  buf.set(fvkBytes192, 1);
+  buf.set(fvkBytes, 1);
+  buf.set(proof.remCm, 1 + FVK_BYTES_LEN);
+  buf.set(proof.proofBytes, 1 + FVK_BYTES_LEN + 32);
   return encodeBech32m(HRP_FVK, buf);
 }
 
-/** Decode an `audfvk1…` Bech32m Watch-Only `FullViewingKey` into its canonical 192 bytes. */
-export function decodeFvk(s: string): Uint8Array | null {
+/**
+ * Splits an `audfvk1…` string into the key and its proof. This does NOT check the proof: use `verifyFvk` for a key
+ * somebody gave you.
+ */
+export function decodeFvk(s: string): { fvkBytes: Uint8Array; proof: FvkProof } | null {
   const dec = decodeBech32m(s);
-  if (!dec || dec.hrp !== HRP_FVK || dec.payload.length !== 1 + FVK_BYTES_LEN || dec.payload[0] !== ADDRESS_PAYLOAD_VERSION) {
+  const min = 1 + FVK_BYTES_LEN + 32;
+  if (
+    !dec ||
+    dec.hrp !== HRP_FVK ||
+    dec.payload.length <= min ||
+    dec.payload.length > min + PROOF_ASM_CAP ||
+    dec.payload[0] !== ADDRESS_PAYLOAD_VERSION
+  ) {
     return null;
   }
-  return dec.payload.slice(1);
+  return {
+    fvkBytes: dec.payload.slice(1, 1 + FVK_BYTES_LEN),
+    proof: { remCm: dec.payload.slice(1 + FVK_BYTES_LEN, min), proofBytes: dec.payload.slice(min) },
+  };
 }
 
-/** Encode a 128-byte Merchant `IncomingViewingKey` (`audivk1…`, BIP-350 Bech32m, `ver = 0x01`). */
+/** Encode a 128-byte Merchant `IncomingViewingKey` (`audivk1…`, BIP-350 Bech32m). */
 export function encodeIvk(ivkBytes128: Uint8Array): string {
   if (ivkBytes128.length !== IVK_BYTES_LEN) throw new RangeError(`Expected ${IVK_BYTES_LEN} B IVK`);
   const buf = new Uint8Array(1 + IVK_BYTES_LEN);

@@ -6,19 +6,19 @@
     "kind": "programNode",
     "name": "audren",
     "publicKey": "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
-    "version": "1.3.0",
+    "version": "2.0.0",
     "origin": "audren-core",
     "docs": [
       "Audren \u2014 Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
-      "PROTOCOL_VERSION = 1 | O(1) 889M-Note MASP Forest | 256-Shard Depth-30 IMT | SmallWood+GKR + Hybrid X-Wing + 1,024-Tap WOTS+ Card."
+      "PROTOCOL_VERSION = 2 | O(1) 889M-Note MASP Forest | 64 Nullifier Shards | SmallWood+GKR + Hybrid X-Wing + 1,024-Tap WOTS+ Card."
     ],
     "accounts": [
       {
         "kind": "accountNode",
         "name": "poolConfig",
-        "size": 256,
+        "size": 288,
         "docs": [
-          "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248])."
+          "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248]), and the cluster's genesis hash in [256..288]."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -41,7 +41,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCFG1"
+                "data": "AUDRCFG2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -57,7 +57,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 248
+                  "value": 280
                 }
               }
             }
@@ -79,7 +79,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCFG1"
+                "data": "AUDRCFG2"
               }
             }
           }
@@ -88,9 +88,9 @@
       {
         "kind": "accountNode",
         "name": "imtShard",
-        "size": 1056,
+        "size": 3072,
         "docs": [
-          "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."
+          "One of 64 nullifier shards (`shard = nullifier[0] & 63`): a Depth-30 SHA-256 Indexed Merkle Tree (1,073,741,823 usable nullifiers), its last 32 roots, and a log of the last 32 claimed nullifiers. No rent per spend."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -113,7 +113,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRIM30"
+                "data": "AUDRIMT2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -129,7 +129,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 1048
+                  "value": 3064
                 }
               }
             }
@@ -151,7 +151,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRIM30"
+                "data": "AUDRIMT2"
               }
             }
           }
@@ -185,7 +185,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRMSP1"
+                "data": "AUDRMSP2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -223,7 +223,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRMSP1"
+                "data": "AUDRMSP2"
               }
             }
           }
@@ -257,7 +257,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRHST1"
+                "data": "AUDRHST2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -295,7 +295,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRHST1"
+                "data": "AUDRHST2"
               }
             }
           }
@@ -329,7 +329,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCKP1"
+                "data": "AUDRCKP2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -367,7 +367,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCKP1"
+                "data": "AUDRCKP2"
               }
             }
           }
@@ -401,7 +401,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRPST1"
+                "data": "AUDRPST2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -439,7 +439,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRPST1"
+                "data": "AUDRPST2"
               }
             }
           }
@@ -473,7 +473,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRLFP1"
+                "data": "AUDRLFP2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -511,7 +511,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRLFP1"
+                "data": "AUDRLFP2"
               }
             }
           }
@@ -522,7 +522,7 @@
         "name": "nullifierPage",
         "size": 8256,
         "docs": [
-          "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."
+          "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 64 ImtShard trees)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -545,7 +545,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRNFP1"
+                "data": "AUDRNFP2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -583,7 +583,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRNFP1"
+                "data": "AUDRNFP2"
               }
             }
           }
@@ -617,7 +617,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRMEM1"
+                "data": "AUDRMEM2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -655,7 +655,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRMEM1"
+                "data": "AUDRMEM2"
               }
             }
           }
@@ -689,7 +689,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCTP1"
+                "data": "AUDRCTP2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -727,7 +727,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCTP1"
+                "data": "AUDRCTP2"
               }
             }
           }
@@ -736,9 +736,9 @@
       {
         "kind": "accountNode",
         "name": "stealthDir",
-        "size": 1296,
+        "size": 1360,
         "docs": [
-          "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."
+          "Hybrid X-Wing receiving keys of one Solana address, written once and signed by it (`signature` [80..144]); byte [72] is 3 while active and 0 once revoked."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -761,7 +761,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRSDR1"
+                "data": "AUDRSDR2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -777,7 +777,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 1288
+                  "value": 1352
                 }
               }
             }
@@ -799,7 +799,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRSDR1"
+                "data": "AUDRSDR2"
               }
             }
           }
@@ -833,7 +833,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRVLT1"
+                "data": "AUDRVLT2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -871,7 +871,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRVLT1"
+                "data": "AUDRVLT2"
               }
             }
           }
@@ -880,9 +880,9 @@
       {
         "kind": "accountNode",
         "name": "cardAccount",
-        "size": 288,
+        "size": 304,
         "docs": [
-          "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."
+          "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta`, cold-seed recovery root and cluster, with the encrypted card number in [288..304]."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -905,7 +905,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCRD1"
+                "data": "AUDRCRD2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -921,7 +921,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 280
+                  "value": 296
                 }
               }
             }
@@ -943,7 +943,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCRD1"
+                "data": "AUDRCRD2"
               }
             }
           }
@@ -977,7 +977,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCDCL"
+                "data": "AUDRCDC2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -1015,7 +1015,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRCDCL"
+                "data": "AUDRCDC2"
               }
             }
           }
@@ -1024,9 +1024,9 @@
       {
         "kind": "accountNode",
         "name": "defiTicket",
-        "size": 480,
+        "size": 544,
         "docs": [
-          "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."
+          "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, ephemeral recovery bundle, escrow salt [480..512] and cancel hash [512..544]."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -1049,7 +1049,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRTKT1"
+                "data": "AUDRTKT2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -1065,7 +1065,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 472
+                  "value": 536
                 }
               }
             }
@@ -1087,7 +1087,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRTKT1"
+                "data": "AUDRTKT2"
               }
             }
           }
@@ -1121,7 +1121,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRPBF1"
+                "data": "AUDRPBF2"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -1159,7 +1159,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRPBF1"
+                "data": "AUDRPBF2"
               }
             }
           }
@@ -1171,7 +1171,7 @@
         "kind": "instructionNode",
         "name": "initMaspEpoch",
         "docs": [
-          "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `CheckpointRing` 9,952 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority."
+          "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `CheckpointRing` 9,952 B + `PoolConfig` 288 B). `clusterId` is the genesis hash of the cluster; it never changes and Epoch N > 0 must repeat it. Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority."
         ],
         "accounts": [
           {
@@ -1317,6 +1317,22 @@
                 "value": 32
               }
             }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "clusterId",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
           }
         ],
         "discriminators": [
@@ -1342,7 +1358,7 @@
         "kind": "instructionNode",
         "name": "registerAssetVault",
         "docs": [
-          "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority, which may also apply them once to a vault that someone else registered first with the neutral defaults: attester, TVL cap and minimum deposit at any time, VaultGuard and `allowFreezable=0` only while the vault is empty). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
+          "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority, which may also apply them once to a vault that someone else registered first with the neutral defaults: attester, TVL cap and minimum deposit at any time, VaultGuard and `allowFreezable=0` only while the vault is empty). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022 (accounts `mint`, `tokenProgram`, `vaultAta` follow). `attempt` is 0 for every token whose 62-bit asset id is free; when another mint already holds it, the token uses the next attempt (up to 3) and the vaults of the attempts before it follow as read-only accounts."
         ],
         "accounts": [
           {
@@ -1526,6 +1542,15 @@
                 "value": 32
               }
             }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "attempt",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
           }
         ],
         "discriminators": [
@@ -1707,7 +1732,7 @@
         "kind": "instructionNode",
         "name": "spendMasp",
         "docs": [
-          "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`). Dynamic optional accounts (checkpoint ring, payout block, leaf/memo/ciphertext pages, proof buffer) are inserted between `systemProgram` and `nullifierPage1` / trailing `proofBuf` per wire layout."
+          "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 64 nullifier shards (no rent per spend; a witness stays valid while up to 31 other spends land in its shard), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`). Dynamic optional accounts (checkpoint ring, payout block, leaf/memo/ciphertext pages, proof buffer) are inserted between `systemProgram` and `nullifierPage1` / trailing `proofBuf` per wire layout."
         ],
         "accounts": [
           {
@@ -2173,6 +2198,22 @@
           },
           {
             "kind": "instructionArgumentNode",
+            "name": "escrowSalt",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
             "name": "variablePayload",
             "type": {
               "kind": "bytesTypeNode"
@@ -2202,7 +2243,7 @@
         "kind": "instructionNode",
         "name": "registerStealthDir",
         "docs": [
-          "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 \u00a77.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession)."
+          "Publish the Hybrid X-Wing (ML-KEM-768 + X25519) receiving keys of a Solana address in its 1,360 B directory PDA. Written once: other keys fail with 7150, the same keys again replace only the signature. Revoke form (3 B: `[0x06, 0, bump]`, same accounts): switches the entry off for good. `signature` is the owner's Ed25519 signature of the directory text; the program only stores it, and every payer must verify it before using the keys. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 \u00a77.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession)."
         ],
         "accounts": [
           {
@@ -2291,6 +2332,22 @@
                 "value": 1216
               }
             }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "signature",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 64
+              }
+            }
           }
         ],
         "discriminators": [
@@ -2316,7 +2373,7 @@
         "kind": "instructionNode",
         "name": "initCiphertextPage",
         "docs": [
-          "Dual-mode instruction on `CiphertextPage` (`9,600 B`, 8 x 1,178 B Hybrid X-Wing first-contact mail records). Legacy 10 B init form (`[0x07, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), ctPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_ct_page + 2`. Versioned 11 B maintenance form (`[0x07, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), ctPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `ct_chain_head` / `auth_ct_count` over `ctPage`."
+          "Idempotently initialize the sequential `CiphertextPage` (`9,600 B`, 8 x 1,178 B Hybrid X-Wing first-contact mail records) for `page_id <= active_ct_page + 2`."
         ],
         "accounts": [
           {
@@ -2414,7 +2471,7 @@
         "kind": "instructionNode",
         "name": "initCompactMemoPage",
         "docs": [
-          "Dual-mode instruction on `CompactMemoPage` (`8,256 B`, 128 x 64 B SelfBackup / ContactChannel / DeFi memo records). Legacy 10 B init form (`[0x08, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), memoPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_memo_page + 2`. Versioned 11 B maintenance form (`[0x08, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), memoPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `memo_chain_head` / `auth_memo_count` over `memoPage`."
+          "Idempotently initialize the sequential `CompactMemoPage` (`8,256 B`, 128 x 64 B SelfBackup / ContactChannel / DeFi memo records) for `page_id <= active_memo_page + 2`."
         ],
         "accounts": [
           {
@@ -2767,7 +2824,7 @@
         "kind": "instructionNode",
         "name": "initSpendingCard",
         "docs": [
-          "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key. Tapping requires exclusive single-device durable tap state + origin-wide lock (use independent cards per device). Account order \u2014 SOL: `[payer(SW), card(W), system(R)]`; SPL/Token-2022: `[payer(SW), card(W), system(R), mint(R), token_prog(R), card_ata(W), reclaim_dest(R)]`."
+          "Initialize a 304 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren2_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key. Tapping requires exclusive single-device durable tap state + origin-wide lock (use independent cards per device). Account order \u2014 SOL: `[payer(SW), card(W), system(R), poolConfig(R)]`; SPL/Token-2022: `[payer(SW), card(W), system(R), mint(R), token_prog(R), card_ata(W), reclaim_dest(R), poolConfig(R)]`. `poolConfig` (any epoch) supplies the cluster id that `config_hash` and with it every signature of the card is bound to. `hint` is the card number, encrypted for the owner's recovery from the seed."
         ],
         "accounts": [
           {
@@ -2787,6 +2844,13 @@
           {
             "kind": "instructionAccountNode",
             "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false
@@ -2915,6 +2979,22 @@
               "format": "u64",
               "endian": "le"
             }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "hint",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 16
+              }
+            }
           }
         ],
         "discriminators": [
@@ -2940,7 +3020,7 @@
         "kind": "instructionNode",
         "name": "openDefiEscrow",
         "docs": [
-          "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, proof buffer) follow wire layout around `nullifierPage1`. When the destination vault has a deposit attester, it signs as the last account (else 7148)."
+          "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 544 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, proof buffer) follow wire layout around `nullifierPage1`. When the destination vault has a deposit attester, it signs as the last account (else 7148)."
         ],
         "accounts": [
           {
@@ -3268,6 +3348,38 @@
           },
           {
             "kind": "instructionArgumentNode",
+            "name": "escrowSalt",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "cancelHash",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
             "name": "variablePayload",
             "type": {
               "kind": "bytesTypeNode"
@@ -3297,7 +3409,7 @@
         "kind": "instructionNode",
         "name": "settleDefiEscrow",
         "docs": [
-          "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry. In mode=0 the deposit attester of the destination vault, if it has one, signs after the router accounts (else 7148), followed by the one of the source vault if the swap leaves input over (else 7148); mode=1 never needs either. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure."
+          "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry; mode=2 (34 B: `[0x0E, 2, cancelKey]`) is the same refund at any time for whoever knows the 32 B key with `sha256(\"AUDR-TKT-CANCEL|\", cancelKey) == cancelHash` (else 7137). In mode=0 the deposit attester of the destination vault, if it has one, signs after the router accounts (else 7148), followed by the one of the source vault if the swap leaves input over (else 7148); a refund never needs either. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure."
         ],
         "accounts": [
           {
@@ -3689,7 +3801,7 @@
         "kind": "instructionNode",
         "name": "cardReclaim",
         "docs": [
-          "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim; mode=2 (140 B: `[0x11, 2, cardBump, assetKind, cardId, mint, wotsRoot, recoveryRoot, inactivitySlots:u64]`, accounts `[payer(SW), card(W), destination(W)]`) permissionless sweep to `reclaim_dest` of SOL that reached the card after it was closed (programs up to v1.2.0 answer 7101). For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees, the rent of the ATA and Card PDA above 16 B tombstone rent refunds to reclaim payer `accounts[0]`, and any other SOL on them goes to `reclaim_dest`. Account order \u2014 SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`."
+          "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDC2` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim; mode=2 (188 B: `[0x11, 2, cardBump, assetKind, cardId, mint, wotsRoot, recoveryRoot, inactivitySlots:u64, clusterId, hint]`, accounts `[payer(SW), card(W), destination(W)]`) permissionless sweep to `reclaim_dest` of SOL that reached the card after it was closed. For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees, the rent of the ATA and Card PDA above 16 B tombstone rent refunds to reclaim payer `accounts[0]`, and any other SOL on them goes to `reclaim_dest`. Account order \u2014 SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`."
         ],
         "accounts": [
           {
@@ -4384,6 +4496,90 @@
             }
           }
         ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "foldNullifiers",
+        "docs": [
+          "Move nullifiers that are claimed but not in the tree yet from a shard's queue into its tree, oldest first. Anyone may send it, nobody signs, and nothing changes about what is spent. Needed only when 32 of them wait (7151). `witnesses` holds `count` IMT witnesses back to back (76 + 32*d bytes each, d from the witness's own `base`); a witness that another fold made obsolete is skipped."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "imtShard",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 23
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "shard",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "count",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "witnesses",
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 23
+              }
+            }
+          }
+        ]
       }
     ],
     "pdas": [
@@ -4399,7 +4595,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_crd"
+              "string": "audren2_crd"
             }
           },
           {
@@ -4448,7 +4644,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_crda"
+              "string": "audren2_crda"
             }
           },
           {
@@ -4472,7 +4668,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_cfg"
+              "string": "audren2_cfg"
             }
           },
           {
@@ -4498,7 +4694,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_ckpt"
+              "string": "audren2_ckpt"
             }
           },
           {
@@ -4524,7 +4720,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_ct"
+              "string": "audren2_ct"
             }
           },
           {
@@ -4559,7 +4755,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_dtkt"
+              "string": "audren2_dtkt"
             }
           },
           {
@@ -4601,7 +4797,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_esca"
+              "string": "audren2_esca"
             }
           },
           {
@@ -4616,6 +4812,22 @@
           {
             "kind": "variablePdaSeedNode",
             "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "escrowSalt",
             "type": {
               "kind": "arrayTypeNode",
               "item": {
@@ -4643,7 +4855,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_hist"
+              "string": "audren2_hist"
             }
           },
           {
@@ -4669,7 +4881,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_imt"
+              "string": "audren2_imt"
             }
           },
           {
@@ -4704,7 +4916,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_leaf"
+              "string": "audren2_leaf"
             }
           },
           {
@@ -4739,7 +4951,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_memo"
+              "string": "audren2_memo"
             }
           },
           {
@@ -4774,7 +4986,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_nfp"
+              "string": "audren2_nfp"
             }
           },
           {
@@ -4809,7 +5021,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_masp"
+              "string": "audren2_masp"
             }
           },
           {
@@ -4835,7 +5047,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_pbuf"
+              "string": "audren2_pbuf"
             }
           },
           {
@@ -4868,7 +5080,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_pstate"
+              "string": "audren2_pstate"
             }
           },
           {
@@ -4901,7 +5113,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_sdir"
+              "string": "audren2_sdir"
             }
           },
           {
@@ -4925,7 +5137,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_avlt"
+              "string": "audren2_avlt"
             }
           },
           {
@@ -4969,7 +5181,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_vata"
+              "string": "audren2_vata"
             }
           },
           {
@@ -5013,7 +5225,7 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_vauth"
+              "string": "audren2_vauth"
             }
           },
           {
@@ -5415,6 +5627,24 @@
         "message": "ProofStateMismatch",
         "docs": [
           "ProofStateMismatch"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "directoryEntryFinal",
+        "code": 7150,
+        "message": "DirectoryEntryFinal",
+        "docs": [
+          "DirectoryEntryFinal"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "nullifierQueueFull",
+        "code": 7151,
+        "message": "NullifierQueueFull",
+        "docs": [
+          "NullifierQueueFull"
         ]
       }
     ]

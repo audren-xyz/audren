@@ -3,46 +3,54 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ed25519 } from "@noble/curves/ed25519.js";
 
 import {
   ASSET_KIND,
   AUDREN_ERROR,
+  AudrenGatewayClient,
+  AudrenLedgerState,
+  AudrenWallet,
+  CH_DIR_INIT_TO_RESP,
+  COMPACT_MEMO_HDR,
+  CT_PAGE_HDR,
   DEFAULT_PROGRAM_ID,
   IX_TAG,
+  ImtClient,
+  LEAF_PAGE_HDR,
+  LEAF_PAGE_SIZE,
+  MAGIC,
+  MAX_OPEN_REQUESTS_PER_GRANT,
   MEMO_FLAG,
+  NATIVE_SOL_ASSET,
+  NF_PAGE_HDR,
+  PermissionGrantRejectedError,
+  PermissionProofVerifier,
+  RedundantForestClient,
   SOLANA_TX_SIZE_12KB,
   SOLANA_TX_SIZE_SIMD_0742,
   SOLANA_TX_V1_MAX_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
+  SYSTEM_PROGRAM_ID,
+  SolanaRpcClient,
+  StaleLedgerSnapshotError,
   TOKEN_2022_PROGRAM_ID,
   TYPED_SIGNER_SCHEME,
+  U64_MAX,
   USDC_MINT,
   WSOL_MINT,
-  AudrenGatewayClient,
-  AudrenWallet,
-  LEAF_PAGE_HDR,
-  LEAF_PAGE_SIZE,
-  CARD_ACCOUNT_SIZE,
-  MAGIC,
-  SolanaRpcClient,
-  ImtClient,
-  U64_MAX,
-  matchCardAccountToMasterSeed,
-  precomputeCardNonceSeeds,
-  PermissionGrantRejectedError,
-  MAX_OPEN_REQUESTS_PER_GRANT,
-  PermissionProofVerifier,
-  RedundantForestClient,
   WalletPermissionController,
-  buildAndSignV1Transaction,
+  assetVaultPda,
   base58Encode,
   base64ToBytes,
+  buildAndSignV1Transaction,
   buildAndSignV2Transaction,
   buildSystemTransferIx,
+  bytesToBase64,
+  cardAtaPda,
   cardPda,
-  computeCardConfigHash,
   computeForestSnapshotHash,
   computeGrossForToken2022Net,
   computeProofUploadPlan,
@@ -51,21 +59,29 @@ import {
   createMlDsa44Signer,
   createPaymentReceipt,
   createSelectiveDisclosureBundle,
+  createSenderBearerClaimLink,
+  decodeTxViewKey,
   decryptVaultBackup,
   deriveAssetId,
+  deriveDefiEphemeralRandom,
+  deriveNativeSolAssetId,
   describeAudrenError,
   digestToBytes,
+  directoryText,
+  discoverOpenDefiEscrows,
   discoverSpendingCards,
+  encodeTxViewKey,
   encryptVaultBackup,
-  findNextUnusedCardNonce,
+  extractTxViewKeyFromUrl,
+  findLeafCommitmentsOnChain,
+  findNullifiersOnChain,
   formatTokenAmount,
   generateEd25519Signer,
   generateMlDsa44Signer,
   hashNullifier,
   hexToBytes,
   inspectBearerClaimLink,
-  leafPagePda,
-  parseV2Transaction,
+  inspectReadOnlyViewingKeyOnChain,
   ixAdminControl,
   ixCardPay,
   ixCardReclaim,
@@ -81,27 +97,43 @@ import {
   ixInitSpendingCard,
   ixPinCheckpoint,
   ixRegisterAssetVault,
-  ixRegisterStealthDir,
   ixSpendMasp,
   ixStartResumableSpend,
   ixWriteProofChunk,
+  leafPagePda,
+  maspPoolPda,
+  nfPagePda,
+  normalizeInvRef,
   parseTokenAmount,
-  pubkeyBytes,
+  parseV2Transaction,
   planProofChunks,
+  poolConfigPda,
+  proveFvk,
+  pubkeyBytes,
+  recoverOutgoingContactChannel,
+  recoverWalletPortfolio,
+  sealBearerFundingMemo,
   sealSelfBackupDeterministic,
+  sealSelfBackupRandom,
   selectSpendableNotes,
+  sendFirstContact,
   sha256Slices,
   stealthDirPda,
+  syncLedgerFromGateway,
   u64le,
   utf8,
-  verifyMode3ThresholdProof,
   verifyAudrenDisclosure,
+  verifyMode3ThresholdProof,
   verifyPaymentReceipt,
   verifyPaymentReceiptOnChain,
+  verifySelectiveDisclosureBundleOnChain,
   verifyV2Transaction,
 } from "../dist/index.js";
 import { AudrenWasmProver } from "../dist/prover-entry.js";
-import { mockAssetVault, mockAssetVaults } from "./mock-ledger.mjs";
+import { buildMockLedgerAccounts, mockAssetVault, mockAssetVaults, mockCardAccount, mockDefiTicket, mockStealthDir } from "./mock-ledger.mjs";
+
+const USDC = { mint: USDC_MINT, decimals: 6 };
+const WSOL = { mint: WSOL_MINT, decimals: 9 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmBytes = fs.readFileSync(path.join(__dirname, "../wasm/audren_prover.wasm"));
@@ -109,10 +141,10 @@ const wasmBytes = fs.readFileSync(path.join(__dirname, "../wasm/audren_prover.wa
 test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spend IMT rejection) with LIVE WASM", async () => {
   const prover = await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), true);
   const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x42));
-  const usdcAsset = deriveAssetId(USDC_MINT);
+  const usdcAsset = deriveAssetId(USDC_MINT, 6);
   const forest = new RedundantForestClient();
   const imt = new ImtClient();
-  for (let i = 0; i < 16; i++) imt.insert(sha256Slices(utf8("spent|"), new Uint8Array([i])));
+  for (let i = 0; i < 16; i++) imt.claim(sha256Slices(utf8("spent|"), new Uint8Array([i])));
 
   const n1 = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 68_000_000_000n, usdcAsset, new Uint8Array(12).fill(1), "INV-001");
   const n2 = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 47_000_000_000n, usdcAsset, new Uint8Array(12).fill(2), "INV-002");
@@ -124,7 +156,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   // Mode 1 PaymentReceipt survives spending!
   const receipt = createPaymentReceipt({
     globalPos: gp1,
-    mint: USDC_MINT,
+    asset: USDC,
     amount: 68_000_000_000n,
     ownerPk: alice.ownerPk,
     rho: n1.rho,
@@ -142,15 +174,10 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   const mkSnap = (slot) => {
     const roots = forest.forestRoots();
     const bp = forest.forestBasePos();
-    const shards = Array.from(new Set([nf1[0], nf2[0]])).map((s) => ({
-      shardId: s,
-      nextIdx: imt.shards[s].nextIdx(),
-      root: imt.shards[s].root(),
-    }));
     return {
       roots,
       bp,
-      snap: { slot, epoch: 0, forestSeq: forest.nextSeq, forestHash: computeForestSnapshotHash(roots, bp), imtShards: shards },
+      snap: { slot, epoch: 0, forestSeq: forest.nextSeq, forestHash: computeForestSnapshotHash(roots, bp), imtShards: imt.snapshotFor([nf1, nf2]) },
     };
   };
 
@@ -164,7 +191,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   const gOnce = walletCtl.approveGrant({
     recipient: "goldman.example",
     purpose: "Trading eligibility",
-    mint: USDC_MINT,
+    ...USDC,
     minAmount: 100_000_000_000n,
     validFromSec: T,
     validUntilSec: T + DAY,
@@ -172,7 +199,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
     proofTtlSec: 300,
     singleUse: true,
   });
-  const goldmanTerms = { mint: USDC_MINT, minAmount: 100_000_000_000n, recipient: "goldman.example", purpose: "Trading eligibility" };
+  const goldmanTerms = { ...USDC, minAmount: 100_000_000_000n, recipient: "goldman.example", purpose: "Trading eligibility" };
   // A grant is registered only when it matches the relying party's own terms.
   const rejectCode = (grant, expected) => {
     try {
@@ -187,7 +214,9 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   assert.equal(rejectCode({ ...gOnce, programId: SPL_TOKEN_PROGRAM_ID }, goldmanTerms), "program_mismatch");
   assert.equal(rejectCode(gOnce, { ...goldmanTerms, cluster: "devnet" }), "cluster_mismatch");
   assert.equal(rejectCode({ ...gOnce, poolPda: SPL_TOKEN_PROGRAM_ID }, goldmanTerms), "pool_mismatch");
-  assert.equal(rejectCode(gOnce, { ...goldmanTerms, mint: WSOL_MINT }), "mint_mismatch");
+  assert.equal(rejectCode(gOnce, { ...goldmanTerms, ...WSOL }), "mint_mismatch");
+  assert.equal(rejectCode(gOnce, { ...goldmanTerms, decimals: 9 }), "mint_mismatch");
+  assert.equal(rejectCode(gOnce, { ...goldmanTerms, attempt: 1 }), "mint_mismatch");
   assert.equal(rejectCode({ ...gOnce, minAmount: 1n }, goldmanTerms), "min_amount_mismatch");
   assert.equal(rejectCode(gOnce, { ...goldmanTerms, recipient: "other.example" }), "recipient_mismatch");
   assert.equal(rejectCode(gOnce, { ...goldmanTerms, purpose: "Loan" }), "purpose_mismatch");
@@ -215,10 +244,10 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   assert.equal(rejectCode(shifty, goldmanTerms), "accepted");
   assert.equal(reads, 1);
   // Snapshots are compared field by field: shard ids and counters are not reduced before comparing.
-  const shardSnap = { ...oldSnap, imtShards: [{ shardId: 1, nextIdx: 2, root: new Uint8Array(32).fill(9) }] };
+  const shardSnap = { ...oldSnap, imtShards: [{ shardId: 1, nextIdx: 2, root: new Uint8Array(32).fill(9), pending: [new Uint8Array(32).fill(1)] }] };
   const histShard = { ...gOnce, snapshotKind: "historical", historicalSnapshot: shardSnap };
   assert.equal(rejectCode(histShard, { ...goldmanTerms, snapshotKind: "historical", historicalSnapshot: shardSnap }), "accepted");
-  for (const other of [{ shardId: 257, nextIdx: 2 }, { shardId: 1, nextIdx: 2 + 2 ** 32 }]) {
+  for (const other of [{ shardId: 257 }, { nextIdx: 2 + 2 ** 32 }, { pending: [] }, { pending: [new Uint8Array(32).fill(2)] }]) {
     const lookalike = { ...oldSnap, imtShards: [{ ...shardSnap.imtShards[0], ...other }] };
     assert.equal(rejectCode(histShard, { ...goldmanTerms, snapshotKind: "historical", historicalSnapshot: lookalike }), "historical_snapshot_untrusted", JSON.stringify(other));
   }
@@ -332,11 +361,11 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   );
 
   // Post-spend replay against updated IMT shard MUST FAIL!
-  imt.insert(nf1);
+  imt.claim(nf1);
   const sSpent = mkSnap(481_823_200n);
   const mode3Terms = {
     programId: DEFAULT_PROGRAM_ID,
-    mint: USDC_MINT,
+    asset: USDC,
     minThreshold: 100_000_000_000n,
     verifierId: ans1.presentation.proof.verifierId,
     challenge: ans1.presentation.proof.challenge,
@@ -355,7 +384,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   // The raw verifier checks the proof against the VERIFIER's terms, never the proof's own.
   assert.equal(mode3(s0, mode3Terms).ok, true);
   assert.match(mode3(s0, { ...mode3Terms, programId: SPL_TOKEN_PROGRAM_ID }).reason, /different program/);
-  assert.match(mode3(s0, { ...mode3Terms, mint: WSOL_MINT }).reason, /different asset/);
+  assert.match(mode3(s0, { ...mode3Terms, asset: WSOL }).reason, /different asset/);
   assert.match(mode3(s0, { ...mode3Terms, minThreshold: 100_000_000_001n }).reason, /below the required minimum/);
   assert.match(mode3(s0, { ...mode3Terms, verifierId: new Uint8Array(32).fill(7) }).reason, /different verifier/);
   assert.match(mode3(s0, { ...mode3Terms, challenge: new Uint8Array(32).fill(9) }).reason, /challenge/);
@@ -368,7 +397,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   const gOng = walletCtl.approveGrant({
     recipient: "prime.example",
     purpose: "Ongoing solvency",
-    mint: USDC_MINT,
+    ...USDC,
     minAmount: 40_000_000_000n,
     validFromSec: T,
     validUntilSec: null,
@@ -377,7 +406,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
     proofTtlSec: 60,
   });
   walletCtl.revokeGrant(gOng.grantId, T + 10);
-  verifier.registerGrant(gOng, { mint: USDC_MINT, minAmount: 40_000_000_000n, recipient: "prime.example" });
+  verifier.registerGrant(gOng, { ...USDC, minAmount: 40_000_000_000n, recipient: "prime.example" });
   const qRev = verifier.issueRequest({ grantId: gOng.grantId, nowSec: T + 11, snapshot: sSpent.snap });
   const aRev = walletCtl.answerRequest({
     grantId: gOng.grantId,
@@ -395,8 +424,8 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   assert.equal(aRev.code, "revoked");
 });
 
-test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Token-2022 math, Vault Backup & all 22 Ix builders", async () => {
-  const asset = deriveAssetId(USDC_MINT);
+test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Token-2022 math, Vault Backup & the instruction builders", async () => {
+  const asset = deriveAssetId(USDC_MINT, 6);
   const mk = (pos, amount) => ({ globalPos: pos, amount, assetId: asset, rho: new Uint32Array(8), cm: new Uint32Array(8), source: "self_backup" });
   const notes = [mk(0, 100n), mk(1, 250n), mk(2, 400n)];
   const exact2 = selectSpendableNotes(notes, asset, 350n);
@@ -451,8 +480,8 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
     feePayer: edSigner,
     recentBlockhash: dummyBh,
     instructions: [
-      ixInitMaspEpoch({ authorityPayer: edSigner.publicKey, epoch: 0, timelockDelaySlots: 100n, minCkptIntervalSlots: 60n, guardian: edSigner.publicKey }),
-      ixRegisterAssetVault({ payerOrAuth: edSigner.publicKey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL }),
+      ixInitMaspEpoch({ authorityPayer: edSigner.publicKey, epoch: 0, timelockDelaySlots: 100n, minCkptIntervalSlots: 60n, guardian: edSigner.publicKey, cluster: "devnet" }),
+      ixRegisterAssetVault({ payerOrAuth: edSigner.publicKey, epoch: 0, asset: NATIVE_SOL_ASSET }),
       ixInitCompactMemoPage({ payer: edSigner.publicKey, epoch: 0, pageId: 0 }),
       ixInitCiphertextPage({ payer: edSigner.publicKey, epoch: 0, pageId: 0 }),
       ixWriteProofChunk({ authority: edSigner.publicKey, nonce: 1n, offset: 0, totalLen: 64, chunk: new Uint8Array(64) }),
@@ -463,23 +492,13 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
     config: { computeUnitLimit: 200_000 },
   });
   assert.ok(txV1.wireBytes.length > 0);
-  const validStealthWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x5a));
-  assert.equal(
-    ixRegisterStealthDir({
-      owner: edSigner.publicKey,
-      ownerPk: validStealthWallet.ownerPk,
-      xwingPk: validStealthWallet.xwingPk,
-    }).data[0],
-    IX_TAG.RegisterStealthDir,
-  );
-  assert.equal(ixDepositMasp({ depositor: edSigner.publicKey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 1000n, ownerPk: new Uint32Array(8), rho: new Uint32Array(8), leafPageId: 0 }).data[0], IX_TAG.DepositMasp);
-  assert.equal(ixSpendMasp({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2], proofInline: new Uint8Array(10) }).data[0], IX_TAG.SpendMasp);
+  assert.equal(ixDepositMasp({ depositor: edSigner.publicKey, epoch: 0, asset: NATIVE_SOL_ASSET, grossAmount: 1000n, ownerPk: new Uint32Array(8), rho: new Uint32Array(8), leafPageId: 0 }).data[0], IX_TAG.DepositMasp);
+  assert.equal(ixSpendMasp({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(76), assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2], proofInline: new Uint8Array(10) }).data[0], IX_TAG.SpendMasp);
   const startRes = ixStartResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n, nf1: new Uint8Array(32), nf2: new Uint8Array(32).fill(2), assetId: [1, 2], proofBuf: edSigner.publicKey });
   assert.equal(startRes.instruction.data[0], IX_TAG.StartResumableSpend);
-  assert.equal(ixFinishResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, proofState: startRes.proofStateAddress, proofBuf: edSigner.publicKey, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) }, assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2] }).data[0], IX_TAG.FinishResumableSpend);
+  assert.equal(ixFinishResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, proofState: startRes.proofStateAddress, proofBuf: edSigner.publicKey, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(76), nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(76) }, assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2] }).data[0], IX_TAG.FinishResumableSpend);
   assert.equal(ixCloseProofState({ payer: edSigner.publicKey, proofState: startRes.proofStateAddress }).data[0], IX_TAG.CloseProofState);
   assert.equal(ixPinCheckpoint({ epoch: 0 }).data[0], IX_TAG.PinCheckpoint);
-  assert.equal(ixInitSpendingCard({ payer: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, cardId: new Uint8Array(32), wotsRoot: new Uint8Array(32), recoveryRoot: new Uint8Array(32), reclaimDest: edSigner.publicKey, inactivitySlots: 200n }).instruction.data[0], IX_TAG.InitSpendingCard);
   assert.equal(ixCardPay({ payer: edSigner.publicKey, cardPda: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, recipient: edSigner.publicKey, flags: 0, leafIdx: 0, amount: 100n, fee: 0n, expirySlot: 1000n, proof: new Uint8Array(896) }).data[0], IX_TAG.CardPay);
   assert.equal(ixCardReclaim({ payer: edSigner.publicKey, cardPda: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, reclaimDest: edSigner.publicKey, coldSig: new Uint8Array(576) }).data[0], IX_TAG.CardReclaim);
   assert.equal(ixCardSwap({ payer: edSigner.publicKey, cardPda: edSigner.publicKey, cardAta: edSigner.publicKey, dstAta: edSigner.publicKey, srcMint: WSOL_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint: USDC_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: DEFAULT_PROGRAM_ID, routerAccs: [{ pubkey: edSigner.publicKey, isSigner: false, isWritable: false }], flags: 0, leafIdx: 0, maxIn: 100n, minOut: 90n, expirySlot: 1000n, proof: new Uint8Array(896), routerIxData: new Uint8Array([1]) }).data[0], IX_TAG.CardSwap);
@@ -541,12 +560,12 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
 
   // Concurrent signTapPersisted calls strictly serialize and never reuse a WOTS+ one-time leaf
   const raceWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x33));
-  const raceTerms = { assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: edSigner.publicKey, inactivitySlots: 1000n };
-  const raceCard = raceWallet.deriveSpendingCard({ cardNonce: 0, ...raceTerms });
-  const raceCardPda = raceCard.bindToCard(raceTerms);
+  const raceCard = raceWallet.deriveSpendingCard({
+    cluster: "devnet", assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: edSigner.publicKey, inactivitySlots: 1000n,
+  });
+  assert.equal(ixInitSpendingCard({ payer: edSigner.publicKey, card: raceCard }).instruction.data[0], IX_TAG.InitSpendingCard);
   const [tapA, tapB] = await Promise.all([
     raceCard.signTapPersisted({
-      cardPda: raceCardPda,
       recipient: edSigner.publicKey,
       relayer: edSigner.publicKey,
       amount: 10n,
@@ -556,7 +575,6 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
       persistNextTap: async () => { await new Promise((r) => setTimeout(r, 15)); },
     }),
     raceCard.signTapPersisted({
-      cardPda: raceCardPda,
       recipient: edSigner.publicKey,
       relayer: edSigner.publicKey,
       amount: 20n,
@@ -572,10 +590,10 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
 
 test("Bearer claim links & self-splits funded via 0x04/0x14 bobCh55 (MEMO_FLAG.CONTACT_CH) recover cleanly via inspectBearerClaimLink, recoverFromLedger & FVK", async () => {
   const { scanLedgerWithFvk, sealBearerFundingMemo, sealSelfBackupRandom } = await import("../dist/index.js");
-  const usdcAssetId = deriveAssetId(USDC_MINT);
+  const usdcAssetId = deriveAssetId(USDC_MINT, 6);
 
   // 1. Bearer claim link funded via SpendMasp bobCh55 (on-chain flag = MEMO_FLAG.CONTACT_CH = 4)
-  const created = createBearerClaimLink(USDC_MINT);
+  const created = createBearerClaimLink(USDC);
   const bm = sealBearerFundingMemo(created.wallet, 250_000n, usdcAssetId, undefined, "CLAIM-01");
 
   // 2. Self-split funded via SpendMasp bobCh55 (on-chain flag = MEMO_FLAG.CONTACT_CH = 4)
@@ -609,7 +627,7 @@ test("Bearer claim links & self-splits funded via 0x04/0x14 bobCh55 (MEMO_FLAG.C
 });
 
 test("discoverPoolMints 288 B layout + RPC error propagation, strict comma rejection, and maxInputs: 1 swap note selection", async () => {
-  const { ASSET_VAULT_SIZE, MAGIC, SolanaRpcClient, USDT_MINT_MAINNET, assetVaultPda, parseAssetVault, pubkeyBytes, base58Encode } = await import("../dist/index.js");
+  const { ASSET_VAULT_SIZE, SolanaRpcClient, USDT_MINT_MAINNET, assetVaultPda, parseAssetVault, base58Encode } = await import("../dist/index.js");
 
   // parseTokenAmount rejects commas: a European decimal comma ("0,01") is refused, never read as a thousands separator
   assert.throws(() => parseTokenAmount("0,01", 6), /commas are not allowed/i);
@@ -617,7 +635,7 @@ test("discoverPoolMints 288 B layout + RPC error propagation, strict comma rejec
   assert.equal(parseTokenAmount("0.01", 6), 10_000n);
 
   // selectSpendableNotes({ maxInputs: 1 }) picks smallest adequate single note without forcing consolidation
-  const asset = deriveAssetId(USDC_MINT);
+  const asset = deriveAssetId(USDC_MINT, 6);
   const mk = (pos, amount) => ({ globalPos: pos, amount, assetId: asset, rho: new Uint32Array(8), cm: new Uint32Array(8), source: "self_backup" });
   const swapNotes = [mk(0, 3n), mk(1, 4n), mk(2, 10n)];
   const twoInDefault = selectSpendableNotes(swapNotes, asset, 7n);
@@ -629,27 +647,14 @@ test("discoverPoolMints 288 B layout + RPC error propagation, strict comma rejec
   assert.equal(oneInSwap.selected[0].amount, 10n);
   assert.equal(oneInSwap.change, 3n);
 
-  // discoverPoolMints filters ASSET_VAULT_SIZE (288 B), matches parseAssetVault() on canonical AUDRVLT1, and propagates RPC errors
+  // discoverPoolMints asks for accounts of the size of a vault and lists only vaults that hold what their address says.
   assert.equal(ASSET_VAULT_SIZE, 288);
-  const vaultBytes = new Uint8Array(ASSET_VAULT_SIZE);
-  vaultBytes.set(utf8(MAGIC.VAULT), 0);
-  const dv = new DataView(vaultBytes.buffer);
-  dv.setUint32(8, 0, true); // epoch 0
-  dv.setUint32(12, asset[0], true);
-  dv.setUint32(16, asset[1], true);
-  vaultBytes[20] = ASSET_KIND.SPL_TOKEN;
-  vaultBytes[21] = 6;
-  vaultBytes.set(pubkeyBytes(USDC_MINT), 32);
-  vaultBytes.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 64);
-  vaultBytes.set(pubkeyBytes(DEFAULT_PROGRAM_ID), 96);
-  dv.setBigUint64(128, 1_000_000n, true);
-  const parsedVault = parseAssetVault(vaultBytes);
-  assert.equal(parsedVault.mintKey, USDC_MINT);
-
-  const forgedVault = vaultBytes.slice();
-  forgedVault.set(pubkeyBytes(USDT_MINT_MAINNET), 32);
-  const wrongOwnerVault = vaultBytes.slice();
-  wrongOwnerVault.set(pubkeyBytes(WSOL_MINT), 32);
+  const [vaultAddress, { data: vaultBytes }] = mockAssetVault(USDC_MINT);
+  assert.equal(vaultAddress, assetVaultPda(DEFAULT_PROGRAM_ID, 0, asset).address);
+  assert.deepEqual([parseAssetVault(vaultBytes).mintKey, parseAssetVault(vaultBytes).decimals], [USDC_MINT, 6]);
+  const [, { data: elsewhere }] = mockAssetVault(USDT_MINT_MAINNET);
+  const [wsolVaultAddress, { data: wsolVault }] = mockAssetVault(WSOL_MINT);
+  const [usdtVaultAddress, { data: fake }] = mockAssetVault(USDT_MINT_MAINNET, { heldMint: USDC_MINT });
 
   let seenDataSize = null;
   const okRpc = new SolanaRpcClient("https://rpc.example", async (_url, init) => {
@@ -661,10 +666,11 @@ test("discoverPoolMints 288 B layout + RPC error propagation, strict comma rejec
         jsonrpc: "2.0",
         id: body.id,
         result: [
-          { pubkey: assetVaultPda(DEFAULT_PROGRAM_ID, 0, asset).address, account: { owner: DEFAULT_PROGRAM_ID, data: [Buffer.from(vaultBytes).toString("base64"), "base64"] } },
-          // Same bytes at an address that is not this mint's vault PDA, and at the PDA but owned by another program: both ignored.
-          { pubkey: base58Encode(new Uint8Array(32).fill(7)), account: { owner: DEFAULT_PROGRAM_ID, data: [Buffer.from(forgedVault).toString("base64"), "base64"] } },
-          { pubkey: assetVaultPda(DEFAULT_PROGRAM_ID, 0, deriveAssetId(WSOL_MINT)).address, account: { owner: SPL_TOKEN_PROGRAM_ID, data: [Buffer.from(wrongOwnerVault).toString("base64"), "base64"] } },
+          { pubkey: vaultAddress, account: { owner: DEFAULT_PROGRAM_ID, data: [Buffer.from(vaultBytes).toString("base64"), "base64"] } },
+          // A real vault at another address, a vault of another program, and one that holds another mint than its id says: all ignored.
+          { pubkey: base58Encode(new Uint8Array(32).fill(7)), account: { owner: DEFAULT_PROGRAM_ID, data: [Buffer.from(elsewhere).toString("base64"), "base64"] } },
+          { pubkey: wsolVaultAddress, account: { owner: SPL_TOKEN_PROGRAM_ID, data: [Buffer.from(wsolVault).toString("base64"), "base64"] } },
+          { pubkey: usdtVaultAddress, account: { owner: DEFAULT_PROGRAM_ID, data: [Buffer.from(fake).toString("base64"), "base64"] } },
         ],
       }),
       { status: 200 },
@@ -674,7 +680,7 @@ test("discoverPoolMints 288 B layout + RPC error propagation, strict comma rejec
   assert.equal(seenDataSize, 288);
   assert.equal(found.poolAccounts.length, 1);
   assert.ok(!found.mints.includes(USDT_MINT_MAINNET));
-  assert.equal(found.poolAccounts[0].mint, USDC_MINT);
+  assert.deepEqual([found.poolAccounts[0].mint, found.poolAccounts[0].decimals, found.poolAccounts[0].attempt], [USDC_MINT, 6, 0]);
   assert.equal(found.poolAccounts[0].tokenProgram, SPL_TOKEN_PROGRAM_ID);
   assert.ok(found.mints.includes(USDC_MINT));
   assert.ok(found.classicSplMints.includes(USDC_MINT));
@@ -756,7 +762,7 @@ test("Untrusted remotes are bounded: RPC and gateway bodies, deadlines, base64 a
     hasChg: false,
     hasBob: false,
     pubTotal: 0n,
-    pubAsset: deriveAssetId(USDC_MINT),
+    pubAsset: deriveAssetId(USDC_MINT, 6),
   };
   // Proof: the bytes right after the 32 KiB proof buffer are unchanged by an oversized attempt.
   const proofEnd = prover.ex.proof_ptr() + 32 * 1024;
@@ -774,7 +780,7 @@ test("Untrusted remotes are bounded: RPC and gateway bodies, deadlines, base64 a
 test("DeFi ix builders reject SUITE_2IN_UNION and waitForOperation retains last non-null status across 404s", async () => {
   const { AudrenGatewayClient, ixExecViaEscrowMasp, ixOpenDefiEscrow, SUITE_2IN_UNION } = await import("../dist/index.js");
   const dummyPk = DEFAULT_PROGRAM_ID;
-  const dummyAsset = deriveAssetId(USDC_MINT);
+  const dummyAsset = deriveAssetId(USDC_MINT, 6);
   const z32 = new Uint8Array(32);
 
   // Both frozen DeFi entry points require SUITE_1IN_UNION
@@ -782,10 +788,10 @@ test("DeFi ix builders reject SUITE_2IN_UNION and waitForOperation retains last 
     () =>
       ixOpenDefiEscrow({
         payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0, liveNfCount: 0,
-        nf1: z32, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+        nf1: z32, imtWit1: new Uint8Array(76), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
         expirySlot: 100n, refundLeftover: true, nRouter: 1, srcAssetId: dummyAsset, srcMint: USDC_MINT,
         srcTokProg: SPL_TOKEN_PROGRAM_ID, escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset,
-        routerProg: dummyPk, routerIxHash: z32, routerAccsHash: z32, recBundle: new Uint8Array(146),
+        routerProg: dummyPk, routerIxHash: z32, routerAccsHash: z32, recBundle: new Uint8Array(146), escrowSalt: z32, cancelHash: new Uint8Array(32).fill(1),
         proofInline: new Uint8Array(0),
       }),
     /SUITE_1IN_UNION/,
@@ -794,11 +800,11 @@ test("DeFi ix builders reject SUITE_2IN_UNION and waitForOperation retains last 
     () =>
       ixExecViaEscrowMasp({
         payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0, liveNfCount: 0,
-        nf1: z32, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+        nf1: z32, imtWit1: new Uint8Array(76), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
         refundLeftover: true, srcAssetId: dummyAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset, dstMint: WSOL_MINT,
         dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: dummyPk, routerAccs: [], routerIxData: new Uint8Array(0),
-        recBundle: new Uint8Array(146), memoPage1: 0, proofInline: new Uint8Array(0),
+        recBundle: new Uint8Array(146), escrowSalt: z32, memoPage1: 0, proofInline: new Uint8Array(0),
       }),
     /SUITE_1IN_UNION/,
   );
@@ -897,7 +903,7 @@ test("A gateway is untrusted: responses are validated, fees are capped, and sett
   assert.equal((await gwWith(() => json({ nonsense: true })).info().catch((e) => e)).gatewayMessage, null);
 
   // /v1/info must describe an Audren gateway with real addresses.
-  const goodInfo = { protocol: "audren-gateway/v1", protocolVersion: 1, cluster: "devnet", programId: DEFAULT_PROGRAM_ID, epoch: 0, maspPoolPda: DEFAULT_PROGRAM_ID, poolConfigPda: DEFAULT_PROGRAM_ID, feePayer: DEFAULT_PROGRAM_ID, supportedMints: [USDC_MINT], nextSeq: 0, zeroIndexerGma: true };
+  const goodInfo = { protocol: "audren-gateway/v1", protocolVersion: 2, cluster: "devnet", programId: DEFAULT_PROGRAM_ID, epoch: 0, maspPoolPda: DEFAULT_PROGRAM_ID, poolConfigPda: DEFAULT_PROGRAM_ID, feePayer: DEFAULT_PROGRAM_ID, supportedMints: [USDC_MINT], nextSeq: 0, zeroIndexerGma: true };
   assert.equal((await gwWith(() => json(goodInfo)).info()).cluster, "devnet");
   for (const patch of [{ protocol: "other-gateway/v1" }, { cluster: "testnet" }, { programId: "x" }, { feePayer: 5 }, { epoch: -1 }, { supportedMints: ["nope"] }]) {
     await assert.rejects(() => gwWith(() => json({ ...goodInfo, ...patch })).info(), /malformed response/);
@@ -1068,19 +1074,19 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   // 1. validUntilSlot domain_ctx + wire layout on 0x04, 0x05, and 0x13
   const ctxNoVus = computeSpendCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: SPEND_FLAGS.HAS_CHG,
-    targetSeq: 0xffffffff, pubAmount: 1_000n, relayerFee: 0n,
+    targetSeq: 0xffffffff, pubAmount: 0n, relayerFee: 0n,
   });
   const ctxVus = computeSpendCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: SPEND_FLAGS.HAS_CHG,
-    targetSeq: 0xffffffff, pubAmount: 1_000n, relayerFee: 0n, validUntilSlot: 123_456n,
+    targetSeq: 0xffffffff, pubAmount: 0n, relayerFee: 0n, validUntilSlot: 123_456n,
   });
   assert.equal(bytesEqual(ctxNoVus, ctxVus), false);
 
   const nf1 = new Uint8Array(32).fill(0x21);
-  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const solAsset = deriveNativeSolAssetId();
   const ix04 = ixSpendMasp({
     payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 1, liveNfCount: 0,
-    nf1, imtWit1: new Uint8Array(72), pubAmount: 1_000n, assetKind: ASSET_KIND.NATIVE_SOL,
+    nf1, imtWit1: new Uint8Array(76), pubAmount: 1_000n, assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAsset, recipient: DEFAULT_PROGRAM_ID, proofInline: new Uint8Array(16),
     validUntilSlot: 987_654n,
   });
@@ -1097,11 +1103,11 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
 
   const ix05 = ixExecViaEscrowMasp({
     payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 0xffffffff, liveNextSeq: 1, liveNfCount: 0,
-    nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+    nf1, imtWit1: new Uint8Array(76), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     refundLeftover: true, srcAssetId: solAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID, dstAssetId: solAsset,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: DEFAULT_PROGRAM_ID,
-    routerAccs: [], routerIxData: new Uint8Array(4), recBundle: new Uint8Array(146), memoPage1: 0,
+    routerAccs: [], routerIxData: new Uint8Array(4), recBundle: new Uint8Array(146), escrowSalt: nf1, memoPage1: 0,
     proofInline: new Uint8Array(16), validUntilSlot: 777_888n,
   });
   assert.equal((ix05.data[3] & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0, true);
@@ -1109,12 +1115,12 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   const dc0 = computeDefiCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 0xffffffff, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     srcVault: DEFAULT_PROGRAM_ID, dstVault: DEFAULT_PROGRAM_ID, escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID,
-    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [],
+    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [], escrowSalt: nf1,
   });
   const dc1 = computeDefiCtx({
     epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 0xffffffff, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     srcVault: DEFAULT_PROGRAM_ID, dstVault: DEFAULT_PROGRAM_ID, escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID,
-    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [],
+    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [], escrowSalt: nf1,
     validUntilSlot: 777_888n,
   });
   assert.equal(bytesEqual(dc0, dc1), false);
@@ -1165,10 +1171,10 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   );
   assert.throws(() => deriveSenderBearerSeed(masterSeed, 0, { cluster: "   " }), RangeError);
 
-  const l0 = createSenderBearerClaimLink(masterSeed, 0, SYSTEM_PROGRAM_ID, mainScope);
-  const l1 = createSenderBearerClaimLink(masterSeed, 1, USDC_MINT, mainScope);
+  const l0 = createSenderBearerClaimLink(masterSeed, 0, NATIVE_SOL_ASSET, mainScope);
+  const l1 = createSenderBearerClaimLink(masterSeed, 1, USDC, mainScope);
   const m0 = sealBearerFundingMemo(l0.wallet, 200_000_000n, solAsset, new Uint8Array(12).fill(1));
-  const m1 = sealBearerFundingMemo(l1.wallet, 50_000_000n, deriveAssetId(USDC_MINT), new Uint8Array(12).fill(2));
+  const m1 = sealBearerFundingMemo(l1.wallet, 50_000_000n, deriveAssetId(USDC_MINT, 6), new Uint8Array(12).fill(2));
   const ledger = {
     epoch: 0,
     leaves: [m0.cm, m1.cm],
@@ -1189,7 +1195,7 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   assert.equal(scanned.links[1].link, l1.link);
 
   // Links that were created but never funded leave a run of unused indices; a funded one behind it is still found.
-  const lone = createSenderBearerClaimLink(masterSeed, 60, SYSTEM_PROGRAM_ID, mainScope);
+  const lone = createSenderBearerClaimLink(masterSeed, 60, NATIVE_SOL_ASSET, mainScope);
   const loneMemo = sealBearerFundingMemo(lone.wallet, 7n, solAsset, new Uint8Array(12).fill(3));
   const sparse = { epoch: 0, leaves: [loneMemo.cm], memos: [{ globalPos: 0, flags: MEMO_FLAG.DEPOSIT_SB, viewTag: loneMemo.viewTag, payload: loneMemo.backup55 }], mails: [] };
   assert.deepEqual(scanSenderBearerLinks(masterSeed, sparse, { cluster: "mainnet-beta" }).links.map((l) => l.linkIndex), [60n]);
@@ -1202,8 +1208,8 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   assert.equal(paged.nextUnusedIndex, 2n);
 
   // 4. Multi-TX SelectiveDisclosureBundle (`audren-disclosure-bundle/v1`)
-  const r0 = createPaymentReceipt({ globalPos: 0, mint: SYSTEM_PROGRAM_ID, amount: 200_000_000n, ownerPk: l0.wallet.ownerPk, rho: m0.rho });
-  const r1 = createPaymentReceipt({ globalPos: 1, mint: USDC_MINT, amount: 50_000_000n, ownerPk: l1.wallet.ownerPk, rho: m1.rho });
+  const r0 = createPaymentReceipt({ globalPos: 0, asset: NATIVE_SOL_ASSET, amount: 200_000_000n, ownerPk: l0.wallet.ownerPk, rho: m0.rho });
+  const r1 = createPaymentReceipt({ globalPos: 1, asset: USDC, amount: 50_000_000n, ownerPk: l1.wallet.ownerPk, rho: m1.rho });
   const bundle = createSelectiveDisclosureBundle({ label: "Q4 Audit", receipts: [r0, r1] });
   const assetVaults = mockAssetVaults(SYSTEM_PROGRAM_ID, USDC_MINT);
   const vOk = verifySelectiveDisclosureBundle(bundle, { ledger, assetVaults });
@@ -1258,977 +1264,302 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   assert.match(describeAudrenError(7136), /validUntilSlot/i);
 });
 
-test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open DeFi Escrows, Outgoing Contact Channels, and verified Gateway ledger pages", async () => {
-  const {
-    ACTIVE_SLOTS,
-    ASSET_KIND,
-    ASSET_VAULT_SIZE,
-    AudrenLedgerState,
-    AudrenWallet,
-    findNullifiersOnChain,
-    findLeafCommitmentsOnChain,
-    StaleLedgerSnapshotError,
-    CARD_ACCOUNT_SIZE,
-    CARD_TOMBSTONE_SIZE,
-    CH_DIR_INIT_TO_RESP,
-    COMPACT_MEMO_ENTRY,
-    COMPACT_MEMO_HDR,
-    COMPACT_MEMO_PAGE_SIZE,
-    CT_PAGE_HDR,
-    CT_PAGE_SIZE,
-    CT_REC_HDR,
-    DEFAULT_PROGRAM_ID,
-    DEFI_TICKET_SIZE,
-    FOREST_SUBTREES,
-    KEM_MODE_XWING,
-    LEAF_PAGE_HDR,
-    LEAF_PAGE_SIZE,
-    MAGIC,
-    MASP_ACT_BP_OFF,
-    MASP_POOL_SIZE,
-    MASP_ROOTS_OFF,
-    MEMO_FLAG,
-    NF_PAGE_HDR,
-    NF_PAGE_SIZE,
-    POOL_CONFIG_SIZE,
-    RedundantForestClient,
-    SPL_TOKEN_PROGRAM_ID,
-    STEALTH_DIR_HDR,
-    STEALTH_DIR_SIZE,
-    STEALTH_XWING_MAIL_LEN,
-    USDC_MINT,
-    WSOL_MINT,
-    assetVaultPda,
-    associatedTokenAddress,
-    AudrenSwapRouter,
-    bytesEqual,
-    bytesToBase64,
-    cardAtaPda,
-    cardPda,
-    clusterCardNonceOffset,
-    computeCardConfigHash,
-    createPaymentReceipt,
-    createSelectiveDisclosureBundle,
-    createSenderBearerClaimLink,
-    decodeTxViewKey,
-    defiTicketPda,
-    deriveAssetId,
-    deriveCardRecoveryRoot,
-    digestToBytes,
-    discoverOpenDefiEscrows,
-    discoverSpendingCards,
-    encodeTxViewKey,
-    extractTxViewKeyFromUrl,
-    findNextUnusedCardNonce,
-    hashNullifier,
-    inspectReadOnlyViewingKeyOnChain,
-    leafPagePda,
-    maspPoolPda,
-    matchCardAccountToMasterSeed,
-    memoPagePda,
-    nfPagePda,
-    normalizeInvRef,
-    ctPagePda,
-    poolConfigPda,
-    pubkeyBytes,
-    CONTACT_CHANNEL_INDICES,
-    recoverOutgoingContactChannel,
-    recoverWalletPortfolio,
-    sealBearerFundingMemo,
-    sealSelfBackupRandom,
-    sendStealthXwingSeedRecoverable,
-    signCardColdReclaim,
-    stealthDirPda,
-    syncLedgerFromGateway,
-    SYSTEM_PROGRAM_ID,
-    verifyAudrenDisclosure,
-    verifyCardReclaimSig,
-    verifyPaymentReceiptOnChain,
-    verifySelectiveDisclosureBundleOnChain,
-  } = await import("../dist/index.js");
-
-  const utf8 = (s) => new TextEncoder().encode(s);
+/**
+ * The pool of one busy wallet, and an RPC and a gateway that serve it honestly. In the order of the leaves:
+ * 0 a deposit of SOL, 1 a deposit of JUP that was then swapped (its ticket is still open), 2 an unclaimed claim link of JUP,
+ * 3 a first payment to Bob, 4 and 5 two more on its channel (the later one landed first), 6 the change of the first payment.
+ */
+function busyWallet() {
   const seed = new Uint8Array(32).fill(0x91);
   const alice = AudrenWallet.fromSeed(seed);
   const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x92));
-  const { base58Encode } = await import("../dist/index.js");
-  const ownerPubkey = base58Encode(new Uint8Array(32).map((_, i) => (i * 17 + 0x53) & 0xff));
-  const customColdReclaim = "11111111111111111111111111111111";
-  const jupMint = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
-  const solAsset = deriveAssetId(new Uint8Array(32));
-  const jupAsset = deriveAssetId(jupMint);
-  const usdcAsset = deriveAssetId(USDC_MINT);
+  const solanaSecret = new Uint8Array(32).fill(0x53);
+  const solanaWallet = base58Encode(ed25519.getPublicKey(solanaSecret));
+  const JUP = { mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", decimals: 6 };
+  const [solId, jupId, usdcId] = [NATIVE_SOL_ASSET, JUP, USDC].map((a) => deriveAssetId(a.mint, a.decimals));
 
-  // 1. Fast deriveCardRecoveryRoot + signCardColdReclaim byte-for-byte parity with full PqSpendingCard
-  const cardFull = alice.deriveSpendingCard({
-    cardNonce: 2,
-    assetKind: ASSET_KIND.SPL_TOKEN,
-    mintKey: jupMint,
-    reclaimDest: customColdReclaim,
-    inactivitySlots: 864_000n,
+  const sol = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 250_000_000n, solId);
+  const swapped = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 5_000_000n, jupId);
+  const link = createSenderBearerClaimLink(seed, 0, JUP, { cluster: "mainnet-beta", epoch: 0 });
+  const linkNote = sealBearerFundingMemo(link.wallet, 2_500_000n, jupId);
+  const first = sendFirstContact({ senderSeed: seed, recipient: bob, amount: 1_000_000n, assetId: usdcId, cluster: "mainnet-beta", invRef: "INV-1" });
+  const change = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 9_000_000n, usdcId, first.salt);
+  const channel = first.channel.clone();
+  const second = channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 2_000_000n, usdcId, "INV-2");
+  channel.rotate();
+  const third = channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 3_000_000n, usdcId, "INV-3");
+
+  const backup = (globalPos, n, flags = MEMO_FLAG.DEPOSIT_SB) => ({ globalPos, flags, viewTag: n.viewTag, payload: n.backup55 });
+  const onChannel = (globalPos, n) => ({ globalPos, flags: MEMO_FLAG.CONTACT_CH, viewTag: n.viewTag, payload: n.memo55 });
+  const nullifier = digestToBytes(hashNullifier(alice.nk, swapped.rho, 1));
+  const pool = buildMockLedgerAccounts({
+    leaves: [sol, swapped, linkNote, first, third, second, change].map((n) => n.cm),
+    nullifiers: [nullifier],
+    memos: [backup(0, sol), backup(1, swapped), backup(2, linkNote, MEMO_FLAG.CONTACT_CH), onChannel(4, third), onChannel(5, second), backup(6, change, MEMO_FLAG.SPEND_CHG_SB)],
+    mails: [{ globalPos: 3, mail: first.mail1166 }],
   });
-  const cfgHash = computeCardConfigHash({
-    assetKind: ASSET_KIND.SPL_TOKEN,
-    mintKey: jupMint,
-    wotsRoot: cardFull.root,
-    recoveryRoot: cardFull.recoveryRoot,
-    reclaimDest: customColdReclaim,
-    inactivitySlots: 864_000n,
-  });
-  const cardAddr = cardPda(DEFAULT_PROGRAM_ID, cardFull.cardId, cfgHash).address;
-  const cardAta = cardAtaPda(DEFAULT_PROGRAM_ID, cardAddr).address;
-  assert.deepEqual(deriveCardRecoveryRoot(cardFull.recoverySeed, cardFull.cardId), cardFull.recoveryRoot);
-  const fastSig = signCardColdReclaim(cardFull.recoverySeed, cardFull.cardId, cardAddr, customColdReclaim);
-  assert.deepEqual(fastSig, cardFull.signReclaim(cardAddr, customColdReclaim));
-  assert.equal(
-    verifyCardReclaimSig({
-      cardId: cardFull.cardId,
-      cardPda: cardAddr,
-      expectedRecoveryRoot: cardFull.recoveryRoot,
-      reclaimDest: customColdReclaim,
-      sig: fastSig,
-    }),
-    true,
-  );
 
-  // Build raw 288 B on-chain CardAccount (AUDRCRD1) with custom cold reclaimDest & custom inactivitySlots
-  const rawCard = new Uint8Array(CARD_ACCOUNT_SIZE);
-  const cdv = new DataView(rawCard.buffer);
-  rawCard.set(utf8(MAGIC.CARD), 0);
-  rawCard.set(cardFull.cardId, 8);
-  rawCard.set(cardFull.root, 40);
-  rawCard[72] = ASSET_KIND.SPL_TOKEN;
-  rawCard[73] = 6;
-  cdv.setUint16(76, 7, true); // 7 taps used -> 1,017 remaining
-  rawCard.set(pubkeyBytes(jupMint), 80);
-  rawCard.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 112);
-  rawCard.set(cardFull.recoveryRoot, 144);
-  rawCard.set(pubkeyBytes(customColdReclaim), 176);
-  cdv.setBigUint64(208, 864_000n, true);
-  cdv.setBigUint64(216, 999_000n, true);
-  rawCard.set(pubkeyBytes(cardAta), 224);
-  rawCard.set(cfgHash, 256);
-
-  // Build closed AUDRCDCL tombstone for SOL Card #0 under ownerPubkey (432,000 slots)
-  const solCard0 = alice.deriveSpendingCard({
-    cardNonce: 0,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    reclaimDest: ownerPubkey,
-    inactivitySlots: 432_000n,
-  });
-  const solCfg0 = computeCardConfigHash({
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    wotsRoot: solCard0.root,
-    recoveryRoot: solCard0.recoveryRoot,
-    reclaimDest: ownerPubkey,
-    inactivitySlots: 432_000n,
-  });
-  const solCard0Addr = cardPda(DEFAULT_PROGRAM_ID, solCard0.cardId, solCfg0).address;
-  const rawTombstone = new Uint8Array(CARD_TOMBSTONE_SIZE);
-  rawTombstone.set(utf8(MAGIC.CARD_CLOSED), 0);
-
-  // MatchCardAccountToMasterSeed verifies exact nonce & rejects wrong seed / tampered recoveryRoot
-  assert.equal(clusterCardNonceOffset("mainnet-beta"), 0);
-  assert.equal(clusterCardNonceOffset("devnet"), 1_000_000);
-  const onChain = {
-    cardId: cardFull.cardId,
-    wotsRoot: cardFull.root,
-    recoveryRoot: cardFull.recoveryRoot,
-    configHash: cfgHash,
-    assetKind: ASSET_KIND.SPL_TOKEN,
-    mintKey: jupMint,
-    reclaimDest: customColdReclaim,
-    inactivitySlots: 864_000n,
-  };
-  const matched = matchCardAccountToMasterSeed(seed, onChain);
-  assert.ok(matched);
-  assert.equal(matched.displayCardNonce, 2);
-  assert.equal(matched.effectiveCardNonce, 2);
-  assert.equal(matchCardAccountToMasterSeed(new Uint8Array(32).fill(0x11), onChain), null);
-  for (const field of ["recoveryRoot", "configHash", "wotsRoot"]) {
-    const tampered = onChain[field].slice();
-    tampered[0] ^= 0xff;
-    assert.equal(matchCardAccountToMasterSeed(seed, { ...onChain, [field]: tampered }), null, `tampered ${field}`);
-  }
-
-  // 2. Build a synthetic full on-chain Epoch 0 ledger with:
-  //    - pos 0: Alice SOL deposit (unspent, 0.25 SOL)
-  //    - pos 1: Alice JUP deposit (SPENT -> has an open expired DefiTicket!)
-  //    - pos 2: Alice outbound Claim Link #0 (unclaimed, 2.5 JUP)
-  //    - pos 3: Alice -> Bob seed-recoverable first-contact X-Wing mail (channelIndex = 0)
-  //    - pos 4: Alice -> Bob rotated 55 B repeat Contact Channel payment (rotEpoch = 0)
-  //    - pos 5: Alice -> Bob rotated 55 B repeat Contact Channel payment (rotEpoch = 1)
-  const note0 = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 250_000_000n, solAsset);
-  const note1 = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 5_000_000n, jupAsset);
-  const link0 = createSenderBearerClaimLink(seed, 0, jupMint, { cluster: "mainnet-beta", epoch: 0 });
-  const linkMemo0 = sealBearerFundingMemo(link0.wallet, 2_500_000n, jupAsset);
-  const firstMail = sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 1_000_000n, usdcAsset, { mails: [] }, {
-    cluster: "mainnet-beta",
-    invRef: "INV-1",
-  });
-  assert.equal(firstMail.channelIndex, 0);
-  // Cross-cluster isolation: devnet MUST derive completely different coins & X-Wing ciphertext!
-  const devnetMail = sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 1_000_000n, usdcAsset, { mails: [] }, {
-    cluster: "devnet",
-    invRef: "INV-1",
-  });
-  assert.equal(bytesEqual(firstMail.mail1166.subarray(0, 1120), devnetMail.mail1166.subarray(0, 1120)), false);
-  const chOut = firstMail.channel.clone();
-  const rep0 = chOut.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 2_000_000n, usdcAsset, "INV-2");
-  chOut.rotate();
-  const rep1 = chOut.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 3_000_000n, usdcAsset, "INV-3");
-
-  // Intentionally order rep1 (rotEpoch=1) BEFORE rep0 (rotEpoch=0) on-chain to test out-of-order recovery!
-  const leaves = [note0.cm, note1.cm, linkMemo0.cm, firstMail.cm, rep1.cm, rep0.cm];
-  const forest = new RedundantForestClient();
-  const lp = new Uint8Array(LEAF_PAGE_SIZE);
-  lp.set(utf8(MAGIC.LEAF), 0);
-  new DataView(lp.buffer).setUint16(16, leaves.length, true);
-  for (let i = 0; i < leaves.length; i++) {
-    forest.append(leaves[i]);
-    lp.set(digestToBytes(leaves[i]), LEAF_PAGE_HDR + i * 32);
-  }
-
-  // Spend note1 (pos=1) -> record its nullifier in NullifierPage #0
-  const nf1 = digestToBytes(hashNullifier(alice.nk, note1.rho, 1));
-  const nfp = new Uint8Array(NF_PAGE_SIZE);
-  nfp.set(utf8(MAGIC.NF_PAGE), 0);
-  new DataView(nfp.buffer).setUint16(16, 1, true);
-  nfp.set(nf1, NF_PAGE_HDR);
-
-  const mp = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
-  mp.set(utf8(MAGIC.CMP), 0);
-  const mdv = new DataView(mp.buffer);
-  const memoRows = [
-    { pos: 0, flags: MEMO_FLAG.DEPOSIT_SB, vt: note0.viewTag, payload: note0.backup55 },
-    { pos: 1, flags: MEMO_FLAG.DEPOSIT_SB, vt: note1.viewTag, payload: note1.backup55 },
-    { pos: 2, flags: MEMO_FLAG.CONTACT_CH, vt: linkMemo0.viewTag, payload: linkMemo0.backup55 },
-    { pos: 4, flags: MEMO_FLAG.CONTACT_CH, vt: rep1.viewTag, payload: rep1.memo55 },
-    { pos: 5, flags: MEMO_FLAG.CONTACT_CH, vt: rep0.viewTag, payload: rep0.memo55 },
-  ];
-  mdv.setUint16(16, memoRows.length, true);
-  for (let i = 0; i < memoRows.length; i++) {
-    const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-    mp[off] = 0;
-    mdv.setUint32(off + 1, memoRows[i].pos, true);
-    mp[off + 5] = memoRows[i].flags;
-    mp.set(memoRows[i].vt, off + 6);
-    mp.set(memoRows[i].payload, off + 9);
-  }
-
-  const ctp = new Uint8Array(CT_PAGE_SIZE);
-  ctp.set(utf8(MAGIC.CTP), 0);
-  const ctdv = new DataView(ctp.buffer);
-  const ctOff = CT_PAGE_HDR;
-  ctdv.setUint16(ctOff, STEALTH_XWING_MAIL_LEN, true);
-  ctp[ctOff + 3] = KEM_MODE_XWING;
-  ctdv.setUint32(ctOff + 4, 3, true); // globalPos = 3
-  ctp.set(firstMail.mail1166.subarray(1120, 1123), ctOff + 8);
-  ctp.set(firstMail.mail1166, ctOff + CT_REC_HDR);
-  ctdv.setUint16(16, ctOff + CT_REC_HDR + STEALTH_XWING_MAIL_LEN, true);
-  ctdv.setUint16(18, 1, true);
-
-  const poolRaw = new Uint8Array(MASP_POOL_SIZE);
-  poolRaw.set(utf8(MAGIC.POOL), 0);
-  const pdv = new DataView(poolRaw.buffer);
-  poolRaw[14] = forest.sealedCount;
-  pdv.setUint32(16, forest.nextSeq, true);
-  pdv.setUint32(32, 1, true); // nfCount = 1
-  poolRaw.set(forest.digits, 20);
-  for (let i = 0; i < ACTIVE_SLOTS; i++) pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
-  for (let i = 0; i < FOREST_SUBTREES; i++) poolRaw.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
-
-  const cfgRaw = new Uint8Array(POOL_CONFIG_SIZE);
-  cfgRaw.set(utf8(MAGIC.CFG), 0);
-
-  // Build open expired DefiTicket (AUDRTKT1) for spent nf1 (JUP -> USDC, expirySlot=500, liveSlot=501)
-  const srcVaultAddr = assetVaultPda(DEFAULT_PROGRAM_ID, 0, jupAsset).address;
-  const dstVaultAddr = assetVaultPda(DEFAULT_PROGRAM_ID, 0, usdcAsset).address;
-  const ticketAddr = defiTicketPda(DEFAULT_PROGRAM_ID, 0, nf1).address;
-  const rawTicket = new Uint8Array(DEFI_TICKET_SIZE);
-  const tdv = new DataView(rawTicket.buffer);
-  rawTicket.set(utf8(MAGIC.TKT), 0);
-  rawTicket[14] = 1; // refundLeftover
-  tdv.setBigUint64(16, 5_000_000n, true);
-  tdv.setBigUint64(24, 2_000_000n, true);
-  tdv.setBigUint64(32, 500n, true); // expirySlot = 500
-  rawTicket.set(nf1, 56);
-  rawTicket.set(pubkeyBytes(srcVaultAddr), 88);
-  rawTicket.set(pubkeyBytes(dstVaultAddr), 120);
-  tdv.setBigUint64(394, 5_000_000n, true);
-
-  const makeVaultRaw = (aid, kind, decimals, mintStr) => {
-    const b = new Uint8Array(ASSET_VAULT_SIZE);
-    const dv = new DataView(b.buffer);
-    b.set(utf8(MAGIC.VAULT), 0);
-    dv.setUint32(12, aid[0], true);
-    dv.setUint32(16, aid[1], true);
-    b[20] = kind;
-    b[21] = decimals;
-    b.set(pubkeyBytes(mintStr), 32);
-    b.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 64);
-    return b;
-  };
-  const rawSolVault = makeVaultRaw(deriveAssetId(SYSTEM_PROGRAM_ID), ASSET_KIND.NATIVE_SOL, 9, SYSTEM_PROGRAM_ID);
-  const rawSrcVault = makeVaultRaw(jupAsset, ASSET_KIND.SPL_TOKEN, 6, jupMint);
-  const rawDstVault = makeVaultRaw(usdcAsset, ASSET_KIND.SPL_TOKEN, 6, USDC_MINT);
-
-  // Build registered StealthDir (AUDRDIR1) for ownerPubkey
-  const dirAddr = stealthDirPda(DEFAULT_PROGRAM_ID, ownerPubkey).address;
-  const rawDir = new Uint8Array(STEALTH_DIR_SIZE);
-  rawDir.set(utf8(MAGIC.DIR), 0);
-  rawDir.set(pubkeyBytes(ownerPubkey), 8);
-  rawDir.set(digestToBytes(alice.ownerPk), 40);
-  rawDir[72] = KEM_MODE_XWING;
-  rawDir.set(alice.xwingPk, STEALTH_DIR_HDR);
-
-  // Card ATA holding 1.25 JUP
-  const rawCardAta = new Uint8Array(165);
-  new DataView(rawCardAta.buffer).setBigUint64(64, 1_250_000n, true);
+  const swapKeys = deriveDefiEphemeralRandom(alice.spendSk, alice.defiViewKey);
+  const vault = (id) => assetVaultPda(DEFAULT_PROGRAM_ID, 0, id).address;
+  const ticket = mockDefiTicket({ nf: nullifier, srcVault: vault(jupId), dstVault: vault(usdcId), keys: swapKeys, amount: 5_000_000n, minOut: 2_000_000n, expirySlot: 500n });
+  const card = alice.deriveSpendingCard({ cluster: "mainnet-beta", assetKind: ASSET_KIND.SPL_TOKEN, mintKey: JUP.mint, reclaimDest: solanaWallet, inactivitySlots: 864_000n });
+  const cardAccount = mockCardAccount(card, { nextTap: 7 });
+  const cardTokens = new Uint8Array(165);
+  new DataView(cardTokens.buffer).setBigUint64(64, 1_250_000n, true);
+  const dirKeys = { owner: solanaWallet, ownerPk: alice.ownerPk, xwingPk: alice.xwingPk, cluster: "mainnet-beta" };
 
   const accounts = new Map([
-    [maspPoolPda(DEFAULT_PROGRAM_ID, 0).address, { data: poolRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [poolConfigPda(DEFAULT_PROGRAM_ID, 0).address, { data: cfgRaw, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: lp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [nfPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: nfp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [memoPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: mp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [ctPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: ctp, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [assetVaultPda(DEFAULT_PROGRAM_ID, 0, deriveAssetId(SYSTEM_PROGRAM_ID)).address, { data: rawSolVault, owner: DEFAULT_PROGRAM_ID, lamports: 5_000_000n }],
-    [cardAddr, { data: rawCard, owner: DEFAULT_PROGRAM_ID, lamports: 2_895_360n }],
-    [cardAta, { data: rawCardAta, owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280n }],
-    [solCard0Addr, { data: rawTombstone, owner: DEFAULT_PROGRAM_ID, lamports: 1_000_000n }],
-    [ticketAddr, { data: rawTicket, owner: DEFAULT_PROGRAM_ID, lamports: 4_000_000n }],
-    [srcVaultAddr, { data: rawSrcVault, owner: DEFAULT_PROGRAM_ID, lamports: 3_000_000n }],
-    [dstVaultAddr, { data: rawDstVault, owner: DEFAULT_PROGRAM_ID, lamports: 3_000_000n }],
-    [dirAddr, { data: rawDir, owner: DEFAULT_PROGRAM_ID, lamports: 10_000_000n }],
+    ...pool.accounts,
+    ...[NATIVE_SOL_ASSET, JUP, USDC].map((a) => mockAssetVault(a.mint)),
+    [cardAccount.pubkey, cardAccount],
+    [cardAtaPda(DEFAULT_PROGRAM_ID, card.address).address, { data: cardTokens, owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280n }],
+    [ticket.pubkey, ticket],
+    mockStealthDir({ ...dirKeys, signature: ed25519.sign(utf8(directoryText(dirKeys)), solanaSecret) }),
+  ]);
+  const asked = [];
+  const chain = { slot: 501 };
+  const read = (k) => (asked.push(k), accounts.get(k) ?? null);
+  const rpc = {
+    getSlot: async () => chain.slot,
+    getMinimumBalanceForRentExemption: async () => 3_006_720n,
+    getAccountInfo: async (k) => read(k),
+    getMultipleAccountsRich: async (ks) => ks.map(read),
+    async getProgramAccounts(_programId, opts) {
+      const size = opts.filters.find((f) => f.dataSize)?.dataSize;
+      return [cardAccount, ticket].filter((a) => a.data.length === size);
+    },
+  };
+  const pages = (list) => list.map((data, pageId) => ({ pageId, dataBase64: data && bytesToBase64(data) }));
+  const answer = {
+    protocol: "audren-gateway/v1", epoch: 0, programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", snapshotNextSeq: 7, nextSeq: 7, nfCount: 1,
+    leafPageCount: 1, nfPageCount: 1, memoPageCount: 1, ctPageCount: 1, poolBase64: bytesToBase64(pool.poolData), configBase64: bytesToBase64(pool.cfgData),
+    checkpointRingBase64: null, leafPages: pages(pool.leafPages), nfPages: pages(pool.nfPages), memoPages: pages(pool.memoPages), ctPages: pages(pool.ctPages),
+    hasMore: false, nextCursor: { fromLeafPage: 1, fromNfPage: 1, fromMemoPage: 1, fromCtPage: 1 },
+  };
+  /** A gateway that answers like the honest one, except for `change`. */
+  const gateway = (change = {}) => ({ ledgerPages: async () => ({ ...answer, ...change }) });
+  return { seed, alice, bob, solanaWallet, JUP, usdcId, sol, link, first, nullifier, pool, accounts, rpc, asked, chain, gateway, card, ticket, swapKeys };
+}
+
+test("One call recovers everything a wallet owns: notes, card, claim link, open swap, channel and directory entry", async () => {
+  const { alice, bob, seed, solanaWallet, JUP, link, first, nullifier, rpc, asked, chain, gateway, card, ticket, swapKeys } = busyWallet();
+  const ledger = await syncLedgerFromGateway(gateway(), { rpc });
+  asked.length = 0;
+  const found = await recoverWalletPortfolio(alice, rpc, { cluster: "mainnet-beta", ledger, ownerPubkey: solanaWallet });
+  assert.deepEqual(found.warnings, []);
+  assert.equal(found.ledgerSource, "provided");
+  assert.deepEqual(found.vault.balancesByAsset.map((b) => [b.mint, b.isNativeSol, b.totalAtomic]), [
+    [WSOL_MINT, true, 250_000_000n],
+    [USDC_MINT, false, 9_000_000n],
   ]);
 
-  let mockSlot = 501;
-  const gmaQueriedAddresses = [];
-  const mockRpc = {
-    async getSlot() {
-      return mockSlot;
-    },
-    async getMinimumBalanceForRentExemption() {
-      return 2_895_360n;
-    },
-    async getAccountInfo(pk) {
-      return accounts.get(pk) ?? null;
-    },
-    async getMultipleAccounts(pks) {
-      gmaQueriedAddresses.push(...pks);
-      return pks.map((pk) => accounts.get(pk)?.data ?? null);
-    },
-    async getMultipleAccountsRich(pks) {
-      gmaQueriedAddresses.push(...pks);
-      return pks.map((pk) => accounts.get(pk) ?? null);
-    },
-    async getProgramAccounts(_programId, opts) {
-      const sizeFilter = opts?.filters?.find((f) => typeof f?.dataSize === "number")?.dataSize;
-      if (sizeFilter === DEFI_TICKET_SIZE) {
-        return [{ pubkey: ticketAddr, lamports: 4_000_000n, owner: DEFAULT_PROGRAM_ID, executable: false, data: rawTicket }];
-      }
-      if (sizeFilter === CARD_ACCOUNT_SIZE) {
-        return [{ pubkey: cardAddr, lamports: 2_895_360n, owner: DEFAULT_PROGRAM_ID, executable: false, data: rawCard }];
-      }
-      return [];
-    },
-  };
+  const [active] = found.cards.active;
+  assert.deepEqual([found.cards.active.length, active.address, active.mint, active.balance, active.remainingTaps, active.cardNumber], [1, card.address, JUP.mint, 1_250_000n, 1017, card.cardNumber]);
+  assert.deepEqual(active.signColdReclaim(), card.signReclaim());
 
-  // 3. One-call recoverWalletPortfolio + strict trustless syncLedgerFromGateway checks!
-  const mockGateway = {
-    async ledgerPages() {
-      return {
-        protocol: "audren-gateway/v1",
-        epoch: 0,
-        programId: DEFAULT_PROGRAM_ID,
-        cluster: "mainnet-beta",
-        snapshotNextSeq: 6,
-        nextSeq: 6,
-        nfCount: 1,
-        leafPageCount: 1,
-        nfPageCount: 1,
-        memoPageCount: 1,
-        ctPageCount: 1,
-        poolBase64: bytesToBase64(poolRaw),
-        configBase64: bytesToBase64(cfgRaw),
-        checkpointRingBase64: null,
-        leafPages: [{ pageId: 0, dataBase64: bytesToBase64(lp) }],
-        nfPages: [{ pageId: 0, dataBase64: bytesToBase64(nfp) }],
-        memoPages: [{ pageId: 0, dataBase64: bytesToBase64(mp) }],
-        ctPages: [{ pageId: 0, dataBase64: bytesToBase64(ctp) }],
-        hasMore: false,
-        nextCursor: { fromLeafPage: 1, fromNfPage: 1, fromMemoPage: 1, fromCtPage: 1 },
-      };
-    },
-  };
+  assert.deepEqual(found.claimLinks.claimable.map((l) => l.link), [link.link]);
+  assert.equal(found.claimLinks.nextUnusedIndex, 1n);
 
-  const gwLedger = await syncLedgerFromGateway(mockGateway, { rpc: mockRpc, verifyTouchedShards: false });
-  assert.equal(gwLedger.leaves.length, 6);
+  const [swap] = found.openDefiEscrows;
+  assert.deepEqual([found.openDefiEscrows.length, swap.srcMint, swap.dstMint, swap.isExpired], [1, JUP.mint, USDC_MINT, true]);
+  assert.deepEqual(alice.ticketCancelKey(swap.ticket), swapKeys.cancelKey, "the seed holds the key that ends the swap");
+  assert.equal(bob.ticketCancelKey(swap.ticket), null);
+  assert.equal(asked.includes(ticket.pubkey), false, "the RPC is not told which ticket is the wallet's");
+  chain.slot = 500;
+  assert.equal((await discoverOpenDefiEscrows([nullifier], rpc, { epoch: 0 }))[0].isExpired, false, "a swap is open up to and including its last slot");
 
-  // Tampered Gateway leaf page MUST be rejected locally by syncLedgerFromGateway!
-  const badLp = lp.slice();
-  badLp[LEAF_PAGE_HDR] ^= 1;
-  await assert.rejects(
-    syncLedgerFromGateway({
-      async ledgerPages() {
-        const ok = await mockGateway.ledgerPages();
-        return { ...ok, leafPages: [{ pageId: 0, dataBase64: bytesToBase64(badLp) }] };
-      },
-    }),
-    /mismatch|Non-canonical/i,
-  );
+  assert.equal(found.stealthDir.status, "matched");
+  assert.equal(found.stealthDir.compactAddress, alice.compactAddress(solanaWallet));
+  const other = await recoverWalletPortfolio(bob, rpc, { cluster: "mainnet-beta", ledger, ownerPubkey: solanaWallet, includeCards: false, includeClaimLinks: false, includeOpenDefiEscrows: false });
+  assert.deepEqual([other.stealthDir.status, other.stealthDir.compactAddress], ["mismatched", undefined]);
 
-  // Stale / forged behind-chain Gateway snapshot (nextSeq < onchain) MUST be rejected when rpc is provided!
-  const forgedForest = new RedundantForestClient();
-  forgedForest.append(note0.cm);
-  const forgedLp = new Uint8Array(LEAF_PAGE_SIZE);
-  forgedLp.set(utf8(MAGIC.LEAF), 0);
-  new DataView(forgedLp.buffer).setUint16(16, 1, true);
-  forgedLp.set(digestToBytes(note0.cm), LEAF_PAGE_HDR);
-  const forgedPool = new Uint8Array(MASP_POOL_SIZE);
-  forgedPool.set(utf8(MAGIC.POOL), 0);
-  const fpdv = new DataView(forgedPool.buffer);
-  forgedPool[14] = forgedForest.sealedCount;
-  fpdv.setUint32(16, forgedForest.nextSeq, true);
-  forgedPool.set(forgedForest.digits, 20);
-  for (let i = 0; i < ACTIVE_SLOTS; i++) fpdv.setUint32(MASP_ACT_BP_OFF + i * 4, forgedForest.activeBasePos[i], true);
-  for (let i = 0; i < FOREST_SUBTREES; i++) forgedPool.set(digestToBytes(forgedForest.roots[i]), MASP_ROOTS_OFF + i * 32);
+  const salts = found.vault.notes.map((n) => n.invRef);
+  const channel = recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, ledger, { salts, cluster: "mainnet-beta" });
+  assert.deepEqual(channel.salt, first.salt);
+  assert.deepEqual([channel.firstContactGlobalPos, channel.firstContactNote.amount], [3, 1_000_000n]);
+  assert.deepEqual([channel.repeatPayments.length, channel.nextRotEpoch, channel.channel.rotEpoch], [2, 2, 2], "both, although the later one landed first");
+  assert.equal(recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, ledger, { salts, cluster: "devnet" }), null);
+});
+
+test("A gateway's ledger is checked against Solana, its own pages and what the wallet saw before", async () => {
+  const { sol, pool, rpc, gateway } = busyWallet();
+  assert.equal((await syncLedgerFromGateway(gateway(), { rpc })).leaves.length, 7);
+
+  const badLeaves = pool.leafPages[0].slice();
+  badLeaves[LEAF_PAGE_HDR] ^= 1;
+  await assert.rejects(syncLedgerFromGateway(gateway({ leafPages: [{ pageId: 0, dataBase64: bytesToBase64(badLeaves) }] })), /mismatch|Non-canonical/i);
+
+  // An older pool that is consistent in itself is still not the one on Solana.
+  const old = buildMockLedgerAccounts({ leaves: [sol.cm] });
   await assert.rejects(
     syncLedgerFromGateway(
-      {
-        async ledgerPages() {
-          const ok = await mockGateway.ledgerPages();
-          return {
-            ...ok,
-            snapshotNextSeq: 1,
-            nextSeq: 1,
-            nfCount: 0,
-            nfPageCount: 0,
-            poolBase64: bytesToBase64(forgedPool),
-            leafPages: [{ pageId: 0, dataBase64: bytesToBase64(forgedLp) }],
-            nfPages: [],
-          };
-        },
-      },
-      { rpc: mockRpc, verifyTouchedShards: false },
+      gateway({ snapshotNextSeq: 1, nextSeq: 1, nfCount: 0, nfPageCount: 0, nfPages: [], poolBase64: bytesToBase64(old.poolData), leafPages: [{ pageId: 0, dataBase64: bytesToBase64(old.leafPages[0]) }] }),
+      { rpc },
     ),
     /does not match live Solana RPC/i,
   );
+  await assert.rejects(syncLedgerFromGateway(gateway({ memoPageCount: 0, memoPages: [] }), { rpc }), /memoPageCount/i, "a memo page left out");
+  let calls = 0;
+  const shifting = {
+    async ledgerPages() {
+      const ok = await gateway().ledgerPages();
+      if (++calls === 1) return { ...ok, hasMore: true, nextCursor: { fromLeafPage: 1, fromNfPage: 0, fromMemoPage: 0, fromCtPage: 0 } };
+      return { ...ok, snapshotNextSeq: 8, nextSeq: 8 };
+    },
+  };
+  await assert.rejects(syncLedgerFromGateway(shifting, { rpc }), /snapshot shifted/i);
+  await assert.rejects(syncLedgerFromGateway(gateway({ programId: SPL_TOKEN_PROGRAM_ID }), { rpc }), /different program/);
+  await assert.rejects(syncLedgerFromGateway(gateway({ epoch: 3 }), { rpc }), /epoch mismatch/i);
+});
 
-  // Dropped CompactMemoPage / CiphertextPage MUST fail closed!
-  await assert.rejects(
-    syncLedgerFromGateway(
-      {
-        async ledgerPages() {
-          const ok = await mockGateway.ledgerPages();
-          return { ...ok, memoPageCount: 0, memoPages: [] };
-        },
-      },
-      { rpc: mockRpc, verifyTouchedShards: false },
-    ),
-    /memoPageCount/i,
-  );
+test("A ledger is refused when it is behind what the wallet saw, of another epoch, or torn between two reads", async () => {
+  const { pool, accounts, rpc, gateway } = busyWallet();
+  const seen = (await AudrenLedgerState.syncFromRpc(rpc)).floors();
+  assert.deepEqual(seen, { epoch: 0, minNextSeq: 7, minNfCount: 1, minActiveMemoPage: 0, minActiveCtPage: 0 });
+  for (const [change, counter] of [[{ minNextSeq: 8 }, "nextSeq"], [{ minNfCount: 2 }, "nfCount"], [{ minActiveMemoPage: 1 }, "activeMemoPage"], [{ minActiveCtPage: 3 }, "activeCtPage"]]) {
+    const floors = { ...seen, ...change };
+    const stale = (e) => e instanceof StaleLedgerSnapshotError && e.counter === counter && e.floor === Object.values(change)[0];
+    await assert.rejects(AudrenLedgerState.syncFromRpc(rpc, { floors }), stale, counter);
+    await assert.rejects(syncLedgerFromGateway(gateway(), { rpc, floors }), stale, counter);
+  }
+  assert.equal((await syncLedgerFromGateway(gateway(), { rpc, floors: seen })).leaves.length, 7);
+  // What was seen of another epoch says nothing about this one.
+  assert.equal((await AudrenLedgerState.syncFromRpc(rpc, { floors: { epoch: 1, minNextSeq: 1_000_000, minNfCount: 1_000_000, minActiveMemoPage: 9, minActiveCtPage: 9 } })).leaves.length, 7);
+  await assert.rejects(AudrenLedgerState.syncFromRpc(rpc, { floors: { ...seen, minNextSeq: -1 } }), RangeError);
+  await assert.rejects(AudrenLedgerState.syncFromRpc(rpc, { maxPages: 1 }), /above this sync's budget/, "the budget is fixed before any page is read");
 
-  // Mid-pagination snapshotNextSeq shift MUST fail closed!
-  let pageCall = 0;
-  await assert.rejects(
-    syncLedgerFromGateway(
-      {
-        async ledgerPages() {
-          pageCall += 1;
-          const ok = await mockGateway.ledgerPages();
-          if (pageCall === 1) {
-            return { ...ok, hasMore: true, nextCursor: { fromLeafPage: 1, fromNfPage: 0, fromMemoPage: 0, fromCtPage: 0 } };
-          }
-          return { ...ok, snapshotNextSeq: 7, nextSeq: 7, hasMore: false };
-        },
-      },
-      { rpc: mockRpc, verifyTouchedShards: false },
-    ),
-    /snapshot shifted/i,
-  );
+  // The accounts at the addresses of an epoch must say they belong to it.
+  const [poolAddr, cfgAddr] = [maspPoolPda, poolConfigPda].map((pda) => pda(DEFAULT_PROGRAM_ID, 0).address);
+  const moved = new Map([[maspPoolPda(DEFAULT_PROGRAM_ID, 1).address, accounts.get(poolAddr)], [poolConfigPda(DEFAULT_PROGRAM_ID, 1).address, accounts.get(cfgAddr)]]);
+  const wrongEpoch = { getAccountInfo: async (k) => moved.get(k) ?? null, getMultipleAccountsRich: async (ks) => ks.map((k) => moved.get(k) ?? null) };
+  await assert.rejects(AudrenLedgerState.syncFromRpc(wrongEpoch, { epoch: 1 }), /report a different epoch/);
 
-  // A gateway cannot choose the program or epoch the wallet verifies against.
-  await assert.rejects(
-    syncLedgerFromGateway(
-      { async ledgerPages() { return { ...(await mockGateway.ledgerPages()), programId: SPL_TOKEN_PROGRAM_ID }; } },
-      { rpc: mockRpc, verifyTouchedShards: false },
-    ),
-    /different program/,
-  );
-  await assert.rejects(
-    syncLedgerFromGateway(
-      { async ledgerPages() { return { ...(await mockGateway.ledgerPages()), epoch: 3 }; } },
-      { rpc: mockRpc, verifyTouchedShards: false },
-    ),
-    /epoch mismatch/i,
-  );
-  // A snapshot behind what this wallet already saw is refused as stale, from either source.
-  const seenFloors = (await AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false })).floors();
-  assert.deepEqual(seenFloors, { epoch: 0, minNextSeq: 6, minNfCount: 1, minActiveMemoPage: 0, minActiveCtPage: 0 });
-  const behind = (patch) => ({ ...seenFloors, ...patch });
-  await assert.rejects(syncLedgerFromGateway(mockGateway, { rpc: mockRpc, verifyTouchedShards: false, floors: behind({ minNextSeq: 7 }) }), /Stale ledger snapshot/);
-  await assert.rejects(
-    AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false, floors: behind({ minNextSeq: 7 }) }),
-    (e) => e instanceof StaleLedgerSnapshotError && e.counter === "nextSeq" && e.seen === 6 && e.floor === 7,
-  );
-  await assert.rejects(
-    syncLedgerFromGateway(mockGateway, { rpc: mockRpc, verifyTouchedShards: false, floors: behind({ minNfCount: 2 }) }),
-    (e) => e instanceof StaleLedgerSnapshotError && e.counter === "nfCount",
-  );
-  // An older PoolConfig would hide every later memo or mail page: its page pointers have floors too.
-  await assert.rejects(AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false, floors: behind({ minActiveMemoPage: 1 }) }), (e) => e instanceof StaleLedgerSnapshotError && e.counter === "activeMemoPage");
-  await assert.rejects(AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false, floors: behind({ minActiveCtPage: 3 }) }), (e) => e instanceof StaleLedgerSnapshotError && e.counter === "activeCtPage");
-  assert.equal((await syncLedgerFromGateway(mockGateway, { rpc: mockRpc, verifyTouchedShards: false, floors: seenFloors })).leaves.length, 6);
-  // Floors recorded for another epoch say nothing about this one: a new epoch starts from zero.
-  assert.equal((await AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false, floors: { epoch: 1, minNextSeq: 1_000_000, minNfCount: 1_000_000, minActiveMemoPage: 9, minActiveCtPage: 9 } })).leaves.length, 6);
-  await assert.rejects(AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false, floors: behind({ minNextSeq: -1 }) }), RangeError);
-  // The accounts at the requested epoch's addresses must say they belong to that epoch.
-  const epochOneAddrs = new Map([
-    [maspPoolPda(DEFAULT_PROGRAM_ID, 1).address, accounts.get(maspPoolPda(DEFAULT_PROGRAM_ID, 0).address)],
-    [poolConfigPda(DEFAULT_PROGRAM_ID, 1).address, accounts.get(poolConfigPda(DEFAULT_PROGRAM_ID, 0).address)],
-  ]);
-  const wrongEpochRpc = { getAccountInfo: async (k) => epochOneAddrs.get(k) ?? null, getMultipleAccountsRich: async (ks) => ks.map((k) => epochOneAddrs.get(k) ?? null) };
-  await assert.rejects(AudrenLedgerState.syncFromRpc(wrongEpochRpc, { epoch: 1, verifyTouchedShards: false }), /report a different epoch/);
-  // A ledger is read in several calls. When a deposit lands between them the pieces disagree; the sync
-  // reads again instead of failing, but only when the pool really moved.
-  const leafPageAddr = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
-  const poolAddr = maspPoolPda(DEFAULT_PROGRAM_ID, 0).address;
-  const tornOnce = (poolMoves) => {
+  // A ledger is read in several calls. When a deposit lands between them the pieces disagree: the sync reads again, but
+  // only when the pool really moved.
+  const leafAddr = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
+  const torn = (poolMoves) => {
     let leafReads = 0;
     let poolReads = 0;
-    const torn = (k, a) => {
-      if (k === leafPageAddr && leafReads++ === 0) {
-        const d = a.data.slice();
-        new DataView(d.buffer).setUint16(16, new DataView(d.buffer).getUint16(16, true) - 1, true);
-        return { ...a, data: d };
-      }
-      if (k === poolAddr && poolReads++ === 1 && poolMoves) {
-        const d = a.data.slice();
-        d[d.length - 1] ^= 1;
-        return { ...a, data: d };
-      }
-      return a;
+    const read = (k) => {
+      const account = accounts.get(k) ?? null;
+      const change = (at, by) => {
+        const data = account.data.slice();
+        data[at] += by;
+        return { ...account, data };
+      };
+      if (k === leafAddr && leafReads++ === 0) return change(16, -1);
+      if (k === poolAddr && poolReads++ === 1 && poolMoves) return change(account.data.length - 1, 1);
+      return account;
     };
-    return {
-      ...mockRpc,
-      getAccountInfo: async (k) => torn(k, accounts.get(k) ?? null),
-      getMultipleAccounts: async (ks) => ks.map((k) => torn(k, accounts.get(k) ?? null)?.data ?? null),
-      getMultipleAccountsRich: async (ks) => ks.map((k) => torn(k, accounts.get(k) ?? null)),
-    };
+    return { ...rpc, getAccountInfo: async (k) => read(k), getMultipleAccountsRich: async (ks) => ks.map(read) };
   };
-  assert.equal((await AudrenLedgerState.syncFromRpc(tornOnce(true), { verifyTouchedShards: false })).leaves.length, 6);
-  await assert.rejects(AudrenLedgerState.syncFromRpc(tornOnce(false), { verifyTouchedShards: false }), /Leaf count/);
-  await assert.rejects(AudrenLedgerState.syncFromRpc(tornOnce(true), { verifyTouchedShards: false, maxAttempts: 1 }), /Leaf count/);
-  // The page budget is fixed before any page is derived or fetched.
-  await assert.rejects(AudrenLedgerState.syncFromRpc(mockRpc, { verifyTouchedShards: false, maxPages: 1 }), /above this sync's budget/);
+  assert.equal((await AudrenLedgerState.syncFromRpc(torn(true))).leaves.length, 7);
+  await assert.rejects(AudrenLedgerState.syncFromRpc(torn(false)), /Leaf count/);
+  await assert.rejects(AudrenLedgerState.syncFromRpc(torn(true), { maxAttempts: 1 }), /Leaf count/);
 
-  // Memo pages: an entry pointing past the pool, or a non-full page below the active one, is an inconsistent snapshot.
-  const gmaParts = { poolData: poolRaw, cfgData: cfgRaw, leafPages: [lp], nfPages: [nfp], memoPages: [mp], ctPages: [ctp] };
-  assert.equal(AudrenLedgerState.fromGmaVerified(gmaParts).leaves.length, 6);
-  const mpPastEnd = mp.slice();
-  new DataView(mpPastEnd.buffer).setUint32(COMPACT_MEMO_HDR + 1, 6, true);
-  assert.throws(() => AudrenLedgerState.fromGmaVerified({ ...gmaParts, memoPages: [mpPastEnd] }), /points past MaspPool.nextSeq/);
-  const cfgNextMemoPage = cfgRaw.slice();
-  new DataView(cfgNextMemoPage.buffer).setUint32(160, 1, true);
-  assert.throws(
-    () => AudrenLedgerState.fromGmaVerified({ ...gmaParts, cfgData: cfgNextMemoPage, memoPages: [mp, null] }),
-    /Non-full interior CompactMemoPage #0/,
-  );
-  // A full active page means the PoolConfig is older than the page: later pages would be silently missing.
-  const mpFull = mp.slice();
-  new DataView(mpFull.buffer).setUint16(16, 128, true);
-  for (let k = 0; k < 128; k++) new DataView(mpFull.buffer).setUint32(COMPACT_MEMO_HDR + k * ((mpFull.length - COMPACT_MEMO_HDR) / 128) + 1, 0, true);
-  assert.throws(() => AudrenLedgerState.fromGmaVerified({ ...gmaParts, memoPages: [mpFull] }), /Active CompactMemoPage #0 is full/);
-  const cfgNextCtPage = cfgRaw.slice();
-  new DataView(cfgNextCtPage.buffer).setUint32(164, 1, true);
-  assert.throws(
-    () => AudrenLedgerState.fromGmaVerified({ ...gmaParts, cfgData: cfgNextCtPage, ctPages: [ctp, null] }),
-    /Non-full interior CiphertextPage #0/,
-  );
+  // Memo and mail pages must be the ones the PoolConfig counts.
+  const parts = { poolData: pool.poolData, cfgData: pool.cfgData, leafPages: pool.leafPages, nfPages: pool.nfPages, memoPages: pool.memoPages, ctPages: pool.ctPages };
+  assert.equal(AudrenLedgerState.fromGmaVerified(parts).leaves.length, 7);
+  const edited = (data, edit) => {
+    const copy = data.slice();
+    edit(new DataView(copy.buffer), copy);
+    return copy;
+  };
+  const refuse = (change, reason) => assert.throws(() => AudrenLedgerState.fromGmaVerified({ ...parts, ...change }), reason);
+  refuse({ memoPages: [edited(pool.memoPages[0], (dv) => dv.setUint32(COMPACT_MEMO_HDR + 1, 7, true))] }, /points past MaspPool.nextSeq|history mismatch/);
+  refuse({ memoPages: [edited(pool.memoPages[0], (dv) => dv.setUint16(16, 5, true))] }, /memos|CompactMemoPage/);
+  refuse({ ctPages: [edited(pool.ctPages[0], (_, d) => (d[CT_PAGE_HDR + 100] ^= 1))] }, /history mismatch/);
+  refuse({ memoPages: [null] }, /memos|CompactMemoPage/);
+  refuse({ cfgData: edited(pool.cfgData, (dv) => dv.setUint32(160, 1, true)), memoPages: [pool.memoPages[0], null] }, /PoolConfig|CompactMemoPage/);
+});
 
-  // Settlement evidence: a tail read of NullifierPages says whether a nullifier landed since a reference count.
-  const onChainNf = nfp.slice(NF_PAGE_HDR, NF_PAGE_HDR + 32);
-  const absentNf = new Uint8Array(32).fill(0xee);
-  assert.deepEqual(await findNullifiersOnChain(mockRpc, [onChainNf, absentNf], { sinceNfCount: 0 }), { spent: [true, false], nfCount: 1, asOfSlot: undefined });
+test("Settlement evidence: a tail read says which nullifiers and notes landed since a reference point, and as of which slot", async () => {
+  const { pool, accounts, rpc, nullifier } = busyWallet();
+  const absent = new Uint8Array(32).fill(0xee);
+  assert.deepEqual(await findNullifiersOnChain(rpc, [nullifier, absent], { sinceNfCount: 0 }), { spent: [true, false], nfCount: 1, asOfSlot: undefined });
   // Nothing was appended since nfCount = 1, so a nullifier written before that point is not reported as newly landed.
-  assert.deepEqual(await findNullifiersOnChain(mockRpc, [onChainNf], { sinceNfCount: 1 }), { spent: [false], nfCount: 1, asOfSlot: undefined });
-  await assert.rejects(findNullifiersOnChain(mockRpc, [new Uint8Array(31)], { sinceNfCount: 0 }), RangeError);
+  assert.deepEqual(await findNullifiersOnChain(rpc, [nullifier], { sinceNfCount: 1 }), { spent: [false], nfCount: 1, asOfSlot: undefined });
+  await assert.rejects(findNullifiersOnChain(rpc, [new Uint8Array(31)], { sinceNfCount: 0 }), RangeError);
   // The same tail read for note commitments tells this spend from any other spend of the same note.
-  const leafBytes = (i) => lp.slice(LEAF_PAGE_HDR + i * 32, LEAF_PAGE_HDR + (i + 1) * 32);
-  const absentCm = new Uint8Array(32).fill(0x77);
-  assert.deepEqual(await findLeafCommitmentsOnChain(mockRpc, [leafBytes(5), leafBytes(0), absentCm], { sinceNextSeq: 0 }), { found: [true, true, false], nextSeq: 6, asOfSlot: undefined });
-  // Only leaves appended since the reference point count: leaf 0 existed before nextSeq = 3.
-  assert.deepEqual((await findLeafCommitmentsOnChain(mockRpc, [leafBytes(5), leafBytes(0)], { sinceNextSeq: 3 })).found, [true, false]);
-  assert.deepEqual((await findLeafCommitmentsOnChain(mockRpc, [leafBytes(5)], { sinceNextSeq: 6 })).found, [false]);
-  await assert.rejects(findLeafCommitmentsOnChain(mockRpc, [absentCm], { sinceNextSeq: 7 }), /older than the reference point/);
-  await assert.rejects(findLeafCommitmentsOnChain(mockRpc, [new Uint8Array(31)], { sinceNextSeq: 0 }), RangeError);
+  const leaf = (i) => pool.leafPages[0].slice(LEAF_PAGE_HDR + i * 32, LEAF_PAGE_HDR + (i + 1) * 32);
+  assert.deepEqual(await findLeafCommitmentsOnChain(rpc, [leaf(5), leaf(0), absent], { sinceNextSeq: 0 }), { found: [true, true, false], nextSeq: 7, asOfSlot: undefined });
+  assert.deepEqual((await findLeafCommitmentsOnChain(rpc, [leaf(5), leaf(0)], { sinceNextSeq: 3 })).found, [true, false], "leaf 0 was there before");
+  assert.deepEqual((await findLeafCommitmentsOnChain(rpc, [leaf(5)], { sinceNextSeq: 7 })).found, [false]);
+  await assert.rejects(findLeafCommitmentsOnChain(rpc, [absent], { sinceNextSeq: 8 }), /older than the reference point/);
+  await assert.rejects(findLeafCommitmentsOnChain(rpc, [new Uint8Array(31)], { sinceNextSeq: 0 }), RangeError);
+
   // The answer carries the slot it describes: the LOWEST context slot of the reads, which is what an
   // expiry decision must be compared against. A node behind `minContextSlot` is refused.
-  const nfPageAddr = nfPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
-  const ctxRpc = (slotFor, patch = (_k, a) => a) => ({
-    ...mockRpc,
+  const nfPage = nfPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
+  const leafPage = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
+  const withContext = (slotFor, page, edit) => ({
+    ...rpc,
     async getMultipleAccountsWithContext(keys, _c, o) {
       const slot = slotFor(keys);
       if (o?.minContextSlot !== undefined && slot < o.minContextSlot) throw new Error("Minimum context slot has not been reached");
-      return { slot, accounts: keys.map((k) => patch(k, accounts.get(k) ?? null)) };
+      const accountsRead = keys.map((k) => {
+        const account = accounts.get(k) ?? null;
+        if (k !== page) return account;
+        const data = account.data.slice();
+        edit(data, new DataView(data.buffer));
+        return { ...account, data };
+      });
+      return { slot, accounts: accountsRead };
     },
   });
-  const pageBehind = ctxRpc((keys) => (keys[0] === nfPageAddr ? 700 : 900));
-  assert.deepEqual(await findNullifiersOnChain(pageBehind, [onChainNf, absentNf], { sinceNfCount: 0 }), { spent: [true, false], nfCount: 1, asOfSlot: 700 });
-  await assert.rejects(findNullifiersOnChain(pageBehind, [absentNf], { sinceNfCount: 0, minContextSlot: 800 }), /Minimum context slot/);
-  await assert.rejects(findNullifiersOnChain(mockRpc, [absentNf], { sinceNfCount: 0, minContextSlot: 800 }), /getMultipleAccountsWithContext/);
-  // An RPC that answers from before the reference point cannot say whether the spend landed.
-  await assert.rejects(findNullifiersOnChain(mockRpc, [absentNf], { sinceNfCount: 2 }), /older than the reference point/);
+  const pageBehind = withContext((keys) => (keys[0] === nfPage ? 700 : 900));
+  assert.deepEqual(await findNullifiersOnChain(pageBehind, [nullifier, absent], { sinceNfCount: 0 }), { spent: [true, false], nfCount: 1, asOfSlot: 700 });
+  await assert.rejects(findNullifiersOnChain(pageBehind, [absent], { sinceNfCount: 0, minContextSlot: 800 }), /Minimum context slot/);
+  await assert.rejects(findNullifiersOnChain(rpc, [absent], { sinceNfCount: 0, minContextSlot: 800 }), /getMultipleAccountsWithContext/);
+  await assert.rejects(findNullifiersOnChain(rpc, [absent], { sinceNfCount: 2 }), /older than the reference point/);
   // A page read after the pool may already hold more entries (spends landed in between): they are scanned too.
-  const laterNf = new Uint8Array(32).fill(0x5a);
-  const pageAhead = ctxRpc(
-    () => 900,
-    (k, a) => {
-      if (k !== nfPageAddr) return a;
-      const d = a.data.slice();
-      d.set(laterNf, NF_PAGE_HDR + 32);
-      new DataView(d.buffer).setUint16(16, 2, true);
-      return { ...a, data: d };
-    },
-  );
-  assert.deepEqual((await findNullifiersOnChain(pageAhead, [laterNf], { sinceNfCount: 0 })).spent, [true]);
+  const later = new Uint8Array(32).fill(0x5a);
+  const pageAhead = withContext(() => 900, nfPage, (d, dv) => { d.set(later, NF_PAGE_HDR + 32); dv.setUint16(16, 2, true); });
+  assert.deepEqual((await findNullifiersOnChain(pageAhead, [later], { sinceNfCount: 0 })).spent, [true]);
   // A page holding FEWER entries than the pool reported is an older view and is refused.
-  const pageStale = ctxRpc(
-    () => 900,
-    (k, a) => {
-      if (k !== nfPageAddr) return a;
-      const d = a.data.slice();
-      new DataView(d.buffer).setUint16(16, 0, true);
-      return { ...a, data: d };
-    },
-  );
-  await assert.rejects(findNullifiersOnChain(pageStale, [absentNf], { sinceNfCount: 0 }), /older than MaspPool.nfCount/);
-  const leafStale = ctxRpc(
-    () => 900,
-    (k, a) => {
-      if (k !== leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address) return a;
-      const d = a.data.slice();
-      new DataView(d.buffer).setUint16(16, 5, true);
-      return { ...a, data: d };
-    },
-  );
-  await assert.rejects(findLeafCommitmentsOnChain(leafStale, [absentCm], { sinceNextSeq: 0 }), /older than MaspPool.nextSeq/);
-  assert.equal((await findLeafCommitmentsOnChain(ctxRpc(() => 812), [leafBytes(5)], { sinceNextSeq: 0, minContextSlot: 800 })).asOfSlot, 812);
+  await assert.rejects(findNullifiersOnChain(withContext(() => 900, nfPage, (_, dv) => dv.setUint16(16, 0, true)), [absent], { sinceNfCount: 0 }), /older than MaspPool.nfCount/);
+  await assert.rejects(findLeafCommitmentsOnChain(withContext(() => 900, leafPage, (_, dv) => dv.setUint16(16, 6, true)), [absent], { sinceNextSeq: 0 }), /older than MaspPool.nextSeq/);
+  assert.equal((await findLeafCommitmentsOnChain(withContext(() => 812), [leaf(5)], { sinceNextSeq: 0, minContextSlot: 800 })).asOfSlot, 812);
+});
 
-  gmaQueriedAddresses.length = 0;
-  const portfolio = await recoverWalletPortfolio(alice, mockRpc, {
-    cluster: "mainnet-beta",
-    ledger: gwLedger,
-    ownerPubkey,
-  });
-  assert.equal(portfolio.ledgerSource, "provided");
-  assert.equal(portfolio.vault.unspent.length, 1);
-  assert.equal(portfolio.vault.balancesByAsset[0].isNativeSol, true);
-  assert.equal(portfolio.vault.balancesByAsset[0].totalAtomic, 250_000_000n);
-  assert.equal(portfolio.cards.method, "gpa");
-  assert.deepEqual(portfolio.cards.searchedDisplayNonces, { start: 0, count: 256 });
-  assert.equal(portfolio.cards.active.length, 1);
-  assert.equal(portfolio.cards.active[0].mint, jupMint);
-  assert.equal(portfolio.cards.active[0].balance, 1_250_000n);
-  assert.equal(portfolio.cards.active[0].remainingTaps, 1017);
-  assert.equal(portfolio.cards.active[0].displayCardNonce, 2);
-  assert.deepEqual(portfolio.cards.active[0].signColdReclaim(), fastSig);
-  assert.equal(portfolio.claimLinks.claimable.length, 1);
-  assert.equal(portfolio.claimLinks.claimable[0].link, link0.link);
-  assert.equal(portfolio.claimLinks.nextUnusedIndex, 1n);
-  assert.equal(portfolio.openDefiEscrows.length, 1);
-  assert.equal(portfolio.openDefiEscrows[0].srcMint, jupMint);
-  assert.equal(portfolio.openDefiEscrows[0].dstMint, USDC_MINT);
-  assert.equal(portfolio.openDefiEscrows[0].isExpired, true);
-  assert.equal(portfolio.openDefiEscrows[0].canTimeoutRefund, true);
-  // Privacy guarantee: default DeFi escrow discovery uses AUDRTKT1 gPA and NEVER sends ticketAddr(nf1) to getMultipleAccounts!
-  assert.equal(gmaQueriedAddresses.includes(ticketAddr), false);
-  assert.equal(portfolio.stealthDir?.status, "matched");
-  assert.equal(portfolio.stealthDir?.registered, true);
-  assert.ok(portfolio.stealthDir?.compactAddress?.startsWith("aud1"));
-
-  // Mismatched StealthDir (ownerPubkey registered to Alice, queried by Bob) MUST report status="mismatched" & no compactAddress!
-  const bobPortfolio = await recoverWalletPortfolio(bob, mockRpc, {
-    cluster: "mainnet-beta",
-    ledger: gwLedger,
-    ownerPubkey,
-    includeCards: false,
-    includeClaimLinks: false,
-    includeOpenDefiEscrows: false,
-  });
-  assert.equal(bobPortfolio.stealthDir?.status, "mismatched");
-  assert.equal(bobPortfolio.stealthDir?.registered, false);
-  assert.equal(bobPortfolio.stealthDir?.compactAddress, undefined);
-
-  // Boundary check: slot === expirySlot (500) is NOT yet expired on-chain (requires now_slot > expiry_slot)!
-  mockSlot = 500;
-  const escrowsAtBoundary = await discoverOpenDefiEscrows([nf1], mockRpc, { epoch: 0 });
-  assert.equal(escrowsAtBoundary[0].isExpired, false);
-  assert.equal(escrowsAtBoundary[0].canTimeoutRefund, false);
-
-  // 4. Tombstone-aware findNextUnusedCardNonce skips closed SOL Card #0 -> returns Card #1
-  const nextSolCard = await findNextUnusedCardNonce(seed, mockRpc, {
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    reclaimDest: ownerPubkey,
-    inactivitySlots: 432_000n,
-    cluster: "mainnet-beta",
-  });
-  assert.equal(nextSolCard.displayCardNonce, 1);
-  assert.equal(nextSolCard.status, "uninitialized");
-  assert.deepEqual(nextSolCard.closedNonces, [0]);
-
-  // 5. An RPC that fails getProgramAccounts cannot make the wallet reveal its card addresses: by default
-  //    discovery is skipped, and not one card address is requested.
-  const lookedUp = [];
-  const gmaOnlyRpc = {
-    ...mockRpc,
-    async getProgramAccounts() {
-      throw new Error("getProgramAccounts disabled");
-    },
-    async getAccountInfo(pk, c) {
-      lookedUp.push(pk);
-      return mockRpc.getAccountInfo(pk, c);
-    },
-    async getMultipleAccounts(pks, c) {
-      lookedUp.push(...pks);
-      return mockRpc.getMultipleAccounts ? mockRpc.getMultipleAccounts(pks, c) : Promise.all(pks.map(async (k) => (await mockRpc.getAccountInfo(k, c))?.data ?? null));
-    },
-    async getMultipleAccountsRich(pks, c) {
-      lookedUp.push(...pks);
-      return mockRpc.getMultipleAccountsRich ? mockRpc.getMultipleAccountsRich(pks, c) : Promise.all(pks.map((k) => mockRpc.getAccountInfo(k, c)));
-    },
-  };
-  const forcedFallback = await discoverSpendingCards(seed, gmaOnlyRpc, {
-    cluster: "mainnet-beta",
-    ownerPubkey,
-    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
-    inactivitySlotsCandidates: [432_000n],
-  });
-  assert.equal(forcedFallback.method, "skipped");
-  assert.deepEqual(lookedUp, []);
-  assert.match(forcedFallback.warnings.join(" "), /mode: "gma"/);
-
-  // Explicit opt-in to per-address lookup — and strict Native SOL vs SPL WSOL separation!
-  const gmaCards = await discoverSpendingCards(seed, gmaOnlyRpc, {
-    cluster: "mainnet-beta",
-    mode: "gma",
-    ownerPubkey,
-    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
-    inactivitySlotsCandidates: [432_000n],
-    gmaGapLimit: 1,
-  });
-  assert.ok(lookedUp.length > 0);
-  assert.equal(gmaCards.method, "gma");
-  assert.equal(gmaCards.closed.length, 1);
-  assert.equal(gmaCards.closed[0].displayCardNonce, 0);
-  assert.ok(gmaCards.warnings.length >= 1);
-
-  // Explicitly passing isNativeSol: false for WSOL_MINT MUST NOT misclassify as Native SOL (must NOT match solCard0Addr!)
-  const wsolOnlyCards = await discoverSpendingCards(seed, gmaOnlyRpc, {
-    cluster: "mainnet-beta",
-    mode: "gma",
-    ownerPubkey,
-    assets: [{ mint: WSOL_MINT, isNativeSol: false }],
-    inactivitySlotsCandidates: [432_000n],
-    gmaGapLimit: 1,
-  });
-  assert.equal(wsolOnlyCards.method, "gma");
-  assert.equal(wsolOnlyCards.closed.length, 0);
-  assert.equal(wsolOnlyCards.active.length, 0);
-
-  // 6. Seed-recoverable Outgoing Contact Channel recovery (including firstContactNote + out-of-order lower-epoch memos + minChannelIndes guard!)
-  const recoveredCh = recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, gwLedger, { cluster: "mainnet-beta" });
-  assert.ok(recoveredCh);
-  assert.equal(recoveredCh.channelIndex, 0);
-  assert.equal(recoveredCh.firstContactGlobalPos, 3);
-  assert.ok(recoveredCh.firstContactNote, "firstContactNote MUST be decrypted from sender seed for outgoing receipt generation!");
-  assert.equal(recoveredCh.firstContactNote.amount, 1_000_000n);
-  assert.equal(recoveredCh.repeatPayments.length, 2); // Both rotEpoch=1 and out-of-order rotEpoch=0 recovered!
-  assert.equal(recoveredCh.nextRotEpoch, 2); // Fast-forwarded past epochs 0 & 1!
-  assert.equal(recoveredCh.channel.rotEpoch, 2);
-
-  // 6b. Scoped Single-TX View Key (`audtx1…`), 1-RPC On-Chain Auditor Verification, Bundle Verification, & One-Front-Door `verifyAudrenDisclosure`!
-  const outRcpt = createPaymentReceipt({
-    cluster: "mainnet-beta",
-    programId: DEFAULT_PROGRAM_ID,
-    epoch: 0,
-    globalPos: recoveredCh.firstContactGlobalPos,
-    mint: USDC_MINT,
-    amount: recoveredCh.firstContactNote.amount,
-    ownerPk: bob.ownerPk,
-    rho: recoveredCh.firstContactNote.rho,
-    invRef: recoveredCh.firstContactNote.invRef,
-  });
-  const txViewKey = encodeTxViewKey(outRcpt);
-  assert.ok(txViewKey.startsWith("audtx1"));
-  const decodedRcpt = decodeTxViewKey(txViewKey);
-  assert.ok(decodedRcpt);
-  assert.equal(decodedRcpt.commitmentHex, outRcpt.commitmentHex);
-  assert.equal(decodedRcpt.amountAtomic, "1000000");
-  assert.equal(decodedRcpt.mint, USDC_MINT);
-  assert.equal(decodedRcpt.invRefHex, outRcpt.invRefHex);
+test("One front door verifies whatever was shared: a transaction key, a link, a bundle, or a viewing key", async () => {
+  const { alice, bob, seed, sol, usdcId, rpc, gateway } = busyWallet();
+  const ledger = await syncLedgerFromGateway(gateway(), { rpc });
+  const salts = alice.recoverFromLedger(ledger).notes.map((n) => n.invRef);
+  const { firstContactNote: note, firstContactGlobalPos: globalPos } = recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, ledger, { salts, cluster: "mainnet-beta" });
+  const payment = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos, asset: USDC, amount: note.amount, ownerPk: bob.ownerPk, rho: note.rho, invRef: note.invRef });
+  const txViewKey = encodeTxViewKey(payment);
+  const decoded = decodeTxViewKey(txViewKey);
+  assert.deepEqual([decoded.commitmentHex, decoded.amountAtomic, decoded.mint, decoded.decimals, decoded.invRefHex], [payment.commitmentHex, "1000000", USDC_MINT, 6, payment.invRefHex]);
   const shareUrl = `https://audren.xyz/demo/?mode=permissions#verify=${txViewKey}`;
   assert.equal(extractTxViewKeyFromUrl(shareUrl), txViewKey);
 
-  // 1-RPC on-chain verification against LeafPage PDA (with recipient match & mismatch checks!)
-  const vSingle = await verifyPaymentReceiptOnChain(shareUrl, mockRpc, {
-    expectedCluster: "mainnet-beta",
-    expectedRecipientAddress: bob.fullAddress(),
-  });
-  assert.equal(vSingle.ok, true);
-  assert.equal(vSingle.recipientMatches, true);
-  assert.equal(vSingle.invRefUtf8, "INV-1");
-  assert.equal(vSingle.symbol, "USDC");
-  assert.equal(vSingle.formattedAmount, "1");
-  assert.equal(vSingle.survivedSpend, true);
+  const paid = await verifyPaymentReceiptOnChain(shareUrl, rpc, { expectedCluster: "mainnet-beta", expectedRecipientAddress: bob.fullAddress() });
+  assert.deepEqual([paid.ok, paid.recipientMatches, paid.invRefUtf8, paid.symbol, paid.formattedAmount, paid.survivedSpend], [true, true, "INV-1", "USDC", "1", true]);
+  const elsewhere = await verifyPaymentReceiptOnChain(txViewKey, rpc, { expectedCluster: "mainnet-beta", expectedRecipientAddress: alice.fullAddress() });
+  assert.deepEqual([elsewhere.ok, elsewhere.recipientMatches], [false, false]);
 
-  // Wrong recipient address MUST fail closed!
-  const vWrongRecip = await verifyPaymentReceiptOnChain(txViewKey, mockRpc, {
-    expectedCluster: "mainnet-beta",
-    expectedRecipientAddress: alice.fullAddress(),
-  });
-  assert.equal(vWrongRecip.ok, false);
-  assert.equal(vWrongRecip.recipientMatches, false);
+  const deposit = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 0, asset: NATIVE_SOL_ASSET, amount: 250_000_000n, ownerPk: alice.ownerPk, rho: sol.rho, invRef: normalizeInvRef("SELF-DEP") });
+  const bundle = createSelectiveDisclosureBundle({ label: "Q4 Audit", receipts: [deposit, payment] });
+  const checked = await verifySelectiveDisclosureBundleOnChain(bundle, rpc, { expectedCluster: "mainnet-beta" });
+  assert.deepEqual([checked.ok, checked.verifiedCount, checked.totalsByMint[SYSTEM_PROGRAM_ID], checked.totalsByMint[USDC_MINT]], [true, 2, 250_000_000n, 1_000_000n]);
 
-  // Multi-TX Selective Disclosure Bundle verified directly against on-chain LeafPage(s)
-  const solRcpt = createPaymentReceipt({
-    cluster: "mainnet-beta",
-    programId: DEFAULT_PROGRAM_ID,
-    epoch: 0,
-    globalPos: 0,
-    mint: SYSTEM_PROGRAM_ID,
-    amount: 250_000_000n,
-    ownerPk: alice.ownerPk,
-    rho: note0.rho,
-    invRef: normalizeInvRef("SELF-DEP"),
-  });
-  const auditBundle = createSelectiveDisclosureBundle({ label: "Q4 Audit", receipts: [solRcpt, outRcpt] });
-  const vBundle = await verifySelectiveDisclosureBundleOnChain(auditBundle, mockRpc, { expectedCluster: "mainnet-beta" });
-  assert.equal(vBundle.ok, true);
-  assert.equal(vBundle.verifiedCount, 2);
-  assert.equal(vBundle.totalsByMint[SYSTEM_PROGRAM_ID], 250_000_000n);
-  assert.equal(vBundle.totalsByMint[USDC_MINT], 1_000_000n);
+  const prover = await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), true);
+  const open = (presented, opts) => verifyAudrenDisclosure(presented, rpc, { ledger, cluster: "mainnet-beta", expectedCluster: "mainnet-beta", prover, ...opts });
+  assert.deepEqual([(await open(shareUrl)).kind, (await open(shareUrl)).ok], ["single_tx", true]);
+  assert.deepEqual([(await open(JSON.stringify(bundle))).kind, (await open(JSON.stringify(bundle))).ok], ["bundle", true]);
+  const full = await open(await proveFvk(prover, alice.identity));
+  assert.deepEqual([full.kind, full.ok, full.scope, full.canSpend, full.unspentNotes.length], ["viewing_key", true, "full_watch_only", false, 2]);
 
-  // One-Front-Door `verifyAudrenDisclosure` auto-detects audtx1…, Bundle JSON, audivk1…, and audfvk1…!
-  const door1 = await verifyAudrenDisclosure(shareUrl, mockRpc, { expectedCluster: "mainnet-beta" });
-  assert.equal(door1.kind, "single_tx");
-  assert.equal(door1.ok, true);
-
-  const door2 = await verifyAudrenDisclosure(JSON.stringify(auditBundle), mockRpc, { expectedCluster: "mainnet-beta" });
-  assert.equal(door2.kind, "bundle");
-  assert.equal(door2.ok, true);
-
-  const doorFvk = await verifyAudrenDisclosure(alice.exportFvk().toBech32(), mockRpc, { cluster: "mainnet-beta", ledger: gwLedger });
-  assert.equal(doorFvk.kind, "viewing_key");
-  assert.equal(doorFvk.ok, true);
-  assert.equal(doorFvk.scope, "full_watch_only");
-  assert.equal(doorFvk.canSpend, false);
-  assert.equal(doorFvk.unspentNotes.length, 1);
-
-  // The search covers every index a sender may use, so a channel after a gap, up to the last index, is found.
-  const lastIndex = CONTACT_CHANNEL_INDICES - 1;
-  const far = sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 7n, usdcAsset, gwLedger, {
-    cluster: "mainnet-beta",
-    channelIndex: lastIndex,
-  });
-  const farLedger = {
-    epoch: gwLedger.epoch,
-    leaves: [...gwLedger.leaves, far.cm],
-    mails: [...gwLedger.mails, { globalPos: gwLedger.leaves.length, mail: far.mail1166 }],
-    memos: gwLedger.memos,
-  };
-  const farChannel = recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, farLedger, { cluster: "mainnet-beta" });
-  assert.equal(farChannel?.channelIndex, lastIndex);
-  assert.equal(farChannel?.firstContactNote?.amount, 7n);
-
-  const doorIvk = await inspectReadOnlyViewingKeyOnChain(bob.exportIvk().toBech32(), mockRpc, { cluster: "mainnet-beta", ledger: gwLedger });
-  assert.equal(doorIvk.ok, true);
-  assert.equal(doorIvk.scope, "incoming_only");
-  assert.equal(doorIvk.spentStatusAvailable, false);
-  assert.equal(doorIvk.unspentNotes.length, 0);
-  assert.equal(doorIvk.canSpend, false);
-  assert.equal(doorIvk.notes.length, 3); // 1 X-Wing first contact + 2 repeat Contact Channel payments!
-  // Different cluster MUST NOT match mainnet channel!
-  assert.equal(recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, gwLedger, { cluster: "devnet" }), null);
-  // Pinned channelIndex 0 MUST fail closed because it's already on-chain!
-  assert.throws(
-    () =>
-      sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 999n, usdcAsset, gwLedger, {
-        cluster: "mainnet-beta",
-        channelIndex: 0,
-      }),
-    /is below 1, the first index that is neither on-chain/,
+  const incoming = await inspectReadOnlyViewingKeyOnChain(bob.ivkBech32(), rpc, { cluster: "mainnet-beta", ledger });
+  assert.deepEqual(
+    [incoming.ok, incoming.scope, incoming.spentStatusAvailable, incoming.canSpend, incoming.notes.length, incoming.unspentNotes.length],
+    [true, "incoming_only", false, false, 3, 0],
   );
-  // An index the sender already handed out (floor 2 = indices 0 and 1 used) fails closed when pinned, and is skipped when auto-selected.
-  assert.throws(
-    () =>
-      sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 999n, usdcAsset, gwLedger, {
-        cluster: "mainnet-beta",
-        channelIndex: 1,
-        minChannelIndex: 2,
-      }),
-    /channelIndex 1 is below 2,/,
-  );
-  const nextChMail = sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 999n, usdcAsset, gwLedger, {
-    cluster: "mainnet-beta",
-    minChannelIndex: 2,
-  });
-  assert.equal(nextChMail.channelIndex, 2);
-  const pinned5 = sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 999n, usdcAsset, gwLedger, { cluster: "mainnet-beta", channelIndex: 5, minChannelIndex: 2 });
-  assert.equal(pinned5.channelIndex, 5);
-  // With indices 0 and 5 on chain the next one is 6: neither the automatic nor the pinned path fills the gap 1..4.
-  const gapLedger = { ...gwLedger, mails: [...gwLedger.mails, { mail: pinned5.mail1166 }] };
-  assert.equal(sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 999n, usdcAsset, gapLedger, { cluster: "mainnet-beta" }).channelIndex, 6);
-  assert.throws(
-    () => sendStealthXwingSeedRecoverable(seed, bob.ownerPk, bob.xwingPk, 999n, usdcAsset, gapLedger, { cluster: "mainnet-beta", channelIndex: 3 }),
-    /below 6/,
-  );
-  // 7. AudrenSwapRouter.fetchJupiterSwapRoute safe useSharedAccounts default (false unless both token programs are classic SPL!)
-  const seenSharedFlags = [];
-  const mockSwapFetch = async (url, init) => {
-    if (String(url).includes("/quote?")) {
-      return new Response(JSON.stringify({ outAmount: "1000", otherAmountThreshold: "995" }), { status: 200 });
-    }
-    const body = JSON.parse(init.body);
-    seenSharedFlags.push(body.useSharedAccounts);
-    return new Response(
-      JSON.stringify({
-        swapInstruction: {
-          programId: "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
-          accounts: [{ pubkey: ownerPubkey, isSigner: true, isWritable: false }],
-          data: bytesToBase64(new Uint8Array([1])),
-        },
-      }),
-      { status: 200 },
-    );
-  };
-  const router = new AudrenSwapRouter();
-  await router.fetchJupiterSwapRoute({
-    inputMint: USDC_MINT, outputMint: jupMint, amount: 1000n, slippageBps: 50,
-    userAuthority: ownerPubkey, fetch: mockSwapFetch,
-  });
-  await router.fetchJupiterSwapRoute({
-    inputMint: USDC_MINT, outputMint: jupMint, amount: 1000n, slippageBps: 50,
-    inputTokenProgram: SPL_TOKEN_PROGRAM_ID, outputTokenProgram: SPL_TOKEN_PROGRAM_ID,
-    userAuthority: ownerPubkey, fetch: mockSwapFetch,
-  });
-  await router.fetchJupiterSwapRoute({
-    inputMint: USDC_MINT, outputMint: jupMint, amount: 1000n, slippageBps: 50,
-    inputTokenProgram: SPL_TOKEN_PROGRAM_ID, outputTokenProgram: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-    userAuthority: ownerPubkey, fetch: mockSwapFetch,
-  });
-  assert.deepEqual(seenSharedFlags, [false, true, false]);
-
-  // Verify associatedTokenAddress is unused-warning-free & exact
-  assert.ok(associatedTokenAddress(ownerPubkey, jupMint, SPL_TOKEN_PROGRAM_ID).address.length >= 32);
+  assert.equal(incoming.notes.every((n) => n.assetId[0] === usdcId[0]), true);
 });
 
-test("Disclosure verification and recovery: custom-program forgery, fake Token-2022 USDC spoof, missing decimals/12-dec/WSOL, mixed-case/canonical audtx1, and 68+ rotation ContactChannel recovery", async () => {
+test("Disclosure verification and recovery: custom-program forgery, fake Token-2022 USDC spoof, decimals of the payment itself, WSOL, mixed-case/canonical audtx1, and 68+ rotation ContactChannel recovery", async () => {
   const {
     CH_DIR_INIT_TO_RESP,
     LEAF_PAGE_HDR,
@@ -2259,7 +1590,7 @@ test("Disclosure verification and recovery: custom-program forgery, fake Token-2
     bob.selfBackupKey,
     bob.ownerPk,
     1_000_000_000_000n,
-    deriveAssetId(USDC_MINT),
+    deriveAssetId(USDC_MINT, 6),
     new Uint8Array(12).fill(0x77),
     "INV-777",
   );
@@ -2271,7 +1602,7 @@ test("Disclosure verification and recovery: custom-program forgery, fake Token-2
     ownerPk: bob.ownerPk,
     rho: forgedNote.rho,
     amount: 1_000_000_000_000n,
-    mint: USDC_MINT,
+    asset: USDC,
     invRef: "INV-777",
   });
   const forgedKey = encodeTxViewKey(forgedReceipt);
@@ -2309,63 +1640,36 @@ test("Disclosure verification and recovery: custom-program forgery, fake Token-2
   assert.equal(c1OptIn.recipientChecked, true);
   assert.equal(c1OptIn.recipientMatches, true);
 
-  // 2. Unverified mints, missing RPC mint decimals (NEVER guess 6!), 12-decimal full precision, Native SOL vs WSOL
+  // 2. The amount is read with the decimals the payment itself is bound to; the mint's own account is not asked. Native SOL and wrapped SOL differ.
   const customMint = base58Encode(new Uint8Array(32).fill(0x9a));
   const dec12Mint = base58Encode(new Uint8Array(32).fill(0x9b));
-  const nMissingMeta = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, deriveAssetId(customMint), new Uint8Array(12).fill(1));
-  const nDec12 = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1n, deriveAssetId(dec12Mint), new Uint8Array(12).fill(2));
-  const nSol = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, deriveAssetId(SYSTEM_PROGRAM_ID), new Uint8Array(12).fill(3));
-  const nWsol = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, deriveAssetId(WSOL_MINT), new Uint8Array(12).fill(4));
-
+  const paid = [[{ mint: customMint, decimals: 6 }, 1_000_000_000n], [{ mint: dec12Mint, decimals: 12 }, 1n], [NATIVE_SOL_ASSET, 1_000_000_000n], [WSOL, 1_000_000_000n]].map(([asset, amount], i) => ({
+    asset, amount, note: sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, amount, deriveAssetId(asset.mint, asset.decimals), new Uint8Array(12).fill(i + 1)),
+  }));
+  const receipts = paid.map(({ asset, amount, note }, globalPos) => createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos, ownerPk: alice.ownerPk, rho: note.rho, amount, asset }));
   const realPage = new Uint8Array(LEAF_PAGE_SIZE);
   realPage.set(utf8(MAGIC.LEAF), 0);
-  new DataView(realPage.buffer).setUint16(16, 4, true);
-  realPage.set(digestToBytes(nMissingMeta.cm), LEAF_PAGE_HDR);
-  realPage.set(digestToBytes(nDec12.cm), LEAF_PAGE_HDR + 32);
-  realPage.set(digestToBytes(nSol.cm), LEAF_PAGE_HDR + 64);
-  realPage.set(digestToBytes(nWsol.cm), LEAF_PAGE_HDR + 96);
-  const realPageAddr = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
-
-  const dec12MintAcc = new Uint8Array(82);
-  dec12MintAcc[44] = 12;
-  dec12MintAcc[45] = 1; // is_initialized
-
+  new DataView(realPage.buffer).setUint16(16, paid.length, true);
+  paid.forEach(({ note }, i) => realPage.set(digestToBytes(note.cm), LEAF_PAGE_HDR + i * 32));
   const realAccounts = new Map([
-    [realPageAddr, { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n }],
-    ...[customMint, dec12Mint, SYSTEM_PROGRAM_ID, WSOL_MINT].map((mint) => mockAssetVault(mint)),
+    [leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address, { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n }],
+    ...paid.map(({ asset }) => mockAssetVault(asset.mint, { decimals: asset.decimals })),
   ]);
-  const metaRpc = {
+  const realRpc = {
     async getAccountInfo(addr) {
-      if (addr === dec12Mint) return { data: dec12MintAcc, owner: SPL_TOKEN_PROGRAM_ID, lamports: 1n };
-      if (addr === customMint) throw new Error("RPC timeout");
+      if (addr === dec12Mint || addr === customMint) throw new Error("the mint account must not be asked");
       return realAccounts.get(addr) ?? null;
     },
     getMultipleAccountsRich: async (addrs) => addrs.map((a) => realAccounts.get(a) ?? null),
   };
-
-  const rMissing = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 0, ownerPk: alice.ownerPk, rho: nMissingMeta.rho, amount: 1_000_000_000n, mint: customMint });
-  const vMissing = await verifyPaymentReceiptOnChain(encodeTxViewKey(rMissing), metaRpc);
-  assert.equal(vMissing.ok, true);
-  assert.equal(vMissing.recipientChecked, false);
-  assert.equal(vMissing.verifiedToken, false);
-  assert.equal(vMissing.metadataAvailable, false);
-  assert.equal(vMissing.decimals, undefined);
-  assert.equal(vMissing.formattedAmount, "1000000000 atomic units");
-  assert.ok(vMissing.metadataWarning);
-
-  const rDec12 = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 1, ownerPk: alice.ownerPk, rho: nDec12.rho, amount: 1n, mint: dec12Mint });
-  const vDec12 = await verifyPaymentReceiptOnChain(encodeTxViewKey(rDec12), metaRpc);
-  assert.equal(vDec12.ok, true);
-  assert.equal(vDec12.verifiedToken, false);
-  assert.equal(vDec12.decimals, 12);
-  assert.equal(vDec12.formattedAmount, "0.000000000001");
-
-  const rSol = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 2, ownerPk: alice.ownerPk, rho: nSol.rho, amount: 1_000_000_000n, mint: SYSTEM_PROGRAM_ID });
-  const rWsol = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 3, ownerPk: alice.ownerPk, rho: nWsol.rho, amount: 1_000_000_000n, mint: WSOL_MINT });
-  const vMixed = await verifySelectiveDisclosureBundleOnChain(
-    createSelectiveDisclosureBundle({ label: "SOL + WSOL", receipts: [rSol, rWsol] }),
-    metaRpc,
-  );
+  const shown = [];
+  for (const receipt of receipts.slice(0, 2)) {
+    const v = await verifyPaymentReceiptOnChain(encodeTxViewKey(receipt), realRpc);
+    shown.push([v.ok, v.recipientChecked, v.verifiedToken, v.decimals, v.formattedAmount]);
+  }
+  assert.deepEqual(shown, [[true, false, false, 6, "1000"], [true, false, false, 12, "0.000000000001"]]);
+  const rSol = receipts[2];
+  const vMixed = await verifySelectiveDisclosureBundleOnChain(createSelectiveDisclosureBundle({ label: "SOL + WSOL", receipts: receipts.slice(2) }), realRpc);
   assert.equal(vMixed.ok, true);
   const solTotal = vMixed.totalsSummary.find((t) => t.mint === SYSTEM_PROGRAM_ID);
   const wsolTotal = vMixed.totalsSummary.find((t) => t.mint === WSOL_MINT);
@@ -2386,7 +1690,7 @@ test("Disclosure verification and recovery: custom-program forgery, fake Token-2
   assert.equal(decodeTxViewKey(encodeBech32m("audtx", badZeroInv)), null, "Non-canonical zero HAS_INV_REF MUST fail");
 
   // 4. ContactChannel recovery across 68 sequential rotations (> 64!) AND out-of-order (1 before 0)!
-  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const solAsset = deriveNativeSolAssetId();
   const firstContact = sendStealthXwingDeterministic(bob.ownerPk, bob.xwingPk, 1_000n, solAsset, new Uint8Array(64).fill(0x5a));
   const leaves = [firstContact.cm];
   const mails = [{ globalPos: 0, kemMode: 1, viewTag: firstContact.mail1166.slice(1120, 1123), mail: firstContact.mail1166 }];
@@ -2425,7 +1729,6 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
     createPaymentReceipt,
     createSelectiveDisclosureBundle,
     DEFAULT_PROGRAM_ID,
-    deriveAssetId,
     digestToBytes,
     ixExecViaEscrowMasp,
     ixFinishResumableSpend,
@@ -2446,7 +1749,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
   } = await import("../dist/index.js");
 
   const z32 = new Uint8Array(32);
-  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const solAsset = deriveNativeSolAssetId();
 
   // 1. Missing or negative liveNfCount MUST throw RangeError (never silently default to NullifierPage #0!)
   assert.throws(
@@ -2458,7 +1761,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         liveNextSeq: 1,
         liveNfCount: undefined,
         nf1: z32,
-        imtWit1: new Uint8Array(72),
+        imtWit1: new Uint8Array(76),
         assetKind: ASSET_KIND.NATIVE_SOL,
         assetId: solAsset,
         proofInline: new Uint8Array(4),
@@ -2475,7 +1778,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         liveNextSeq: 1,
         liveNfCount: -1,
         nf1: z32,
-        imtWit1: new Uint8Array(72),
+        imtWit1: new Uint8Array(76),
         swapInAmount: 10n,
         relayerFee: 0n,
         minOut: 5n,
@@ -2492,6 +1795,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         routerAccs: [],
         routerIxData: new Uint8Array(1),
         recBundle: new Uint8Array(146),
+        escrowSalt: z32,
         memoPage1: 0,
         proofInline: new Uint8Array(4),
       }),
@@ -2507,7 +1811,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         liveNextSeq: 1,
         liveNfCount: NaN,
         nf1: z32,
-        imtWit1: new Uint8Array(72),
+        imtWit1: new Uint8Array(76),
         swapInAmount: 10n,
         relayerFee: 0n,
         minOut: 5n,
@@ -2524,6 +1828,8 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         routerIxHash: z32,
         routerAccsHash: z32,
         recBundle: new Uint8Array(146),
+        escrowSalt: z32,
+        cancelHash: z32.slice().fill(1),
         proofInline: new Uint8Array(4),
       }),
     /liveNfCount/,
@@ -2539,8 +1845,8 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
         liveNextSeq: 1,
         liveNfCount: undefined,
         nf1: z32,
-        imtWit1: new Uint8Array(72),
-        nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
+        imtWit1: new Uint8Array(76),
+        nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(76) },
         assetKind: ASSET_KIND.NATIVE_SOL,
         assetId: solAsset,
       }),
@@ -2588,7 +1894,7 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
     programId: DEFAULT_PROGRAM_ID,
     epoch: 0,
     globalPos: 0,
-    mint: SYSTEM_PROGRAM_ID,
+    asset: NATIVE_SOL_ASSET,
     amount: 500_000_000n,
     ownerPk: alice.ownerPk,
     rho: rho0,
@@ -2627,87 +1933,8 @@ test("Required liveNfCount, epoch-checked Gateway sync, bundle recipient binding
   prover.clearSecrets();
 });
 
-test("gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B cap", async () => {
-  const {
-    ASSET_KIND,
-    CARD_ACCOUNT_SIZE,
-    MAGIC,
-    SOLANA_TX_SIZE_12KB,
-    base58Encode,
-    cardPda,
-    computeCardConfigHash,
-    computeProofUploadPlan,
-    discoverSpendingCards,
-    pubkeyBytes,
-  } = await import("../dist/index.js");
-
-  // 1. Active SOL Card at nonce 2 (with nonces 0 & 1 empty) MUST be discovered in default gMA fallback window!
-  const seed = new Uint8Array(32).fill(0x55);
-  const wallet = AudrenWallet.fromSeed(seed);
-  const ownerPk = base58Encode(new Uint8Array(32).fill(0x2b));
-  const card2 = wallet.deriveSpendingCard({
-    cardNonce: 2,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    reclaimDest: ownerPk,
-    inactivitySlots: 432_000n,
-  });
-  const cfg2 = computeCardConfigHash({
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: new Uint8Array(32),
-    wotsRoot: card2.root,
-    recoveryRoot: card2.recoveryRoot,
-    reclaimDest: ownerPk,
-    inactivitySlots: 432_000n,
-  });
-  const addr2 = cardPda(DEFAULT_PROGRAM_ID, card2.cardId, cfg2).address;
-  const rawCard2 = new Uint8Array(CARD_ACCOUNT_SIZE);
-  const dv = new DataView(rawCard2.buffer);
-  rawCard2.set(new TextEncoder().encode(MAGIC.CARD), 0);
-  rawCard2.set(card2.cardId, 8);
-  rawCard2.set(card2.root, 40);
-  rawCard2[72] = ASSET_KIND.NATIVE_SOL;
-  rawCard2[73] = 9;
-  rawCard2.set(card2.recoveryRoot, 144);
-  rawCard2.set(pubkeyBytes(ownerPk), 176);
-  dv.setBigUint64(208, 432_000n, true);
-  rawCard2.set(cfg2, 256);
-
-  const gmaOnlyRpc = {
-    async getAccountInfo(pk) {
-      if (pk === addr2) return { data: rawCard2, owner: DEFAULT_PROGRAM_ID, lamports: 12_895_360n };
-      return null;
-    },
-    async getMinimumBalanceForRentExemption() {
-      return 2_895_360n;
-    },
-  };
-  const foundDefault = await discoverSpendingCards(seed, gmaOnlyRpc, {
-    mode: "gma",
-    ownerPubkey: ownerPk,
-    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
-    inactivitySlotsCandidates: [432_000n],
-    maxNonce: 4,
-  });
-  assert.equal(foundDefault.method, "gma");
-  assert.equal(foundDefault.active.length, 1, "Card at nonce 2 must NOT be skipped in default gMA window");
-  assert.equal(foundDefault.active[0].displayCardNonce, 2);
-  assert.equal(foundDefault.searchedDisplayNonces.count, 4);
-
-  // Explicit gmaGapLimit=2 stops early AND reports exact searched count=2 (never advertising 4/16!) + warning
-  const foundEarly = await discoverSpendingCards(seed, gmaOnlyRpc, {
-    mode: "gma",
-    ownerPubkey: ownerPk,
-    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
-    inactivitySlotsCandidates: [432_000n],
-    maxNonce: 4,
-    gmaGapLimit: 2,
-  });
-  assert.equal(foundEarly.active.length, 0);
-  assert.equal(foundEarly.searchedDisplayNonces.count, 2, "Early stop must report actual searched count");
-  assert.ok(foundEarly.warnings.some((w) => w.includes("stopped early")));
-
-  // 2. computeProofUploadPlan caps chunkMax at <= 10,192 B (program 10,240 B limit - 48 B header)
+test("computeProofUploadPlan never plans a chunk the program or the transaction cannot hold, and relayCard wants one form of the instruction", async () => {
+  // 1. computeProofUploadPlan caps chunkMax at <= 10,192 B (program 10,240 B limit - 48 B header)
   const plan12k = computeProofUploadPlan({
     totalBytes: 22_000,
     kind: "spend",
@@ -2715,7 +1942,7 @@ test("gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B 
   });
   assert.equal(plan12k.chunkMax, 10_192);
 
-  // 3. computeProofUploadPlan advertised max chunks MUST compile strictly <= maxTxSize with priorityFeeLamports!
+  // 2. computeProofUploadPlan advertised max chunks MUST compile strictly <= maxTxSize with priorityFeeLamports!
   const {
     buildAndSignV1Transaction,
     buildAndSignV2Transaction,
@@ -2742,7 +1969,7 @@ test("gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B 
           chunk: new Uint8Array(pV1.chunkMax),
         }),
       ],
-      config: { computeUnitLimit: 100_000, priorityFeeLamports: 1_000n },
+      config: { computeUnitLimit: 100_000, priorityFeeLamports: 1_000n, heapSize: 262_144 },
       maxWireSize: maxSz,
     });
     assert.ok(txV1.wireBytes.length <= maxSz, `V1 ${maxSz}B compiled ${txV1.wireBytes.length}B`);
@@ -2771,7 +1998,7 @@ test("gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B 
   });
   assert.ok(txV2Pq.wireBytes.length <= SOLANA_TX_SIZE_12KB, `V2 PQ compiled ${txV2Pq.wireBytes.length}B`);
 
-  // 4. relayCard rejects instructionBase64 without non-empty accounts[] AND simultaneous serializedTxBase64 + instructionBase64
+  // 3. relayCard rejects instructionBase64 without non-empty accounts[] AND simultaneous serializedTxBase64 + instructionBase64
   const gw = new AudrenGatewayClient("https://example.invalid");
   await assert.rejects(() => gw.relayCard({ instructionBase64: "Dw==", accounts: [] }), RangeError);
   await assert.rejects(
@@ -2785,7 +2012,7 @@ test("Annotations and acknowledgements from outside are not trusted: receipt fie
 
   // Receipt annotations are typed before anything reads them.
   const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(3));
-  const receipt = createPaymentReceipt({ cluster: "devnet", epoch: 0, globalPos: 0, ownerPk: wallet.ownerPk, rho: wallet.ownerPk, amount: 5n, mint: SYSTEM_PROGRAM_ID });
+  const receipt = createPaymentReceipt({ cluster: "devnet", epoch: 0, globalPos: 0, ownerPk: wallet.ownerPk, rho: wallet.ownerPk, amount: 5n, asset: NATIVE_SOL_ASSET });
   const anchored = (r) => verifyPaymentReceipt(r, { onChainLeafCm: Uint8Array.from(Buffer.from(receipt.commitmentHex, "hex")), assetVaults: mockAssetVaults(SYSTEM_PROGRAM_ID) });
   assert.equal(anchored(receipt).ok, true);
   for (const patch of [{ txSignature: 12345 }, { txSignature: "https://evil.example" }, { invRefHex: 7 }, { invRefHex: "zz" }, { createdAtMs: "now" }, { globalPos: -1 }, { globalPos: 1.5 }, { globalPos: 2 ** 32 }, { epoch: "0" }, { epoch: 2 ** 32 }]) {
@@ -3044,12 +2271,13 @@ test("ImtClient.countNewShards counts each shard nobody has spent into once", ()
   const imt = new ImtClient();
   const nf = (shard, tail) => { const b = new Uint8Array(32).fill(tail); b[0] = shard; return b; };
   assert.equal(imt.isShardOpen(7), false);
-  imt.insert(nf(7, 1));
+  imt.claim(nf(7, 1));
   assert.equal(imt.isShardOpen(7), true);
   assert.equal(imt.countNewShards([nf(7, 2)]), 0);
   assert.equal(imt.countNewShards([nf(7, 2), nf(9, 2)]), 1);
   assert.equal(imt.countNewShards([nf(9, 1), nf(9, 2)]), 1, "two notes of one shard open it once");
   assert.equal(imt.countNewShards([nf(0, 1), nf(255, 2)]), 2);
+  assert.equal(imt.countNewShards([nf(7 + 64, 2)]), 0, "the shard is the first byte modulo 64");
   assert.equal(imt.countNewShards([]), 0);
 });
 
@@ -3125,8 +2353,8 @@ test("A V2 transaction paid by an ML-DSA-44 signer is tracked by the 2,420-byte 
 
 test("Disclosure checks apply the minimum to every receipt of a bundle and name an RPC failure as one", async () => {
   const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(7));
-  const receipt = createPaymentReceipt({ globalPos: 0, mint: WSOL_MINT, amount: 5n, ownerPk: wallet.ownerPk, rho: [1, 2, 3, 4, 5, 6, 7, 8] });
-  const second = createPaymentReceipt({ globalPos: 1, mint: WSOL_MINT, amount: 4n, ownerPk: wallet.ownerPk, rho: [8, 7, 6, 5, 4, 3, 2, 1] });
+  const receipt = createPaymentReceipt({ globalPos: 0, asset: WSOL, amount: 5n, ownerPk: wallet.ownerPk, rho: [1, 2, 3, 4, 5, 6, 7, 8] });
+  const second = createPaymentReceipt({ globalPos: 1, asset: WSOL, amount: 4n, ownerPk: wallet.ownerPk, rho: [8, 7, 6, 5, 4, 3, 2, 1] });
   const page = new Uint8Array(LEAF_PAGE_SIZE);
   page.set(utf8(MAGIC.LEAF));
   new DataView(page.buffer).setUint16(16, 2, true);
@@ -3152,65 +2380,23 @@ test("Disclosure checks apply the minimum to every receipt of a bundle and name 
 
   const unread = await verifyPaymentReceiptOnChain(receipt, rpc, { expectedRecipientAddress: USDC_MINT });
   assert.equal(unread.ok, false);
-  assert.match(unread.recipientCheckError, /Could not read .*503 from the node/);
+  assert.match(unread.recipientCheckError, /Could not look up the expected recipient: 503 from the node/);
   const nonsense = await verifyPaymentReceiptOnChain(receipt, rpc, { expectedRecipientAddress: "not an address" });
-  assert.match(nonsense.recipientCheckError, /^Expected recipient must be/);
+  assert.match(nonsense.recipientCheckError, /^This is not a Solana address or an Audren address/);
 });
 
-test("findNextUnusedCardNonce does not offer a card address whose account it cannot read", async () => {
-  const rpc = { getAccountInfo: async () => ({ data: new Uint8Array(3), owner: DEFAULT_PROGRAM_ID }) };
-  await assert.rejects(
-    findNextUnusedCardNonce(new Uint8Array(32).fill(7), rpc, {
-      assetKind: ASSET_KIND.NATIVE_SOL,
-      mintKey: new Uint8Array(32),
-      reclaimDest: DEFAULT_PROGRAM_ID,
-      inactivitySlots: 432_000n,
-    }),
-  );
-});
-
-test("Card discovery lists a card only at the address its parameters derive, and opens only this wallet's signing key", async () => {
+test("Card discovery lists a card only at the address its own fields derive", async () => {
   const seed = new Uint8Array(32).fill(0x37);
-  const params = { assetKind: ASSET_KIND.NATIVE_SOL, mintKey: new Uint8Array(32), reclaimDest: USDC_MINT, inactivitySlots: 432_000n };
-  const card = AudrenWallet.fromSeed(seed).deriveSpendingCard({ cardNonce: 0, ...params });
-  const account = (wotsRoot, change = {}) => {
-    const configHash = computeCardConfigHash({ ...params, wotsRoot, recoveryRoot: card.recoveryRoot });
-    const data = new Uint8Array(CARD_ACCOUNT_SIZE);
-    data.set(utf8(MAGIC.CARD), 0);
-    data.set(card.cardId, 8);
-    data.set(wotsRoot, 40);
-    data[72] = params.assetKind;
-    data[73] = 9;
-    data.set(card.recoveryRoot, 144);
-    data.set(pubkeyBytes(params.reclaimDest), 176);
-    data.set(u64le(params.inactivitySlots), 208);
-    data.set(configHash, 256);
-    return { pubkey: cardPda(DEFAULT_PROGRAM_ID, card.cardId, configHash).address, lamports: 10_000_000n, owner: DEFAULT_PROGRAM_ID, data, ...change };
-  };
-  const discover = async (...accounts) =>
-    (
-      await discoverSpendingCards(
-        seed,
-        { getAccountInfo: async () => null, getProgramAccounts: async () => accounts, getMinimumBalanceForRentExemption: async () => 2_895_360n },
-        { maxNonce: 2 },
-      )
-    ).active;
-
-  const own = account(card.root);
+  const card = AudrenWallet.fromSeed(seed).deriveSpendingCard({
+    cluster: "mainnet-beta", assetKind: ASSET_KIND.NATIVE_SOL, mintKey: SYSTEM_PROGRAM_ID, reclaimDest: USDC_MINT, inactivitySlots: 432_000n,
+  });
+  const own = mockCardAccount(card);
+  const discover = async (account) =>
+    (await discoverSpendingCards(seed, { getAccountInfo: async () => null, getProgramAccounts: async () => [account], getMinimumBalanceForRentExemption: async () => 2_895_360n })).active;
   const [found] = await discover(own);
-  assert.equal(found.address, own.pubkey);
+  assert.deepEqual([found.address, found.cardNumber], [card.address, card.cardNumber]);
   assert.deepEqual(found.openSigner().root, card.root);
   assert.deepEqual(await discover({ ...own, pubkey: WSOL_MINT }), [], "an RPC cannot put another address in the card's place");
-
-  // A list of card seeds computed for another wallet matches nothing of that wallet's for this one.
-  const stranger = new Uint8Array(32).fill(0x38);
-  const theirs = precomputeCardNonceSeeds(seed, { maxNonce: 2 });
-  assert.equal(matchCardAccountToMasterSeed(seed, found.cardAccount, { precomputedSeeds: theirs }).effectiveCardNonce, 0);
-  assert.equal(matchCardAccountToMasterSeed(stranger, found.cardAccount, { precomputedSeeds: theirs }), null);
-
-  // cardId and recoveryRoot are public, so someone else can create a card with them and a signing key of their own.
-  const [lookAlike] = await discover(account(new Uint8Array(32).fill(9)));
-  assert.throws(() => lookAlike.openSigner(), /not this wallet's/);
 });
 
 test("Card discovery says so when it could not read the rent", async () => {
@@ -3223,7 +2409,6 @@ test("Card discovery says so when it could not read the rent", async () => {
         throw new Error("503 from the node");
       },
     },
-    { maxNonce: 1 },
   );
   assert.match(res.warnings.join(), /rent could not be read \(503 from the node\)/);
 });

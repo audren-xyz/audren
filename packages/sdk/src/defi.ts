@@ -43,6 +43,7 @@ import {
   deriveAssetId,
   escrowAuthPda,
   findProgramAddress,
+  imtShardOf,
   imtShardPda,
   isPubkeyString,
   maspPoolPda,
@@ -55,6 +56,7 @@ import {
   utf8,
   vaultAtaPda,
   vaultAuthPda,
+  type AssetRef,
   type PdaResult,
 } from "./pda.js";
 import {
@@ -81,7 +83,7 @@ import {
   type SolanaInstruction,
   type SolanaRpcClient,
 } from "./solana-tx.js";
-import { parseAssetVault } from "./trees.js";
+import { findAsset, type ParsedAssetVault } from "./trees.js";
 import { describeTransactionError } from "./tx-error.js";
 
 // ---------------------------------------------------------------------------
@@ -255,20 +257,6 @@ export function normalizeBloxrouteExcludeDexes(
 // Core Types
 // ---------------------------------------------------------------------------
 
-export interface SwapQuoteParams {
-  inputMint: string;
-  outputMint: string;
-  amount: bigint;
-  slippageBps: number;
-  /**
-   * Whoever holds the input: `escrowAuthPda(programId, epoch, nf1)` for Vault DeFi, or a Spending Card's address for
-   * `0x12 CardSwap`. For a card also pass `dstAta` (see `SwapAdapterInstructionsRequest`): without it the route is built
-   * for an escrow and cannot spend a card's tokens.
-   */
-  userAuthority: string;
-  excludeDexes?: readonly string[];
-}
-
 export interface SwapRoutePlan {
   venue: string;
   routerProgramId: string;
@@ -306,7 +294,8 @@ export interface SwapAggregatorCapabilities {
   /**
    * True when the adapter never tells its provider `userAuthority`: it asks with a throwaway address and moves the
    * route to `userAuthority` itself. All built-in adapters do. When an adapter does not say so, `planPrivateSwap`
-   * assumes that its provider learns the escrow address and reports it in `escrowAddressSharedWith`.
+   * assumes that its provider learns the escrow address, and reports it in `escrowAddressSharedWith`: that provider can
+   * tell which swap on chain it quoted.
    */
   keepsUserAuthorityPrivate?: boolean;
   /** True when the adapter works against a keyless public endpoint out of the box. */
@@ -354,7 +343,7 @@ export interface SwapAdapterQuoteRequest {
   outputMint: string;
   amount: bigint;
   slippageBps: number;
-  /** `escrowAuthPda(programId, epoch, nf1).address`. The built-in adapters never send it to their provider. */
+  /** The address that holds the input: the swap's escrow, or a Spending Card. The built-in adapters never send it to their provider. */
   userAuthority: string;
   onlyDirectRoutes?: boolean;
   maxAccounts?: number;
@@ -421,13 +410,7 @@ export interface SwapQuoteCandidate {
 }
 
 /** What `planPrivateSwap` reads from Solana. `SolanaRpcClient` provides it. */
-export type SwapPlanRpc = Pick<SolanaRpcClient, "call" | "getMultipleAccountsRich">;
-
-/**
- * Whether the chosen route was run before the plan was returned. `tested: true` means a simulation against the
- * current chain state delivered `outAmount`, at least the minimum the settlement enforces.
- */
-export type SwapOutputCheck = { tested: true; outAmount: bigint } | { tested: false; reason: string };
+export type SwapPlanRpc = Pick<SolanaRpcClient, "call" | "getAccountInfo" | "getMultipleAccountsRich">;
 
 export interface JupiterAdapterConfig {
   apiKey?: string;
@@ -700,13 +683,11 @@ function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
 }
 
 /**
- * The address an aggregator is asked with instead of the escrow. An escrow address is a fixed function of the
- * note's nullifier, so whoever knows it recognises the note when it is spent, also when the swap was abandoned
- * and the note went into a private payment. This one is derived the same way from random bytes: it looks like an
- * escrow address, belongs to no note, and nobody holds a key for it.
+ * The address an aggregator is asked with instead of the escrow, so that it cannot tell which swap on chain it quoted.
+ * It is derived like an escrow address, from random bytes: it belongs to no note, and nobody holds a key for it.
  */
 function throwawayRouteUser(): string {
-  return escrowAuthPda(DEFAULT_PROGRAM_ID, 0, crypto.getRandomValues(new Uint8Array(32))).address;
+  return escrowAuthPda(DEFAULT_PROGRAM_ID, 0, crypto.getRandomValues(new Uint8Array(32)), crypto.getRandomValues(new Uint8Array(32))).address;
 }
 
 /**
@@ -1255,15 +1236,15 @@ function finalizeNormalizedSwapPlan(params: {
 }
 
 /**
- * The accounts that `0x05`, `0x0D` and `0x0E` use themselves for a swap between `mints`. The program refuses a route
+ * The accounts that `0x05`, `0x0D` and `0x0E` use themselves for a swap between `assets`. The program refuses a route
  * that lists one, so that no router can touch the vaults while it runs. Leaf, memo and nullifier pages change with the
- * pool and are not known here; they belong to the program, and `planPrivateSwap` finds them by that when it has an RPC.
+ * pool and are not known here; they belong to the program, and `planPrivateSwap` finds them by that.
  */
-function settlementAccounts(programId: string, epoch: number, mints: Iterable<string>, nf1?: Uint8Array): Set<string> {
+function settlementAccounts(programId: string, epoch: number, assets: Iterable<AssetRef>, nf1?: Uint8Array): Set<string> {
   const own = [maspPoolPda(programId, epoch), rootHistPda(programId, epoch), poolConfigPda(programId, epoch), checkpointRingPda(programId, epoch)];
-  if (nf1) own.push(defiTicketPda(programId, epoch, nf1), imtShardPda(programId, epoch, nf1[0]!));
-  for (const mint of mints) {
-    const assetId = deriveAssetId(mint);
+  if (nf1) own.push(defiTicketPda(programId, epoch, nf1), imtShardPda(programId, epoch, imtShardOf(nf1)));
+  for (const { mint, decimals, attempt } of assets) {
+    const assetId = deriveAssetId(mint, decimals, attempt);
     own.push(assetVaultPda(programId, epoch, assetId), vaultAuthPda(programId, epoch, assetId), vaultAtaPda(programId, epoch, assetId));
   }
   return new Set(own.map((pda) => pda.address));
@@ -1273,6 +1254,8 @@ function settlementAccounts(programId: string, epoch: number, mints: Iterable<st
 interface SettlementContext {
   programId: string;
   epoch: number;
+  /** For an escrow. Input and output of the settlement; a card swap uses no vault that a route could list. */
+  assets?: readonly AssetRef[];
   nf1?: Uint8Array;
   /** Those who sign the settlement, as far as known. A route may not list them either. */
   signers?: readonly (string | undefined)[];
@@ -1327,10 +1310,8 @@ function validateAnyRoutePlan(
   if (!listed.has(userAuthority)) {
     throw new Error(`${venue} route does not list the account that holds the swap's input, so it could not spend it`);
   }
-  const reserved = settlementAccounts(settlement.programId, settlement.epoch, [quote.inputMint, quote.outputMint], settlement.nf1);
+  const reserved = settlementAccounts(settlement.programId, settlement.epoch, settlement.assets ?? [], settlement.nf1);
   for (const signer of settlement.signers ?? []) if (signer !== undefined) reserved.add(signer);
-  // A card may pay straight into the vault's own token account.
-  if (card) reserved.delete(card.dstAta);
   const taken = [...listed].find((key) => reserved.has(key));
   if (taken !== undefined) throw new Error(refusedAccount(venue, taken));
 
@@ -1353,7 +1334,7 @@ function validateAnyRoutePlan(
     !matches(expected.routerAccsHash, asListed.routerAccsHash)
   ) {
     throw new Error(
-      `${venue} route carries hashes that do not match its data and accounts, so the program would refuse to settle it. Nothing was sent and your funds have not moved. The adapter has to hash the accounts it returns, after normalizeRouterAccountsForHash with the request's outerWritablePubkeys. For a Token-2022 token, also pass inputTokenProgram or outputTokenProgram`,
+      `${venue} route carries hashes that do not match its data and accounts, so the program would refuse to settle it. Nothing was sent and your funds have not moved. The adapter has to hash the accounts it returns, after normalizeRouterAccountsForHash with the request's outerWritablePubkeys${req.inputTokenProgram && req.outputTokenProgram ? "" : ". For a Token-2022 token, also pass inputTokenProgram or outputTokenProgram"}`,
     );
   }
 
@@ -1447,9 +1428,10 @@ export function checkDefiSettlementTxFit(params: {
   epoch?: number;
   payer: string;
   nf1: Uint8Array;
-  srcMint: string;
+  escrowSalt: Uint8Array;
+  srcAsset: AssetRef;
   srcTokProg: string;
-  dstMint: string;
+  dstAsset: AssetRef;
   dstTokProg: string;
   routerProg: string;
   routerAccs: readonly AccountMeta[];
@@ -1465,22 +1447,24 @@ export function checkDefiSettlementTxFit(params: {
   const pid = params.audrenProgramId ?? DEFAULT_PROGRAM_ID;
   const epoch = params.epoch ?? 0;
   const maxBytes = params.maxWireBytes ?? SOLANA_TX_V1_MAX_SIZE;
-  const escAuth = escrowAuthPda(pid, epoch, params.nf1).address;
-  const escSrcAta = associatedTokenAddress(escAuth, params.srcMint, params.srcTokProg).address;
-  const escDstAta = associatedTokenAddress(escAuth, params.dstMint, params.dstTokProg).address;
+  const { srcAsset, dstAsset } = params;
+  const escAuth = escrowAuthPda(pid, epoch, params.nf1, params.escrowSalt).address;
+  const escSrcAta = associatedTokenAddress(escAuth, srcAsset.mint, params.srcTokProg).address;
+  const escDstAta = associatedTokenAddress(escAuth, dstAsset.mint, params.dstTokProg).address;
   // Worst-case rollover: liveNextSeq = 255 forces leafPage2 AND passing memoPage2 forces memo rollover!
   const settleIx = ixSettleDefiEscrow({
     programId: pid,
     payer: params.payer,
     epoch,
     nf1: params.nf1,
-    srcAssetId: deriveAssetId(params.srcMint),
-    srcMint: params.srcMint,
+    escrowSalt: params.escrowSalt,
+    srcAssetId: deriveAssetId(srcAsset.mint, srcAsset.decimals, srcAsset.attempt),
+    srcMint: srcAsset.mint,
     srcTokProg: params.srcTokProg,
     escrowSrcAta: escSrcAta,
     escrowDstAta: escDstAta,
-    dstAssetId: deriveAssetId(params.dstMint),
-    dstMint: params.dstMint,
+    dstAssetId: deriveAssetId(dstAsset.mint, dstAsset.decimals, dstAsset.attempt),
+    dstMint: dstAsset.mint,
     dstTokProg: params.dstTokProg,
     liveNextSeq: 255,
     refundLeftover: true,
@@ -2680,10 +2664,11 @@ function tokenBalance(acc: { owner: string; data: Uint8Array } | null | undefine
   return new DataView(acc.data.buffer, acc.data.byteOffset, acc.data.byteLength).getBigUint64(64, true);
 }
 
+const NOTHING_MOVED = "Nothing was sent and your funds have not moved";
+
 /**
- * Reads the vaults of a swap before any aggregator is asked. Throws when the destination vault needs a deposit
- * attester that was not given: such a swap could be opened, but not settled before it expires.
- * `bench` is a text that says why routes cannot be tested, when they cannot.
+ * Finds the vaults of a swap and what a test run of its routes needs, before any aggregator is asked. Throws when the
+ * swap could not settle (no vault for a token, a deposit attester that was not given) or when no route could be tested.
  */
 async function prepareRouteTest(
   programId: string,
@@ -2692,94 +2677,84 @@ async function prepareRouteTest(
     inputMint: string;
     outputMint: string;
     amount: bigint;
-    inputTokenProgram?: string;
-    outputTokenProgram?: string;
-    rpc?: SwapPlanRpc;
+    rpc: SwapPlanRpc;
     dstDepositAttester?: string;
-    outFeeAtomic?: bigint;
   },
-): Promise<{
-  dstDepositAttester?: string;
-  bench: RouteTestBench | string;
-  /** What the output token takes when `amount` moves into the vault; known with `rpc`, also when no test can run. */
-  transferFee?: (amount: bigint) => bigint;
-}> {
+): Promise<{ srcAsset: Required<AssetRef>; dstAsset: Required<AssetRef>; srcTokProg: string; dstTokProg: string; dstDepositAttester?: string; bench: RouteTestBench }> {
   if (req.dstDepositAttester !== undefined && !isPubkeyString(req.dstDepositAttester)) {
     throw new Error("dstDepositAttester is not a valid address");
   }
   // The all-zero key is how a vault says that it has no attester.
   const given = req.dstDepositAttester === SYSTEM_PROGRAM_ID ? undefined : req.dstDepositAttester;
-  const { rpc } = req;
-  if (!rpc) return { dstDepositAttester: given, bench: "no rpc was given to test the route with" };
+  const { rpc, epoch } = req;
+  const stop = (what: string, cause?: unknown): Error => new Error(`${what}. ${NOTHING_MOVED}`, { cause });
+  const read = <T>(what: string, answer: Promise<T>): Promise<T> =>
+    answer.catch((err: unknown) => {
+      throw stop(`The RPC did not return ${what} (${shownError(err)}). Try again, or use another RPC endpoint`, err);
+    });
 
-  const inputTokenProgram = req.inputTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-  const outputTokenProgram = req.outputTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-  const srcAssetId = deriveAssetId(req.inputMint);
-  const dstVault = assetVaultPda(programId, req.epoch, deriveAssetId(req.outputMint)).address;
-  const standIn = vaultAuthPda(programId, req.epoch, srcAssetId).address;
-  const inputAccount = vaultAtaPda(programId, req.epoch, srcAssetId).address;
-  const outputAccount = associatedTokenAddress(standIn, req.outputMint, outputTokenProgram).address;
   // A simulation needs a fee payer that exists and holds SOL. The current leader's identity always does, and
   // naming it says nothing about the caller.
   const [leader, epochInfo] = await Promise.all([
     rpc.call<unknown>("getSlotLeader", [{ commitment: "confirmed" }]).catch(() => undefined),
     rpc.call<{ epoch?: unknown }>("getEpochInfo", [{ commitment: "confirmed" }]).catch(() => undefined),
   ]);
-  const feePayer = isPubkeyString(leader) ? leader : undefined;
-  const [vaultAcc, inputAcc, outputAcc, mintAcc, payerAcc] = await rpc
-    .getMultipleAccountsRich([dstVault, inputAccount, outputAccount, req.outputMint, feePayer ?? SYSTEM_PROGRAM_ID])
-    .catch((err: unknown) => {
-      throw new Error(
-        `The RPC did not return the vault this swap pays into (${shownError(err)}). Nothing was sent and your funds have not moved. Try again, or use another RPC endpoint`,
-        { cause: err },
-      );
-    });
+  const feePayer = isPubkeyString(leader) ? leader : SYSTEM_PROGRAM_ID;
+  const [inputMintAcc, outputMintAcc, payerAcc] = await read(
+    "the two tokens of this swap",
+    rpc.getMultipleAccountsRich([req.inputMint, req.outputMint, feePayer]),
+  );
+  const solanaEpoch = typeof epochInfo?.epoch === "number" ? epochInfo.epoch : undefined;
 
-  let dstDepositAttester = given;
-  let minDeposit = 0n;
-  if (vaultAcc && vaultAcc.owner === programId) {
-    const vault = parseAssetVault(vaultAcc.data);
-    minDeposit = vault.minDeposit;
-    const needed = vault.depositAttester === SYSTEM_PROGRAM_ID ? undefined : vault.depositAttester;
-    if (needed !== undefined && given !== needed) {
-      throw new Error(
-        `The vault this swap pays into only accepts deposits that ${needed} co-signs, and ${given === undefined ? "no dstDepositAttester was given" : "another dstDepositAttester was given"}. Nothing was sent and your funds have not moved. Pass that key as dstDepositAttester if it will sign the settlement, or swap into another token`,
+  const tokenOf = async (side: "input" | "output", mint: string, acc: typeof inputMintAcc) => {
+    const info = acc ? parseMintAccountData(mint, acc.owner, acc.data, solanaEpoch) : undefined;
+    if (!info?.initialized) throw stop(`The RPC knows no token ${mint}, the ${side} of this swap. Check its address and the network`);
+    const found = await read(`the vault of the ${side} token ${mint}`, findAsset(rpc, { mint, decimals: info.decimals, programId, epoch }));
+    if (!found.vault) {
+      throw stop(
+        side === "input"
+          ? `Audren holds no ${mint} yet, so there is nothing to swap`
+          : `The output token ${mint} is not registered in Audren yet, so a swap into it cannot settle. Anybody can register it: send ixRegisterAssetVault with the asset that findAsset returns, then plan the swap again`,
       );
     }
-    dstDepositAttester = needed;
-  }
+    return { info, asset: found.asset, assetId: found.assetId, vault: found.vault satisfies ParsedAssetVault };
+  };
+  const [src, dst] = await Promise.all([
+    tokenOf("input", req.inputMint, inputMintAcc),
+    tokenOf("output", req.outputMint, outputMintAcc),
+  ]);
+  const inputTokenProgram = src.info.tokenProgram;
+  const outputTokenProgram = dst.info.tokenProgram;
 
-  const epoch = epochInfo?.epoch;
-  const mint = mintAcc
-    ? parseMintAccountData(req.outputMint, mintAcc.owner, mintAcc.data, typeof epoch === "number" ? epoch : undefined)
-    : undefined;
-  const nothingMoved = "Nothing was sent and your funds have not moved";
-  if (mint?.initialized && mint.tokenProgram !== outputTokenProgram) {
-    throw new Error(
-      `The output token ${req.outputMint} belongs to the token program ${mint.tokenProgram}, and this swap was planned for ${outputTokenProgram}. ${nothingMoved}. Pass its own program as outputTokenProgram`,
+  const needed = dst.vault.depositAttester === SYSTEM_PROGRAM_ID ? undefined : dst.vault.depositAttester;
+  if (needed !== undefined && given !== needed) {
+    throw stop(
+      `The vault this swap pays into only accepts deposits that ${needed} co-signs, and ${given === undefined ? "no dstDepositAttester was given" : "another dstDepositAttester was given"}. Pass that key as dstDepositAttester if it will sign the settlement, or swap into another token`,
     );
   }
-  const feeKnown = mint?.initialized === true && !mint.transferFeeEpochUnknown;
-  if (!feeKnown && outputTokenProgram === TOKEN_2022_PROGRAM_ID && req.outFeeAtomic === undefined) {
-    throw new Error(
-      `The RPC did not return the transfer fee of the output token ${req.outputMint}, which the minimum output depends on. ${nothingMoved}. Try again, use another RPC endpoint, or pass the fee as outFeeAtomic`,
-    );
+  if (dst.info.transferFeeEpochUnknown) {
+    throw stop(`The RPC did not return the transfer fee of the output token ${req.outputMint}, which the minimum output depends on. Try again, or use another RPC endpoint`);
   }
-  const feeBps = mint?.hasTransferFee ? mint.transferFeeBps : 0;
-  const feeMax = mint?.transferFeeMax ?? 0n;
-  const transferFee = feeKnown ? (amount: bigint) => computeToken2022TransferFee(amount, feeBps, feeMax) : undefined;
+  if (!payerAcc || payerAcc.owner !== SYSTEM_PROGRAM_ID || payerAcc.data.length > 0 || payerAcc.lamports < TEST_RUN_LAMPORTS) {
+    throw stop("The RPC named no account that could pay for a test run of the route, and a swap is never opened untested. Try again, or use another RPC endpoint");
+  }
 
-  const untested = (reason: string) => ({ dstDepositAttester, bench: reason, transferFee });
-  if (!feePayer || !payerAcc || payerAcc.owner !== SYSTEM_PROGRAM_ID || payerAcc.data.length > 0 || payerAcc.lamports < TEST_RUN_LAMPORTS) {
-    return untested("the RPC named no account that could pay for a test run");
-  }
+  const standIn = vaultAuthPda(programId, epoch, src.assetId).address;
+  const inputAccount = vaultAtaPda(programId, epoch, src.assetId).address;
+  const outputAccount = associatedTokenAddress(standIn, req.outputMint, outputTokenProgram).address;
+  const [inputAcc, outputAcc] = await read("the token accounts for a test run", rpc.getMultipleAccountsRich([inputAccount, outputAccount]));
   if ((tokenBalance(inputAcc, req.inputMint, inputTokenProgram) ?? 0n) < req.amount) {
-    return untested("the source vault does not hold this amount, so the route cannot be tested with it");
+    throw stop(`The Audren vault of ${req.inputMint} holds less than ${req.amount} on this RPC, so the route cannot be tested. Check the amount, or use another RPC endpoint`);
   }
-  if (!transferFee) return untested("the RPC did not return the output token's current transfer rules");
+  const feeBps = dst.info.hasTransferFee ? dst.info.transferFeeBps : 0;
+  const feeMax = dst.info.transferFeeMax ?? 0n;
+  const { minDeposit } = dst.vault;
   return {
-    dstDepositAttester,
-    transferFee,
+    srcAsset: src.asset,
+    dstAsset: dst.asset,
+    srcTokProg: inputTokenProgram,
+    dstTokProg: outputTokenProgram,
+    dstDepositAttester: needed,
     bench: {
       rpc,
       feePayer,
@@ -2791,7 +2766,7 @@ async function prepareRouteTest(
       outputTokenProgram,
       outputAccount,
       outputBefore: tokenBalance(outputAcc, req.outputMint, outputTokenProgram) ?? 0n,
-      transferFee,
+      transferFee: (amount) => computeToken2022TransferFee(amount, feeBps, feeMax),
       leastOutput: (effectiveMinOut) =>
         computeGrossForToken2022Net(effectiveMinOut > minDeposit ? effectiveMinOut : minDeposit, feeBps, feeMax),
     },
@@ -2799,13 +2774,12 @@ async function prepareRouteTest(
 }
 
 /**
- * Runs a finished route in a simulation, with the source vault in place of the escrow, and throws unless it
- * delivers what the settlement will demand. The RPC sees the route but not the escrow address.
+ * Runs a finished route in a simulation, with the source vault in place of the escrow. Returns what it delivers, and
+ * throws unless that is what the settlement will demand. The RPC sees the route but not the escrow address.
  *
- * When the RPC gives no result, the same transaction without the route decides who is to blame: if that runs, the
- * route is refused, so that a route cannot escape its test by breaking it.
+ * When the RPC gives no result, the same transaction without the route shows whether the route or the RPC is to blame.
  */
-async function testRunRoute(bench: RouteTestBench, plan: NormalizedSwapRoutePlan, escrow: string): Promise<SwapOutputCheck> {
+async function testRunRoute(bench: RouteTestBench, plan: NormalizedSwapRoutePlan, escrow: string): Promise<bigint> {
   const { rpc, feePayer, standIn } = bench;
   const listed = new Set(plan.remainingAccounts.map((a) => a.pubkey));
   const moves = userAccountMoves(listed, escrow, standIn, planMints(plan));
@@ -2860,10 +2834,10 @@ async function testRunRoute(bench: RouteTestBench, plan: NormalizedSwapRoutePlan
       if (run.delivered < least) {
         throw new Error(`the route delivers ${run.delivered > 0n ? run.delivered : 0n} in a test run, less than the ${least} it has to`);
       }
-      return { tested: true, outAmount: run.delivered };
+      return run.delivered;
     }
     const without = await simulate(prepare).catch(() => undefined);
-    if (without?.delivered === undefined) return { tested: false, reason: "the RPC did not run the test" };
+    if (without?.delivered === undefined) throw new Error("the RPC did not run the test of this route; try again, or use another RPC endpoint");
     if (run) {
       throw new Error(
         run.err === null
@@ -2942,11 +2916,6 @@ export class AudrenSwapRouter {
     };
   }
 
-  /** Derive the unique per-spend isolated Escrow Authority PDA `["audren_esca", epoch, nf1]`. */
-  deriveEscrowAuthority(epoch: number, nf1: Uint8Array): PdaResult {
-    return escrowAuthPda(this.programId, epoch, nf1);
-  }
-
   static applySlippage(quotedOut: bigint, slippageBps: number): bigint {
     if (slippageBps < 0 || slippageBps >= 10_000) throw new RangeError(`Invalid slippageBps ${slippageBps}`);
     return (quotedOut * BigInt(10_000 - slippageBps)) / 10_000n;
@@ -2959,10 +2928,10 @@ export class AudrenSwapRouter {
    *
    * A quote is only a claim. When one promises, even at its minimum, more than every other aggregator expects while
    * the next two agree with each other, it is ranked last and its candidate carries a `warning`. With one or two
-   * quotes nothing tells which is right, so the order stays; `planPrivateSwap` with `rpc` tests the route itself.
+   * quotes nothing tells which is right, so the order stays; `planPrivateSwap` tests the route itself.
    */
   async quote(
-    req: SwapAdapterQuoteRequest & { provider?: AggregatorSelection; excludeQuoteTimePubkeyProviders?: boolean },
+    req: SwapAdapterQuoteRequest & { provider?: AggregatorSelection; excludeProviders?: readonly string[] },
   ): Promise<{
     winner: NormalizedSwapQuote;
     rankedQuotes: NormalizedSwapQuote[];
@@ -2972,14 +2941,14 @@ export class AudrenSwapRouter {
     const sel = normalizeAggregatorId(req.provider ?? this.defaultProvider);
     const timeoutMs = req.timeoutMs ?? this.defaultTimeoutMs;
     const targets: SwapAggregatorAdapter[] = [];
+    const excluded = new Set((req.excludeProviders ?? []).map(normalizeAggregatorId));
     if (sel === "auto") {
-      for (const a of this.adapters.values()) {
-        if (!a.isConfigured()) continue;
-        if (req.excludeQuoteTimePubkeyProviders && a.capabilities.quoteRequiresUserPubkey) continue;
-        targets.push(a);
-      }
-      if (targets.length === 0) throw new Error("No swap aggregator adapters are configured");
+      const configured = [...this.adapters.values()].filter((a) => a.isConfigured());
+      if (configured.length === 0) throw new Error("No swap aggregator adapters are configured");
+      targets.push(...configured.filter((a) => !excluded.has(normalizeAggregatorId(a.id))));
+      if (targets.length === 0) throw new Error("Every configured swap aggregator is excluded. Try again later, or configure another one");
     } else {
+      if (excluded.has(sel)) throw new Error(`Swap aggregator "${sel}" is both chosen and excluded. Choose another one, or "auto"`);
       const found = this.adapters.get(sel);
       if (!found) {
         throw new Error(
@@ -3031,17 +3000,25 @@ export class AudrenSwapRouter {
   }
 
   /**
-   * Compile and firewall-validate executable Audren CPI instructions for a previously fetched quote.
-   * `epoch` is the pool the swap settles in, 0 by default: a route may not list that pool's accounts.
+   * The route of a card swap (`0x12 CardSwap`) for a quote of `quote()`: built by the quote's aggregator and checked
+   * against what the program accepts. Pass its result to `ixCardSwap`. For a swap out of the vault use `planPrivateSwap`.
    */
-  async swapInstructions(
-    req: SwapAdapterInstructionsRequest & { requireNoIntermediateEscrowAtas?: boolean; epoch?: number },
+  async planCardSwap(
+    req: Omit<SwapAdapterInstructionsRequest, "userAuthority" | "demoteCardPda" | "dstAta"> & {
+      /** The card's address. */
+      card: string;
+      /** The token account the swap pays into, as in `ixCardSwap`. Audren refuses one that belongs to the card (`7125`). */
+      dstAta: string;
+      requireNoIntermediateEscrowAtas?: boolean;
+      epoch?: number;
+    },
   ): Promise<NormalizedSwapRoutePlan> {
+    const { epoch = 0, requireNoIntermediateEscrowAtas, card, ...request } = req;
+    if (!isPubkeyString(card) || !isPubkeyString(req.dstAta)) throw new Error("planCardSwap needs the addresses of the card and of the token account that receives the output (dstAta)");
     const id = normalizeAggregatorId(req.quote.provider);
     const adapter = this.adapters.get(id);
     if (!adapter) throw new Error(`Unknown swap aggregator "${id}"`);
-    const { epoch = 0, ...request } = req;
-    return this.buildRoute(adapter, request, { epoch, requireNoIntermediateEscrowAtas: req.requireNoIntermediateEscrowAtas });
+    return this.buildRoute(adapter, { ...request, userAuthority: card, demoteCardPda: card }, { epoch, requireNoIntermediateEscrowAtas });
   }
 
   /** The one way from a quote to a plan: completes the request, asks the adapter, and checks what comes back. */
@@ -3063,33 +3040,31 @@ export class AudrenSwapRouter {
   }
 
   /**
-   * One-call private swap planner: derives `escrowAuthPda(epoch, nf1)`, quotes the chosen venue
-   * (or `'auto'` parallel race), and compiles instructions in ranked best-output order — automatically
-   * falling back to the next valid candidate if the top quote fails CPI firewall, intermediate-ATA,
-   * or Solana Tx v1 settlement-size validation!
+   * Plans a swap out of the vault: finds both vaults, asks the chosen aggregator (or `"auto"`, all of them), and returns
+   * the best route that a simulation against the current chain state has shown to work. Prove and open the escrow only
+   * with such a plan. Every route is tested, those of custom adapters too; when none can be tested, this throws.
    *
-   * Pass `rpc`. Opening a swap locks its input until the swap settles or expires, so an aggregator that claims more
-   * than its route delivers would lock it for nothing. With `rpc` each route is first simulated against the current
-   * chain state, a route that does not deliver its minimum is dropped, and a race is won by the output a route
-   * demonstrated. `outputCheck` says whether that happened. With `rpc` it also refuses, before any aggregator is
-   * asked, a destination vault that needs a `dstDepositAttester` which was not given.
+   * `escrowSalt` comes from `deriveDefiEphemeralRandom`, new for every plan. The escrow address depends on it, so an
+   * address that was only quoted says nothing about the note. The built-in adapters do not send it at all. A custom
+   * adapter that does not declare `keepsUserAuthorityPrivate` gets it once its route is built, and is then listed in
+   * `escrowAddressSharedWith`. When such an adapter binds the address into its quote, it is asked again: the new quote
+   * must still pay at least the minimum output of the one that won, and that minimum is what the settlement enforces.
    *
-   * The escrow address appears on chain when the swap settles, and it is tied to the note for good: whoever sees
-   * it beforehand recognises the note later, also when this swap is never opened and the note is spent another
-   * way. The built-in adapters therefore never send it. A custom adapter that does not declare
-   * `keepsUserAuthorityPrivate` gets it once its route is built, and is then listed in `escrowAddressSharedWith`.
-   * When such an adapter binds the address into its quote, it is asked again: the new quote must still pay at least
-   * the minimum output of the one that won, and that minimum is what the settlement then enforces.
+   * If the settlement fails all the same, cancel the ticket (`ixSettleDefiEscrow` with `cancelKey`), which returns the
+   * input to the vault at once, and plan again with that aggregator in `excludeProviders`.
    */
   async planPrivateSwap(
     req: Omit<SwapAdapterQuoteRequest, "userAuthority"> & {
       epoch: number;
       nf1: Uint8Array;
+      escrowSalt: Uint8Array;
+      /** Reads both vaults and tests every route, e.g. a `SolanaRpcClient`. It is not told the escrow address. */
+      rpc: SwapPlanRpc;
       provider?: AggregatorSelection;
-      inputTokenProgram?: string;
-      outputTokenProgram?: string;
+      /** Aggregators to leave out, for example the one whose route just failed to settle. */
+      excludeProviders?: readonly string[];
       useSharedAccounts?: boolean;
-      /** Taken off the minimum output. With `rpc` it defaults to the output token's own transfer fee on that minimum. */
+      /** Taken off the minimum output. Defaults to the output token's own transfer fee on that minimum. */
       outFeeAtomic?: bigint;
       outerWritablePubkeys?: ReadonlySet<string>;
       /**
@@ -3099,31 +3074,38 @@ export class AudrenSwapRouter {
       requireNoIntermediateEscrowAtas?: boolean;
       verifySettlementTxFit?: boolean;
       settlementPayer?: string;
-      /** Tests every route before it is returned, e.g. a `SolanaRpcClient`. It is not told the escrow address. */
-      rpc?: SwapPlanRpc;
       /**
-       * The key that will co-sign the settlement, when the destination vault has a deposit attester. With `rpc` it is
-       * checked against the vault, and a plan without it stops with a message that names the key. Without `rpc` it is
-       * all the planner knows about the attester.
+       * The key that will co-sign the settlement, when the destination vault has a deposit attester. It is checked
+       * against the vault, and a plan without it stops with a message that names the key.
        */
       dstDepositAttester?: string;
     },
   ): Promise<{
     escrowAuthority: PdaResult;
+    /** The tokens as the vaults hold them: `deriveAssetId(mint, decimals, attempt)` gives the ids for `ixOpenDefiEscrow`. */
+    srcAsset: Required<AssetRef>;
+    dstAsset: Required<AssetRef>;
+    /** The token programs of both, as their mints state them. The builders take them under the same names. */
+    srcTokProg: string;
+    dstTokProg: string;
     quote: NormalizedSwapQuote;
     candidates: SwapQuoteCandidate[];
     plan: NormalizedSwapRoutePlan;
-    outputCheck: SwapOutputCheck;
-    /** What to pass on to `ixOpenDefiEscrow`, `ixSettleDefiEscrow` or `ixExecViaEscrowMasp`: with `rpc`, as the vault states it. */
+    /** What the route paid out in the test run, before the output token's own transfer fee. */
+    testedOutAmount: bigint;
+    /** The destination vault's deposit attester, to pass on to `ixOpenDefiEscrow`, `ixSettleDefiEscrow` or `ixExecViaEscrowMasp`. */
     dstDepositAttester?: string;
     /** Providers that learned the escrow address, also when their route was not chosen. Empty with the built-in ones. */
     escrowAddressSharedWith: string[];
   }> {
-    const escrowAuthority = this.deriveEscrowAuthority(req.epoch, req.nf1);
+    if (!req.rpc) {
+      throw new Error("planPrivateSwap needs rpc, for example new SolanaRpcClient(url): it tests each route on the current chain state before any funds are locked");
+    }
+    const escrowAuthority = escrowAuthPda(this.programId, req.epoch, req.nf1, req.escrowSalt);
     // Adapters get the request without what identifies the note.
-    const { epoch: _epoch, nf1: _nf1, rpc: _rpc, ...quoteReq } = req;
+    const { epoch: _epoch, nf1: _nf1, escrowSalt: _salt, rpc: _rpc, ...quoteReq } = req;
     validateQuoteReq({ ...quoteReq, userAuthority: escrowAuthority.address });
-    const { dstDepositAttester, bench, transferFee } = await prepareRouteTest(this.programId, req);
+    const { srcAsset, dstAsset, srcTokProg, dstTokProg, dstDepositAttester, bench } = await prepareRouteTest(this.programId, req);
     const isRace = normalizeAggregatorId(req.provider ?? this.defaultProvider) === "auto";
     const sharedWith = new Set<string>();
     const keepsPrivate = (provider: string): boolean =>
@@ -3131,35 +3113,18 @@ export class AudrenSwapRouter {
     const share = (provider: string): void => {
       if (!keepsPrivate(provider)) sharedWith.add(provider);
     };
-    const failed = (message: string, cause?: unknown): Error => {
-      const told = [...sharedWith].map((provider) => shownLabel(provider)).join(", ");
-      const advice = told
-        ? `. ${told} learned the address of this swap and could recognise the note when you spend it another way. Swap it after all, or send it to yourself before you use it for something else`
-        : "";
-      return new Error(`${message}${advice}`, { cause });
-    };
 
-    let quoted: Awaited<ReturnType<AudrenSwapRouter["quote"]>>;
-    try {
-      if (!isRace) {
-        const only = this.adapters.get(normalizeAggregatorId(req.provider ?? this.defaultProvider));
-        if (only?.isConfigured()) share(only.id);
-      }
-      quoted = await this.quote({ ...quoteReq, userAuthority: isRace ? throwawayRouteUser() : escrowAuthority.address });
-    } catch (err) {
-      throw sharedWith.size > 0 ? failed(shownError(err), err) : err;
-    }
-    const { rankedQuotes, candidates } = quoted;
+    const { rankedQuotes, candidates } = await this.quote({
+      ...quoteReq,
+      userAuthority: isRace ? throwawayRouteUser() : escrowAuthority.address,
+    });
 
     const failures: string[] = [];
-    let best: { quote: NormalizedSwapQuote; plan: NormalizedSwapRoutePlan; outputCheck: SwapOutputCheck } | undefined;
+    let best: { quote: NormalizedSwapQuote; plan: NormalizedSwapRoutePlan; testedOutAmount: bigint } | undefined;
     for (const rankedQuote of rankedQuotes) {
-      if (best) {
-        // A quote is the most its aggregator promises, so a route that claims less than the best one delivered is not
-        // tested. Finding a better one must not cost the note's privacy either.
-        if (!best.outputCheck.tested) break;
-        if (rankedQuote.outAmount <= best.outputCheck.outAmount || !keepsPrivate(rankedQuote.provider)) continue;
-      }
+      // A quote is the most its aggregator promises, so a route that claims less than the best one delivered is not
+      // tested. Nor does another provider learn the escrow address only because it might be better.
+      if (best && (rankedQuote.outAmount <= best.testedOutAmount || !keepsPrivate(rankedQuote.provider))) continue;
       let candidateQuote = rankedQuote;
       try {
         const adapter = this.adapters.get(normalizeAggregatorId(rankedQuote.provider));
@@ -3174,10 +3139,10 @@ export class AudrenSwapRouter {
         const request = {
           quote: candidateQuote,
           userAuthority: escrowAuthority.address,
-          inputTokenProgram: req.inputTokenProgram,
-          outputTokenProgram: req.outputTokenProgram,
+          inputTokenProgram: srcTokProg,
+          outputTokenProgram: dstTokProg,
           useSharedAccounts: req.useSharedAccounts,
-          outFeeAtomic: req.outFeeAtomic ?? transferFee?.(candidateQuote.minOut),
+          outFeeAtomic: req.outFeeAtomic ?? bench.transferFee(candidateQuote.minOut),
           feeAccountAta: req.feeAccountAta,
           feeOwnerWallet: req.feeOwnerWallet,
           outerWritablePubkeys: req.outerWritablePubkeys,
@@ -3190,11 +3155,12 @@ export class AudrenSwapRouter {
         if (!adapter) throw new Error(`Unknown swap aggregator "${shownLabel(rankedQuote.provider)}"`);
         const plan = await this.buildRoute(adapter, request, {
           epoch: req.epoch,
+          assets: [srcAsset, dstAsset],
           nf1: req.nf1,
           signers: [req.settlementPayer, dstDepositAttester],
           requireNoIntermediateEscrowAtas: req.requireNoIntermediateEscrowAtas,
         });
-        if (req.rpc) await assertRouteUsesNothingOfAudren(req.rpc, this.programId, plan, escrowAuthority.address);
+        await assertRouteUsesNothingOfAudren(req.rpc, this.programId, plan, escrowAuthority.address);
         if (req.verifySettlementTxFit) {
           const syntheticPayer = base58Encode(sha256Slices(utf8("audren/synthetic-settle-payer/v1")));
           const fit = checkDefiSettlementTxFit({
@@ -3202,10 +3168,11 @@ export class AudrenSwapRouter {
             epoch: req.epoch,
             payer: req.settlementPayer ?? syntheticPayer,
             nf1: req.nf1,
-            srcMint: req.inputMint,
-            srcTokProg: req.inputTokenProgram ?? SPL_TOKEN_PROGRAM_ID,
-            dstMint: req.outputMint,
-            dstTokProg: req.outputTokenProgram ?? SPL_TOKEN_PROGRAM_ID,
+            escrowSalt: req.escrowSalt,
+            srcAsset,
+            srcTokProg,
+            dstAsset,
+            dstTokProg,
             routerProg: plan.routerProgramId,
             routerAccs: plan.remainingAccounts,
             routerIxData: plan.routerIxData,
@@ -3215,11 +3182,8 @@ export class AudrenSwapRouter {
             throw new Error(fit.error ?? "Settlement transaction exceeds Solana Tx v1 limits");
           }
         }
-        const outputCheck: SwapOutputCheck =
-          typeof bench === "string" ? { tested: false, reason: bench } : await testRunRoute(bench, plan, escrowAuthority.address);
-        if (!best || (outputCheck.tested && best.outputCheck.tested && outputCheck.outAmount > best.outputCheck.outAmount)) {
-          best = { quote: candidateQuote, plan, outputCheck };
-        }
+        const testedOutAmount = await testRunRoute(bench, plan, escrowAuthority.address);
+        if (!best || testedOutAmount > best.testedOutAmount) best = { quote: candidateQuote, plan, testedOutAmount };
       } catch (err) {
         const msg = shownError(err);
         failures.push(`${rankedQuote.provider}: ${msg}`);
@@ -3228,55 +3192,11 @@ export class AudrenSwapRouter {
       }
     }
     if (!best) {
-      throw failed(
-        `No aggregator produced an executable Audren escrow plan (${failures.join("; ")}). Nothing was sent and your funds have not moved`,
-      );
+      throw new Error(`No aggregator produced a route that works (${failures.join("; ")}). ${NOTHING_MOVED}`);
     }
-    return { escrowAuthority, ...best, candidates, dstDepositAttester, escrowAddressSharedWith: [...sharedWith] };
+    return { escrowAuthority, srcAsset, dstAsset, srcTokProg, dstTokProg, ...best, candidates, dstDepositAttester, escrowAddressSharedWith: [...sharedWith] };
   }
 
-  /**
-   * Convenience wrapper for direct Jupiter Swap v1 routing
-   * (preserves independent `quoteBaseUrl` and `swapInstructionsUrl` overrides verbatim).
-   */
-  async fetchJupiterSwapRoute(
-    params: SwapQuoteParams & {
-      quoteBaseUrl?: string;
-      swapInstructionsUrl?: string;
-      apiKey?: string;
-      fetch?: typeof fetch;
-      maxAccounts?: number;
-      outFeeAtomic?: bigint;
-      inputTokenProgram?: string;
-      outputTokenProgram?: string;
-      useSharedAccounts?: boolean;
-      onlyDirectRoutes?: boolean;
-    } & Pick<SwapAdapterInstructionsRequest, "demoteCardPda" | "cardAta" | "dstAta">,
-  ): Promise<NormalizedSwapRoutePlan> {
-    const adapter = createJupiterSwapAdapter({
-      quoteUrl: params.quoteBaseUrl,
-      swapInstructionsUrl: params.swapInstructionsUrl,
-      apiKey: params.apiKey,
-      fetch: params.fetch,
-    });
-    const quote = await adapter.quote({
-      inputMint: params.inputMint,
-      outputMint: params.outputMint,
-      amount: params.amount,
-      slippageBps: params.slippageBps,
-      userAuthority: params.userAuthority,
-      excludeDexes: params.excludeDexes,
-      maxAccounts: params.maxAccounts,
-      onlyDirectRoutes: params.onlyDirectRoutes,
-      ...this.routerPolicy({}, adapter.id),
-    });
-    const { userAuthority, inputTokenProgram, outputTokenProgram, useSharedAccounts, outFeeAtomic, demoteCardPda, cardAta, dstAta } = params;
-    return this.buildRoute(
-      adapter,
-      { quote, userAuthority, inputTokenProgram, outputTokenProgram, useSharedAccounts, outFeeAtomic, demoteCardPda, cardAta, dstAta },
-      { epoch: 0 },
-    );
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3307,6 +3227,9 @@ export function planArbitraryEscrowCpi(params: {
   audrenProgramId: string;
   epoch: number;
   nf1: Uint8Array;
+  escrowSalt: Uint8Array;
+  /** Input and output of the settlement. The program refuses a CPI that lists one of their vault accounts. */
+  assets: readonly [AssetRef, AssetRef];
   targetProgramId: string;
   routerIxData: Uint8Array;
   remainingAccounts: readonly AccountMeta[];
@@ -3320,20 +3243,20 @@ export function planArbitraryEscrowCpi(params: {
       `remainingAccounts length (${params.remainingAccounts.length}) must be in 1..=${MAX_ROUTER_ACCOUNTS}`,
     );
   }
-  const escrowAuthority = escrowAuthPda(params.audrenProgramId, params.epoch, params.nf1);
+  const escrowAuthority = escrowAuthPda(params.audrenProgramId, params.epoch, params.nf1, params.escrowSalt);
   if (!params.remainingAccounts.some((a) => a.pubkey === escrowAuthority.address)) {
     throw new Error(
       `remainingAccounts must include escrowAuthority (${escrowAuthority.address}) so Audren's invoke_signed CPI can pass the escrow signer`,
     );
   }
-  // Any listed account may be a mint. The escrow's token accounts show which ones are.
   const listed = new Set(params.remainingAccounts.map((a) => a.pubkey));
-  const reserved = settlementAccounts(params.audrenProgramId, params.epoch, listed, params.nf1);
+  const reserved = settlementAccounts(params.audrenProgramId, params.epoch, params.assets, params.nf1);
   const taken = [...listed].find((key) => reserved.has(key));
   if (taken !== undefined) throw new Error(refusedAccount("The", taken));
   const remainingAccounts = normalizeRouterAccountsForHash(params.remainingAccounts, {
     outerWritablePubkeys: outerWritableAccounts({
       authority: escrowAuthority.address,
+      // Any listed account may be a mint. The escrow's token accounts show which ones are.
       mints: [...listed].map((mint) => ({ mint })),
       listed,
       further: params.outerWritablePubkeys,
@@ -3361,7 +3284,7 @@ export function planArbitraryEscrowCpi(params: {
 export function deriveDefiBurnerSigner(masterSeed32: Uint8Array, nonce: number | bigint): Ed25519Signer {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed32 must be 32 bytes");
   const nonceBytes = u64le(BigInt(nonce));
-  const burnerSeed = sha256Slices(utf8("audren/defi-burner/v1|"), masterSeed32, nonceBytes);
+  const burnerSeed = sha256Slices(utf8("audren/defi-burner/v2|"), masterSeed32, nonceBytes);
   return createEd25519Signer(burnerSeed);
 }
 
@@ -3441,9 +3364,10 @@ export interface KaminoLendReserveAccounts {
   reserve: string;
   lendingMarket: string;
   lendingMarketAuthority: string;
-  reserveLiquidityMint: string;
+  /** The token the reserve lends out, and the share token it gives for it. */
+  liquidity: AssetRef;
   reserveLiquiditySupply: string;
-  reserveCollateralMint: string;
+  collateral: AssetRef;
   collateralTokenProgram?: string;
   liquidityTokenProgram?: string;
 }
@@ -3461,11 +3385,9 @@ export class KaminoPrivateClient {
   static readonly KLEND_REDEEM_RESERVE_COLLATERAL_DISC = new Uint8Array([234, 117, 181, 125, 185, 142, 220, 29]);
 
   readonly audrenProgramId: string;
-  private readonly router: AudrenSwapRouter;
 
   constructor(audrenProgramId: string = DEFAULT_PROGRAM_ID) {
     this.audrenProgramId = audrenProgramId;
-    this.router = new AudrenSwapRouter(audrenProgramId);
   }
 
   /**
@@ -3508,15 +3430,16 @@ export class KaminoPrivateClient {
   buildDirectEscrowSupply(params: {
     epoch: number;
     nf1: Uint8Array;
+    escrowSalt: Uint8Array;
     reserveAccounts: KaminoLendReserveAccounts;
     liquidityAmount: bigint;
     outerWritablePubkeys?: ReadonlySet<string>;
   }): ArbitraryEscrowCpiPlan {
-    const escrow = this.router.deriveEscrowAuthority(params.epoch, params.nf1);
+    const escrow = escrowAuthPda(this.audrenProgramId, params.epoch, params.nf1, params.escrowSalt);
     const liqTok = params.reserveAccounts.liquidityTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
     const collTok = params.reserveAccounts.collateralTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-    const escSrcAta = associatedTokenAddress(escrow.address, params.reserveAccounts.reserveLiquidityMint, liqTok).address;
-    const escDstAta = associatedTokenAddress(escrow.address, params.reserveAccounts.reserveCollateralMint, collTok).address;
+    const escSrcAta = associatedTokenAddress(escrow.address, params.reserveAccounts.liquidity.mint, liqTok).address;
+    const escDstAta = associatedTokenAddress(escrow.address, params.reserveAccounts.collateral.mint, collTok).address;
     const data = new Uint8Array(16);
     data.set(KaminoPrivateClient.KLEND_DEPOSIT_RESERVE_LIQUIDITY_DISC, 0);
     data.set(u64le(params.liquidityAmount), 8);
@@ -3524,17 +3447,17 @@ export class KaminoPrivateClient {
     const outerWritable = new Set<string>(params.outerWritablePubkeys ?? []);
     outerWritable.add(escSrcAta);
     outerWritable.add(escDstAta);
-    if (liqTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.reserveLiquidityMint);
-    if (collTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.reserveCollateralMint);
+    if (liqTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.liquidity.mint);
+    if (collTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.collateral.mint);
 
     const accounts: AccountMeta[] = [
       { pubkey: escrow.address, isSigner: false, isWritable: false }, // owner (readonly CPI signer!)
       { pubkey: params.reserveAccounts.reserve, isSigner: false, isWritable: true },
       { pubkey: params.reserveAccounts.lendingMarket, isSigner: false, isWritable: false },
       { pubkey: params.reserveAccounts.lendingMarketAuthority, isSigner: false, isWritable: false },
-      { pubkey: params.reserveAccounts.reserveLiquidityMint, isSigner: false, isWritable: false },
+      { pubkey: params.reserveAccounts.liquidity.mint, isSigner: false, isWritable: false },
       { pubkey: params.reserveAccounts.reserveLiquiditySupply, isSigner: false, isWritable: true },
-      { pubkey: params.reserveAccounts.reserveCollateralMint, isSigner: false, isWritable: true },
+      { pubkey: params.reserveAccounts.collateral.mint, isSigner: false, isWritable: true },
       { pubkey: escSrcAta, isSigner: false, isWritable: true },
       { pubkey: escDstAta, isSigner: false, isWritable: true },
       { pubkey: collTok, isSigner: false, isWritable: false },
@@ -3545,6 +3468,8 @@ export class KaminoPrivateClient {
       audrenProgramId: this.audrenProgramId,
       epoch: params.epoch,
       nf1: params.nf1,
+      escrowSalt: params.escrowSalt,
+      assets: [params.reserveAccounts.liquidity, params.reserveAccounts.collateral],
       targetProgramId: KaminoPrivateClient.KLEND_PROGRAM_ID,
       routerIxData: data,
       remainingAccounts: accounts,
@@ -3560,15 +3485,16 @@ export class KaminoPrivateClient {
   buildDirectEscrowRedeem(params: {
     epoch: number;
     nf1: Uint8Array;
+    escrowSalt: Uint8Array;
     reserveAccounts: KaminoLendReserveAccounts;
     collateralAmount: bigint;
     outerWritablePubkeys?: ReadonlySet<string>;
   }): ArbitraryEscrowCpiPlan {
-    const escrow = this.router.deriveEscrowAuthority(params.epoch, params.nf1);
+    const escrow = escrowAuthPda(this.audrenProgramId, params.epoch, params.nf1, params.escrowSalt);
     const liqTok = params.reserveAccounts.liquidityTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
     const collTok = params.reserveAccounts.collateralTokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-    const escSrcAta = associatedTokenAddress(escrow.address, params.reserveAccounts.reserveCollateralMint, collTok).address;
-    const escDstAta = associatedTokenAddress(escrow.address, params.reserveAccounts.reserveLiquidityMint, liqTok).address;
+    const escSrcAta = associatedTokenAddress(escrow.address, params.reserveAccounts.collateral.mint, collTok).address;
+    const escDstAta = associatedTokenAddress(escrow.address, params.reserveAccounts.liquidity.mint, liqTok).address;
     const data = new Uint8Array(16);
     data.set(KaminoPrivateClient.KLEND_REDEEM_RESERVE_COLLATERAL_DISC, 0);
     data.set(u64le(params.collateralAmount), 8);
@@ -3576,16 +3502,16 @@ export class KaminoPrivateClient {
     const outerWritable = new Set<string>(params.outerWritablePubkeys ?? []);
     outerWritable.add(escSrcAta);
     outerWritable.add(escDstAta);
-    if (liqTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.reserveLiquidityMint);
-    if (collTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.reserveCollateralMint);
+    if (liqTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.liquidity.mint);
+    if (collTok === TOKEN_2022_PROGRAM_ID) outerWritable.add(params.reserveAccounts.collateral.mint);
 
     const accounts: AccountMeta[] = [
       { pubkey: escrow.address, isSigner: false, isWritable: false }, // owner (readonly CPI signer!)
       { pubkey: params.reserveAccounts.lendingMarket, isSigner: false, isWritable: false },
       { pubkey: params.reserveAccounts.reserve, isSigner: false, isWritable: true },
       { pubkey: params.reserveAccounts.lendingMarketAuthority, isSigner: false, isWritable: false },
-      { pubkey: params.reserveAccounts.reserveLiquidityMint, isSigner: false, isWritable: false },
-      { pubkey: params.reserveAccounts.reserveCollateralMint, isSigner: false, isWritable: true },
+      { pubkey: params.reserveAccounts.liquidity.mint, isSigner: false, isWritable: false },
+      { pubkey: params.reserveAccounts.collateral.mint, isSigner: false, isWritable: true },
       { pubkey: params.reserveAccounts.reserveLiquiditySupply, isSigner: false, isWritable: true },
       { pubkey: escSrcAta, isSigner: false, isWritable: true },
       { pubkey: escDstAta, isSigner: false, isWritable: true },
@@ -3597,6 +3523,8 @@ export class KaminoPrivateClient {
       audrenProgramId: this.audrenProgramId,
       epoch: params.epoch,
       nf1: params.nf1,
+      escrowSalt: params.escrowSalt,
+      assets: [params.reserveAccounts.liquidity, params.reserveAccounts.collateral],
       targetProgramId: KaminoPrivateClient.KLEND_PROGRAM_ID,
       routerIxData: data,
       remainingAccounts: accounts,
@@ -3665,13 +3593,14 @@ export class KaminoPrivateClient {
   planPrivateLendingSupply(params: {
     epoch: number;
     nf1: Uint8Array;
+    escrowSalt: Uint8Array;
     reserveAddress: string;
     liquidityMint: string;
     collateralMint: string;
     amount: bigint;
     minCollateralOut: bigint;
   }): KaminoActionPlan {
-    const escrow = this.router.deriveEscrowAuthority(params.epoch, params.nf1).address;
+    const escrow = escrowAuthPda(this.audrenProgramId, params.epoch, params.nf1, params.escrowSalt).address;
     return {
       kind: "kamino-lending-deposit",
       executionLane: "direct-escrow-cpi",
@@ -3689,13 +3618,14 @@ export class KaminoPrivateClient {
   planPrivateLendingRedeem(params: {
     epoch: number;
     nf1: Uint8Array;
+    escrowSalt: Uint8Array;
     reserveAddress: string;
     collateralMint: string;
     liquidityMint: string;
     collateralAmount: bigint;
     minLiquidityOut: bigint;
   }): KaminoActionPlan {
-    const escrow = this.router.deriveEscrowAuthority(params.epoch, params.nf1).address;
+    const escrow = escrowAuthPda(this.audrenProgramId, params.epoch, params.nf1, params.escrowSalt).address;
     return {
       kind: "kamino-lending-withdraw",
       executionLane: "direct-escrow-cpi",

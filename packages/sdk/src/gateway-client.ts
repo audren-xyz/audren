@@ -7,7 +7,7 @@
  * `0x04`/`0x05`/`0x0D`/`0x0E`/`0x13`/`0x14` Vault/DeFi settlement, 1-TX `0x0F`/`0x11`/`0x12` Card relay, and idempotent operations.
  */
 
-import { SYSTEM_PROGRAM_ID, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT } from "./constants.js";
+import { PROTOCOL_VERSION, SYSTEM_PROGRAM_ID, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT } from "./constants.js";
 import {
   HTTP_DEFAULT_TIMEOUT_MS,
   HTTP_MAX_JSON_BYTES,
@@ -50,7 +50,8 @@ export class GatewayClientError extends Error {
 
 export interface GatewayInfo {
   protocol: "audren-gateway/v1";
-  protocolVersion: 1;
+  /** Version of the Audren program the gateway speaks (`PROTOCOL_VERSION`). */
+  protocolVersion: typeof PROTOCOL_VERSION;
   cluster: "mainnet-beta" | "devnet" | "localnet";
   programId: string;
   epoch: number;
@@ -446,6 +447,13 @@ function normalizeOperationStatus(raw: unknown, operationId: string): GatewayOpe
 function normalizeInfo(raw: unknown): GatewayInfo {
   if (!isRecord(raw)) throw malformed("info body is not an object");
   if (raw.protocol !== "audren-gateway/v1") throw malformed("protocol is not audren-gateway/v1");
+  if (raw.protocolVersion !== PROTOCOL_VERSION) {
+    throw new GatewayClientError(
+      502,
+      "GATEWAY_PROTOCOL_VERSION",
+      `This gateway does not support Audren protocol version ${PROTOCOL_VERSION}, which this app uses. Nothing was sent. Choose another gateway, or ask its operator to update it.`,
+    );
+  }
   if (!GATEWAY_CLUSTERS.includes(raw.cluster as (typeof GATEWAY_CLUSTERS)[number])) throw malformed("cluster");
   for (const field of ["programId", "maspPoolPda", "poolConfigPda", "feePayer"] as const) {
     if (!isPubkeyString(raw[field])) throw malformed(`${field} is not a Solana address`);

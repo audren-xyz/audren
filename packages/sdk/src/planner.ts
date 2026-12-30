@@ -186,7 +186,7 @@ export class ContactChannelBook {
 }
 
 // =============================================================================
-// 3. Actionable On-Chain AudrenError Translation (`7101..=7149`)
+// 3. Actionable On-Chain AudrenError Translation (`7101..=7151`)
 // =============================================================================
 
 const AUDREN_ERROR_CODES: ReadonlySet<number> = new Set(Object.values(AUDREN_ERROR));
@@ -214,7 +214,7 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.BadMagic: return "Unexpected on-chain account header magic.";
     case AUDREN_ERROR.EpochFull: return "Current epoch reached 889,192,448 notes — switch to the next epoch.";
     case AUDREN_ERROR.BadHistory: return "Your proof snapshot fell behind the 168-append RootHistory window — retry against CheckpointRing or refresh state.";
-    case AUDREN_ERROR.DoubleSpend: return "This private note was already spent (nullifier present in Depth-30 IMT shard).";
+    case AUDREN_ERROR.DoubleSpend: return "This private note was already spent.";
     case AUDREN_ERROR.BadNote: return "Note commitment or KoalaBear digest validation failed.";
     case AUDREN_ERROR.BadAmount: return "Amount is zero, below minimum deposit, or does not balance.";
     case AUDREN_ERROR.BadRecipient: return "Invalid recipient account or ATA owner mismatch.";
@@ -235,12 +235,12 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.EpochMismatch: return "Account epoch does not match the instruction epoch.";
     case AUDREN_ERROR.BadLeafPage: return "Sequential LeafPage account missing or mismatched — initialize the next LeafPage and retry.";
     case AUDREN_ERROR.CardReplay: return "Spending Card tap index was already used, expired, or signature failed verification.";
-    case AUDREN_ERROR.TicketExpired: return "Proof or Heavy-DeFi Ticket expired (validUntilSlot / expirySlot passed) — regenerate a fresh proof for spends, or settle an expired 2-TX Heavy-DeFi Ticket in timeout-refund mode (mode=1) to re-shield funds.";
-    case AUDREN_ERROR.Unauthorized: return "Signer is not authorized for this governance or guardian action.";
+    case AUDREN_ERROR.TicketExpired: return "Proof or Heavy-DeFi Ticket expired (validUntilSlot / expirySlot passed) — regenerate a fresh proof for spends, or refund an expired swap ticket (ixSettleDefiEscrow without a route) to return its funds to the vault.";
+    case AUDREN_ERROR.Unauthorized: return "Not authorized: the signer may not do this governance action, or the cancel key is not the one of this swap ticket.";
     case AUDREN_ERROR.PoolPaused: return "Pool is currently paused (under Soft Pause, full public exits with zero private change stay open within the mint's withdrawal cap).";
     case AUDREN_ERROR.TimelockNotReady: return "Governance timelock delay has not elapsed yet.";
     case AUDREN_ERROR.SuiteDisabled: return "Unsupported or disabled proof suite — use zero-conjecture SUITE_1IN_UNION (1) or SUITE_2IN_UNION (3).";
-    case AUDREN_ERROR.BadImtWitness: return "Depth-30 IMT shard witness is stale — fetch fresh shard state and resubmit without re-proving!";
+    case AUDREN_ERROR.BadImtWitness: return "More than 32 other payments landed in this nullifier shard since the witness was made. Sync, build a new witness with ledger.imt.buildWitness, and send the same proof again; nothing was spent.";
     case AUDREN_ERROR.BadMemoPage: return "CompactMemoPage or CiphertextPage ID mismatch — refresh PoolConfig active page IDs.";
     case AUDREN_ERROR.CardReclaimTooEarly: return "Spending Card inactivity timeout has not elapsed yet; use instant 576 B cold-seed reclaim (mode=0) instead.";
     case AUDREN_ERROR.TimelockExpired: return "Governance timelock 24-hour execution grace window has expired; re-schedule.";
@@ -249,6 +249,8 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.BadCheckpoint: return "Target forest sequence was not found in CheckpointRing — refresh wallet state and retry.";
     case AUDREN_ERROR.MissingDepositAttester: return "This asset vault requires its configured deposit attester signature.";
     case AUDREN_ERROR.ProofStateMismatch: return "Resumable ProofState PDA expired, mismatched, or does not match the proof buffer.";
+    case AUDREN_ERROR.DirectoryEntryFinal: return "This Solana address already has other receiving keys, or switched them off for good. Its keys cannot be changed: use another Solana address, or give senders your long address (audpq1…).";
+    case AUDREN_ERROR.NullifierQueueFull: return "32 spent notes of this nullifier shard are waiting to be written into its tree. Send the instructions of buildFoldInstructions first, then send the same proof again; nothing was spent.";
     default: return typeof codeOrMessage === "string" ? codeOrMessage : `Audren program error ${code}`;
   }
 }

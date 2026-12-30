@@ -7,16 +7,19 @@ import {
   AudrenLedgerState,
   AudrenWallet,
   CH_DIR_INIT_TO_RESP,
+  COMPACT_MEMO_CAP,
   ContactChannel,
   DEFAULT_PROGRAM_ID,
+  IMT_SHARDS,
   ImtClient,
   ImtShardClient,
   MEMO_FLAG,
-  SYSTEM_PROGRAM_ID,
+  POOL_CFG_AUTH_MEMO_COUNT_OFF,
   clearVerifiedLedgerPageCache,
-  deriveAssetId,
+  deriveNativeSolAssetId,
   digestFromSeed,
   getVerifiedLedgerPageCacheStats,
+  imtShardOf,
   imtShardPda,
   leafPagePda,
   memoPagePda,
@@ -31,11 +34,11 @@ import {
   u32le,
   utf8,
   verifyAudrenDisclosure,
-  verifyImtNonMembershipBytes,
+  verifyImtUnspent,
 } from "../dist/index.js";
-import { buildMockLedgerAccounts } from "./mock-ledger.mjs";
+import { buildMockLedgerAccounts, mockImtShard } from "./mock-ledger.mjs";
 
-const SOL = deriveAssetId(SYSTEM_PROGRAM_ID);
+const SOL = deriveNativeSolAssetId();
 const wallet = (fill) => AudrenWallet.fromSeed(new Uint8Array(32).fill(fill));
 const nullifier = (label, i, shard) => {
   const nf = sha256Slices(utf8(`nf|${label}|`), u32le(i));
@@ -60,17 +63,18 @@ function deposits(owner, count, from = 0) {
 test("nullifier tree: a shard an attacker fills on purpose rebuilds as fast as any other, with the same root and witnesses", () => {
   const nfs = Array.from({ length: 40 }, (_, i) => nullifier("mixed", i, i % 3 === 0 ? undefined : 7));
   const oneByOne = new ImtClient();
-  for (const nf of nfs) oneByOne.insert(nf);
+  for (const nf of nfs) oneByOne.claim(nf);
   const built = ImtClient.fromNullifiers(nfs);
   const absent = nullifier("absent", 1, 7);
-  for (let s = 0; s < 256; s++) {
+  for (let s = 0; s < IMT_SHARDS; s++) {
     assert.deepEqual(built.shards[s].leaves, oneByOne.shards[s].leaves);
     assert.deepEqual(built.shards[s].root(), oneByOne.shards[s].root());
   }
   assert.deepEqual(built.buildWitness(absent), oneByOne.buildWitness(absent));
-  assert.equal(verifyImtNonMembershipBytes(built.shards[7].root(), built.shards[7].nextIdx(), absent, built.buildWitness(absent)), true);
-  // Inserting after a bulk build continues the same tree.
-  assert.deepEqual(built.buildWitnessAndInsert(absent), oneByOne.buildWitnessAndInsert(absent));
+  assert.equal(verifyImtUnspent(built.snapshotFor([absent])[0], absent, built.buildWitness(absent)), true);
+  // Spending after a bulk build continues the same tree.
+  built.claim(absent);
+  oneByOne.claim(absent);
   assert.deepEqual(built.shards[7].root(), oneByOne.shards[7].root());
   assert.throws(() => ImtShardClient.fromNullifiers([absent, absent]), /already present/);
   assert.throws(() => ImtShardClient.fromNullifiers([new Uint8Array(32)]), /already present/);
@@ -146,7 +150,7 @@ test("syncFromRpc: a pool that grows during every read neither fails the sync no
     leaves.push(mail.cm, d.leaves[0]);
     sent.push({ globalPos: pos, mail: mail.mail1166 });
     memos.push({ ...d.memos[0], globalPos: pos + 1 });
-    nullifiers.push(nullifier("late", v), nullifier("late-same-shard", v, nullifiers[0][0]));
+    nullifiers.push(nullifier("late", v), nullifier("late-same-shard", v, imtShardOf(nullifiers[0])));
     versions.push(buildMockLedgerAccounts({ leaves: leaves.slice(), memos: memos.slice(), mails: sent.slice(), nullifiers: nullifiers.slice() }));
   }
 
@@ -169,9 +173,8 @@ test("syncFromRpc: a pool that grows during every read neither fails the sync no
   assert.deepEqual(cold.memos, expected.memos);
   assert.deepEqual(cold.mails, expected.mails);
   assert.deepEqual(cold.spentNullifiers, expected.spentNullifiers);
-  const grownShard = nullifiers[0][0];
-  assert.equal(cold.imtShards.get(grownShard).nextIdx, cold.imt.shards[grownShard].nextIdx());
-  assert.deepEqual(cold.imtShards.get(grownShard).root, cold.imt.shards[grownShard].root());
+  const grownShard = imtShardOf(nullifiers[0]);
+  assert.deepEqual(cold.imt.shards[grownShard].root(), ImtClient.fromNullifiers(cold.spentNullifiers).shards[grownShard].root(), "the spends that were read, not the later ones");
 
   // A warm sync over the same kind of stream keeps its completed pages and does not read them again.
   const later = versions.slice(5);
@@ -201,18 +204,22 @@ test("syncFromRpc: pages older than the pool, a wrong page or a wrong spend hist
   const opts = { usePageCache: false };
   assert.equal((await AudrenLedgerState.syncFromRpc(serve({}), opts)).leaves.length, 300);
   await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.leaf1]: older.accounts.get(key.leaf1) }), opts), /Leaf count/);
-  await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.memo2]: older.accounts.get(key.memo2) }), opts), /authMemoCount/);
+  await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.memo2]: older.accounts.get(key.memo2) }), opts), /counts 300 memos, but the pages hold 290/);
   await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.nf0]: older.accounts.get(key.nf0) }), opts), /Nullifier count/);
-  // A shard that claims more spends than the nullifier pages show, or another root, is not explained by later spends.
-  const shard = (patch) => {
-    const acc = now.accounts.get(key.shard1);
-    const data = acc.data.slice();
-    patch(data, new DataView(data.buffer));
-    return { ...acc, data };
-  };
-  await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.shard1]: shard((_, dv) => dv.setUint32(16, 3, true)) }), opts), /on-chain verification mismatch/);
-  await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.shard1]: shard((b) => { b[40] ^= 1; }) }), opts), /on-chain verification mismatch/);
-  await assert.rejects(AudrenLedgerState.syncFromRpc(serve({ [key.shard1]: shard((_, dv) => dv.setUint32(16, 1, true)) }), opts), /on-chain verification mismatch/);
+  // A shard whose spends are fewer or others than the nullifier pages show is not explained by later spends.
+  const shard = (data) => serve({ [key.shard1]: { ...now.accounts.get(key.shard1), data } });
+  const others = [nullifier("other", 1, 1), nullifier("other", 2, 1)];
+  for (const data of [mockImtShard(1, []), mockImtShard(1, others.slice(0, 1)), mockImtShard(1, others), mockImtShard(1, others, { folded: 0 })]) {
+    await assert.rejects(AudrenLedgerState.syncFromRpc(shard(data), opts), /on-chain verification mismatch/);
+  }
+  const contradicting = now.accounts.get(key.shard1).data.slice();
+  contradicting[40] ^= 1;
+  await assert.rejects(AudrenLedgerState.syncFromRpc(shard(contradicting), opts), /contradict each other/);
+  // Later spends in the shard, folded or not, are no reason to refuse.
+  for (const folded of [1, 2, 3]) {
+    const later = await AudrenLedgerState.syncFromRpc(shard(mockImtShard(1, [nullifiers[1], ...others], { folded })), opts);
+    assert.equal(later.imt.contains(nullifiers[1]), true);
+  }
 });
 
 test("syncFromRpc: a failed read keeps verified pages when the pool moved or the RPC failed, and drops them when they are the fault", async () => {
@@ -270,6 +277,7 @@ test("syncLedgerFromGateway: a gateway that announces more pages than one sync m
   const { poolData, cfgData } = buildMockLedgerAccounts({ leaves: [] });
   const huge = cfgData.slice();
   new DataView(huge.buffer).setUint32(160, 40_000, true);
+  new DataView(huge.buffer).setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, 40_000 * COMPACT_MEMO_CAP, true);
   const b64 = (u8) => Buffer.from(u8).toString("base64");
   let calls = 0;
   const gateway = {

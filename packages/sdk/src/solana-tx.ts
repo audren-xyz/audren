@@ -9,10 +9,12 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
+  ASSET_KIND,
   ASSET_VAULT_SIZE,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
   DEFAULT_PROGRAM_ID,
+  MAGIC,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
@@ -34,7 +36,6 @@ import {
   bytesEqual,
   concatBytes,
   createProgramAddress,
-  deriveAssetId,
   findProgramAddress,
   isFeePayerSignature,
   isPubkeyString,
@@ -44,6 +45,7 @@ import {
   u32le,
   u64le,
   utf8,
+  type AssetRef,
 } from "./pda.js";
 import {
   deriveMetaplexMetadataPda,
@@ -55,6 +57,7 @@ import {
   type ParsedMintInfo,
   type TokenDescriptor,
 } from "./tokens.js";
+import { parseAssetVault, type ParsedAssetVault } from "./trees.js";
 import { describeTransactionError } from "./tx-error.js";
 
 export const SOLANA_TX_V1_PREFIX = 0x81;
@@ -797,10 +800,12 @@ export function computeProofUploadPlan(params: {
   const hasSetup = params.hasSetupIxs ?? false;
 
   // Compute exact `0x09 WriteProofChunk` message overhead from the real V1/V2 compiler
-  // (4 unique keys: authority, proofBuf, systemProgram, programId; 14-byte 0x09 header; default priority fee + CU + loadedData config).
+  // (4 unique keys: authority, proofBuf, systemProgram, programId; 14-byte 0x09 header). Without `uploadConfig` there is
+  // room for every setting a transaction can have, so a chunk fits whichever of them the caller uses.
   const uploadConfig: V1TransactionConfig = params.uploadConfig ?? {
     computeUnitLimit: 100_000,
     priorityFeeLamports: 1_000n,
+    heapSize: 262_144,
   };
   const probeAuthority = base58Encode(new Uint8Array(32).fill(0x11));
   const probeProofBuf = base58Encode(new Uint8Array(32).fill(0x22));
@@ -1102,8 +1107,8 @@ export interface DiscoveredWalletAssets {
   partialTokens: boolean;
 }
 
-export interface DiscoveredPoolMint {
-  mint: string;
+/** A token with a vault in the pool. `mint`, `decimals` and `attempt` are the ones its asset id is made of. */
+export interface DiscoveredPoolMint extends Required<AssetRef> {
   tokenProgram: string;
   vaultAta: string;
 }
@@ -1774,9 +1779,8 @@ export class SolanaRpcClient {
   }
 
   /**
-   * Discovers ALL registered `AssetVault` accounts (`AUDRVLT1`) on-chain for `epoch` via `getProgramAccounts`
-   * (with `dataSize = ASSET_VAULT_SIZE (288 B)` + memcmp magic `"AUDRVLT1"`), returning every dynamic Native SOL, Classic SPL,
-   * and Token-2022 mint registered in the pool — ZERO hardcoded mint list and ZERO off-chain indexer!
+   * Finds every token that has an `AssetVault` in `epoch`, straight from the program's accounts: no list of mints and
+   * no indexer. Native SOL is left out, since every pool has it.
    */
   async discoverPoolMints(
     programId: string = DEFAULT_PROGRAM_ID,
@@ -1794,7 +1798,7 @@ export class SolanaRpcClient {
             commitment: "confirmed",
             filters: [
               { dataSize: ASSET_VAULT_SIZE },
-              { memcmp: { offset: 0, bytes: base58Encode(utf8("AUDRVLT1")) } },
+              { memcmp: { offset: 0, bytes: base58Encode(utf8(MAGIC.VAULT)) } },
               ...(range ? [range] : []),
             ],
           },
@@ -1812,17 +1816,16 @@ export class SolanaRpcClient {
     for (const item of r) {
       // An RPC can return any bytes: keep only accounts the program owns, at the vault PDA of the mint they name.
       if (item?.account?.owner !== programId || !Array.isArray(item.account.data)) continue;
-      const raw = base64ToBytes(item.account.data[0], ASSET_VAULT_SIZE);
-      if (raw.length !== ASSET_VAULT_SIZE) continue;
-      const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-      if (dv.getUint32(8, true) !== epoch) continue;
-      const assetKind = raw[20];
-      if (assetKind === 0) continue; // Native SOL already covered
-      const mint = base58Encode(raw.subarray(32, 64));
-      if (item.pubkey !== assetVaultPda(programId, epoch, deriveAssetId(mint)).address) continue;
-      const tokenProgram = base58Encode(raw.subarray(64, 96));
-      const vaultAta = base58Encode(raw.subarray(96, 128));
-      poolAccounts.push({ mint, tokenProgram, vaultAta });
+      let vault: ParsedAssetVault;
+      try {
+        vault = parseAssetVault(base64ToBytes(item.account.data[0], ASSET_VAULT_SIZE));
+      } catch {
+        continue;
+      }
+      if (vault.epoch !== epoch || vault.assetKind === ASSET_KIND.NATIVE_SOL) continue;
+      if (item.pubkey !== assetVaultPda(programId, epoch, vault.assetId).address) continue;
+      const { mintKey: mint, decimals, attempt, tokProgKey: tokenProgram, canonVaultKey: vaultAta } = vault;
+      poolAccounts.push({ mint, decimals, attempt, tokenProgram, vaultAta });
       seen.add(mint);
       if (tokenProgram === SPL_TOKEN_PROGRAM_ID) classicSplSet.add(mint);
     }

@@ -1,6 +1,6 @@
 /**
- * Mode 1 Portable Payment Receipt (`audren-receipt/v2`) &
- * Mode 3 Post-Quantum ZK Threshold Balance Proof (`audren-balance-proof/v2`).
+ * Mode 1 Portable Payment Receipt (`audren-receipt/v3`) &
+ * Mode 3 Post-Quantum ZK Threshold Balance Proof (`audren-balance-proof/v3`).
  *
  * Matches `crates/audren-client/src/disclosure.rs` byte-for-byte!
  */
@@ -9,6 +9,8 @@ import {
   ADDRESS_PAYLOAD_VERSION,
   DEFAULT_PROGRAM_ID,
   HRP_TX_VIEW,
+  IMT_RING,
+  IMT_SHARDS,
   INV_REF_LEN,
   LEAF_PAGE_CAP,
   LEAF_PAGE_HDR,
@@ -24,6 +26,7 @@ import {
   WSOL_MINT,
   type ProofSuiteId,
 } from "./constants.js";
+import { isNotCreated } from "./internal.js";
 import {
   decodeBech32m,
   decodeCompactAddress,
@@ -41,14 +44,17 @@ import {
   isPubkeyString,
   isTxSignature,
   parseU64Decimal,
+  imtShardOf,
   imtShardPda,
   leafPagePda,
   maspPoolPda,
   pubkeyBytes,
   sha256Slices,
-  stealthDirPda,
+  u32le,
   U64_MAX,
   utf8,
+  type AssetRef,
+  type ClusterRef,
 } from "./pda.js";
 import {
   assetIdToBytes,
@@ -58,9 +64,11 @@ import {
   type AssetIdKb,
   type DigestKb,
 } from "./poseidon2.js";
+import { lookupReceivingKeys, ReceivingKeysError } from "./directory.js";
 import { remoteErrorText } from "./http.js";
 import type { AudrenWasmProver } from "./prover-entry.js";
 import {
+  IMT_INIT_ROOT,
   assetMintProblem,
   assetVaultAddresses,
   buildFullBasePos,
@@ -68,14 +76,13 @@ import {
   parseAssetVaultAccounts,
   parseImtShard,
   parseMaspPool,
-  parseStealthDir,
   readAssetVaults,
-  verifyImtNonMembershipBytes,
-  type AssetVaultMint,
+  verifyImtUnspent,
   type AudrenInputWitness,
   type AudrenLedgerState,
   type GmaRpcAccountReader,
   type ImtClient,
+  type ImtShardSnapshot,
   type ParsedAssetVault,
 } from "./trees.js";
 import { decodeInvRefUtf8, normalizeInvRef } from "./xwing.js";
@@ -87,7 +94,7 @@ import {
   shortMintLabel,
 } from "./tokens.js";
 
-export const PAYMENT_RECEIPT_VERSION = "audren-receipt/v2" as const;
+export const PAYMENT_RECEIPT_VERSION = "audren-receipt/v3" as const;
 export const SELECTIVE_DISCLOSURE_BUNDLE_VERSION = "audren-disclosure-bundle/v1" as const;
 export const MAX_DISCLOSURE_BUNDLE_RECEIPTS = 256;
 export const PROOF_ENVELOPE_VERSION = "audren-proof-envelope/v2" as const;
@@ -104,6 +111,10 @@ export interface PaymentReceiptEnvelope {
   epoch: number;
   globalPos: number;
   mint: string;
+  /** Decimals of the mint. They are part of the asset id, and so of the commitment: a receipt cannot misstate them. */
+  decimals: number;
+  /** `AssetVault.attempt` of the token: 0 unless another mint had its asset id first. */
+  attempt: number;
   assetIdHex: string;
   amountAtomic: string;
   ownerPkHex: string;
@@ -119,7 +130,8 @@ export function createPaymentReceipt(params: {
   programId?: string;
   epoch?: number;
   globalPos: number;
-  mint: string;
+  /** The token of the note (`NATIVE_SOL_ASSET` for SOL). */
+  asset: AssetRef;
   amount: bigint;
   ownerPk: DigestKb;
   rho: DigestKb;
@@ -128,7 +140,8 @@ export function createPaymentReceipt(params: {
   nowMs?: number;
 }): PaymentReceiptEnvelope {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const assetId = deriveAssetId(params.mint);
+  const { mint, decimals, attempt = 0 } = params.asset;
+  const assetId = deriveAssetId(mint, decimals, attempt);
   const cm = hashNoteU64(params.ownerPk, params.rho, params.amount, assetId);
   const normInv = params.invRef !== undefined ? normalizeInvRef(params.invRef) : undefined;
   return {
@@ -137,7 +150,9 @@ export function createPaymentReceipt(params: {
     programId: pid,
     epoch: params.epoch ?? 0,
     globalPos: params.globalPos,
-    mint: params.mint,
+    mint,
+    decimals,
+    attempt,
     assetIdHex: bytesToHex(assetIdToBytes(assetId)),
     amountAtomic: params.amount.toString(),
     ownerPkHex: bytesToHex(digestToBytes(params.ownerPk)),
@@ -156,6 +171,8 @@ const RECEIPT_KEYS: ReadonlySet<string> = new Set([
   "epoch",
   "globalPos",
   "mint",
+  "decimals",
+  "attempt",
   "assetIdHex",
   "amountAtomic",
   "ownerPkHex",
@@ -209,6 +226,8 @@ function checkReceiptPreimage(
   if (
     !isU32(receipt.epoch) ||
     !isU32(receipt.globalPos) ||
+    !isU32(receipt.decimals) ||
+    !isU32(receipt.attempt) ||
     receipt.cluster.length > 32 ||
     (receipt.createdAtMs !== undefined && (typeof receipt.createdAtMs !== "number" || !Number.isFinite(receipt.createdAtMs))) ||
     (receipt.txSignature !== undefined && !isTxSignature(receipt.txSignature)) ||
@@ -236,9 +255,9 @@ function checkReceiptPreimage(
     const pk = digestFromBytes(hexToBytes(receipt.ownerPkHex));
     const rho = digestFromBytes(hexToBytes(receipt.rhoHex));
     if (!pk || !rho) return { ok: false, reason: "Invalid KoalaBear digest" };
-    const assetId = deriveAssetId(receipt.mint);
+    const assetId = deriveAssetId(receipt.mint, receipt.decimals, receipt.attempt);
     if (bytesToHex(assetIdToBytes(assetId)) !== receipt.assetIdHex.toLowerCase()) {
-      return { ok: false, reason: "Asset ID does not match mint" };
+      return { ok: false, reason: "Asset ID does not match the mint and its decimals" };
     }
     cmBytes = digestToBytes(hashNoteU64(pk, rho, amount, assetId));
   } catch (err) {
@@ -257,7 +276,7 @@ function checkReceiptPreimage(
  * nothing, so the result is `ok: false`.
  *
  * `trust.assetVaults` is required too: the commitment names the token only by a 62-bit id, and the
- * on-chain `AssetVault` of the receipt's mint (`readAssetVaults`) is what shows that the note holds
+ * on-chain `AssetVault` of the receipt's token (`readAssetVaults`) is what shows that the note holds
  * that mint and not a worthless one with the same id. `verifyPaymentReceiptOnChain` reads all of this itself.
  *
  * `invRefHex`, `txSignature` and `createdAtMs` are sender-supplied annotations. They are not part of
@@ -268,12 +287,12 @@ export function verifyPaymentReceipt(
   trust: ReceiptExpectations & {
     ledger?: AudrenLedgerState;
     onChainLeafCm?: Uint8Array;
-    assetVaults?: readonly AssetVaultMint[];
+    assetVaults?: readonly ParsedAssetVault[];
   },
 ): { ok: boolean; survivedSpend: boolean; reason?: string } {
   const anchored = checkReceiptAnchor(receipt, trust);
   if (!anchored.ok) return anchored;
-  const problem = assetMintProblem(trust.assetVaults, receipt.epoch, receipt.mint);
+  const problem = assetMintProblem(trust.assetVaults, receipt.epoch, receipt);
   return problem ? { ok: false, survivedSpend: false, reason: problem } : anchored;
 }
 
@@ -312,7 +331,7 @@ function checkReceiptAnchor(
 // Proves 1 specific payment on Solana without showing the balance; names the vault's `ownerPk`
 // =============================================================================
 
-const TX_VIEW_BASE_LEN = 114;
+const TX_VIEW_BASE_LEN = 116;
 
 function clusterToCode(cluster: string): number {
   const norm = cluster.trim().toLowerCase();
@@ -331,9 +350,9 @@ function codeToCluster(code: number): string | null {
 
 /**
  * Encode a Mode 1 `PaymentReceiptEnvelope` into a compact, pasteable BIP-350 Bech32m
- * **Scoped Single-Transaction View Key (`audtx1…`)** (195 to 366 characters, depending on the optional fields).
+ * **Scoped Single-Transaction View Key (`audtx1…`)** (198 to 369 characters, depending on the optional fields).
  *
- * Security boundary: contains ONLY `(cluster, epoch, globalPos, amount, mint, ownerPk, rho, [invRef, txSignature, programId])`
+ * Security boundary: contains ONLY `(cluster, epoch, globalPos, amount, mint, decimals, attempt, ownerPk, rho, [invRef, txSignature, programId])`
  * — NEVER `spendSk` and NEVER `nk`. An auditor with `audtx1…` can verify this exact single payment directly against
  * Solana's `LeafPage` PDA. It does not learn the balance, the vault's private payments, or when the note is spent.
  *
@@ -342,7 +361,7 @@ function codeToCluster(code: number): string | null {
  */
 export function encodeTxViewKey(receipt: PaymentReceiptEnvelope): string {
   if (!receipt || receipt.version !== PAYMENT_RECEIPT_VERSION) {
-    throw new RangeError("Expected a valid PaymentReceiptEnvelope (audren-receipt/v2)");
+    throw new RangeError("Expected a valid PaymentReceiptEnvelope (audren-receipt/v3)");
   }
   if (!isU32(receipt.epoch)) {
     throw new RangeError("epoch must be a uint32");
@@ -354,7 +373,8 @@ export function encodeTxViewKey(receipt: PaymentReceiptEnvelope): string {
   if (amount <= 0n || amount > U64_MAX) {
     throw new RangeError("amountAtomic must be within 1..=u64::MAX");
   }
-  const mintBytes = receipt.mint === SYSTEM_PROGRAM_ID ? new Uint8Array(32) : pubkeyBytes(receipt.mint);
+  const mintBytes = pubkeyBytes(receipt.mint);
+  deriveAssetId(mintBytes, receipt.decimals, receipt.attempt); // Throws when the token is not a possible one.
   const ownerBytes = hexToBytes(receipt.ownerPkHex);
   const rhoBytes = hexToBytes(receipt.rhoHex);
   if (ownerBytes.length !== 32 || !digestFromBytes(ownerBytes)) {
@@ -400,8 +420,10 @@ export function encodeTxViewKey(receipt: PaymentReceiptEnvelope): string {
   dv.setUint32(6, receipt.globalPos >>> 0, true);
   dv.setBigUint64(10, amount, true);
   buf.set(mintBytes, 18);
-  buf.set(ownerBytes, 50);
-  buf.set(rhoBytes, 82);
+  buf[50] = receipt.decimals;
+  buf[51] = receipt.attempt;
+  buf.set(ownerBytes, 52);
+  buf.set(rhoBytes, 84);
   let off = TX_VIEW_BASE_LEN;
   if (invBytes) {
     buf.set(invBytes, off);
@@ -462,8 +484,10 @@ export function decodeTxViewKey(keyOrUrl: string): PaymentReceiptEnvelope | null
   if (amount <= 0n) return null;
 
   const mintBytes = p.subarray(18, 50);
-  const ownerBytes = p.subarray(50, 82);
-  const rhoBytes = p.subarray(82, 114);
+  const decimals = p[50];
+  const attempt = p[51];
+  const ownerBytes = p.subarray(52, 84);
+  const rhoBytes = p.subarray(84, 116);
   const ownerPk = digestFromBytes(ownerBytes);
   const rho = digestFromBytes(rhoBytes);
   if (!ownerPk || !rho) return null;
@@ -487,9 +511,13 @@ export function decodeTxViewKey(keyOrUrl: string): PaymentReceiptEnvelope | null
     if (programId === DEFAULT_PROGRAM_ID) return null; // Non-canonical: HAS_CUSTOM_PID set for DEFAULT_PROGRAM_ID
   }
 
-  const isSol = mintBytes.every((b) => b === 0);
-  const mint = isSol ? SYSTEM_PROGRAM_ID : base58Encode(mintBytes);
-  const assetId = deriveAssetId(mintBytes);
+  const mint = base58Encode(mintBytes);
+  let assetId: AssetIdKb;
+  try {
+    assetId = deriveAssetId(mintBytes, decimals, attempt);
+  } catch {
+    return null;
+  }
   const cm = hashNoteU64(ownerPk, rho, amount, assetId);
 
   return {
@@ -499,6 +527,8 @@ export function decodeTxViewKey(keyOrUrl: string): PaymentReceiptEnvelope | null
     epoch,
     globalPos,
     mint,
+    decimals,
+    attempt,
     assetIdHex: bytesToHex(assetIdToBytes(assetId)),
     amountAtomic: amount.toString(),
     ownerPkHex: bytesToHex(ownerBytes),
@@ -521,10 +551,8 @@ export interface OnChainReceiptVerification {
   isNativeSol?: boolean;
   isWrappedSol?: boolean;
   symbol?: string;
-  /** Native SOL, WSOL or a registry token whose on-chain mint agrees with the registry. `false` for unverified custom mints. */
+  /** Native SOL, WSOL or a registry token. `false` for unverified custom mints. */
   verifiedToken?: boolean;
-  /** `false` when Solana RPC mint metadata could not be fetched (never guesses 6 decimals!). */
-  metadataAvailable?: boolean;
   metadataWarning?: string;
   decimals?: number;
   formattedAmount?: string;
@@ -537,41 +565,24 @@ export interface OnChainReceiptVerification {
 }
 
 /**
- * The owner key behind a recipient, and its encryption key where the address or its `StealthDir` entry states one.
- * `needEncryptionKey` also looks up the entry an `aud1…` address points to, and fails when that cannot be read.
+ * The owner key behind a recipient, and its encryption key unless a bare `ownerPk` was given. An address is resolved with
+ * `lookupReceivingKeys`, so keys an RPC invented are refused.
  *
  * @internal
  */
 export async function resolveExpectedRecipient(
   expectedRecipientAddress: string,
-  programId: string,
+  scope: { cluster: ClusterRef; programId: string; commitment: string },
   rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
-  commitment: string,
-  needEncryptionKey = false,
 ): Promise<{ ok: true; ownerPkHex: string; xwingPk?: Uint8Array } | { ok: false; error: string }> {
   const trimmed = expectedRecipientAddress.trim();
-  const full = decodeFullAddress(trimmed);
-  if (full) return { ok: true, ownerPkHex: bytesToHex(full.spendPk), xwingPk: full.xwingPk };
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return { ok: true, ownerPkHex: trimmed.toLowerCase() };
-  const compact = decodeCompactAddress(trimmed);
-  if (compact && !needEncryptionKey) return { ok: true, ownerPkHex: bytesToHex(compact.spendPk) };
-  if (!compact && !isPubkeyString(trimmed)) {
-    return { ok: false, error: "Expected recipient must be an aud1…, audpq1…, registered Solana address, or 64-hex ownerPk" };
-  }
-  const solanaAddress = compact ? base58Encode(compact.kemId) : trimmed;
+  if (HEX64.test(trimmed)) return { ok: true, ownerPkHex: trimmed.toLowerCase() };
   try {
-    const dirAcc = await rpc.getAccountInfo(stealthDirPda(programId, solanaAddress).address, commitment);
-    if (!dirAcc || dirAcc.owner !== programId) {
-      return { ok: false, error: `No registered Audren StealthDir found for Solana address ${solanaAddress}` };
-    }
-    const dir = parseStealthDir(dirAcc.data);
-    const ownerPkHex = bytesToHex(digestToBytes(dir.ownerPk));
-    if (compact && bytesToHex(compact.spendPk) !== ownerPkHex) {
-      return { ok: false, error: `The Audren StealthDir of Solana address ${solanaAddress} now names another vault than this aud1… address` };
-    }
-    return { ok: true, ownerPkHex, xwingPk: dir.xwingPk };
+    const { ownerPk, xwingPk } = await lookupReceivingKeys(trimmed, rpc, scope);
+    return { ok: true, ownerPkHex: bytesToHex(digestToBytes(ownerPk)), xwingPk };
   } catch (err) {
-    return { ok: false, error: `Could not read the Audren StealthDir of Solana address ${solanaAddress}: ${remoteErrorText(err)}` };
+    if (err instanceof ReceivingKeysError) return { ok: false, error: err.message };
+    return { ok: false, error: `Could not look up the expected recipient: ${remoteErrorText(err)}` };
   }
 }
 
@@ -579,106 +590,44 @@ interface ResolvedMintDisplayMeta {
   isNativeSol: boolean;
   isWrappedSol: boolean;
   symbol: string;
-  decimals?: number;
+  decimals: number;
   verifiedToken: boolean;
-  metadataAvailable: boolean;
   metadataWarning?: string;
 }
 
-function formatAuditAmount(atomic: bigint, decimals: number | undefined): string {
-  if (decimals === undefined) {
-    return `${atomic.toString()} atomic units`;
-  }
-  // Full precision (zero fractional truncation in audit reports!)
+/** Full precision: an audit report never cuts off digits. */
+function formatAuditAmount(atomic: bigint, decimals: number): string {
   return formatTokenAmount(atomic, decimals, decimals);
 }
 
+/** How to show the token of a receipt that was verified. Its decimals are proven; only a name may come from the RPC. */
 async function resolveMintDisplayMeta(
-  mint: string,
+  { mint, decimals }: AssetRef,
   cluster: string,
   rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
   commitment: string,
 ): Promise<ResolvedMintDisplayMeta> {
-  if (mint === SYSTEM_PROGRAM_ID) {
-    return {
-      isNativeSol: true,
-      isWrappedSol: false,
-      symbol: "SOL",
-      decimals: 9,
-      verifiedToken: true,
-      metadataAvailable: true,
-    };
-  }
-  if (mint === WSOL_MINT) {
-    return {
-      isNativeSol: false,
-      isWrappedSol: true,
-      symbol: "WSOL",
-      decimals: 9,
-      verifiedToken: true,
-      metadataAvailable: true,
-    };
-  }
-  const wk = lookupWellKnownToken(mint, cluster === "devnet" ? "devnet" : "mainnet-beta");
-  const isTrustedRegistry = Boolean(wk?.verified);
-  let onChainDecimals: number | undefined;
-  let onChainTokenProgram: string | undefined;
+  const known = { isNativeSol: mint === SYSTEM_PROGRAM_ID, isWrappedSol: mint === WSOL_MINT, decimals };
+  if (known.isNativeSol) return { ...known, symbol: "SOL", verifiedToken: true };
+  if (known.isWrappedSol) return { ...known, symbol: "WSOL", verifiedToken: true };
+  const registry = cluster === "devnet" ? "devnet" : "mainnet-beta";
+  const wk = lookupWellKnownToken(mint, registry);
+  if (wk?.verified) return { ...known, symbol: wk.symbol, verifiedToken: true };
+
   let embeddedSymbol: string | undefined;
   try {
     const acc = await rpc.getAccountInfo(mint, commitment);
-    if (acc && acc.data.length >= 82) {
-      const parsed = parseMintAccountData(mint, acc.owner, acc.data);
-      onChainDecimals = parsed.decimals;
-      onChainTokenProgram = acc.owner;
-      embeddedSymbol = parsed.embeddedSymbol;
-    }
+    embeddedSymbol = acc ? parseMintAccountData(mint, acc.owner, acc.data).embeddedSymbol : undefined;
   } catch {
-    // Do NOT silently guess decimals when RPC lookup fails!
+    // Without a name the token is shown by its mint.
   }
-
-  if (isTrustedRegistry && wk) {
-    // A mint's decimals and token program never change, so an answer that differs from the registry is a wrong answer.
-    const agrees =
-      onChainDecimals === undefined || (onChainDecimals === wk.decimals && onChainTokenProgram === wk.tokenProgram);
-    return {
-      isNativeSol: false,
-      isWrappedSol: false,
-      symbol: wk.symbol,
-      decimals: wk.decimals,
-      verifiedToken: agrees,
-      metadataAvailable: true,
-      ...(agrees
-        ? {}
-        : {
-            metadataWarning:
-              `The RPC describes ${wk.symbol} (${mint}) with other decimals or another token program than the token registry. ` +
-              "The amount shown uses the registry's decimals; check it against another RPC before you rely on it.",
-          }),
-    };
-  }
-
-  if (onChainDecimals !== undefined) {
-    return {
-      isNativeSol: false,
-      isWrappedSol: false,
-      symbol: resolveTokenLabel({ mint, cluster: cluster === "devnet" ? "devnet" : "mainnet-beta", embeddedSymbol }).symbol,
-      decimals: onChainDecimals,
-      verifiedToken: false,
-      metadataAvailable: true,
-      metadataWarning: embeddedSymbol
-        ? `Unverified token metadata ("${embeddedSymbol}") — confirm the full mint address (${mint}) before trusting this symbol.`
-        : `Unverified custom token — confirm the full mint address (${mint}).`,
-    };
-  }
-
   return {
-    isNativeSol: false,
-    isWrappedSol: false,
-    symbol: shortMintLabel(mint),
-    decimals: undefined,
+    ...known,
+    symbol: resolveTokenLabel({ mint, cluster: registry, embeddedSymbol }).symbol,
     verifiedToken: false,
-    metadataAvailable: false,
-    metadataWarning: `Token metadata/decimals unavailable from Solana RPC for mint ${mint} — displaying raw atomic units.`,
+    metadataWarning: embeddedSymbol
+      ? `Unverified token metadata ("${embeddedSymbol}") — confirm the full mint address (${mint}) before trusting this symbol.`
+      : `Unverified custom token — confirm the full mint address (${mint}).`,
   };
 }
 
@@ -821,13 +770,17 @@ export async function verifyPaymentReceiptOnChain(
   }
 
   const [assetVaults, meta, recipientRes] = await Promise.all([
-    readAssetVaults(rpc, { programId: expectedProgramId, epoch: receipt.epoch, mints: [receipt.mint], commitment }),
-    resolveMintDisplayMeta(receipt.mint, receipt.cluster, rpc, commitment),
+    readAssetVaults(rpc, { programId: expectedProgramId, epoch: receipt.epoch, assets: [receipt], commitment }),
+    resolveMintDisplayMeta(receipt, receipt.cluster, rpc, commitment),
     recipientChecked
-      ? resolveExpectedRecipient(opts!.expectedRecipientAddress!, expectedProgramId, rpc, commitment)
+      ? resolveExpectedRecipient(
+          opts!.expectedRecipientAddress!,
+          { cluster: receipt.cluster, programId: expectedProgramId, commitment },
+          rpc,
+        )
       : Promise.resolve(null),
   ]);
-  const mintProblem = assetMintProblem(assetVaults, receipt.epoch, receipt.mint);
+  const mintProblem = assetMintProblem(assetVaults, receipt.epoch, receipt);
   if (mintProblem) {
     return {
       ok: false,
@@ -885,7 +838,6 @@ export async function verifyPaymentReceiptOnChain(
     isWrappedSol: meta.isWrappedSol,
     symbol: meta.symbol,
     verifiedToken: meta.verifiedToken,
-    metadataAvailable: meta.metadataAvailable,
     ...(meta.metadataWarning ? { metadataWarning: meta.metadataWarning } : {}),
     decimals: meta.decimals,
     formattedAmount: formatAuditAmount(BigInt(receipt.amountAtomic), meta.decimals),
@@ -911,9 +863,8 @@ export interface OnChainBundleVerification extends SelectiveDisclosureBundleVeri
     isWrappedSol: boolean;
     symbol: string;
     verifiedToken: boolean;
-    metadataAvailable: boolean;
     metadataWarning?: string;
-    decimals?: number;
+    decimals: number;
     formattedAmount: string;
     invRefUtf8?: string;
   }>;
@@ -923,9 +874,8 @@ export interface OnChainBundleVerification extends SelectiveDisclosureBundleVeri
     isWrappedSol: boolean;
     symbol: string;
     verifiedToken: boolean;
-    metadataAvailable: boolean;
     metadataWarning?: string;
-    decimals?: number;
+    decimals: number;
     totalAtomic: bigint;
     formattedTotal: string;
   }>;
@@ -991,12 +941,7 @@ export async function verifySelectiveDisclosureBundleOnChain(
 
   let expectedRecipientOwnerPkHex: string | undefined;
   if (recipientChecked && opts?.expectedRecipientAddress) {
-    const resolved = await resolveExpectedRecipient(
-      opts.expectedRecipientAddress,
-      programId,
-      rpc,
-      commitment,
-    );
+    const resolved = await resolveExpectedRecipient(opts.expectedRecipientAddress, { cluster, programId, commitment }, rpc);
     if (!resolved.ok) {
       return fail(resolved.error, undefined, { recipientMatches: false, recipientCheckError: resolved.error });
     }
@@ -1064,18 +1009,18 @@ export async function verifySelectiveDisclosureBundleOnChain(
 
   const assetVaults: ParsedAssetVault[] = [];
   for (const epoch of new Set(bundle.receipts.map((r) => r.epoch))) {
-    const mints = bundle.receipts.filter((r) => r.epoch === epoch).map((r) => r.mint);
-    assetVaults.push(...(await readAssetVaults(rpc, { programId, epoch, mints, commitment })));
+    const assets = bundle.receipts.filter((r) => r.epoch === epoch);
+    assetVaults.push(...(await readAssetVaults(rpc, { programId, epoch, assets, commitment })));
   }
   for (let i = 0; i < bundle.receipts.length; i++) {
-    const problem = assetMintProblem(assetVaults, bundle.receipts[i].epoch, bundle.receipts[i].mint);
+    const problem = assetMintProblem(assetVaults, bundle.receipts[i].epoch, bundle.receipts[i]);
     if (problem) return fail(`${problem} (receipt #${i})`, i);
   }
 
   // Resolve display metadata for every unique mint in the bundle
-  const uniqueMints = Array.from(new Set(bundle.receipts.map((r) => r.mint)));
+  const assetByMint = new Map(bundle.receipts.map((r) => [r.mint, r]));
   const metaEntries = await Promise.all(
-    uniqueMints.map(async (m) => [m, await resolveMintDisplayMeta(m, cluster, rpc, commitment)] as const),
+    Array.from(assetByMint, async ([m, asset]) => [m, await resolveMintDisplayMeta(asset, cluster, rpc, commitment)] as const),
   );
   const metaByMint = new Map(metaEntries);
 
@@ -1103,7 +1048,6 @@ export async function verifySelectiveDisclosureBundleOnChain(
       isWrappedSol: meta.isWrappedSol,
       symbol: meta.symbol,
       verifiedToken: meta.verifiedToken,
-      metadataAvailable: meta.metadataAvailable,
       ...(meta.metadataWarning ? { metadataWarning: meta.metadataWarning } : {}),
       decimals: meta.decimals,
       formattedAmount: formatAuditAmount(BigInt(r.amountAtomic), meta.decimals),
@@ -1119,7 +1063,6 @@ export async function verifySelectiveDisclosureBundleOnChain(
       isWrappedSol: meta.isWrappedSol,
       symbol: meta.symbol,
       verifiedToken: meta.verifiedToken,
-      metadataAvailable: meta.metadataAvailable,
       ...(meta.metadataWarning ? { metadataWarning: meta.metadataWarning } : {}),
       decimals: meta.decimals,
       totalAtomic,
@@ -1184,14 +1127,14 @@ export function createSelectiveDisclosureBundle(params: {
 /**
  * Verifies every receipt of a bundle against a ledger the caller synced and verified from Solana.
  * `trust.ledger` is required: without it no receipt has an on-chain anchor and the result is `ok: false`.
- * So is `trust.assetVaults`, the on-chain vaults of the receipts' mints (`readAssetVaults`); see `verifyPaymentReceipt`.
+ * So is `trust.assetVaults`, the on-chain vaults of the receipts' tokens (`readAssetVaults`); see `verifyPaymentReceipt`.
  * The bundle `label` and each receipt's `invRefHex` / `txSignature` are sender-supplied text, not verified.
  */
 export function verifySelectiveDisclosureBundle(
   bundle: SelectiveDisclosureBundle,
   trust: {
     ledger?: AudrenLedgerState;
-    assetVaults?: readonly AssetVaultMint[];
+    assetVaults?: readonly ParsedAssetVault[];
     expectedCluster?: string;
     expectedProgramId?: string;
     expectedMint?: string;
@@ -1288,12 +1231,6 @@ function checkBundle(
 // Mode 3: Post-Quantum ZK Threshold Balance Proof (`0` Solana TXs!)
 // =============================================================================
 
-export interface ImtShardSnapshot {
-  shardId: number;
-  nextIdx: number;
-  root: Uint8Array; // 32 B
-}
-
 /**
  * The pool and the nullifier shards of a proof's notes as of ONE moment, `slot`. All of it must come from one read
  * (`fetchFinalizedPoolSnapshot`) or one synced ledger: with a shard from before a spend and a pool from after it, a spent
@@ -1307,37 +1244,54 @@ export interface PermissionSnapshot {
   imtShards: ImtShardSnapshot[];
 }
 
+/** Binds every listed shard: id, tree size, root, and the nullifiers that are spent but not in the tree yet. */
 export function computeImtRootsDigest(shards: readonly ImtShardSnapshot[]): Uint8Array {
-  const sorted = shards.slice().sort((a, b) => a.shardId - b.shardId);
-  const buf = new Uint8Array(sorted.length * 37);
-  const dv = new DataView(buf.buffer);
-  for (let i = 0; i < sorted.length; i++) {
-    const off = i * 37;
-    buf[off] = sorted[i].shardId & 0xff;
-    dv.setUint32(off + 1, sorted[i].nextIdx >>> 0, true);
-    buf.set(sorted[i].root, off + 5);
-  }
-  return sha256Slices(utf8("AUDR-IMT-SNAP|"), buf);
+  const parts = shards
+    .slice()
+    .sort((a, b) => a.shardId - b.shardId)
+    .flatMap(({ shardId, nextIdx, root, pending }) => [
+      new Uint8Array([shardId]),
+      u32le(nextIdx),
+      root,
+      new Uint8Array([Math.min(pending.length, 255)]), // A shard has at most 32: a longer list gets a count no real shard has.
+      ...pending,
+    ]);
+  return sha256Slices(utf8("AUDR-IMT-SNAP|"), ...parts);
 }
 
+/** Compares every field as it is: a digest over them would first shorten ids and counters to the width it stores. */
 export function permissionSnapshotsEqual(a: PermissionSnapshot, b: PermissionSnapshot): boolean {
-  if (
-    a.slot !== b.slot ||
-    a.epoch !== b.epoch ||
-    a.forestSeq !== b.forestSeq ||
-    !bytesEqual(a.forestHash, b.forestHash) ||
-    a.imtShards.length !== b.imtShards.length
-  ) {
-    return false;
+  const byId = (shards: readonly ImtShardSnapshot[]) => shards.slice().sort((x, y) => x.shardId - y.shardId);
+  const others = byId(b.imtShards);
+  return (
+    a.slot === b.slot &&
+    a.epoch === b.epoch &&
+    a.forestSeq === b.forestSeq &&
+    bytesEqual(a.forestHash, b.forestHash) &&
+    a.imtShards.length === others.length &&
+    byId(a.imtShards).every(
+      ({ shardId, nextIdx, root, pending }, i) =>
+        shardId === others[i].shardId &&
+        nextIdx === others[i].nextIdx &&
+        bytesEqual(root, others[i].root) &&
+        pending.length === others[i].pending.length &&
+        pending.every((nf, k) => bytesEqual(nf, others[i].pending[k])),
+    )
+  );
+}
+
+/** @internal Copies shards from outside, or returns `null` when one is not well-formed. */
+export function readImtShardSnapshots(presented: unknown): ImtShardSnapshot[] | null {
+  if (!Array.isArray(presented) || presented.length > IMT_SHARDS) return null;
+  const out: ImtShardSnapshot[] = [];
+  for (const shard of presented) {
+    const { shardId, nextIdx, root, pending } = (shard ?? {}) as Partial<ImtShardSnapshot>;
+    if (!isU32(shardId) || shardId >= IMT_SHARDS || !isU32(nextIdx) || !isByteArray(root, 32)) return null;
+    if (!Array.isArray(pending) || pending.length > IMT_RING || !pending.every((nf) => isByteArray(nf, 32))) return null;
+    if (out.some((s) => s.shardId === shardId)) return null;
+    out.push({ shardId, nextIdx, root: new Uint8Array(root), pending: pending.map((nf) => new Uint8Array(nf)) });
   }
-  const sa = a.imtShards.slice().sort((x, y) => x.shardId - y.shardId);
-  const sb = b.imtShards.slice().sort((x, y) => x.shardId - y.shardId);
-  for (let i = 0; i < sa.length; i++) {
-    if (sa[i].shardId !== sb[i].shardId || sa[i].nextIdx !== sb[i].nextIdx || !bytesEqual(sa[i].root, sb[i].root)) {
-      return false;
-    }
-  }
-  return true;
+  return out;
 }
 
 export interface ImtNonMembershipProof {
@@ -1402,24 +1356,19 @@ export function generateMode3ThresholdProof(params: {
     seed: params.seed,
   });
 
-  const s1 = proved.nf1[0];
-  const imtProof1: ImtNonMembershipProof = {
-    shardId: s1,
-    nextIdx: params.imt.shards[s1].nextIdx(),
-    witnessBytes: params.imt.buildWitness(proved.nf1),
-  };
+  const unspentProof = (nf: Uint8Array): ImtNonMembershipProof => ({
+    shardId: imtShardOf(nf),
+    nextIdx: params.imt.shardFor(nf).nextIdx(),
+    witnessBytes: params.imt.buildWitness(nf),
+  });
+  const imtProof1 = unspentProof(proved.nf1);
 
   let nf2: Uint8Array | undefined;
   let imtProof2: ImtNonMembershipProof | undefined;
   if (hasIn2) {
     if (bytesEqual(proved.nf2, proved.nf1)) throw new Error("Duplicate nullifiers in 2-in Mode 3 proof");
     nf2 = proved.nf2;
-    const s2 = nf2[0];
-    imtProof2 = {
-      shardId: s2,
-      nextIdx: params.imt.shards[s2].nextIdx(),
-      witnessBytes: params.imt.buildWitness(nf2),
-    };
+    imtProof2 = unspentProof(nf2);
   }
 
   return {
@@ -1451,8 +1400,8 @@ export function generateMode3ThresholdProof(params: {
 export interface Mode3Expectations {
   /** Program the holdings must be in (the caller's, never the proof's). */
   programId: string;
-  /** Mint the holdings must be denominated in (`SYSTEM_PROGRAM_ID` for native SOL). */
-  mint: string;
+  /** Token the holdings must be in (`NATIVE_SOL_ASSET` for SOL). */
+  asset: AssetRef;
   /** Smallest threshold the verifier accepts; the proof's threshold must be at least this. */
   minThreshold: bigint;
   /** 32-byte verifier identity the proof must be addressed to. */
@@ -1516,7 +1465,7 @@ function readThresholdProof(presented: ThresholdBalanceProof): ThresholdBalanceP
  * IMT shard root(s), `expected` terms the verifier chose, and `currentSlot` from the Solana clock the
  * verifier read itself (a proof whose `expiresAtSlot` has passed is rejected).
  *
- * `assetVaults` must hold the on-chain `AssetVault` of `expected.mint` (`readAssetVaults`, or the `mints` option of
+ * `assetVaults` must hold the on-chain `AssetVault` of `expected.asset` (`readAssetVaults`, or the `assets` option of
  * `fetchFinalizedPoolSnapshot`). The proof names its token only by a 62-bit id; the vault shows which mint that is.
  *
  * `ok` means that the notes were unspent at `snapshotSlot`. How old a snapshot you accept is yours to decide here;
@@ -1530,7 +1479,7 @@ export function verifyMode3ThresholdProof(params: {
   forestBasePos: Uint32Array;
   snapshot: PermissionSnapshot;
   currentSlot: bigint;
-  assetVaults: readonly AssetVaultMint[];
+  assetVaults: readonly ParsedAssetVault[];
   expected: Mode3Expectations;
 }): { ok: boolean; reason?: string; scopeId?: number; snapshotSlot?: bigint } {
   const { forestRoots, forestBasePos, snapshot, currentSlot, expected } = params;
@@ -1543,14 +1492,14 @@ export function verifyMode3ThresholdProof(params: {
   if (tbp.programId !== expected.programId) return { ok: false, reason: "Proof is for a different program" };
   let expectedAsset: AssetIdKb;
   try {
-    expectedAsset = deriveAssetId(expected.mint);
+    expectedAsset = deriveAssetId(expected.asset.mint, expected.asset.decimals, expected.asset.attempt);
   } catch {
-    return { ok: false, reason: "Expected mint is not a valid address" };
+    return { ok: false, reason: "Expected asset is not a valid mint with its decimals" };
   }
   if (tbp.assetId[0] !== expectedAsset[0] || tbp.assetId[1] !== expectedAsset[1]) {
     return { ok: false, reason: "Proof is for a different asset" };
   }
-  const mintProblem = assetMintProblem(params.assetVaults, tbp.epoch, expected.mint);
+  const mintProblem = assetMintProblem(params.assetVaults, tbp.epoch, expected.asset);
   if (mintProblem) return { ok: false, reason: mintProblem };
   if (typeof expected.minThreshold !== "bigint") {
     return { ok: false, reason: "Thresholds must be bigint values" };
@@ -1597,30 +1546,20 @@ export function verifyMode3ThresholdProof(params: {
     return { ok: false, reason: "SmallWood+GKR Mode 3 verification failed" };
   }
 
-  const s1 = tbp.nf1[0];
-  const snap1 = snapshot.imtShards.find((s) => s.shardId === s1);
-  if (
-    !snap1 ||
-    tbp.imtProof1.shardId !== s1 ||
-    snap1.nextIdx !== tbp.imtProof1.nextIdx ||
-    !verifyImtNonMembershipBytes(snap1.root, snap1.nextIdx, tbp.nf1, tbp.imtProof1.witnessBytes)
-  ) {
+  const isUnspent = (nf: Uint8Array, proof: ImtNonMembershipProof | undefined): boolean => {
+    const shard = snapshot.imtShards.find((s) => s.shardId === imtShardOf(nf));
+    return (
+      shard !== undefined &&
+      proof?.shardId === shard.shardId &&
+      proof.nextIdx === shard.nextIdx &&
+      verifyImtUnspent(shard, nf, proof.witnessBytes)
+    );
+  };
+  if (!isUnspent(tbp.nf1, tbp.imtProof1)) {
     return { ok: false, reason: "Input note #1 nullifier is spent or IMT shard witness invalid" };
   }
-
-  if (tbp.nf2 !== undefined) {
-    const p2 = tbp.imtProof2;
-    const s2 = tbp.nf2[0];
-    const snap2 = snapshot.imtShards.find((s) => s.shardId === s2);
-    if (
-      !p2 ||
-      !snap2 ||
-      p2.shardId !== s2 ||
-      snap2.nextIdx !== p2.nextIdx ||
-      !verifyImtNonMembershipBytes(snap2.root, snap2.nextIdx, tbp.nf2, p2.witnessBytes)
-    ) {
-      return { ok: false, reason: "Input note #2 nullifier is spent or IMT shard witness invalid" };
-    }
+  if (tbp.nf2 !== undefined && !isUnspent(tbp.nf2, tbp.imtProof2)) {
+    return { ok: false, reason: "Input note #2 nullifier is spent or IMT shard witness invalid" };
   }
   return { ok: true, scopeId: tbp.scopeId, snapshotSlot: snapshot.slot };
 }
@@ -1663,7 +1602,7 @@ export interface FinalizedMaspSnapshot {
   forestBasePos: Uint32Array;
   forestHash: Uint8Array;
   imtShards: ImtShardSnapshot[];
-  /** The on-chain vaults behind the asset ids of the `mints` asked for. */
+  /** The on-chain vaults behind the `assets` asked for. */
   assetVaults: ParsedAssetVault[];
   slot?: bigint;
   unixTimestamp?: number;
@@ -1677,7 +1616,7 @@ const MAX_ACCOUNTS_PER_READ = 100;
 const MAX_SNAPSHOT_ATTEMPTS = 5;
 
 /**
- * Reads the pool, the clock, the nullifier shards `shardIds` and the vaults of `mints` as they were at ONE moment.
+ * Reads the pool, the clock, the nullifier shards `shardIds` and the vaults of `assets` as they were at ONE moment.
  *
  * Solana answers one `getMultipleAccounts` call from one state, and up to 98 shards and vaults fit in one. When more are
  * asked for, every call also reads the pool: each spend changes the pool's spend counter, so calls that return the same
@@ -1691,7 +1630,7 @@ export async function fetchFinalizedPoolSnapshot(
     epoch?: number;
     shardIds?: readonly number[];
     /** Tokens whose `AssetVault` to read, for `verifyMode3ThresholdProof` and `verifyPresentation`. */
-    mints?: readonly string[];
+    assets?: readonly AssetRef[];
     commitment?: string;
     requireOnChainClock?: boolean;
   },
@@ -1711,7 +1650,7 @@ export async function fetchFinalizedPoolSnapshot(
   const fixed = [pda, SYSVAR_CLOCK_ID];
   const rest = [
     ...shardIds.map((s) => imtShardPda(pid, epoch, s).address),
-    ...assetVaultAddresses(pid, epoch, opts?.mints ?? []),
+    ...assetVaultAddresses(pid, epoch, opts?.assets ?? []),
   ];
   const perRead = MAX_ACCOUNTS_PER_READ - fixed.length;
   const batches: string[][] = [];
@@ -1753,11 +1692,15 @@ export async function fetchFinalizedPoolSnapshot(
   const imtShards: ImtShardSnapshot[] = [];
   for (let i = 0; i < shardIds.length; i++) {
     const sAcc = shardAccs[i];
-    if (sAcc && sAcc.owner === pid) {
-      const parsed = parseImtShard(sAcc.data);
-      if (parsed.epoch !== epoch || parsed.shard !== shardIds[i]) throw new Error(`ImtShard #${shardIds[i]} epoch/id mismatch`);
-      imtShards.push({ shardId: parsed.shard, nextIdx: parsed.nextIdx, root: parsed.root });
+    // The first spend in a shard creates its account. Until then nothing in it is spent (anybody can send SOL to the address).
+    if (isNotCreated(sAcc)) {
+      imtShards.push({ shardId: shardIds[i], nextIdx: 1, root: IMT_INIT_ROOT.slice(), pending: [] });
+      continue;
     }
+    if (sAcc.owner !== pid) throw new Error(`ImtShard #${shardIds[i]} is not an Audren account on this RPC`);
+    const parsed = parseImtShard(sAcc.data);
+    if (parsed.epoch !== epoch || parsed.shard !== shardIds[i]) throw new Error(`ImtShard #${shardIds[i]} epoch/id mismatch`);
+    imtShards.push({ shardId: parsed.shardId, nextIdx: parsed.nextIdx, root: parsed.root, pending: parsed.pending });
   }
 
   let slot: bigint | undefined;

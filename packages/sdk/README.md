@@ -1,24 +1,52 @@
-# `@audren-xyz/sdk` (`v1.26.0`)
+# `@audren-xyz/sdk` (`v2.0.0`)
 
-Official **optional** TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 1`) — an open, neutral protocol for **private payments on Solana**. Developers never have to use this SDK or any Gateway; the on-chain program, published Anchor/Codama IDLs, and wire specification are always directly callable.
+TypeScript SDK for [Audren](https://audren.xyz), private payments on Solana. It runs in Node 22+ and in browsers, makes its proofs on the user's own device, and needs nothing but a Solana RPC: no account, no indexer, no gateway.
 
-- **One-Call Seed-Only Portfolio Recovery (`recoverWalletPortfolio`):** Recovers a user's Audren portfolio from ONLY a 32-byte seed + standard Solana RPC (zero Gateway or indexer required) — Shielded Vault balances and incoming Contact Channels, **active Spending Cards** across assets, custom `inactivitySlots`, and custom reclaim destinations within the scanned nonce window (0..255 by default, paginated via `startCardNonce`/`maxCardNonce`, matched locally with 3 per-nonce SHA-256 hashes + 1 per `(card, nonce)`, cold reclaim from the seed, tombstone-aware `findNextUnusedCardNonce`), **outbound Bearer Claim Links** funded via bearer-key `SelfBackup` memos, **open/expired 2-TX DeFi Escrow Tickets (`AUDRTKT1`)** matched 100% locally via `gPA` (zero spent nullifiers sent to RPC), and, given the Solana wallet that registered it (`ownerPubkey`), the verified `aud1…` short address (`status: "matched" | "mismatched" | "none" | "unavailable"` — where `"unavailable"` indicates an RPC lookup failure rather than absence). Outgoing Contact Channels are recovered per recipient via `recoverOutgoingContactChannel(..., { cluster })` (`sendStealthXwingSeedRecoverable(..., { cluster, minChannelIndex })`), and optional Gateway page loading (`syncLedgerFromGateway(..., { rpc })`) verifies leaf and nullifier pages against the roots your own RPC returns and covered memo/ciphertext history prefixes against rolling SHA-256 chain heads in `PoolConfig`.
-- **Zero-Conjecture Shielded Vault & Local Proving:** Multi-asset private savings and transfers across Native SOL, Classic SPL, and compatible Token-2022 (`TransferFeeConfig`, `MetadataPointer`, `TokenMetadata`, `GroupPointer`, `TokenGroup`, `GroupMemberPointer`, `TokenGroupMember`) using the bundled `637 KiB` (`652.6 KB`) browser/Node WASM prover (zero proving key, zero proximity-gap conjecture), optional user-set on-chain `validUntilSlot` proof expiry, seed-recoverable outbound Bearer Claim Links, and Multi-TX Selective Disclosure Bundles:
-  - `SUITE_1IN_UNION` (`1`): 1-in/2-out zero-conjecture union bound (`~15.1 KB`, single-TX verify)
-  - `SUITE_2IN_UNION` (`3`): 2-in/2-out zero-conjecture payment, merge, and Mode 3 sum proof (`~18.3 KB`, 2-stage resumable verification via `ProofState` PDA with 100% rent refund)
-- **Direct Solana RPC Sync (No Indexer) & `CheckpointRing` Support:** Reconstructs pool commitments, spent nullifiers, active checkpoints, and wallet balances purely via `getMultipleAccounts` from a 32-byte recovery seed or watch-only viewing key. After a large burst of deposits, a proof still verifies only if its exact snapshot is in the 6-entry `CheckpointRing`; otherwise it must be re-proved.
-- **3-Tier Key Hierarchy, Scoped TX View Keys (`audtx1…`) & Encrypted Invoice Refs:** Least-privilege selective disclosure from one transaction (`encodeTxViewKey` / `decodeTxViewKey` / `verifyPaymentReceiptOnChain` via direct Solana RPC reads with default `DEFAULT_PROGRAM_ID` pinning, no balance or other private payment exposed; the key does name the vault's `ownerPk`) and Multi-TX Audit Bundles (`verifySelectiveDisclosureBundleOnChain`), up to optional continuous watch-only `FullViewingKey` (`audfvk1…`, deposits, change, incoming payments + spentness as claimed by the key holder, without spend capability; swap outputs and refunds are unauthenticated hints that are not counted in the balance) and merchant `IncomingViewingKey` (`audivk1…`, incoming detection + 88-bit encrypted `invRef` at `$0` extra rent), all verified through one front door (`verifyAudrenDisclosure`, zero Gateway required) — paired with cold `spendSk`, Hybrid post-quantum `X-Wing` (`1,166 B`), and rotatable `55 B` Contact Channels.
-- **Everyday Spending Cards & 1-TX Atomic Swap Re-Shield:** 1,024-tap disposable cards settling in a single Solana transaction across SOL, SPL, and compatible Token-2022 (`0x0F CardPay`, `0x12 CardSwap` with optional `CARD_FLAGS.RE_SHIELD = 0x04` via `computeCardSwapReshieldDst` + `ixCardSwap({ reShield })` to deposit swap proceeds directly into `MaspPool` in 1 TX), with deterministic `576 B` cold-seed reclaim.
-- **Composable Private DeFi Escrows, 1-TX Inbound DeFi Deposits & Optional Protocol Adapters:** One-time per-swap escrows (`0x05` & `0x0D`/`0x0E` + pre-prove `checkDefiSettlementTxFit`) compatible with any readonly-authority Solana program, **`0x03 DepositMasp` with `DEP_FLAGS.HAS_DEFI_DST = 0x04`** (`deriveDefiEphemeral` + `ixDepositMasp({ defiDst })`, mutually exclusive only with `DEP_FLAGS.HAS_SB55 = 0x01`, composable with `HAS_XWING = 0x02`) for single-transaction variable-output DeFi-to-MASP deposits recoverable from cold seed, plus seed-recoverable 2-step disposable signer composition (`deriveDefiBurnerSigner`, `planEphemeralSignerDefi`) for mutable-signer Anchor programs—with ephemeral cold recovery, partial-fill re-shielding, executable `AudrenSwapRouter` adapters + `'auto'` ranked fallback across **Jupiter**, **bloXroute (Blox)**, **Titan**, **DFlow**, **OKX**, **Bedrock**, and `customAdapters`, plus optional `KaminoPrivateClient` (`KLend` Direct Escrow CPI + `refreshReserve` + `KVault` planning metadata) and `JupiterLendPrivateClient` (`Earn` instruction validation & 2-step sweep planning) reference helpers.
-- **Zero-TX Proof Permissions (`audren-permission/v2`):** `WalletPermissionController` + `PermissionProofVerifier` separating snapshot time, proof expiration, and permission duration across all 10 modes with zero Solana transactions per disclosure. The verifier states its own terms (`registerGrant(grant, expected)`), accepts only requests it issued, compares the token's full mint with its on-chain vault, and judges proof expiry against the current slot it read itself. A verdict's `useKeys` make single use hold across several verifiers and restarts.
-- **Untrusted Gateways, RPCs and APIs by default:** `AudrenGatewayClient.quote` enforces a fee ceiling (`GatewayFeeError`, `evaluateGatewayFee`), settlement is decided from chain evidence (`findNullifiersOnChain`, `reconcilePendingOperations`), Gateway leaf and nullifier pages are verified against `MaspPool` and `ImtShard` roots from your own RPC while covered memo and ciphertext history prefixes verify against rolling SHA-256 chain heads in `PoolConfig` (mutable active pages and any uncovered records are fetched directly from your RPC, stale-snapshot floors block rollbacks, a dishonest RPC supplying both anchors and pages can still present a stale or forked view, providers can refuse service, and commitments cannot force a sender to encrypt a usable memo), every remote response is read under a deadline and a size ceiling (`fetchBounded`), and token labels that imitate a listed token are replaced by the mint address (`resolveTokenLabel`). See [`docs/INTEGRATION_GUIDE.md` §7b](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#7b-using-a-gateway-without-trusting-it).
-- **Portable Bearer Claim Links (`audb1…`):** Shareable private claim links for Native SOL, Classic SPL, and compatible Token-2022 assets.
+```bash
+npm install @audren-xyz/sdk@2.0.0
+```
 
-Upgrading from `1.25.0`: [what to change](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#10-upgrading-from-1250).
+```ts
+import { AudrenWallet, SolanaRpcClient, formatTokenAmount, recoverWalletPortfolio } from "@audren-xyz/sdk";
 
-## Entrypoints
+const rpc = new SolanaRpcClient(process.env.RPC_URL ?? "https://api.mainnet-beta.solana.com");
 
-- `@audren-xyz/sdk` — Wallet recovery, 3-tier viewing keys, Contact Channels, Spending Cards, all 22 instruction builders (`0x01..=0x16`), `AudrenGatewayClient`, dynamic token discovery, DeFi adapters, and Proof Permissions
-- `@audren-xyz/sdk/prover` — Integrity-verified `audren_prover.wasm` local prover and verifier
-- `@audren-xyz/sdk/worker` — Non-blocking Web Worker prover client
-- `@audren-xyz/sdk/idl` — Embedded Codama `v1.8.0` and Anchor `v0.31+` IDLs
+// 32 random bytes are the whole wallet. Whoever has them can spend, so store them encrypted.
+const wallet = AudrenWallet.generate();
+console.log("Pay me privately at", wallet.fullAddress());
+
+// Everything a seed owns, read from the chain.
+const { vault, warnings } = await recoverWalletPortfolio(wallet, rpc);
+for (const { symbol, mint, totalAtomic, decimals } of vault.balancesByAsset) {
+  console.log(symbol ?? mint ?? "unknown token", decimals === undefined ? totalAtomic : formatTokenAmount(totalAtomic, decimals));
+}
+for (const warning of warnings) console.warn(warning);
+```
+
+## What do you want to do?
+
+Each link leads to finished functions that you can copy:
+
+| | |
+|---|---|
+| Move tokens into a private wallet | [Section 2](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#2-put-tokens-into-a-private-wallet) |
+| Pay somebody privately, withdraw | [Section 3](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#3-pay-a-person-privately) |
+| Get paid, run a shop, recover a wallet | [Section 4](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#4-get-paid-read-balances-recover-everything) |
+| Everyday payments without proofs; links that hold money | [Section 5](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#5-spending-cards-and-claim-links) |
+| Swap, or use another Solana program, privately | [Section 6](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#6-swap-or-use-another-solana-program-privately) |
+| Let somebody else pay the network fee | [Section 7](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#7-let-a-gateway-send-for-you), and [how not to trust them](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#7b-using-a-gateway-without-trusting-it) |
+| Prove a payment or a balance | [Section 8](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#8-show-somebody-a-payment-an-account-or-a-balance) |
+| Do it without this SDK | [Section 9](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#9-zero-sdk-raw-solana-integration-direct-rpc--published-idls) |
+
+## Entry points
+
+| Import | What for |
+|---|---|
+| `@audren-xyz/sdk` | Everything |
+| `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/worker` | Only the prover, or only its client for a web worker, for code that needs nothing else |
+| `@audren-xyz/sdk/wasm/audren_prover.wasm` | The prover itself (about 650 KB). Serve it with your app; the SDK compares it with a hash it knows before use |
+| `@audren-xyz/sdk/idl` | Codama and Anchor IDL of the program |
+
+The `ix…` functions return plain data that fits `@solana/kit` and `@solana/web3.js` ([how](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md#1-set-up)).
+
+License: Apache-2.0

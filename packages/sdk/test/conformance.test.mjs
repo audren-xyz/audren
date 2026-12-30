@@ -6,26 +6,23 @@ import { fileURLToPath } from "node:url";
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
+  AudrenWallet,
   CARD_MAX_TAPS,
   CH_DIR_INIT_TO_RESP,
   DEFAULT_PROGRAM_ID,
   EPOCH_CAPACITY,
   IMT_DEPTH,
+  IX_TAG,
+  ImtClient,
+  IncomingViewingKey,
   MERKLE_DEPTH_4ARY,
+  NATIVE_SOL_ASSET,
   PROTOCOL_VERSION,
+  RedundantForestClient,
   SPEND_FLAGS,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
-  SUPPORTED_AGGREGATORS,
-  SYSTEM_PROGRAM_ID,
   WSOL_MINT,
-  AudrenSwapRouter,
-  AudrenWallet,
-  FullViewingKey,
-  ImtClient,
-  IncomingViewingKey,
-  KaminoPrivateClient,
-  RedundantForestClient,
   assetIdToBytes,
   assetVaultPda,
   base58Decode,
@@ -36,7 +33,6 @@ import {
   chacha20Poly1305DecryptDetached,
   chacha20Poly1305EncryptDetached,
   checkpointRingPda,
-  computeCardConfigHash,
   computeForestSnapshotHash,
   computePermissionChallenge,
   computeSpendCtx,
@@ -46,12 +42,13 @@ import {
   decodeBearerLink,
   decodeCompactAddress,
   decodeFullAddress,
-  decodeFvk,
   decodeIvk,
   decodeTxViewKey,
   defiTicketPda,
   deriveAssetId,
   deriveBearerNoteKeys,
+  deriveCardSwapRand16,
+  deriveCardTapRand16,
   deriveDefiEphemeral,
   deriveNativeSolAssetId,
   digestFromSeed,
@@ -64,9 +61,8 @@ import {
   hashNoteU64,
   hashNullifier,
   hashPk,
-  deriveCardSwapRand16,
-  deriveCardTapRand16,
   hexToBytes,
+  imtShardOf,
   imtShardPda,
   leafPagePda,
   maspPoolPda,
@@ -87,13 +83,13 @@ import {
   verifyCardReclaimSig,
   verifyCardSig,
   verifyCardSwapSig,
-  verifyImtNonMembershipBytes,
   xwingDecapsulate,
   xwingDerivePublicKey,
   xwingEncapsulateDeterministic,
 } from "../dist/index.js";
 import { AudrenWasmProver } from "../dist/prover-entry.js";
 import { AUDREN_ANCHOR_IDL, AUDREN_CODAMA_IDL } from "../dist/idl.js";
+import { interopVectors } from "./interop-vectors.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -160,541 +156,366 @@ test("Official IETF draft-connolly-cfrg-xwing-kem-11 KATs (all 3 test vectors)",
   }
 });
 
-test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => {
-  assert.equal(PROTOCOL_VERSION, vectors.protocol_version);
+const alice = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.alice.master_seed_hex));
+const bob = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.bob.master_seed_hex));
+const WSOL = { mint: WSOL_MINT, decimals: 9 };
+const wsolId = deriveAssetId(WSOL.mint, WSOL.decimals);
+const rho0 = digestFromSeed("vec-rho|", utf8("0"));
+const amount0 = BigInt(vectors.poseidon2_kb.amount0);
+const nf0Bytes = digestToBytes(hashNullifier(alice.nk, rho0, 0));
+const hex = (digest) => bytesToHex(digestToBytes(digest));
+
+// Each part of the vectors has its own test, so a difference names the format that differs.
+
+test("vectors: protocol constants", () => {
+  assert.equal(vectors.protocol_version, PROTOCOL_VERSION);
   assert.equal(MERKLE_DEPTH_4ARY, vectors.merkle_depth_4ary);
   assert.equal(EPOCH_CAPACITY, vectors.epoch_capacity);
   assert.equal(IMT_DEPTH, vectors.imt_depth);
   assert.equal(CARD_MAX_TAPS, vectors.card_max_taps);
   assert.equal(DEFAULT_PROGRAM_ID, vectors.program_id);
+});
 
-  // 1. Assets
-  const solAsset = deriveNativeSolAssetId();
-  const wsolAsset = deriveAssetId(vectors.assets.wsol_mint);
-  assert.equal(bytesToHex(assetIdToBytes(solAsset)), vectors.assets.native_sol_asset_id_hex);
-  assert.equal(bytesToHex(assetIdToBytes(wsolAsset)), vectors.assets.wsol_asset_id_hex);
+test("vectors: wallet keys and the long address", () => {
+  for (const [wallet, v] of [[alice, vectors.wallets.alice], [bob, vectors.wallets.bob]]) {
+    assert.equal(hex(wallet.spendSk), v.spend_sk_hex);
+    assert.equal(hex(wallet.nk), v.nk_hex);
+    assert.equal(hex(wallet.ownerPk), v.owner_pk_hex);
+    assert.equal(hex(hashPk(wallet.spendSk, wallet.nk)), v.owner_pk_hex);
+    assert.equal(bytesToHex(wallet.selfBackupKey), v.self_backup_key_hex);
+    assert.equal(bytesToHex(wallet.xwingPk), v.xwing_pk_hex);
+    assert.ok(decodeFullAddress(wallet.fullAddress()));
+    assert.ok(decodeIvk(wallet.ivkBech32()));
+    assert.equal(IncomingViewingKey.fromBech32(wallet.ivkBech32()).toBech32(), wallet.ivkBech32());
+  }
+});
 
-  // 2. Wallets, 3-Tier Keys (`spendSk`, `nk`, `audfvk1`, `audivk1`) & Bech32m Addresses
-  const alice = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.alice.master_seed_hex));
-  const bob = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.bob.master_seed_hex));
-  assert.equal(bytesToHex(digestToBytes(alice.spendSk)), vectors.wallets.alice.spend_sk_hex);
-  assert.equal(bytesToHex(digestToBytes(alice.nk)), vectors.wallets.alice.nk_hex);
-  assert.equal(bytesToHex(digestToBytes(alice.ownerPk)), vectors.wallets.alice.owner_pk_hex);
-  assert.equal(bytesToHex(alice.selfBackupKey), vectors.wallets.alice.self_backup_key_hex);
-  assert.equal(bytesToHex(alice.xwingPk), vectors.wallets.alice.xwing_pk_hex);
-  assert.equal(bytesToHex(alice.kemId), vectors.wallets.alice.kem_id_hex);
-  assert.equal(alice.fullAddress(), vectors.wallets.alice.full_address);
-  assert.equal(alice.fvkBech32(), vectors.wallets.alice.fvk_bech32);
-  assert.equal(alice.ivkBech32(), vectors.wallets.alice.ivk_bech32);
-  assert.ok(decodeFvk(alice.fvkBech32()));
-  assert.ok(decodeIvk(alice.ivkBech32()));
-  assert.equal(FullViewingKey.fromBech32(alice.fvkBech32()).toBech32(), alice.fvkBech32());
-  assert.equal(IncomingViewingKey.fromBech32(alice.ivkBech32()).toBech32(), alice.ivkBech32());
+test("vectors: asset ids", () => {
+  assert.equal(bytesToHex(assetIdToBytes(deriveNativeSolAssetId())), vectors.assets.native_sol_asset_id_hex);
+  assert.equal(bytesToHex(assetIdToBytes(wsolId)), vectors.assets.wsol_asset_id_hex);
+});
 
-  assert.equal(bytesToHex(digestToBytes(bob.spendSk)), vectors.wallets.bob.spend_sk_hex);
-  assert.equal(bytesToHex(digestToBytes(bob.nk)), vectors.wallets.bob.nk_hex);
-  assert.equal(bytesToHex(digestToBytes(bob.ownerPk)), vectors.wallets.bob.owner_pk_hex);
-  assert.equal(bytesToHex(bob.selfBackupKey), vectors.wallets.bob.self_backup_key_hex);
-  assert.equal(bytesToHex(bob.xwingPk), vectors.wallets.bob.xwing_pk_hex);
-  assert.equal(bytesToHex(bob.kemId), vectors.wallets.bob.kem_id_hex);
-  assert.equal(bob.fvkBech32(), vectors.wallets.bob.fvk_bech32);
-  assert.equal(bob.ivkBech32(), vectors.wallets.bob.ivk_bech32);
-  const bobDirOwner = base58Decode(vectors.wallets.bob.dir_owner);
-  assert.equal(bob.compactAddress(bobDirOwner), vectors.wallets.bob.compact_address);
-  assert.equal(bob.fullAddress(), vectors.wallets.bob.full_address);
-  assert.ok(decodeCompactAddress(bob.compactAddress(bobDirOwner)));
-  assert.ok(decodeFullAddress(bob.fullAddress()));
+test("vectors: key id, addresses and viewing keys", () => {
+  for (const [wallet, v] of [[alice, vectors.wallets.alice], [bob, vectors.wallets.bob]]) {
+    assert.equal(wallet.fullAddress(), v.full_address);
+    assert.equal(wallet.ivkBech32(), v.ivk_bech32);
+    assert.equal(bytesToHex(wallet.keyId), v.key_id_hex);
+  }
+  const address = bob.compactAddress(vectors.wallets.bob.dir_owner);
+  assert.equal(address, vectors.wallets.bob.compact_address);
+  const decoded = decodeCompactAddress(address);
+  assert.deepEqual([bytesToHex(decoded.keyId), decoded.solanaOwner], [bytesToHex(bob.keyId), vectors.wallets.bob.dir_owner]);
+});
 
-  // 3. Verbatim Plonky3 Poseidon2-KoalaBear-t32 (with two-round SHA-256 tweaks & split nk!)
-  assert.equal(bytesToHex(digestToBytes(hashPk(alice.spendSk, alice.nk))), vectors.wallets.alice.owner_pk_hex);
-  const rho0 = digestFromSeed("vec-rho|", utf8("0"));
-  assert.equal(bytesToHex(digestToBytes(rho0)), vectors.poseidon2_kb.rho0_hex);
-  const amount0 = BigInt(vectors.poseidon2_kb.amount0);
-  const cm0 = hashNoteU64(alice.ownerPk, rho0, amount0, wsolAsset);
-  assert.equal(bytesToHex(digestToBytes(cm0)), vectors.poseidon2_kb.cm0_hex);
-  const nf0 = hashNullifier(alice.nk, rho0, 0);
-  const nf0Bytes = digestToBytes(nf0);
+test("vectors: Poseidon2 over KoalaBear", () => {
+  assert.equal(hex(rho0), vectors.poseidon2_kb.rho0_hex);
   assert.equal(bytesToHex(nf0Bytes), vectors.poseidon2_kb.nf0_pos0_hex);
-  const m4 = hashMerkle4ary(0, cm0, alice.ownerPk, bob.ownerPk, rho0);
-  assert.equal(bytesToHex(digestToBytes(m4)), vectors.poseidon2_kb.merkle_4ary_l0_hex);
+  const cm0 = hashNoteU64(alice.ownerPk, rho0, amount0, wsolId);
+  assert.equal(hex(cm0), vectors.poseidon2_kb.cm0_hex);
+  assert.equal(hex(hashMerkle4ary(0, cm0, alice.ownerPk, bob.ownerPk, rho0)), vectors.poseidon2_kb.merkle_4ary_l0_hex);
+});
 
-  // 4. Hybrid X-Wing (1,166 B mail) + Rotatable 55 B ContactChannel (rot_epoch = 2, 88-bit inv_ref) + IVK/FVK!
-  const invRef1 = hexToBytes(vectors.xwing_and_channels.inv_ref_hex);
-  const xw = sendStealthXwingDeterministic(
-    bob.ownerPk,
-    bob.xwingPk,
-    BigInt(vectors.xwing_and_channels.amount),
-    wsolAsset,
-    hexToBytes(vectors.xwing_and_channels.coins_hex),
-    invRef1,
+/** The first payment of the vectors and a later one on the channel it opened. */
+function contactPayments() {
+  const v = vectors.xwing_and_channels;
+  const first = sendStealthXwingDeterministic(
+    bob.ownerPk, bob.xwingPk, BigInt(v.amount), wsolId, hexToBytes(v.coins_hex), hexToBytes(v.inv_ref_hex),
   );
-  assert.equal(bytesToHex(digestToBytes(xw.rho)), vectors.xwing_and_channels.rho_hex);
-  assert.equal(bytesToHex(digestToBytes(xw.cm)), vectors.xwing_and_channels.cm_hex);
-  assert.equal(bytesToHex(xw.mail1166), vectors.xwing_and_channels.mail_1166_hex);
-  const bobIvk = bob.exportIvk();
-  const decXw = bobIvk.receiveStealthXwing(xw.mail1166, xw.cm);
-  assert.ok(decXw && decXw.note.amount === BigInt(vectors.xwing_and_channels.amount));
-  assert.equal(bytesToHex(decXw.note.invRef), vectors.xwing_and_channels.inv_ref_hex);
+  first.channel.rotate();
+  first.channel.rotate();
+  const later = first.channel.sealPaymentDeterministic(
+    CH_DIR_INIT_TO_RESP, hexToBytes(v.channel_rot2_nonce_hex), BigInt(v.channel_rot2_amount), wsolId, hexToBytes(v.channel_rot2_inv_ref_hex),
+  );
+  return { first, later };
+}
 
-  xw.channel.rotate();
-  xw.channel.rotate();
-  const invRef2 = hexToBytes(vectors.xwing_and_channels.channel_rot2_inv_ref_hex);
-  const chPay = xw.channel.sealPaymentDeterministic(
-    CH_DIR_INIT_TO_RESP,
-    hexToBytes(vectors.xwing_and_channels.channel_rot2_nonce_hex),
-    BigInt(vectors.xwing_and_channels.channel_rot2_amount),
-    wsolAsset,
-    invRef2,
+/** The deposit of the vectors with its encrypted backup. */
+const selfBackup = () =>
+  sealSelfBackupDeterministic(
+    alice.selfBackupKey, alice.ownerPk, amount0, wsolId,
+    hexToBytes(vectors.self_backup_and_defi.sb_nonce_hex), hexToBytes(vectors.self_backup_and_defi.sb_inv_ref_hex),
   );
-  assert.equal(bytesToHex(digestToBytes(chPay.rho)), vectors.xwing_and_channels.channel_rot2_rho_hex);
-  assert.equal(bytesToHex(digestToBytes(chPay.cm)), vectors.xwing_and_channels.channel_rot2_cm_hex);
-  assert.equal(bytesToHex(chPay.viewTag), vectors.xwing_and_channels.channel_rot2_vt_hex);
-  assert.equal(bytesToHex(chPay.memo55), vectors.xwing_and_channels.channel_rot2_memo55_hex);
-  const recoveredCh = decXw.channel.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, chPay.viewTag, chPay.memo55, 8, chPay.cm);
-  assert.ok(recoveredCh && recoveredCh.rotEpoch === 2 && recoveredCh.note.amount === 250_000_000n);
-  assert.equal(bytesToHex(recoveredCh.note.invRef), vectors.xwing_and_channels.channel_rot2_inv_ref_hex);
 
-  // 5. 55 B SelfBackup (incl. watch-only FullViewingKey & 88-bit inv_ref!) + 146 B Ephemeral DeFi Bundle
-  const sbInvRef = hexToBytes(vectors.self_backup_and_defi.sb_inv_ref_hex);
-  const sb = sealSelfBackupDeterministic(
-    alice.selfBackupKey,
-    alice.ownerPk,
-    amount0,
-    wsolAsset,
-    hexToBytes(vectors.self_backup_and_defi.sb_nonce_hex),
-    sbInvRef,
-  );
-  assert.equal(bytesToHex(digestToBytes(sb.rho)), vectors.self_backup_and_defi.sb_rho_hex);
-  assert.equal(bytesToHex(digestToBytes(sb.cm)), vectors.self_backup_and_defi.sb_cm_hex);
-  assert.equal(bytesToHex(sb.viewTag), vectors.self_backup_and_defi.sb_vt_hex);
-  assert.equal(bytesToHex(sb.backup55), vectors.self_backup_and_defi.sb_memo55_hex);
-  const aliceFvk = alice.exportFvk();
-  const decSbRo = aliceFvk.openSelfBackup(sb.viewTag, sb.backup55, sb.cm);
-  assert.ok(decSbRo && decSbRo.amount === amount0);
-  assert.equal(bytesToHex(decSbRo.invRef), vectors.self_backup_and_defi.sb_inv_ref_hex);
+test("vectors: X-Wing mail and Contact Channel", () => {
+  const v = vectors.xwing_and_channels;
+  const { first, later } = contactPayments();
+  assert.equal(hex(first.rho), v.rho_hex);
+  const received = bob.exportIvk().receiveStealthXwing(first.mail1166, first.cm);
+  assert.ok(received && received.note.amount === BigInt(v.amount));
+  assert.equal(bytesToHex(received.note.invRef), v.inv_ref_hex);
+  const again = received.channel.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, later.viewTag, later.memo55, 8, later.cm);
+  assert.ok(again && again.rotEpoch === 2 && again.note.amount === BigInt(v.channel_rot2_amount));
+  assert.equal(bytesToHex(again.note.invRef), v.channel_rot2_inv_ref_hex);
+
+  assert.equal(hex(first.cm), v.cm_hex);
+  assert.equal(bytesToHex(first.mail1166), v.mail_1166_hex);
+  assert.equal(hex(later.rho), v.channel_rot2_rho_hex);
+  assert.equal(hex(later.cm), v.channel_rot2_cm_hex);
+  assert.equal(bytesToHex(later.viewTag), v.channel_rot2_vt_hex);
+  assert.equal(bytesToHex(later.memo55), v.channel_rot2_memo55_hex);
+});
+
+test("vectors: self backup", () => {
+  const v = vectors.self_backup_and_defi;
+  const sb = selfBackup();
+  const opened = alice.exportFvk().openSelfBackup(sb.viewTag, sb.backup55, sb.cm);
+  assert.ok(opened && opened.amount === amount0);
+  assert.equal(bytesToHex(opened.invRef), v.sb_inv_ref_hex);
   assert.ok(openSelfBackupWithKey(alice.selfBackupKey, alice.ownerPk, sb.viewTag, sb.backup55, sb.cm));
 
-  const defiB = deriveDefiEphemeral(alice.spendSk, alice.defiViewKey, hexToBytes(vectors.self_backup_and_defi.defi_nonce_hex));
-  const defiRec = encodeDefiRecBundle(defiB);
-  assert.equal(bytesToHex(defiRec), vectors.self_backup_and_defi.defi_rec_146_hex);
-  assert.equal(bytesToHex(hashDefiRecBundle(defiRec)), vectors.self_backup_and_defi.defi_rec_hash_hex);
+  assert.equal(hex(sb.rho), v.sb_rho_hex);
+  assert.equal(bytesToHex(sb.viewTag), v.sb_vt_hex);
+  assert.equal(hex(sb.cm), v.sb_cm_hex);
+  assert.equal(bytesToHex(sb.backup55), v.sb_memo55_hex);
+});
 
-  // 6. Bearer Claim Link (`audb1...`)
-  const bSeed = hexToBytes(vectors.bearer.seed_hex);
-  const bCreated = createBearerClaimLink(WSOL_MINT, bSeed);
-  const bDerived = deriveBearerNoteKeys(bSeed);
-  assert.equal(bCreated.link, vectors.bearer.link);
-  assert.equal(bytesToHex(bCreated.assetHint), vectors.bearer.hint_hex);
-  assert.equal(bytesToHex(digestToBytes(bDerived.wallet.ownerPk)), vectors.bearer.owner_pk_hex);
-  assert.equal(bytesToHex(digestToBytes(bDerived.rho)), vectors.bearer.rho_hex);
-  assert.ok(decodeBearerLink(bCreated.link));
+test("vectors: recovery bundle of a private swap", () => {
+  const v = vectors.self_backup_and_defi;
+  const rec = encodeDefiRecBundle(deriveDefiEphemeral(alice.spendSk, alice.defiViewKey, hexToBytes(v.defi_nonce_hex)));
+  assert.equal(bytesToHex(rec), v.defi_rec_146_hex);
+  assert.equal(bytesToHex(hashDefiRecBundle(rec)), v.defi_rec_hash_hex);
+});
 
-  // 7. 1,024-Tap WOTS+ Spending Card (`CardPay`, `CardSwap`, `576 B` Stateless `CardReclaim`)
-  const pid = vectors.program_id;
-  const sc = vectors.spending_card;
-  const card = alice.deriveSpendingCard({
-    cardNonce: BigInt(sc.card_nonce),
-    assetKind: sc.asset_kind,
-    mintKey: WSOL_MINT,
-    reclaimDest: sc.reclaim_dest,
-    inactivitySlots: BigInt(sc.inactivity_slots),
-    persistedNextTap: 0,
+test("vectors: escrow salt and cancel key of a private swap", () => {
+  const v = vectors.self_backup_and_defi;
+  const keys = deriveDefiEphemeral(alice.spendSk, alice.defiViewKey, hexToBytes(v.defi_nonce_hex));
+  assert.equal(bytesToHex(keys.escrowSalt), v.escrow_salt_hex);
+  assert.equal(bytesToHex(keys.cancelKey), v.cancel_key_hex);
+  assert.equal(bytesToHex(keys.cancelHash), v.cancel_hash_hex);
+});
+
+test("vectors: claim link", () => {
+  const v = vectors.bearer;
+  const seed = hexToBytes(v.seed_hex);
+  const keys = deriveBearerNoteKeys(seed);
+  assert.equal(hex(keys.wallet.ownerPk), v.owner_pk_hex);
+  assert.equal(hex(keys.rho), v.rho_hex);
+  const { link, assetHint } = createBearerClaimLink(WSOL, seed);
+  assert.ok(decodeBearerLink(link));
+  assert.equal(link, v.link);
+  assert.equal(bytesToHex(assetHint), v.hint_hex);
+});
+
+const sc = vectors.spending_card;
+const vectorCard = (nextTap) =>
+  alice.deriveSpendingCard({
+    cardNumber: BigInt(sc.card_number), cluster: "mainnet-beta", assetKind: sc.asset_kind, mintKey: WSOL_MINT,
+    reclaimDest: sc.reclaim_dest, inactivitySlots: BigInt(sc.inactivity_slots), nextTap,
   });
+const anyRelayer = new Uint8Array(32);
+const pay = { recipient: sc.merchant_ata, relayer: anyRelayer, amount: 5_000_000n, fee: 0n, flags: 0, expirySlot: 10_000n };
+const swap = {
+  dstAta: sc.merchant_ata, routerProg: sc.router_prog, boundPayer: anyRelayer, maxIn: 10_000_000n, minOut: 9_500_000n, flags: 0,
+  expirySlot: 10_000n, routerIxHash: sha256Slices(utf8("vec-router-ix")), routerAccsHash: sha256Slices(utf8("vec-router-accs")),
+};
+const persistNextTap = () => {};
+
+test("Card signatures verify, and the same payment always gets the same signature", async () => {
+  const card = vectorCard(0);
+  const of = { cardId: card.cardId, configHash: card.configHash, expectedRoot: card.root };
+  const paid = await card.signTapPersisted({ ...pay, leafIdx: 0, persistNextTap });
+  assert.equal(verifyCardSig({ ...of, ...pay, leafIdx: 0, proof: paid.proof }), true);
+  assert.equal(verifyCardSig({ ...of, ...pay, amount: 5_000_001n, leafIdx: 0, proof: paid.proof }), false);
+  const swapped = await card.signSwapPersisted({ ...swap, leafIdx: 1, persistNextTap });
+  assert.equal(verifyCardSwapSig({ ...of, ...swap, leafIdx: 1, proof: swapped.proof }), true);
+  assert.equal(
+    verifyCardReclaimSig({ ...of, expectedRecoveryRoot: card.recoveryRoot, reclaimDest: sc.reclaim_dest, sig: card.signReclaim() }),
+    true,
+  );
+  // A retry or a second device repeats the signature, so a relayer holding both copies has nothing extra to work with.
+  const signDefault = async () => (await vectorCard(5).signTapPersisted({ ...pay, leafIdx: 5, persistNextTap })).proof;
+  const [first, second] = [await signDefault(), await signDefault()];
+  assert.equal(bytesToHex(first), bytesToHex(second));
+  assert.equal(verifyCardSig({ ...of, ...pay, leafIdx: 5, proof: first }), true);
+});
+
+test("vectors: Card", async () => {
+  const card = vectorCard(0);
   assert.equal(bytesToHex(card.cardId), sc.card_id_hex);
   assert.equal(bytesToHex(card.root), sc.wots_root_hex);
   assert.equal(bytesToHex(card.recoveryRoot), sc.recovery_root_hex);
-  const cfgHash = computeCardConfigHash({
-    assetKind: sc.asset_kind,
-    mintKey: WSOL_MINT,
-    wotsRoot: card.root,
-    recoveryRoot: card.recoveryRoot,
-    reclaimDest: sc.reclaim_dest,
-    inactivitySlots: BigInt(sc.inactivity_slots),
-  });
-  assert.equal(bytesToHex(cfgHash), sc.config_hash_hex);
-  const cPda = cardPda(pid, card.cardId, cfgHash);
-  const cAta = cardAtaPda(pid, cPda.address);
-  assert.equal(cPda.address, sc.card_pda);
-  assert.equal(cPda.bump, sc.card_bump);
-  assert.equal(cAta.address, sc.card_ata);
-  assert.equal(cAta.bump, sc.card_ata_bump);
+  assert.equal(bytesToHex(card.hint), sc.hint_hex);
+  assert.equal(bytesToHex(card.configHash), sc.config_hash_hex);
+  assert.equal(card.address, sc.card_pda);
+  assert.equal(cardPda(vectors.program_id, card.cardId, card.configHash).bump, sc.card_bump);
+  const ata = cardAtaPda(vectors.program_id, card.address);
+  assert.deepEqual([ata.address, ata.bump], [sc.card_ata, sc.card_ata_bump]);
+  const paid = await card.signTapPersisted({ ...pay, leafIdx: 0, persistNextTap });
+  assert.equal(bytesToHex(paid.proof), sc.pay_tap0_proof_896_hex);
+  const swapped = await card.signSwapPersisted({ ...swap, leafIdx: 1, persistNextTap });
+  assert.equal(bytesToHex(swapped.proof), sc.swap_tap1_proof_896_hex);
+  assert.equal(bytesToHex(card.signReclaim()), sc.reclaim_sig_576_hex);
+});
 
-  const payRes = await card.signTapPersisted({
-    cardPda: cPda.address,
-    leafIdx: 0,
-    recipient: sc.merchant_ata,
-    relayer: new Uint8Array(32),
-    amount: 5_000_000n,
-    fee: 0n,
-    flags: 0,
-    expirySlot: 10_000n,
-    rand16: new Uint8Array(16).fill(0x99),
-    persistNextTap: () => {},
-  });
-  assert.equal(bytesToHex(payRes.proof), sc.pay_tap0_proof_896_hex);
-  assert.equal(
-    verifyCardSig({
-      cardId: card.cardId,
-      cardPda: cPda.address,
-      expectedRoot: card.root,
-      leafIdx: 0,
-      expirySlot: 10_000n,
-      recipient: sc.merchant_ata,
-      relayer: new Uint8Array(32),
-      amount: 5_000_000n,
-      fee: 0n,
-      flags: 0,
-      proof: payRes.proof,
-    }),
-    true,
-  );
-
-  // Default signing is deterministic: the same payment signed twice (a retry, a second device) gives one
-  // signature, so a relayer holding both copies has nothing extra to work with.
-  const signDefault = async () => {
-    const fresh = alice.deriveSpendingCard({
-      cardNonce: BigInt(sc.card_nonce),
-      assetKind: sc.asset_kind,
-      mintKey: WSOL_MINT,
-      reclaimDest: sc.reclaim_dest,
-      inactivitySlots: BigInt(sc.inactivity_slots),
-      persistedNextTap: 5,
-    });
-    return fresh.signTapPersisted({
-      cardPda: cPda.address, leafIdx: 5, recipient: sc.merchant_ata, relayer: new Uint8Array(32),
-      amount: 5_000_000n, fee: 0n, flags: 0, expirySlot: 10_000n, persistNextTap: () => {},
-    });
-  };
-  const [detA, detB] = [await signDefault(), await signDefault()];
-  assert.equal(bytesToHex(detA.proof), bytesToHex(detB.proof));
-  assert.equal(
-    verifyCardSig({
-      cardId: card.cardId, cardPda: cPda.address, expectedRoot: card.root, leafIdx: 5, expirySlot: 10_000n,
-      recipient: sc.merchant_ata, relayer: new Uint8Array(32), amount: 5_000_000n, fee: 0n, flags: 0, proof: detA.proof,
-    }),
-    true,
-  );
-
-  // Cross-language pin: the signing randomness is derived exactly as in the Rust client and the mobile bindings.
-  const r16 = vectors.card_signing_rand16;
-  const hx = (h) => hexToBytes(h);
+test("vectors: randomness of Card signatures", () => {
+  const { tap, swap: sw } = vectors.card_signing_rand16;
+  const b = hexToBytes;
   assert.equal(
     bytesToHex(
       deriveCardTapRand16(
-        hx(r16.tap.card_seed_hex), hx(r16.tap.card_id_hex), hx(r16.tap.card_pda_hex), Number(r16.tap.leaf_idx),
-        BigInt(r16.tap.expiry_slot), hx(r16.tap.recipient_hex), hx(r16.tap.relayer_hex),
-        BigInt(r16.tap.amount), BigInt(r16.tap.fee), Number(r16.tap.flags),
+        b(tap.card_seed_hex), b(tap.card_id_hex), b(tap.config_hash_hex), Number(tap.leaf_idx), BigInt(tap.expiry_slot),
+        b(tap.recipient_hex), b(tap.relayer_hex), BigInt(tap.amount), BigInt(tap.fee), Number(tap.flags),
       ),
     ),
-    r16.tap.rand16_hex,
+    tap.rand16_hex,
   );
   assert.equal(
     bytesToHex(
       deriveCardSwapRand16(
-        hx(r16.swap.card_seed_hex), hx(r16.swap.card_id_hex), hx(r16.swap.card_pda_hex), Number(r16.swap.leaf_idx),
-        BigInt(r16.swap.expiry_slot), hx(r16.swap.dst_ata_hex), hx(r16.swap.router_prog_hex), hx(r16.swap.bound_payer_hex),
-        BigInt(r16.swap.max_in), BigInt(r16.swap.min_out), Number(r16.swap.flags),
-        hx(r16.swap.router_ix_hash_hex), hx(r16.swap.router_accs_hash_hex),
+        b(sw.card_seed_hex), b(sw.card_id_hex), b(sw.config_hash_hex), Number(sw.leaf_idx), BigInt(sw.expiry_slot),
+        b(sw.dst_ata_hex), b(sw.router_prog_hex), b(sw.bound_payer_hex), BigInt(sw.max_in), BigInt(sw.min_out), Number(sw.flags),
+        b(sw.router_ix_hash_hex), b(sw.router_accs_hash_hex),
       ),
     ),
-    r16.swap.rand16_hex,
+    sw.rand16_hex,
   );
-  // The signer itself emits that randomness for the vector's payment.
-  const vecCard = alice.deriveSpendingCard({
-    cardNonce: BigInt(sc.card_nonce), assetKind: sc.asset_kind, mintKey: WSOL_MINT, reclaimDest: sc.reclaim_dest,
-    inactivitySlots: BigInt(sc.inactivity_slots), persistedNextTap: Number(r16.tap.leaf_idx),
-  });
-  const vecTap = await vecCard.signTapPersisted({
-    cardPda: hx(r16.tap.card_pda_hex), leafIdx: Number(r16.tap.leaf_idx), recipient: hx(r16.tap.recipient_hex),
-    relayer: hx(r16.tap.relayer_hex), amount: BigInt(r16.tap.amount), fee: BigInt(r16.tap.fee),
-    flags: Number(r16.tap.flags), expirySlot: BigInt(r16.tap.expiry_slot), persistNextTap: () => {},
-  });
-  assert.equal(bytesToHex(vecTap.proof.subarray(0, 16)), r16.tap.rand16_hex);
+});
 
-  const rIxH = sha256Slices(utf8("vec-router-ix"));
-  const rAccH = sha256Slices(utf8("vec-router-accs"));
-  const swapRes = await card.signSwapPersisted({
-    cardPda: cPda.address,
-    leafIdx: 1,
-    dstAta: sc.merchant_ata,
-    routerProg: sc.router_prog,
-    boundPayer: new Uint8Array(32),
-    maxIn: 10_000_000n,
-    minOut: 9_500_000n,
-    flags: 0,
-    expirySlot: 10_000n,
-    routerIxHash: rIxH,
-    routerAccsHash: rAccH,
-    rand16: new Uint8Array(16).fill(0xaa),
-    persistNextTap: () => {},
-  });
-  assert.equal(bytesToHex(swapRes.proof), sc.swap_tap1_proof_896_hex);
-  assert.equal(
-    verifyCardSwapSig({
-      cardId: card.cardId,
-      cardPda: cPda.address,
-      expectedRoot: card.root,
-      leafIdx: 1,
-      expirySlot: 10_000n,
-      dstAta: sc.merchant_ata,
-      routerProg: sc.router_prog,
-      boundPayer: new Uint8Array(32),
-      maxIn: 10_000_000n,
-      minOut: 9_500_000n,
-      flags: 0,
-      routerIxHash: rIxH,
-      routerAccsHash: rAccH,
-      proof: swapRes.proof,
-    }),
-    true,
-  );
+test("vectors: account addresses", () => {
+  const pid = vectors.program_id;
+  const v = vectors.pdas;
+  const dirOwner = base58Decode(vectors.wallets.bob.dir_owner);
+  const salt = deriveDefiEphemeral(alice.spendSk, alice.defiViewKey, hexToBytes(vectors.self_backup_and_defi.defi_nonce_hex)).escrowSalt;
+  const shard = imtShardOf(nf0Bytes);
+  assert.equal(shard, v.imt_shard_0.shard);
+  for (const [name, { address, bump }] of Object.entries({
+    pool_config_0: poolConfigPda(pid, 0),
+    masp_pool_0: maspPoolPda(pid, 0),
+    root_hist_0: rootHistPda(pid, 0),
+    checkpoint_ring_0: checkpointRingPda(pid, 0),
+    imt_shard_0: imtShardPda(pid, 0, shard),
+    asset_vault_wsol: assetVaultPda(pid, 0, wsolId),
+    vault_auth_wsol: vaultAuthPda(pid, 0, wsolId),
+    vault_ata_wsol: vaultAtaPda(pid, 0, wsolId),
+    leaf_page_0: leafPagePda(pid, 0, 0),
+    nf_page_0: nfPagePda(pid, 0, 0),
+    memo_page_0: memoPagePda(pid, 0, 0),
+    ct_page_0: ctPagePda(pid, 0, 0),
+    stealth_dir_bob: stealthDirPda(pid, dirOwner),
+    proof_buf_42: proofBufPda(pid, dirOwner, 42n),
+    proof_state_42: proofStatePda(pid, dirOwner, 42n),
+    escrow_auth_nf0: escrowAuthPda(pid, 0, nf0Bytes, salt),
+    defi_ticket_nf0: defiTicketPda(pid, 0, nf0Bytes),
+  })) {
+    assert.deepEqual([address, bump], [v[name].address, v[name].bump], name);
+  }
+});
 
-  const reclaimSig = card.signReclaim(cPda.address, sc.reclaim_dest);
-  assert.equal(bytesToHex(reclaimSig), sc.reclaim_sig_576_hex);
-  assert.equal(
-    verifyCardReclaimSig({
-      cardId: card.cardId,
-      cardPda: cPda.address,
-      expectedRecoveryRoot: card.recoveryRoot,
-      reclaimDest: sc.reclaim_dest,
-      sig: reclaimSig,
-    }),
-    true,
-  );
-
-  // 8. All 19 Canonical PDAs
-  const s1 = nf0Bytes[0];
-  assert.equal(poolConfigPda(pid, 0).address, vectors.pdas.pool_config_0.address);
-  assert.equal(maspPoolPda(pid, 0).address, vectors.pdas.masp_pool_0.address);
-  assert.equal(rootHistPda(pid, 0).address, vectors.pdas.root_hist_0.address);
-  assert.equal(checkpointRingPda(pid, 0).address, vectors.pdas.checkpoint_ring_0.address);
-  assert.equal(imtShardPda(pid, 0, s1).address, vectors.pdas.imt_shard_0.address);
-  assert.equal(assetVaultPda(pid, 0, wsolAsset).address, vectors.pdas.asset_vault_wsol.address);
-  assert.equal(vaultAuthPda(pid, 0, wsolAsset).address, vectors.pdas.vault_auth_wsol.address);
-  assert.equal(vaultAtaPda(pid, 0, wsolAsset).address, vectors.pdas.vault_ata_wsol.address);
-  assert.equal(leafPagePda(pid, 0, 0).address, vectors.pdas.leaf_page_0.address);
-  assert.equal(nfPagePda(pid, 0, 0).address, vectors.pdas.nf_page_0.address);
-  assert.equal(memoPagePda(pid, 0, 0).address, vectors.pdas.memo_page_0.address);
-  assert.equal(ctPagePda(pid, 0, 0).address, vectors.pdas.ct_page_0.address);
-  assert.equal(stealthDirPda(pid, bobDirOwner).address, vectors.pdas.stealth_dir_bob.address);
-  assert.equal(proofBufPda(pid, bobDirOwner, 42n).address, vectors.pdas.proof_buf_42.address);
-  assert.equal(proofStatePda(pid, bobDirOwner, 42n).address, vectors.pdas.proof_state_42.address);
-  assert.equal(escrowAuthPda(pid, 0, nf0Bytes).address, vectors.pdas.escrow_auth_nf0.address);
-  assert.equal(defiTicketPda(pid, 0, nf0Bytes).address, vectors.pdas.defi_ticket_nf0.address);
-
-  // 9. O(1) Redundant Forest + Depth-30 IMT + SpendCtx + PermissionChallenge + LIVE WASM Prover Bit-For-Bit!
+/** The pool of the vectors: five notes, the first of them `selfBackup()`. */
+function vectorForest() {
+  const { first, later } = contactPayments();
+  const cm0 = hashNoteU64(alice.ownerPk, rho0, amount0, wsolId);
   const forest = new RedundantForestClient();
-  const gp0 = forest.append(sb.cm);
-  forest.append(xw.cm);
-  forest.append(chPay.cm);
-  forest.append(cm0);
-  forest.append(m4);
-  const fRoots = forest.forestRoots();
-  const fBp = forest.forestBasePos();
-  const fHash = computeForestSnapshotHash(fRoots, fBp);
-  assert.equal(bytesToHex(fHash), vectors.forest_imt_and_proof.forest_snapshot_hash_hex);
+  for (const cm of [selfBackup().cm, first.cm, later.cm, cm0, hashMerkle4ary(0, cm0, alice.ownerPk, bob.ownerPk, rho0)]) forest.append(cm);
+  return forest;
+}
+
+const spendCtx = () =>
+  computeSpendCtx({
+    programId: vectors.program_id, epoch: 0, suiteId: SUITE_1IN_UNION, flags: SPEND_FLAGS.HAS_CHG, targetSeq: 5, pubAmount: 1_000_000_000n,
+    relayerFee: 0n, recipient: sc.merchant_ata, assetVault: assetVaultPda(vectors.program_id, 0, wsolId).address,
+  });
+
+test("vectors: forest, nullifier shard, spend context and permission challenge", () => {
+  const v = vectors.forest_imt_and_proof;
+  const forest = vectorForest();
+  const forestHash = computeForestSnapshotHash(forest.forestRoots(), forest.forestBasePos());
+  assert.equal(bytesToHex(forestHash), v.forest_snapshot_hash_hex);
 
   const imt = new ImtClient();
-  const witNf0 = imt.buildWitnessAndInsert(nf0Bytes);
-  assert.equal(bytesToHex(witNf0), vectors.forest_imt_and_proof.imt_wit_nf0_hex);
-  assert.equal(bytesToHex(imt.shards[s1].root()), vectors.forest_imt_and_proof.imt_shard_root_after_nf0_hex);
-  imt.insert(sha256Slices(utf8("audren/pq/vector/nf1")));
+  assert.equal(bytesToHex(imt.buildWitness(nf0Bytes)), v.imt_wit_nf0_hex);
+  imt.claim(nf0Bytes);
+  assert.equal(bytesToHex(imt.shardFor(nf0Bytes).root()), v.imt_shard_root_after_nf0_hex);
+  assert.equal(bytesToHex(spendCtx()), v.spend_ctx_hex);
 
-  const ctxSpend = computeSpendCtx({
-    programId: pid,
-    epoch: 0,
-    suiteId: SUITE_1IN_UNION,
-    flags: SPEND_FLAGS.HAS_CHG,
-    targetSeq: 5,
-    pubAmount: 1_000_000_000n,
-    relayerFee: 0n,
-    recipient: sc.merchant_ata,
-    assetVault: assetVaultPda(pid, 0, wsolAsset).address,
-  });
-  assert.equal(bytesToHex(ctxSpend), vectors.forest_imt_and_proof.spend_ctx_hex);
-
-  const permCh = computePermissionChallenge(
+  const day = 86_400;
+  const from = 1_765_800_000;
+  const challenge = computePermissionChallenge(
     {
-      grantId: new Uint8Array(32).fill(0xaa),
-      cluster: "mainnet-beta",
-      programId: pid,
-      poolPda: maspPoolPda(pid, 0).address,
-      epoch: 0,
-      recipient: "goldman.example",
-      purpose: "Trading eligibility",
-      mint: WSOL_MINT,
-      minAmount: 10_000_000_000n,
-      validFromSec: 1_765_800_000,
-      validUntilSec: 1_765_800_000 + 30 * 86_400,
-      cadenceSec: 86_400,
-      maxUses: 30,
-      proofTtlSec: 300,
-      snapshotKind: "live",
-      singleUse: true,
-      revokedAtSec: null,
+      grantId: new Uint8Array(32).fill(0xaa), cluster: "mainnet-beta", programId: vectors.program_id, poolPda: maspPoolPda(vectors.program_id, 0).address,
+      epoch: 0, recipient: "goldman.example", purpose: "Trading eligibility", ...WSOL, attempt: 0, minAmount: 10_000_000_000n, validFromSec: from,
+      validUntilSec: from + 30 * day, cadenceSec: day, maxUses: 30, proofTtlSec: 300, snapshotKind: "live", singleUse: true, revokedAtSec: null,
     },
     {
-      grantId: new Uint8Array(32).fill(0xaa),
-      requestNonce: new Uint8Array(32).fill(0xbb),
-      periodIndex: 0n,
-      issuedAtSec: 1_765_800_000,
-      notBeforeSec: 1_765_800_000,
-      expiresAtSec: 1_765_800_300,
-      snapshot: {
-        slot: 100n,
-        epoch: 0,
-        forestSeq: 5,
-        forestHash: fHash,
-        imtShards: [{ shardId: s1, nextIdx: imt.shards[s1].nextIdx(), root: imt.shards[s1].root() }],
-      },
+      grantId: new Uint8Array(32).fill(0xaa), requestNonce: new Uint8Array(32).fill(0xbb), periodIndex: 0n, issuedAtSec: from, notBeforeSec: from,
+      expiresAtSec: from + 300, snapshot: { slot: 100n, epoch: 0, forestSeq: 5, forestHash, imtShards: imt.snapshotFor([nf0Bytes]) },
     },
   );
-  assert.equal(bytesToHex(permCh), vectors.forest_imt_and_proof.permission_challenge_v2_hex);
+  assert.equal(bytesToHex(challenge), v.permission_challenge_hex);
+});
 
-  // 10. LIVE Node V8 WASM Prover reproduces Rust zero-conjecture SUITE_1IN_UNION proof SHA-256 bit-for-bit!
+async function proveVectorSpend() {
   const prover = await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), true);
-  const chg = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 500_000_000n, wsolAsset, new Uint8Array(12).fill(0x77));
-  const inW = forest.witnessFor(alice.spendSk, alice.nk, sb.rho, amount0, wsolAsset, gp0);
+  const forest = vectorForest();
+  const sb = selfBackup();
+  const chg = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 500_000_000n, wsolId, new Uint8Array(12).fill(0x77));
+  const statement = {
+    suiteId: SUITE_1IN_UNION, forestRoots: forest.forestRoots(), forestBasePos: forest.forestBasePos(), domainCtx: spendCtx(), hasChg: true,
+    pubTotal: 1_000_000_000n, pubAsset: wsolId,
+  };
   const proved = prover.proveSpend({
-    suiteId: SUITE_1IN_UNION,
-    forestRoots: fRoots,
-    forestBasePos: fBp,
-    domainCtx: ctxSpend,
-    in1: inW,
-    chgOwnerPk: alice.ownerPk,
-    chgRho: chg.rho,
-    chgAmount: 500_000_000n,
-    hasChg: true,
-    pubTotal: 1_000_000_000n,
-    pubAsset: wsolAsset,
-    seed: sha256Slices(utf8("audren/pq/vector/sw_seed")),
+    ...statement, in1: forest.witnessFor(alice.spendSk, alice.nk, sb.rho, amount0, wsolId, 0), chgOwnerPk: alice.ownerPk, chgRho: chg.rho,
+    chgAmount: 500_000_000n, seed: sha256Slices(utf8("audren/pq/vector/sw_seed")),
   });
-  assert.equal(proved.proofBytes.length, vectors.forest_imt_and_proof.sw_union_proof_len);
-  assert.equal(bytesToHex(proved.nf1), vectors.forest_imt_and_proof.sw_union_nf1_hex);
-  assert.equal(bytesToHex(proved.cmChg), vectors.forest_imt_and_proof.sw_union_cm_chg_hex);
-  assert.equal(bytesToHex(sha256(proved.proofBytes)), vectors.forest_imt_and_proof.sw_union_proof_sha256_hex);
+  return { prover, statement, sb, chg, proved };
+}
 
-  assert.equal(
-    prover.verifySpend({
-      suiteId: SUITE_1IN_UNION,
-      forestRoots: fRoots,
-      forestBasePos: fBp,
-      domainCtx: ctxSpend,
-      nf1: proved.nf1,
-      cmChg: proved.cmChg,
-      hasChg: true,
-      hasBob: false,
-      pubTotal: 1_000_000_000n,
-      pubAsset: wsolAsset,
-      proofBytes: proved.proofBytes,
-    }),
-    true,
-  );
+test("the WASM prover makes a spend proof that verifies, and refuses a changed one", async () => {
+  const { prover, statement, sb, chg, proved } = await proveVectorSpend();
+  assert.equal(bytesToHex(proved.nf1), hex(hashNullifier(alice.nk, sb.rho, 0)));
+  assert.equal(bytesToHex(proved.cmChg), hex(chg.cm));
+  const verify = (proofBytes) => prover.verifySpend({ ...statement, hasBob: false, nf1: proved.nf1, cmChg: proved.cmChg, proofBytes });
+  assert.equal(verify(proved.proofBytes), true);
   const tampered = proved.proofBytes.slice();
   tampered[12] ^= 0xff;
-  assert.equal(
-    prover.verifySpend({
-      suiteId: SUITE_1IN_UNION,
-      forestRoots: fRoots,
-      forestBasePos: fBp,
-      domainCtx: ctxSpend,
-      nf1: proved.nf1,
-      cmChg: proved.cmChg,
-      hasChg: true,
-      hasBob: false,
-      pubTotal: 1_000_000_000n,
-      pubAsset: wsolAsset,
-      proofBytes: tampered,
-    }),
-    false,
-  );
+  assert.equal(verify(tampered), false);
 
-  // Verify isolated sandbox suites + IDLs + DeFi helpers
-  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 22);
-  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 22);
-  assert.equal(SUPPORTED_AGGREGATORS.length, 6);
-  const sbUnion = prover.runSandboxSuite(SUITE_1IN_UNION, false);
-  const sb2In = prover.runSandboxSuite(SUITE_2IN_UNION, true);
-  assert.equal(sbUnion.verified, true);
-  assert.equal(sb2In.verified, true);
+  assert.equal(prover.runSandboxSuite(SUITE_1IN_UNION, false).verified, true);
+  assert.equal(prover.runSandboxSuite(SUITE_2IN_UNION, true).verified, true);
   assert.equal(prover.runSandboxWalletOp(6), true);
   prover.clearSecrets();
+});
 
-  const router = new AudrenSwapRouter(pid);
-  assert.ok(router.deriveEscrowAuthority(0, nf0Bytes).address === vectors.pdas.escrow_auth_nf0.address);
-  const kamino = new KaminoPrivateClient(pid);
-  assert.equal(
-    kamino.planPrivateLendingSupply({
-      epoch: 0,
-      nf1: nf0Bytes,
-      reserveAddress: pid,
-      liquidityMint: WSOL_MINT,
-      collateralMint: WSOL_MINT,
-      amount: 1_000_000n,
-      minCollateralOut: 950_000n,
-    }).authority,
-    vectors.pdas.escrow_auth_nf0.address,
-  );
-  assert.equal(
-    kamino.planPrivateVaultDeposit({
-      epoch: 0,
-      nf1: nf0Bytes,
-      vaultAddress: pid,
-      depositMint: WSOL_MINT,
-      shareMint: WSOL_MINT,
-      amount: 1_000_000n,
-      minSharesOut: 950_000n,
-      ephemeralSigner: pid,
-    }).authority,
-    pid,
-  );
+test("vectors: the WASM prover makes the proof of the Rust prover, bit for bit", async () => {
+  const v = vectors.forest_imt_and_proof;
+  const { proved } = await proveVectorSpend();
+  assert.equal(bytesToHex(proved.nf1), v.sw_union_nf1_hex);
+  assert.equal(bytesToHex(proved.cmChg), v.sw_union_cm_chg_hex);
+  assert.equal(proved.proofBytes.length, v.sw_union_proof_len);
+  assert.equal(bytesToHex(sha256(proved.proofBytes)), v.sw_union_proof_sha256_hex);
+});
 
-  // Verify IMT read-only helper
-  const imtCheck = new ImtClient();
-  const w0 = imtCheck.buildWitness(nf0Bytes);
-  assert.equal(verifyImtNonMembershipBytes(imtCheck.shards[s1].root(), imtCheck.shards[s1].nextIdx(), nf0Bytes, w0), true);
-  imtCheck.insert(nf0Bytes);
-  assert.equal(verifyImtNonMembershipBytes(imtCheck.shards[s1].root(), imtCheck.shards[s1].nextIdx(), nf0Bytes, w0), false);
+test("vectors: every shared case has the same values in TypeScript and Rust", async () => {
+  const computed = await interopVectors(await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), false));
+  // The account's own hash also covers the frontier, which only the program keeps.
+  const steps = vectors.interop.nullifier_shard.steps.map(({ account_sha256, ...step }) => step);
+  assert.deepEqual(computed, { ...vectors.interop, nullifier_shard: { ...vectors.interop.nullifier_shard, steps } });
+});
 
-  // Verify byte-for-byte cross-language Scoped Single-TX View Key (`audtx1…`) parity (TS == Rust/FFI == Swift == Kotlin)
-  const expectedAudtx1 =
-    "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx";
-  const txKey = encodeTxViewKey(
-    createPaymentReceipt({
-      cluster: "mainnet-beta",
-      programId: pid,
-      epoch: 0,
-      globalPos: 0,
-      ownerPk: alice.ownerPk,
-      rho: rho0,
-      amount: amount0,
-      mint: WSOL_MINT,
-      invRef: "INV-2026-01",
-    }),
-  );
-  assert.equal(txKey, expectedAudtx1);
-  const decTxKey = decodeTxViewKey(txKey);
-  assert.ok(decTxKey);
-  assert.equal(decTxKey.cluster, "mainnet-beta");
-  assert.equal(decTxKey.amountAtomic, amount0.toString());
-  assert.equal(decTxKey.commitmentHex, vectors.poseidon2_kb.cm0_hex);
+test("the generated IDLs name every instruction", () => {
+  const names = (idl) => idl.map((ix) => ix.name).sort();
+  assert.deepEqual(names(AUDREN_CODAMA_IDL.program.instructions), names(AUDREN_ANCHOR_IDL.instructions));
+  assert.deepEqual(names(AUDREN_ANCHOR_IDL.instructions).length, Object.keys(IX_TAG).length);
+});
 
-  // Full-flags Native SOL (`[0;32]`) + short 9-byte invRef (`INV-Q4-01`) + HAS_TX_SIG + HAS_CUSTOM_PID parity
-  const expectedFullFlags =
-    "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5";
-  const fullFlagsKey = encodeTxViewKey(
-    createPaymentReceipt({
-      cluster: "devnet",
-      programId: base58Encode(new Uint8Array(32).fill(0xee)),
-      epoch: 0,
-      globalPos: 0,
-      ownerPk: alice.ownerPk,
-      rho: rho0,
-      amount: 500_000_000n,
-      mint: SYSTEM_PROGRAM_ID,
-      invRef: "INV-Q4-01",
-      txSignature: base58Encode(new Uint8Array(64).fill(0x55)),
-    }),
+test("a transaction view key is the same text in every SDK", () => {
+  // The tests of the mobile bindings (crates/audren-ffi) pin the same two texts.
+  const receipt = {
+    cluster: "mainnet-beta", programId: DEFAULT_PROGRAM_ID, epoch: 0, globalPos: 0, ownerPk: alice.ownerPk, rho: rho0,
+  };
+  const key = encodeTxViewKey(createPaymentReceipt({ ...receipt, amount: amount0, asset: WSOL, invRef: "INV-2026-01" }));
+  assert.equal(key, "audtx1qgzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqppyqdc86fpwfzxggwmj0muln5gzcx82t83et2xz7gpazzm2364rxuw3az7v945tqw9f05pkyhf4gj68e6jxwly5swy43ylgm3rejem0lzddy5u43dxgcryd3dxqcsgt4uhk");
+  const decoded = decodeTxViewKey(key);
+  assert.deepEqual(
+    [decoded.cluster, decoded.amountAtomic, decoded.mint, decoded.decimals, decoded.attempt],
+    ["mainnet-beta", amount0.toString(), WSOL_MINT, 9, 0],
   );
-  assert.equal(fullFlagsKey, expectedFullFlags);
+  assert.equal(decoded.commitmentHex, hex(hashNoteU64(alice.ownerPk, rho0, amount0, wsolId)));
+
+  // Every optional field at once: another program, a signature, and a reference shorter than its 11 bytes.
+  const full = createPaymentReceipt({
+    ...receipt, cluster: "devnet", programId: base58Encode(new Uint8Array(32).fill(0xee)), amount: 500_000_000n, asset: NATIVE_SOL_ASSET,
+    invRef: "INV-Q4-01", txSignature: base58Encode(new Uint8Array(64).fill(0x55)),
+  });
+  assert.equal(encodeTxViewKey(full), "audtx1qgwsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpyqdc86fpwfzxggwmj0muln5gzcx82t83et2xz7gpazzm2364rxuw3az7v945tqw9f05pkyhf4gj68e6jxwly5swy43ylgm3rejem0lzddy5u43d2y6z6vp3qqq924242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242hhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwuzk8mcp");
 });

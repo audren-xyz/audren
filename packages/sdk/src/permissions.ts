@@ -11,6 +11,7 @@ import {
   fetchFinalizedPoolSnapshot,
   generateMode3ThresholdProof,
   permissionSnapshotsEqual,
+  readImtShardSnapshots,
   verifyMode3ThresholdProof,
   type PermissionSnapshot,
   type SnapshotRpcReader,
@@ -20,8 +21,11 @@ import {
   base58Decode,
   bytesEqual,
   bytesToHex,
+  deriveAssetId,
+  imtShardOf,
   isByteArray,
   maspPoolPda,
+  pubkeyBytes,
   sha256Slices,
   u32le,
   u64le,
@@ -32,9 +36,9 @@ import type { DigestKb } from "./poseidon2.js";
 import type { AudrenWasmProver } from "./prover-entry.js";
 import {
   assetMintProblem,
-  type AssetVaultMint,
   type AudrenInputWitness,
   type ImtClient,
+  type ParsedAssetVault,
 } from "./trees.js";
 
 export const DOM_PERMISSION_CHALLENGE = "AUDR-PERM-CHALLENGE-V2|";
@@ -65,6 +69,9 @@ export interface ProofPermissionGrant {
   readonly recipient: string;
   readonly purpose: string;
   readonly mint: string;
+  readonly decimals: number;
+  /** `AssetVault.attempt` of the token. */
+  readonly attempt: number;
   readonly minAmount: bigint;
   readonly validFromSec: number;
   readonly validUntilSec: number | null;
@@ -86,6 +93,10 @@ export interface ApproveGrantInput {
   recipient: string;
   purpose: string;
   mint: string;
+  /** Decimals of the mint. The proof is about exactly this token, so a wrong value makes every proof fail. */
+  decimals: number;
+  /** Defaults to 0 (`findAsset`). */
+  attempt?: number;
   minAmount: bigint;
   validFromSec: number;
   validUntilSec?: number | null;
@@ -148,6 +159,7 @@ export interface PermissionVerdict {
     programId: string;
     epoch: number;
     mint: string;
+    decimals: number;
     minAmount: bigint;
     recipient: string;
     purpose: string;
@@ -176,6 +188,9 @@ export interface PermissionVerdict {
 export interface GrantExpectations {
   /** Mint the holdings must be in (`SYSTEM_PROGRAM_ID` for native SOL). */
   mint: string;
+  decimals: number;
+  /** Defaults to 0 (`findAsset`). */
+  attempt?: number;
   /** Smallest balance threshold the relying party accepts. */
   minAmount: bigint;
   /** Recipient identity the proofs must be addressed to (this relying party). */
@@ -235,11 +250,6 @@ function rand32(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32));
 }
 
-function mintBytes32(mint: string): Uint8Array {
-  if (mint === "11111111111111111111111111111111") return new Uint8Array(32);
-  return base58Decode(mint);
-}
-
 /**
  * Deterministic binary challenge digest matching `crates/audren-client/src/disclosure.rs::compute_permission_challenge`
  * byte-for-byte!
@@ -261,7 +271,8 @@ export function computePermissionChallenge(
     grant.grantId,
     ...lenPrefixedUtf8(grant.recipient),
     ...lenPrefixedUtf8(grant.purpose),
-    mintBytes32(grant.mint),
+    pubkeyBytes(grant.mint),
+    new Uint8Array([grant.decimals, grant.attempt]),
     u64le(grant.minAmount),
     secondsLe(grant.validFromSec),
     secondsLe(grant.validUntilSec ?? 0),
@@ -376,6 +387,7 @@ export class WalletPermissionController {
       throw new RangeError("validUntilSec must be > validFromSec");
     }
     assertPurpose(input.purpose);
+    deriveAssetId(input.mint, input.decimals, input.attempt); // Throws when the token is not a possible one.
     const snapshotKind: SnapshotKind = input.snapshotKind ?? "live";
     if (snapshotKind === "historical" && !input.historicalSnapshot) {
       throw new RangeError("historicalSnapshot is required when snapshotKind === 'historical'");
@@ -391,6 +403,8 @@ export class WalletPermissionController {
       recipient: input.recipient,
       purpose: input.purpose,
       mint: input.mint,
+      decimals: input.decimals,
+      attempt: input.attempt ?? 0,
       minAmount: input.minAmount,
       validFromSec: input.validFromSec,
       validUntilSec: input.validUntilSec ?? null,
@@ -492,8 +506,8 @@ function readPresentation(presented: PermissionedHoldingsProof): PermissionedHol
   const { requestNonce, snapshot } = request;
   if (!isByteArray(grantId, 32) || !isByteArray(request.grantId, 32) || !isByteArray(requestNonce, 32)) return null;
   if (typeof request.periodIndex !== "bigint" || !snapshot || typeof snapshot.slot !== "bigint") return null;
-  if (!isByteArray(snapshot.forestHash, 32) || !Array.isArray(snapshot.imtShards)) return null;
-  if (!snapshot.imtShards.every((shard) => isByteArray(shard?.root, 32))) return null;
+  const imtShards = readImtShardSnapshots(snapshot.imtShards);
+  if (!isByteArray(snapshot.forestHash, 32) || !imtShards) return null;
   return {
     grantId: new Uint8Array(grantId),
     request: {
@@ -503,7 +517,7 @@ function readPresentation(presented: PermissionedHoldingsProof): PermissionedHol
       snapshot: {
         ...snapshot,
         forestHash: new Uint8Array(snapshot.forestHash),
-        imtShards: snapshot.imtShards.map((shard) => ({ ...shard, root: new Uint8Array(shard.root) })),
+        imtShards,
       },
     },
     proof,
@@ -551,6 +565,8 @@ export class PermissionProofVerifier {
     this.forgetEndedGrants();
     // Every field is read once into a private copy; that copy is what gets checked and stored, and nothing else is kept.
     const past = received.historicalSnapshot;
+    const pastShards = past ? readImtShardSnapshots(past.imtShards) : [];
+    if (!pastShards) return reject("terms_mismatch", "Grant carries a malformed historical snapshot");
     const grant: ProofPermissionGrant = {
       grantId: received.grantId.slice(),
       cluster: received.cluster,
@@ -560,6 +576,8 @@ export class PermissionProofVerifier {
       recipient: received.recipient,
       purpose: received.purpose,
       mint: received.mint,
+      decimals: received.decimals,
+      attempt: received.attempt,
       minAmount: received.minAmount,
       validFromSec: received.validFromSec,
       validUntilSec: received.validUntilSec ?? null,
@@ -573,7 +591,7 @@ export class PermissionProofVerifier {
             epoch: past.epoch,
             forestSeq: past.forestSeq,
             forestHash: Uint8Array.from(past.forestHash),
-            imtShards: Array.from(past.imtShards, ({ shardId, nextIdx, root }) => ({ shardId, nextIdx, root: Uint8Array.from(root) })),
+            imtShards: pastShards,
           }
         : undefined,
       singleUse: received.singleUse,
@@ -599,7 +617,9 @@ export class PermissionProofVerifier {
     if (grant.epoch !== epoch || grant.poolPda !== maspPoolPda(programId, epoch).address) {
       reject("pool_mismatch", "Grant does not name this program's pool");
     }
-    if (grant.mint !== expected.mint) reject("mint_mismatch", "Grant is for a different token");
+    if (grant.mint !== expected.mint || grant.decimals !== expected.decimals || grant.attempt !== (expected.attempt ?? 0)) {
+      reject("mint_mismatch", "Grant is for a different token");
+    }
     if (typeof expected.minAmount !== "bigint" || expected.minAmount <= 0n || expected.minAmount > U64_MAX) {
       reject("min_amount_mismatch", "expected.minAmount must be a bigint between 1 and 2^64-1");
     }
@@ -763,8 +783,8 @@ export class PermissionProofVerifier {
     trustedSnapshot: PermissionSnapshot;
     /** Current Solana slot, read by the verifier itself. Proof expiry is judged against it. */
     latestSlot: bigint;
-    /** The on-chain `AssetVault` of the grant's mint (`readAssetVaults`): an asset id alone does not identify a token. */
-    assetVaults: readonly AssetVaultMint[];
+    /** The on-chain `AssetVault` of the grant's token (`readAssetVaults`): an asset id alone does not identify a token. */
+    assetVaults: readonly ParsedAssetVault[];
     /** Defaults to `DEFAULT_MAX_SNAPSHOT_AGE_SLOTS`. */
     maxSnapshotAgeSlots?: bigint;
     /** The scope the proof must have been made for. Without it any scope is accepted; `verified.scopeId` says which. */
@@ -800,7 +820,7 @@ export class PermissionProofVerifier {
     });
     if (!common.ok) return common;
 
-    const mintProblem = assetMintProblem(params.assetVaults, grant.epoch, grant.mint);
+    const mintProblem = assetMintProblem(params.assetVaults, grant.epoch, grant);
     if (mintProblem) return { ok: false, code: "mint_mismatch", reason: mintProblem };
 
     const nonceKey = bytesToHex(presentation.request.requestNonce);
@@ -848,7 +868,7 @@ export class PermissionProofVerifier {
       assetVaults: params.assetVaults,
       expected: {
         programId: grant.programId,
-        mint: grant.mint,
+        asset: grant,
         minThreshold: grant.minAmount,
         verifierId: sha256Slices(utf8("verifier|"), utf8(expectedRecipient)),
         challenge: expectedChallenge,
@@ -873,6 +893,7 @@ export class PermissionProofVerifier {
         programId: grant.programId,
         epoch: grant.epoch,
         mint: grant.mint,
+        decimals: grant.decimals,
         minAmount: grant.minAmount,
         recipient: grant.recipient,
         purpose: grant.purpose,
@@ -906,17 +927,17 @@ export class PermissionProofVerifier {
     if (!presentation) return MALFORMED_PRESENTATION;
     const grant = this.grants.get(bytesToHex(presentation.grantId));
     if (!grant) return { ok: false, code: "unknown_grant", reason: "Unknown permission grant" };
-    // The shards the request was issued with, and those of the proof (a nullifier's first byte is its shard).
+    // The shards the request was issued with, and those of the proof .
     const shardIds = [...new Set([
       ...presentation.request.snapshot.imtShards.map((shard) => shard.shardId),
-      ...[presentation.proof.nf1, presentation.proof.nf2].flatMap((nf) => (isByteArray(nf, 32) ? [nf[0]] : [])),
-    ])].filter((id) => Number.isInteger(id) && id >= 0 && id < 256);
+      ...[presentation.proof.nf1, presentation.proof.nf2].flatMap((nf) => (isByteArray(nf, 32) ? [imtShardOf(nf)] : [])),
+    ])];
     const snap = await fetchFinalizedPoolSnapshot(params.rpc, {
       cluster: grant.cluster,
       programId: grant.programId,
       epoch: grant.epoch,
       shardIds,
-      mints: [grant.mint],
+      assets: [grant],
       commitment: params.commitment ?? "finalized",
       requireOnChainClock: true,
     });

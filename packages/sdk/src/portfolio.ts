@@ -1,43 +1,18 @@
 /**
- * Unified Zero-Indexer Portfolio Discovery & Seed-Only Wallet Recovery.
+ * Everything a wallet owns, from its 32-byte seed and any Solana RPC: vault notes and balances, open Spending Cards,
+ * claim links, open swaps and the receiving directory entry. No gateway, indexer or local storage is needed.
  *
- * Recovers a user's Audren portfolio from ONLY their 32-byte `masterSeed` + any standard Solana RPC
- * (zero required Gateway, zero external indexer, zero localStorage):
- *   1. Verified `AudrenLedgerState` (Vault notes, grouped balances by asset, incoming Contact Channels)
- *   2. Active Spending Cards across scanned nonces (`0..maxNonce-1`, paginated via `startNonce`) across
- *      all assets, `inactivitySlots`, and custom `reclaimDest`s (precomputed 1-hash-per-card matcher +
- *      batched balances + cold reclaim without the WOTS+ tree + lazy WOTS+ signer)
- *   3. Deterministic outbound Bearer Claim Links (`audb1…`, both `claimable` and `claimed`, with `nextUnusedIndex`)
- *   4. Open or expired 2-TX Private DeFi Escrow Tickets (`AUDRTKT1`) matched 100% locally via privacy-preserving
- *      `AUDRTKT1` `getProgramAccounts` (ZERO spent nullifiers sent to the RPC by default!)
- *   5. Optional verified `StealthDir` (`aud1…` short address matching this Vault's `ownerPk`)
- *
- * Every primitive is also exported individually so apps can call any piece standalone or build raw zero-SDK clients.
- * For outgoing Contact Channel recovery per recipient, call `recoverOutgoingContactChannel(...)`.
+ * Every part is also exported on its own. For the notes sent to one recipient, see `recoverOutgoingContactChannel`.
  */
 
-import { encodeCompactAddress } from "./address.js";
 import { scanSenderBearerLinks, type DiscoveredSenderBearerLink } from "./bearer.js";
-import {
-  CARD_NUMBERS,
-  PqSpendingCard,
-  assertClusterCardNonce,
-  clusterCardNonceOffset,
-  computeCardConfigHash,
-  deriveCardId,
-  deriveCardSeedsFromMaster,
-  isClusterCardNonce,
-  matchCardAccountToMasterSeed,
-  precomputeCardNonceSeeds,
-} from "./card.js";
+import { PqSpendingCard, matchCardAccountToMasterSeed, type CardTerms } from "./card.js";
 import {
   ASSET_KIND,
   CARD_ACCOUNT_SIZE,
   CARD_MAX_TAPS,
   CHECKPOINT_RING_SIZE,
-  COMPACT_MEMO_CAP,
   COMPACT_MEMO_PAGE_SIZE,
-  CT_PAGE_CAP,
   CT_PAGE_SIZE,
   DEFAULT_PROGRAM_ID,
   DEFI_TICKET_SIZE,
@@ -45,13 +20,13 @@ import {
   MAGIC,
   MASP_POOL_SIZE,
   NF_PAGE_SIZE,
-  POOL_CFG_AUTH_VERSION_V1,
   POOL_CONFIG_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
 } from "./constants.js";
+import { TimeSlice } from "./internal.js";
 import {
   MAX_PROOF_ENVELOPE_BYTES,
   PAYMENT_RECEIPT_VERSION,
@@ -67,35 +42,38 @@ import {
 } from "./disclosure.js";
 import type { AudrenGatewayClient } from "./gateway-client.js";
 import {
-  associatedTokenAddress,
-  base58Decode,
+  assetVaultPda,
   base58Encode,
   bytesEqual,
   bytesToHex,
   cardAtaPda,
   cardPda,
   checkpointRingPda,
-  ctPagePda,
+  clusterId,
   defiTicketPda,
   deriveAssetId,
   escrowAuthPda,
   isPubkeyString,
   maspPoolPda,
-  memoPagePda,
+  NATIVE_SOL_ASSET,
   poolConfigPda,
-  pubkeyBytes,
   sha256Slices,
   stealthDirPda,
   utf8,
+  type AssetRef,
+  type ClusterRef,
 } from "./pda.js";
 import { remoteErrorText } from "./http.js";
-import { assetIdToBytes, digestEqual, digestToBytes, type AssetIdKb } from "./poseidon2.js";
+import { lookupReceivingKeys, ReceivingKeysError, type ReceivingKeys } from "./directory.js";
+import { assetIdToBytes, digestToBytes, type AssetIdKb } from "./poseidon2.js";
+import type { AudrenWasmProver } from "./prover-entry.js";
 import { base64ToBytes, scanProgramAccountsInRanges } from "./solana-tx.js";
 import { getWellKnownTokens, registryDecimals } from "./tokens.js";
 import {
   AudrenLedgerState,
   AudrenWallet,
   assertSyncPageBudget,
+  assetIdIsOf,
   assetMintProblem,
   computeLedgerSnapshotId,
   parseAssetVault,
@@ -103,7 +81,6 @@ import {
   parseDefiTicket,
   parseMaspPool,
   parsePoolConfig,
-  parseStealthDir,
   readAssetVaults,
   scanLedgerWithFvk,
   scanLedgerWithIvk,
@@ -113,10 +90,10 @@ import {
   type ParsedAssetVault,
   type ParsedCardAccount,
   type ParsedDefiTicket,
-  type ParsedStealthDir,
   type RecoveredNote,
 } from "./trees.js";
-import { FullViewingKey, IncomingViewingKey, type ContactChannel } from "./xwing.js";
+import { verifyFvk } from "./viewing-key.js";
+import { IncomingViewingKey, type ContactChannel, type FullViewingKey } from "./xwing.js";
 
 export type AudrenClusterId = "mainnet-beta" | "devnet" | "localnet";
 
@@ -137,13 +114,12 @@ export interface PortfolioRpcReader extends GmaRpcAccountReader {
 export interface PortfolioKnownAsset {
   mint: string;
   symbol?: string;
-  decimals?: number;
+  /** The decimals of the mint. They are part of the asset id: with wrong ones the token is not named. */
+  decimals: number;
   tokenProgram?: string;
   /** MUST be explicitly `true` for Native SOL (`assetKind = 0`) and `false`/omitted for SPL `WSOL_MINT` (`assetKind = 1`)! */
   isNativeSol?: boolean;
   isToken2022?: boolean;
-  /** Not used: the id is always derived from `mint`. */
-  assetId?: AssetIdKb;
 }
 
 export interface PortfolioAssetBalance {
@@ -164,11 +140,12 @@ export interface PortfolioAssetBalance {
   isToken2022?: boolean;
 }
 
-
-/** The tokens `summarizeUnspentBalances` can name: SOL, the curated registry and the caller's own, as vault mints. */
-function nameableMints(cluster: AudrenClusterId, knownAssets: readonly PortfolioKnownAsset[] | undefined): string[] {
-  const own = (knownAssets ?? []).filter((a) => !a.isNativeSol && isPubkeyString(a.mint)).map((a) => a.mint);
-  return [...new Set([SYSTEM_PROGRAM_ID, ...getWellKnownTokens(cluster).map((t) => t.mint), ...own])];
+/** The tokens `summarizeUnspentBalances` can name: SOL, the curated registry and the caller's own. */
+function nameableAssets(cluster: AudrenClusterId, knownAssets: readonly PortfolioKnownAsset[] | undefined): AssetRef[] {
+  const own = (knownAssets ?? []).filter((a) => !a.isNativeSol && isPubkeyString(a.mint) && Number.isInteger(a.decimals));
+  const assets = new Map<string, AssetRef>([["", NATIVE_SOL_ASSET]]);
+  for (const { mint, decimals } of [...getWellKnownTokens(cluster), ...own]) assets.set(`${mint}|${decimals}`, { mint, decimals });
+  return [...assets.values()];
 }
 
 /**
@@ -187,10 +164,10 @@ async function nameBalances(
     warnings: string[];
   },
 ): Promise<PortfolioAssetBalance[]> {
-  const mints = nameableMints(opts.cluster, opts.knownAssets);
+  const assets = nameableAssets(opts.cluster, opts.knownAssets);
   let assetVaults: ParsedAssetVault[];
   try {
-    assetVaults = await readAssetVaults(rpc, { ...opts, mints });
+    assetVaults = await readAssetVaults(rpc, { ...opts, assets });
   } catch (err) {
     opts.warnings.push(
       `Token names could not be confirmed (${remoteErrorText(err)}), so balances are shown without them. Your funds are safe; refresh to try again.`,
@@ -199,10 +176,11 @@ async function nameBalances(
   }
   const balances = summarizeUnspentBalances(notes, { ...opts, assetVaults });
   const heldIds = new Set(balances.map((b) => b.assetIdHex));
-  for (const mint of mints) {
-    if (!heldIds.has(bytesToHex(assetIdToBytes(deriveAssetId(mint))))) continue;
-    const problem = assetMintProblem(assetVaults, opts.epoch, mint);
-    if (problem) opts.warnings.push(`A balance looks like ${mint} but is not shown as that token. ${problem}.`);
+  for (const asset of assets) {
+    // Notes under a later attempt of a token exist only when another mint had its first id, and then they are named too.
+    if (!heldIds.has(bytesToHex(assetIdToBytes(deriveAssetId(asset.mint, asset.decimals))))) continue;
+    const problem = assetMintProblem(assetVaults, opts.epoch, asset);
+    if (problem) opts.warnings.push(`A balance looks like ${asset.mint} but is not shown as that token. ${problem}.`);
   }
   return balances;
 }
@@ -212,7 +190,7 @@ async function nameBalances(
  * Preserves distinct Native SOL (`assetKind = 0`) vs SPL Wrapped SOL (`WSOL_MINT`, `assetKind = 1`) identities.
  *
  * A note carries only a 62-bit id of its token. `assetVaults` (`readAssetVaults`, for the notes' epoch) says which mint
- * is behind it: a token is named only when its vault holds exactly the known mint, and without vaults none is named.
+ * is behind it: a token is named, and its decimals are given, only by the vault whose own fields hash to the note's id.
  */
 export function summarizeUnspentBalances(
   unspent: readonly RecoveredNote[],
@@ -260,7 +238,8 @@ export function summarizeUnspentBalances(
 
   return Array.from(byAsset.entries())
     .map(([assetIdHex, entry]) => {
-      const vault = vaultByHex.get(assetIdHex);
+      const claimed = vaultByHex.get(assetIdHex);
+      const vault = claimed && assetIdIsOf(entry.assetId, claimed) ? claimed : undefined;
       const meta = vault && metaByMint.get(vault.mintKey);
       const isNativeSol = vault?.assetKind === ASSET_KIND.NATIVE_SOL;
       return {
@@ -272,7 +251,7 @@ export function summarizeUnspentBalances(
         isNativeSol,
         mint: meta?.mint ?? vault?.mintKey,
         symbol: meta?.symbol,
-        decimals: registryDecimals(vault?.mintKey) ?? meta?.decimals ?? vault?.decimals,
+        decimals: vault?.decimals,
         tokenProgram: meta?.tokenProgram ?? vault?.tokProgKey,
         isToken2022: meta?.isToken2022 ?? (vault && vault.tokProgKey === TOKEN_2022_PROGRAM_ID),
       };
@@ -286,26 +265,16 @@ export function summarizeUnspentBalances(
  *
  * Security model:
  * - Pins `snapshotNextSeq` across paginated requests so pages from different snapshots can never be mixed.
- * - Verifies `LeafPage`s against `MaspPool.roots`, `NullifierPage`s against `MaspPool.nfCount`, and exact
- *   `CompactMemoPage`/`CiphertextPage` counts against `PoolConfig` via `AudrenLedgerState.fromGmaVerified(...)`.
- * - **When `opts.rpc` is supplied (REQUIRED for trustless consensus verification):**
- *   1. Cross-checks live `MaspPool` (exact `nextSeq`, `nfCount`, `sealedCount`, `digits`, `activeBasePos`,
- *      and every forest root) AND live `PoolConfig` (`activeMemoPage`, `activeCtPage`, and rolling SHA-256
- *      `memoChainHead` / `ctChainHead` / authenticated counts) directly against Solana RPC
- *      — failing closed if the Gateway is stale, ahead, or equivocating!
- *   2. Re-fetches the mutable active `CompactMemoPage` & `CiphertextPage` directly from `opts.rpc` so a
- *      Gateway can never withhold recent memos or X-Wing mails!
- *   3. Verifies every touched `ImtShard` root directly against `opts.rpc` (unless `verifyTouchedShards === false`).
- *   4. Reads the `CheckpointRing` from `opts.rpc`, so spend anchors never come from Gateway-supplied bytes.
- * - Without `opts.rpc`, the result is only self-consistent with the Gateway's own `MaspPool` and `PoolConfig`
- *   (unverified against Solana consensus).
+ * - `AudrenLedgerState.fromGmaVerified` checks every page: leaves against the forest roots of `MaspPool`, spent notes
+ *   against its count, memos and mails against the counts and the SHA-256 history heads of `PoolConfig`.
+ * - **With `opts.rpc` (REQUIRED to trust the result)** `MaspPool`, `PoolConfig` and the `CheckpointRing` come from Solana
+ *   and not from the Gateway, so it cannot leave out, change or add a record. The nullifier shards of the spent notes are
+ *   compared with Solana too (unless `verifyTouchedShards === false`).
+ * - Without `opts.rpc` the result only agrees with itself: the Gateway supplied the roots as well.
  * - The program and epoch are ALWAYS the caller's (`opts.programId ?? DEFAULT_PROGRAM_ID`, `opts.epoch ?? 0`); a
- *   Gateway that names any other program or epoch is rejected, so it can never steer verification to a pool of its own.
- * - Independently sourced `PoolConfig` chain heads authenticate the exact covered historical `CompactMemoPage` and
- *   `CiphertextPage` prefixes; mutable active pages and any uncovered records are fetched from the trusted RPC.
- *   A dishonest RPC supplying both anchors and pages can still present a stale or forked view, providers can refuse
- *   service, and commitments cannot force a sender to encrypt a usable memo. Always pass the `floors` of your last
- *   verified sync so a stale snapshot is refused.
+ *   Gateway that names any other program or epoch is rejected.
+ * - A dishonest RPC can still present an old or made-up ledger, and nothing forces a sender to encrypt a usable memo.
+ *   Always pass the `floors` of your last verified sync so that a stale snapshot is refused.
  */
 export async function syncLedgerFromGateway(
   gatewayClient: Pick<AudrenGatewayClient, "ledgerPages">,
@@ -515,103 +484,32 @@ export async function syncLedgerFromGateway(
     ctPages.push(ctMap.get(i) ?? null);
   }
 
-  // Strict consensus verification against live Solana RPC when `opts.rpc` is supplied!
+  const commitment = opts?.commitment ?? "confirmed";
   if (opts?.rpc) {
-    const commitment = opts.commitment ?? "confirmed";
-    const poolAddr = maspPoolPda(expectedProgramId, gwPool.epoch).address;
-    const cfgAddr = poolConfigPda(expectedProgramId, gwPool.epoch).address;
-    const activeMemoAddr = memoPagePda(expectedProgramId, gwPool.epoch, gwCfg.activeMemoPage).address;
-    const activeCtAddr = ctPagePda(expectedProgramId, gwPool.epoch, gwCfg.activeCtPage).address;
-    const ckptAddr = checkpointRingPda(expectedProgramId, gwPool.epoch).address;
-
-    const rpcCheck = await readAccountsBatched(
-      opts.rpc,
-      [poolAddr, cfgAddr, activeMemoAddr, activeCtAddr, ckptAddr],
-      commitment,
+    // The pages are then verified against Solana's own roots, counts and history heads instead of the Gateway's.
+    const poolAddr = maspPoolPda(expectedProgramId, expectedEpoch).address;
+    const cfgAddr = poolConfigPda(expectedProgramId, expectedEpoch).address;
+    const ckptAddr = checkpointRingPda(expectedProgramId, expectedEpoch).address;
+    const [poolAcc, cfgAcc, ckptAcc] = (await readAccountsBatched(opts.rpc, [poolAddr, cfgAddr, ckptAddr], commitment)).map(
+      (acc) => (acc && (!acc.owner || acc.owner === expectedProgramId) ? acc : null),
     );
-    const [onchainPoolAcc, onchainCfgAcc, onchainActiveMemoAcc, onchainActiveCtAcc, onchainCkptAcc] = rpcCheck;
-    if (!onchainPoolAcc || (onchainPoolAcc.owner && onchainPoolAcc.owner !== expectedProgramId)) {
-      throw new Error(`RPC verification failed: MaspPool (${poolAddr}) missing or wrong owner`);
-    }
-    if (!onchainCfgAcc || (onchainCfgAcc.owner && onchainCfgAcc.owner !== expectedProgramId)) {
-      throw new Error(`RPC verification failed: PoolConfig (${cfgAddr}) missing or wrong owner`);
-    }
-
-    const onchainPool = parseMaspPool(onchainPoolAcc.data);
-    const onchainCfg = parsePoolConfig(onchainCfgAcc.data);
+    if (!poolAcc) throw new Error(`RPC verification failed: MaspPool (${poolAddr}) missing or wrong owner`);
+    if (!cfgAcc) throw new Error(`RPC verification failed: PoolConfig (${cfgAddr}) missing or wrong owner`);
+    const live = parseMaspPool(poolAcc.data);
+    const liveCfg = parsePoolConfig(cfgAcc.data);
     if (
-      onchainPool.nextSeq !== gwPool.nextSeq ||
-      onchainPool.nfCount !== gwPool.nfCount ||
-      onchainPool.sealedCount !== gwPool.sealedCount ||
-      !bytesEqual(onchainPool.digits, gwPool.digits)
+      live.nextSeq !== gwPool.nextSeq ||
+      live.nfCount !== gwPool.nfCount ||
+      liveCfg.authMemoCount !== gwCfg.authMemoCount ||
+      liveCfg.authCtCount !== gwCfg.authCtCount
     ) {
       throw new Error(
-        `Gateway MaspPool snapshot (nextSeq=${gwPool.nextSeq}, nfCount=${gwPool.nfCount}) does not match live Solana RPC (nextSeq=${onchainPool.nextSeq}, nfCount=${onchainPool.nfCount})`,
+        `Gateway MaspPool snapshot (nextSeq=${gwPool.nextSeq}, nfCount=${gwPool.nfCount}) does not match live Solana RPC (nextSeq=${live.nextSeq}, nfCount=${live.nfCount})`,
       );
     }
-    for (let i = 0; i < onchainPool.activeBasePos.length; i++) {
-      if (onchainPool.activeBasePos[i] !== gwPool.activeBasePos[i]) {
-        throw new Error(`Gateway MaspPool activeBasePos[${i}] diverged from live Solana RPC`);
-      }
-    }
-    for (let i = 0; i < onchainPool.roots.length; i++) {
-      if (!digestEqual(onchainPool.roots[i], gwPool.roots[i])) {
-        throw new Error(`Gateway MaspPool root[${i}] diverged from live Solana RPC`);
-      }
-    }
-    if (onchainCfg.activeMemoPage !== gwCfg.activeMemoPage || onchainCfg.activeCtPage !== gwCfg.activeCtPage) {
-      throw new Error(
-        `Gateway PoolConfig active pages (${gwCfg.activeMemoPage}/${gwCfg.activeCtPage}) diverged from live Solana RPC (${onchainCfg.activeMemoPage}/${onchainCfg.activeCtPage})`,
-      );
-    }
-
-    // Substitute RPC-authoritative mutable active memo & ciphertext pages AND any historical pages containing
-    // records not yet covered by PoolConfig's authenticated rolling SHA-256 history heads!
-    memoPages[gwCfg.activeMemoPage] =
-      onchainActiveMemoAcc && (!onchainActiveMemoAcc.owner || onchainActiveMemoAcc.owner === expectedProgramId)
-        ? onchainActiveMemoAcc.data
-        : null;
-    ctPages[gwCfg.activeCtPage] =
-      onchainActiveCtAcc && (!onchainActiveCtAcc.owner || onchainActiveCtAcc.owner === expectedProgramId)
-        ? onchainActiveCtAcc.data
-        : null;
-
-    const firstUncoveredMemoPage =
-      onchainCfg.authVersion === POOL_CFG_AUTH_VERSION_V1
-        ? Math.floor(onchainCfg.authMemoCount / COMPACT_MEMO_CAP)
-        : 0;
-    const firstUncoveredCtPage =
-      onchainCfg.authVersion === POOL_CFG_AUTH_VERSION_V1
-        ? Math.floor(onchainCfg.authCtCount / CT_PAGE_CAP)
-        : 0;
-    const uncoveredTargets: Array<{ kind: "memo" | "ct"; pageId: number; address: string }> = [];
-    for (let p = firstUncoveredMemoPage; p < onchainCfg.activeMemoPage; p++) {
-      uncoveredTargets.push({ kind: "memo", pageId: p, address: memoPagePda(expectedProgramId, gwPool.epoch, p).address });
-    }
-    for (let p = firstUncoveredCtPage; p < onchainCfg.activeCtPage; p++) {
-      uncoveredTargets.push({ kind: "ct", pageId: p, address: ctPagePda(expectedProgramId, gwPool.epoch, p).address });
-    }
-    if (uncoveredTargets.length > 0) {
-      const uncoveredAccs = await readAccountsBatched(
-        opts.rpc,
-        uncoveredTargets.map((t) => t.address),
-        commitment,
-      );
-      for (let i = 0; i < uncoveredTargets.length; i++) {
-        const t = uncoveredTargets[i];
-        const acc = uncoveredAccs[i];
-        const data = acc && (!acc.owner || acc.owner === expectedProgramId) ? acc.data : null;
-        if (t.kind === "memo") memoPages[t.pageId] = data;
-        else ctPages[t.pageId] = data;
-      }
-    }
-
-    poolData = onchainPoolAcc.data;
-    cfgData = onchainCfgAcc.data;
-    ckptData =
-      onchainCkptAcc && (!onchainCkptAcc.owner || onchainCkptAcc.owner === expectedProgramId)
-        ? onchainCkptAcc.data
-        : null;
+    poolData = poolAcc.data;
+    cfgData = cfgAcc.data;
+    ckptData = ckptAcc?.data ?? null;
   }
 
   const ledger = AudrenLedgerState.fromGmaVerified({
@@ -626,33 +524,30 @@ export async function syncLedgerFromGateway(
     floors: opts?.floors,
   });
 
-  if (opts?.rpc && opts.verifyTouchedShards !== false && ledger.spentNullifiers.length > 0) {
-    const commitment = opts.commitment ?? "confirmed";
-    const touched = Array.from(new Set(ledger.spentNullifiers.map((nf) => nf[0])));
-    await ledger.fetchImtShards(opts.rpc, touched, { programId: expectedProgramId, commitment });
-    for (const s of touched) {
-      const onchain = ledger.imtShards.get(s);
-      const local = ledger.imt.shards[s];
-      if (!onchain || onchain.nextIdx !== local.nextIdx() || !bytesEqual(onchain.root, local.root())) {
-        throw new Error(`ImtShard #${s} mismatch between Gateway NullifierPages and live Solana RPC`);
-      }
-    }
+  const { rpc } = opts ?? {};
+  if (rpc && opts?.verifyTouchedShards !== false && ledger.spentNullifiers.length > 0) {
+    await ledger.matchTouchedShards(expectedProgramId, async (keys) => {
+      const accounts = await readAccountsBatched(rpc, keys, commitment);
+      return {
+        data: accounts.map((acc) => (acc && (!acc.owner || acc.owner === expectedProgramId) ? acc.data : null)),
+        ownerVerified: accounts.every((acc) => acc?.owner === expectedProgramId),
+      };
+    });
   }
 
   return ledger;
 }
 
 // =============================================================================
-// Spending Card Discovery (one gPA scan matched locally, or opt-in per-address gMA lookup)
+// Spending Card Discovery (one scan of all Cards, matched locally)
 // =============================================================================
 
 export interface DiscoveredSpendingCard {
   address: string;
   ataAddress: string;
-  status: "active";
-  effectiveCardNonce: number;
-  displayCardNonce: number;
-  nonceOffset: number;
+  /** The random number this wallet gave the Card. With `terms` it is all `PqSpendingCard.fromSeed` needs. */
+  cardNumber: bigint;
+  terms: CardTerms;
   assetKind: number;
   isNativeSol: boolean;
   isToken2022: boolean;
@@ -668,15 +563,10 @@ export interface DiscoveredSpendingCard {
   cardId: Uint8Array;
   configHash: Uint8Array;
   recoveryRoot: Uint8Array;
-  /**
-   * The signing root the account states. Anyone can create a card that carries this wallet's `cardId` and their own
-   * root; `openSigner` and `signColdReclaim` tell them apart and refuse it.
-   */
   wotsRoot: Uint8Array;
   cardAccount: ParsedCardAccount;
   /**
-   * Builds the 1,024-leaf WOTS+ signer for `0x0F CardPay` or `0x12 CardSwap`, on first use. Throws when the card is a
-   * look-alike with somebody else's signing key, so call it before sending the card any money.
+   * Builds the 1,024-leaf WOTS+ signer for `0x0F CardPay` or `0x12 CardSwap`, on first use (about a second).
    *
    * Each tap uses a one-time key, and two different payments signed with one tap let anyone forge a third. Use a card on
    * ONE device only, store the tap number before a signature leaves it (`persistNextTap`), hold a lock across tabs, and
@@ -684,32 +574,15 @@ export interface DiscoveredSpendingCard {
    * fresh card.
    */
   openSigner(persistedNextTap?: number): PqSpendingCard;
-  /**
-   * The deterministic `576 B` signature of `0x11 CardReclaim mode=0`. The recovery key is a one-time key, so this first
-   * checks that the card is the one this wallet's keys derive (building the signer on first use, like `openSigner`) and
-   * throws for a look-alike.
-   */
+  /** The deterministic `576 B` signature of `0x11 CardReclaim mode=0`. Builds the signer on first use, like `openSigner`. */
   signColdReclaim(): Uint8Array;
 }
 
-export interface ClosedSpendingCardRef {
-  address: string;
-  effectiveCardNonce: number;
-  displayCardNonce: number;
-  nonceOffset: number;
-  assetKind: number;
-  mint: string;
-  reclaimDest: string;
-  inactivitySlots: bigint;
-  status: "closed";
-}
-
 export interface CardDiscoveryResult {
+  /** The wallet's own open Cards, every one safe to load. Closed ones are gone from the chain's list; keep their number and terms to sweep them later. */
   active: DiscoveredSpendingCard[];
-  closed: ClosedSpendingCardRef[];
-  method: "gpa" | "gma" | "skipped";
-  /** Inclusive display-nonce window searched (`start .. start + count - 1`). Pass `startNonce: start + count` to continue scanning higher nonces. */
-  searchedDisplayNonces: { start: number; count: number };
+  /** `false` when Cards were not looked for, or the RPC could not list them: `active` then says nothing. */
+  searched: boolean;
   warnings: string[];
 }
 
@@ -764,8 +637,8 @@ function cardBalanceCoverSet(masterSeed32: Uint8Array, all: ReadonlySet<string>,
   return Array.from(new Set([...owned, ...companions])).sort();
 }
 
-/** Rent of a 288-byte card at 6,960 lamports per byte, above what Solana charges: without an answer from the RPC the balance shown can be too low, never too high. */
-const HIGHEST_CARD_RENT_LAMPORTS = 2_895_360n;
+/** Rent of a 304-byte card at 6,960 lamports per byte, above what Solana charges: without an answer from the RPC the balance shown can be too low, never too high. */
+const HIGHEST_CARD_RENT_LAMPORTS = 3_006_720n;
 
 /** The rent a card account keeps, which is not part of what it can spend. */
 async function readCardRent(rpc: PortfolioRpcReader, warnings: string[]): Promise<bigint> {
@@ -780,88 +653,39 @@ async function readCardRent(rpc: PortfolioRpcReader, warnings: string[]): Promis
   }
 }
 
-/**
- * Cards found not to be a wallet's, per seed object. Anyone can add cards to the program and testing one takes about
- * 0.4 ms, so each is tested once and not on every sync. An entry stands for every field the test reads and not for the
- * card's address: an RPC that answers once with other fields must not hide a card for good.
- */
-const foreignCards = new WeakMap<Uint8Array, Map<string, Set<string>>>();
-
-/** The fields of a card account that decide whose it is: all but the tap counter, reclaim slot, decimals and bumps. */
-function cardOwnershipKey(data: Uint8Array): string {
-  return bytesToHex(sha256Slices(data.subarray(8, 73), data.subarray(80, 216), data.subarray(256, 288)).subarray(0, 16));
-}
-
-/** Longest the card scan keeps the thread before other work gets a turn. */
-const CARD_SCAN_SLICE_MS = 16;
+/** Config hashes of own Cards by card id, kept with the RPC client so that a refresh does not derive every Card again. */
+const ownCardConfigHashes = new WeakMap<object, Map<string, Uint8Array>>();
 
 /**
- * Discover active Spending Cards owned by `masterSeed32` within `startNonce .. startNonce + maxNonce - 1`
- * across all assets, `inactivitySlots`, and custom `reclaimDest`s — purely from standard Solana RPC!
+ * Finds the open Spending Cards of a wallet, whatever their token, number, terms or payout address.
  *
- * - **Default (`mode: "gpa"`):** queries `CardAccount` (`AUDRCRD1`, 288 B),
- *   precomputes per-nonce seeds ONCE, matches ownership in 1 SHA-256 per `(card, nonce)` + `recoveryRoot`
- *   verification (zero WOTS+ tree builds!), and fetches all SPL/Token-2022 balances in ONE batched `getMultipleAccounts` call.
- * - **Per-address lookup (`mode: "gma"` only, never automatic):** deterministically scans
- *   `cardPda` candidates for supplied `assets` + `ownerPubkey` across `inactivitySlotsCandidates` with gap limit,
- *   detecting both active `AUDRCRD1` cards and closed `AUDRCDCL` tombstones while keeping Native SOL distinct from SPL `WSOL_MINT`.
+ * It reads ALL Cards of the program and opens the 16-byte hint of each with the seed (one hash per Card), so the RPC does
+ * not learn which ones are this wallet's. A Card that opens is then derived from the seed in full, its signing root included,
+ * and left out unless the account is exactly that Card: anyone can create a look-alike whose money only they can spend. That
+ * takes about a second for each own Card, once per `rpc` object, in short slices that keep a page responsive.
  */
 export async function discoverSpendingCards(
   masterSeed32: Uint8Array,
   rpc: PortfolioRpcReader,
   opts?: {
     programId?: string;
-    cluster?: AudrenClusterId;
+    /** Defaults to `"mainnet-beta"`. For a local validator pass its genesis hash. */
+    cluster?: ClusterRef;
     commitment?: "processed" | "confirmed" | "finalized";
-    /** `"gpa"` (default) scans all card accounts and matches locally; `"gma"` looks this wallet's card addresses up one by one, which reveals them to the RPC. */
-    mode?: "gpa" | "gma";
-    startNonce?: number;
-    maxNonce?: number;
-    nonceOffsets?: readonly number[];
-    /** Optional `reclaimDest` filter ONLY if caller wants filtered `gPA` (unfiltered by default for privacy + custom reclaimDests). */
-    filterByReclaimDests?: readonly string[];
-    /** Wallet owner and assets to derive card addresses from. Required by `mode: "gma"`, ignored by `"gpa"`. */
-    ownerPubkey?: string;
-    assets?: readonly PortfolioKnownAsset[];
-    inactivitySlotsCandidates?: readonly bigint[];
-    /** Optional explicit custom `reclaimDest` candidates searched in `mode: "gma"` alongside the default owner / owner-ATA destination. */
-    reclaimDestCandidates?: readonly string[];
-    gmaGapLimit?: number;
   },
 ): Promise<CardDiscoveryResult> {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
   const programId = opts?.programId ?? DEFAULT_PROGRAM_ID;
-  const cluster = opts?.cluster ?? "mainnet-beta";
+  const scope = { programId, cluster: clusterId(opts?.cluster ?? "mainnet-beta") };
   const commitment = opts?.commitment ?? "confirmed";
-  const mode = opts?.mode ?? "gpa";
-  const startNonce = Math.max(0, Math.trunc(opts?.startNonce ?? 0));
-  const maxNonce = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? CARD_NUMBERS)), 4096);
   const warnings: string[] = [];
+  const masterSeed = masterSeed32.slice();
 
-  const buildDiscovered = (
-    address: string,
-    parsed: ParsedCardAccount,
-    matched: {
-      effectiveCardNonce: number;
-      displayCardNonce: number;
-      nonceOffset: number;
-      cardSeed: Uint8Array;
-      recoverySeed: Uint8Array;
-      nonce32: Uint8Array;
-    },
-    balance: bigint,
-  ): DiscoveredSpendingCard => {
+  const describe = (address: string, parsed: ParsedCardAccount, cardNumber: bigint, balance: bigint): DiscoveredSpendingCard => {
     const isNativeSol = parsed.assetKind === ASSET_KIND.NATIVE_SOL;
-    const isToken2022 = parsed.assetKind === ASSET_KIND.TOKEN_2022 || parsed.tokProgKey === TOKEN_2022_PROGRAM_ID;
-    const ataAddress = isNativeSol ? address : parsed.cardAtaKey;
     const mint = isNativeSol ? WSOL_MINT : parsed.mintKey;
-    const seeds = {
-      cardSeed: matched.cardSeed.slice(),
-      recoverySeed: matched.recoverySeed.slice(),
-      nonce32: matched.nonce32.slice(),
-    };
-    const terms = {
-      programId,
+    const terms: CardTerms = {
+      ...scope,
       assetKind: parsed.assetKind,
       mintKey: parsed.mintKey,
       reclaimDest: parsed.reclaimDest,
@@ -869,37 +693,16 @@ export async function discoverSpendingCards(
     };
     const chainNextTap = parsed.nextTap;
     let cachedSigner: PqSpendingCard | null = null;
-    /**
-     * This card's signer. The address is a hash of both roots and every term, so when this wallet's own keys give the
-     * same address, the card is the one the wallet derives for itself and not a copy that carries its public id.
-     */
-    const ownSigner = (): PqSpendingCard => {
-      if (cachedSigner) return cachedSigner;
-      const signer = PqSpendingCard.fromPersistedState(
-        seeds.cardSeed,
-        seeds.recoverySeed,
-        deriveCardId({ ...seeds, ...terms }),
-        chainNextTap,
-      );
-      if (signer.bindToCard(terms) !== address) {
-        throw new Error(
-          `Card ${address} was created with a signing key that is not this wallet's; do not fund it. ` +
-            "Nothing was signed, and your own cards are not affected.",
-        );
-      }
-      cachedSigner = signer;
-      return signer;
-    };
+    const ownSigner = (): PqSpendingCard =>
+      (cachedSigner ??= PqSpendingCard.fromSeed({ masterSeed, cardNumber, terms, nextTap: chainNextTap }));
     return {
       address,
-      ataAddress,
-      status: "active",
-      effectiveCardNonce: matched.effectiveCardNonce,
-      displayCardNonce: matched.displayCardNonce,
-      nonceOffset: matched.nonceOffset,
+      ataAddress: isNativeSol ? address : parsed.cardAtaKey,
+      cardNumber,
+      terms,
       assetKind: parsed.assetKind,
       isNativeSol,
-      isToken2022,
+      isToken2022: parsed.assetKind === ASSET_KIND.TOKEN_2022,
       mint,
       tokenProgram: isNativeSol ? SPL_TOKEN_PROGRAM_ID : parsed.tokProgKey,
       decimals: registryDecimals(mint) ?? parsed.decimals,
@@ -920,623 +723,88 @@ export async function discoverSpendingCards(
         return signer;
       },
       signColdReclaim(): Uint8Array {
-        return ownSigner().signReclaim(address, terms.reclaimDest);
+        return ownSigner().signReclaim();
       },
     };
   };
 
-  if (mode !== "gma" && typeof rpc.getProgramAccounts === "function") {
-    try {
-      const magicB58 = base58Encode(utf8(MAGIC.CARD));
-      let rawAccounts: Array<{ pubkey: string; lamports: bigint; owner: string; data: Uint8Array }> = [];
-      if (opts?.filterByReclaimDests && opts.filterByReclaimDests.length > 0) {
-        const uniqDests = Array.from(new Set(opts.filterByReclaimDests));
-        const batches = await Promise.all(
-          uniqDests.map((dest) =>
-            rpc.getProgramAccounts!(programId, {
-              commitment,
-              filters: [
-                { dataSize: CARD_ACCOUNT_SIZE },
-                { memcmp: { offset: 0, bytes: magicB58 } },
-                { memcmp: { offset: 176, bytes: dest } },
-              ],
-            }),
-          ),
-        );
-        const byPk = new Map<string, { pubkey: string; lamports: bigint; owner: string; data: Uint8Array }>();
-        for (const list of batches) {
-          for (const item of list) byPk.set(item.pubkey, item);
-        }
-        rawAccounts = Array.from(byPk.values());
-      } else {
-        // Offset 256 is the card's config hash, which the program computes from the card's fixed
-        // parameters: choosing its leading bytes costs a hash search per card, unlike the free-form card id.
-        const scanAll = rpc.getProgramAccounts.bind(rpc);
-        rawAccounts = await scanProgramAccountsInRanges(
-          (range) =>
-            scanAll(programId, {
-              commitment,
-              filters: [{ dataSize: CARD_ACCOUNT_SIZE }, { memcmp: { offset: 0, bytes: magicB58 } }, ...(range ? [range] : [])],
-            }),
-          { prefixOffset: 256, key: (item) => item.pubkey, memo: rpc },
-        );
-      }
-
-      // Per-nonce seeds are the same for every card, so they are derived once.
-      const precomputedSeeds = precomputeCardNonceSeeds(masterSeed32, {
-        startNonce,
-        maxNonce,
-        nonceOffsets: opts?.nonceOffsets,
-        cluster,
-      });
-
-      const matchedEntries: Array<{
-        address: string;
-        lamports: bigint;
-        parsed: ParsedCardAccount;
-        matched: ReturnType<typeof matchCardAccountToMasterSeed> & {};
-      }> = [];
-
-      // The seed is part of the key in case the caller fills the same array with another one.
-      const scanKey = [bytesToHex(sha256Slices(masterSeed32)), startNonce, maxNonce, cluster, ...(opts?.nonceOffsets ?? [])].join("|");
-      const foreignByScan = foreignCards.get(masterSeed32) ?? new Map<string, Set<string>>();
-      const knownForeign = foreignByScan.get(scanKey) ?? new Set<string>();
-      const filtered = Boolean(opts?.filterByReclaimDests?.length);
-      const foreignNow = filtered ? knownForeign : new Set<string>();
-
-      const everyTokenCardAta = new Set<string>();
-      let sliceStart = performance.now();
-      for (const acc of rawAccounts) {
-        if (performance.now() - sliceStart > CARD_SCAN_SLICE_MS) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          sliceStart = performance.now();
-        }
-        if (acc.owner !== programId || acc.data.length !== CARD_ACCOUNT_SIZE) continue;
-        let state;
-        try {
-          state = parseCardState(acc.data);
-        } catch {
-          continue;
-        }
-        if (state.tombstone) continue;
-        if (state.assetKind !== ASSET_KIND.NATIVE_SOL) everyTokenCardAta.add(state.cardAtaKey);
-        const ownershipKey = cardOwnershipKey(acc.data);
-        const matched = knownForeign.has(ownershipKey)
-          ? null
-          : matchCardAccountToMasterSeed(masterSeed32, state, { precomputedSeeds });
-        if (!matched) {
-          foreignNow.add(ownershipKey);
-          continue;
-        }
-        // The address is where the user sends money: take it only if it is the one these card parameters derive.
-        if (acc.pubkey !== cardPda(programId, state.cardId, state.configHash).address) continue;
-        if (state.assetKind !== ASSET_KIND.NATIVE_SOL && state.cardAtaKey !== cardAtaPda(programId, acc.pubkey).address) continue;
-        matchedEntries.push({ address: acc.pubkey, lamports: acc.lamports, parsed: state, matched });
-      }
-
-      foreignByScan.set(scanKey, foreignNow);
-      foreignCards.set(masterSeed32, foreignByScan);
-
-      // The balance read must not tell the RPC which cards are this wallet's: the rent call is always
-      // made, and the token accounts requested are a cover set chosen independently of ownership.
-      const tokenCardAtas = cardBalanceCoverSet(
-        masterSeed32,
-        everyTokenCardAta,
-        matchedEntries.filter((e) => e.parsed.assetKind !== ASSET_KIND.NATIVE_SOL).map((e) => e.parsed.cardAtaKey),
-      );
-
-      const [cardRent, ataInfos] = await Promise.all([
-        readCardRent(rpc, warnings),
-        tokenCardAtas.length > 0 ? readAccountsBatched(rpc, tokenCardAtas, commitment) : Promise.resolve([]),
-      ]);
-
-      const ataBalByKey = new Map<string, bigint>();
-      for (let i = 0; i < tokenCardAtas.length; i++) {
-        ataBalByKey.set(tokenCardAtas[i], readSplTokenAmount(ataInfos[i]?.data));
-      }
-
-      const active = matchedEntries
-        .map((e) => {
-          const bal =
-            e.parsed.assetKind === ASSET_KIND.NATIVE_SOL
-              ? e.lamports > cardRent
-                ? e.lamports - cardRent
-                : 0n
-              : (ataBalByKey.get(e.parsed.cardAtaKey) ?? 0n);
-          return buildDiscovered(e.address, e.parsed, e.matched, bal);
-        })
-        .sort((a, b) =>
-          a.isNativeSol !== b.isNativeSol
-            ? a.isNativeSol
-              ? -1
-              : 1
-            : a.mint.localeCompare(b.mint) || a.displayCardNonce - b.displayCardNonce,
-        );
-
-      return { active, closed: [], method: "gpa", searchedDisplayNonces: { start: startNonce, count: maxNonce }, warnings };
-    } catch (err) {
-      warnings.push(
-        `getProgramAccounts card discovery unavailable (${remoteErrorText(err)}). ` +
-          'Pass mode: "gma" to look cards up by address instead; that reveals this wallet\'s card addresses to the RPC.',
-      );
-      return {
-        active: [],
-        closed: [],
-        method: "skipped",
-        searchedDisplayNonces: { start: startNonce, count: 0 },
-        warnings,
-      };
-    }
-  } else if (mode !== "gma") {
-    warnings.push(
-      'RPC reader does not implement getProgramAccounts; card discovery skipped. Pass mode: "gma" to look cards up by ' +
-        "address instead; that reveals this wallet's card addresses to the RPC.",
+  const listCards = rpc.getProgramAccounts?.bind(rpc);
+  if (!listCards) {
+    warnings.push("Spending Cards were not looked up: this RPC reader has no getProgramAccounts. The funds on them are safe.");
+    return { active: [], searched: false, warnings };
+  }
+  try {
+    // Offset 256 is the card's config hash, which the program computes from the card's fixed parameters: choosing its
+    // leading bytes costs a hash search per card, unlike the free-form card id.
+    const accounts = await scanProgramAccountsInRanges(
+      (range) =>
+        listCards(programId, {
+          commitment,
+          filters: [
+            { dataSize: CARD_ACCOUNT_SIZE },
+            { memcmp: { offset: 0, bytes: base58Encode(utf8(MAGIC.CARD)) } },
+            ...(range ? [range] : []),
+          ],
+        }),
+      { prefixOffset: 256, key: (item) => item.pubkey, memo: rpc },
     );
-    return {
-      active: [],
-      closed: [],
-      method: "skipped",
-      searchedDisplayNonces: { start: startNonce, count: 0 },
-      warnings,
-    };
-  }
 
-  // Explicit `mode: "gma"`: per-address lookups of this wallet's own card PDAs. The RPC sees exactly
-  // which card addresses this wallet derives, so this path is never taken unless the caller asks for it.
-  if (!opts?.ownerPubkey || !opts?.assets || opts.assets.length === 0) {
-    warnings.push(
-      "Spending Card discovery skipped: gMA lookup requires both `ownerPubkey` and non-empty `assets`.",
-    );
-    return {
-      active: [],
-      closed: [],
-      method: "skipped",
-      searchedDisplayNonces: { start: startNonce, count: 0 },
-      warnings,
-    };
-  }
-
-  const slotsList = opts.inactivitySlotsCandidates ?? [432_000n, 216_000n];
-  const offsets = opts.nonceOffsets ?? [clusterCardNonceOffset(cluster)];
-  let gmaCount = Math.min(maxNonce, 16);
-  for (const nonceOffset of offsets) {
-    assertClusterCardNonce(nonceOffset + startNonce, cluster);
-    while (!isClusterCardNonce(nonceOffset + startNonce + gmaCount - 1, cluster)) gmaCount -= 1;
-  }
-  // By default scan the entire advertised `gmaCount` window so pagination (`startNonce: start + count`)
-  // NEVER skips cards after a nonce gap; only apply early gap termination when explicitly requested
-  // via `gmaGapLimit`, and report the actual fully-searched count when early termination occurs.
-  const explicitGapLimit = opts.gmaGapLimit !== undefined ? Math.max(1, opts.gmaGapLimit) : null;
-  let minFullySearched = gmaCount;
-  let stoppedEarly = false;
-  const active: DiscoveredSpendingCard[] = [];
-  const closed: ClosedSpendingCardRef[] = [];
-  const seenPda = new Set<string>();
-  const cardRent = await readCardRent(rpc, warnings);
-
-  for (const asset of opts.assets) {
-    // Strictly respect explicit `isNativeSol` so SPL Wrapped SOL (`WSOL_MINT`) is NEVER misclassified as Native SOL!
-    const isSol = Boolean(asset.isNativeSol);
-    const tokProg = asset.tokenProgram ?? (asset.isToken2022 ? TOKEN_2022_PROGRAM_ID : SPL_TOKEN_PROGRAM_ID);
-    const assetKind = isSol
-      ? ASSET_KIND.NATIVE_SOL
-      : tokProg === TOKEN_2022_PROGRAM_ID
-        ? ASSET_KIND.TOKEN_2022
-        : ASSET_KIND.SPL_TOKEN;
-    const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(asset.mint);
-    const defaultReclaimDest = isSol
-      ? opts.ownerPubkey
-      : associatedTokenAddress(opts.ownerPubkey, asset.mint, tokProg).address;
-    const destCandidates = opts.reclaimDestCandidates && opts.reclaimDestCandidates.length > 0
-      ? Array.from(new Set([defaultReclaimDest, ...opts.reclaimDestCandidates]))
-      : [defaultReclaimDest];
-
-    for (const reclaimDest of destCandidates) {
-    for (const nonceOffset of offsets) {
-      for (const inactivitySlots of slotsList) {
-        let gap = 0;
-        let searchedInBranch = 0;
-        const deriveCands = (i: number) => {
-          const displayCardNonce = startNonce + i;
-          const effectiveCardNonce = nonceOffset + displayCardNonce;
-          const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-          const cardId = deriveCardId({
-            cardSeed,
-            recoverySeed,
-            nonce32,
-            assetKind,
-            mintKey,
-            reclaimDest,
-            inactivitySlots,
-          });
-          const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-          const cfgHash = computeCardConfigHash({
-            assetKind,
-            mintKey,
-            wotsRoot: signer.root,
-            recoveryRoot: signer.recoveryRoot,
-            reclaimDest,
-            inactivitySlots,
-          });
-          const address = cardPda(programId, cardId, cfgHash).address;
-          return [{ displayCardNonce, effectiveCardNonce, cardSeed, recoverySeed, nonce32, address }];
-        };
-
-        const precomputedGroups =
-          explicitGapLimit === null && rpc.getMultipleAccountsRich
-            ? Array.from({ length: gmaCount }, (_, i) => deriveCands(i))
-            : null;
-        let fetchedRichFlat: Array<{ lamports?: bigint; owner: string; data: Uint8Array } | null> | null = null;
-        if (precomputedGroups && rpc.getMultipleAccountsRich) {
-          const allAddrs = precomputedGroups.flatMap((g) => g.map((c) => c.address));
-          fetchedRichFlat = [];
-          for (let off = 0; off < allAddrs.length; off += 100) {
-            const batch = await rpc.getMultipleAccountsRich(allAddrs.slice(off, off + 100), commitment);
-            fetchedRichFlat.push(...batch);
-          }
-        }
-
-        let flatIdx = 0;
-        for (let i = 0; i < gmaCount; i++) {
-          searchedInBranch = i + 1;
-          const group = precomputedGroups ? precomputedGroups[i] : deriveCands(i);
-          let matchedInNonce = false;
-          for (const cand of group) {
-            const richAcc = fetchedRichFlat ? fetchedRichFlat[flatIdx++] : undefined;
-            if (seenPda.has(cand.address)) {
-              matchedInNonce = true;
-              continue;
-            }
-            const acc = fetchedRichFlat ? richAcc : await rpc.getAccountInfo(cand.address, commitment);
-            if (!acc || acc.owner !== programId) continue;
-            seenPda.add(cand.address);
-            let state;
-            try {
-              state = parseCardState(acc.data);
-              if (!isSol && !state.tombstone && state.cardAtaKey !== cardAtaPda(programId, cand.address).address) {
-                throw new Error("The card names a token account that is not its own");
-              }
-            } catch {
-              continue;
-            }
-            matchedInNonce = true;
-            if (state.tombstone) {
-              closed.push({
-                address: cand.address,
-                effectiveCardNonce: cand.effectiveCardNonce,
-                displayCardNonce: cand.displayCardNonce,
-                nonceOffset,
-                assetKind,
-                mint: isSol ? WSOL_MINT : asset.mint,
-                reclaimDest,
-                inactivitySlots,
-                status: "closed",
-              });
-            } else {
-              let bal = 0n;
-              if (isSol) {
-                // `lamports` is optional in every reader, and a missing one must not look like an empty card.
-                const lam =
-                  acc.lamports ??
-                  (rpc.getBalance
-                    ? await rpc.getBalance(cand.address, commitment)
-                    : (await rpc.getAccountInfo(cand.address, commitment))?.lamports);
-                if (lam === undefined) {
-                  warnings.push(
-                    `The balance of Card #${cand.displayCardNonce} could not be read, so it is shown as 0. The funds are safe; use an RPC reader that returns lamports.`,
-                  );
-                } else {
-                  bal = lam > cardRent ? lam - cardRent : 0n;
-                }
-              } else {
-                const ataAcc = await rpc.getAccountInfo(state.cardAtaKey, commitment);
-                bal = readSplTokenAmount(ataAcc?.data);
-              }
-              active.push(
-                buildDiscovered(
-                  cand.address,
-                  state,
-                  {
-                    effectiveCardNonce: cand.effectiveCardNonce,
-                    displayCardNonce: cand.displayCardNonce,
-                    nonceOffset,
-                    cardSeed: cand.cardSeed,
-                    recoverySeed: cand.recoverySeed,
-                    nonce32: cand.nonce32,
-                  },
-                  bal,
-                ),
-              );
-            }
-          }
-          if (matchedInNonce) {
-            gap = 0;
-          } else {
-            gap += 1;
-            if (explicitGapLimit !== null && gap >= explicitGapLimit) {
-              stoppedEarly = true;
-              break;
-            }
-          }
-        }
-        if (searchedInBranch < minFullySearched) {
-          minFullySearched = searchedInBranch;
-        }
-      }
-    }
-    }
-  }
-
-  if (stoppedEarly) {
-    warnings.push(
-      `gMA card lookup stopped early after gmaGapLimit=${explicitGapLimit} consecutive misses; searched ${minFullySearched}/${gmaCount} nonces starting at ${startNonce}.`,
-    );
-  }
-  return {
-    active,
-    closed,
-    method: "gma",
-    searchedDisplayNonces: { start: startNonce, count: minFullySearched },
-    warnings,
-  };
-}
-
-/**
- * Tombstone-aware next card nonce finder for a specific `(asset, reclaimDest, inactivitySlots)`.
- * Automatically skips permanently closed `AUDRCDCL` tombstones on fresh devices so the user never
- * lands on a dead Card #0 slot!
- */
-export async function findNextUnusedCardNonce(
-  masterSeed32: Uint8Array,
-  rpc: PortfolioRpcReader,
-  params: {
-    assetKind: number;
-    mintKey: string | Uint8Array;
-    reclaimDest: string;
-    inactivitySlots: bigint;
-    cluster?: AudrenClusterId;
-    programId?: string;
-    commitment?: "processed" | "confirmed" | "finalized";
-    startDisplayNonce?: number;
-    maxScan?: number;
-    nonceOffset?: number;
-  },
-): Promise<{
-  displayCardNonce: number;
-  effectiveCardNonce: number;
-  status: "uninitialized" | "active";
-  address: string;
-  ataAddress: string;
-  closedNonces: number[];
-}> {
-  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
-  const programId = params.programId ?? DEFAULT_PROGRAM_ID;
-  const cluster = params.cluster ?? "mainnet-beta";
-  const commitment = params.commitment ?? "confirmed";
-  const offset = params.nonceOffset ?? clusterCardNonceOffset(cluster);
-  const start = Math.max(0, Math.trunc(params.startDisplayNonce ?? 0));
-  const maxScan = Math.min(Math.max(1, Math.trunc(params.maxScan ?? 32)), 256);
-  assertClusterCardNonce(offset + start, cluster);
-  assertClusterCardNonce(offset + start + maxScan - 1, cluster);
-  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
-  const mintBytes = isSol ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
-  const closedNonces: number[] = [];
-
-  for (let i = 0; i < maxScan; i++) {
-    const displayCardNonce = start + i;
-    const effectiveCardNonce = offset + displayCardNonce;
-    const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-    const derivePdaForId = (cid: Uint8Array) => {
-      const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cid, 0);
-      const cfgHash = computeCardConfigHash({
-        assetKind: params.assetKind,
-        mintKey: mintBytes,
-        wotsRoot: signer.root,
-        recoveryRoot: signer.recoveryRoot,
-        reclaimDest: params.reclaimDest,
-        inactivitySlots: params.inactivitySlots,
-      });
-      return cardPda(programId, cid, cfgHash).address;
-    };
-    const canonicalAddress = derivePdaForId(
-      deriveCardId({
-        cardSeed,
-        recoverySeed,
-        nonce32,
-        assetKind: params.assetKind,
-        mintKey: mintBytes,
-        reclaimDest: params.reclaimDest,
-        inactivitySlots: params.inactivitySlots,
-      }),
-    );
-    const acc = await rpc.getAccountInfo(canonicalAddress, commitment);
-    if (acc && acc.owner === programId) {
-      if (parseCardState(acc.data).tombstone) {
-        closedNonces.push(displayCardNonce);
+    const own: Array<{ address: string; lamports: bigint; parsed: ParsedCardAccount; cardNumber: bigint }> = [];
+    const everyTokenCardAta = new Set<string>();
+    let configHashes = ownCardConfigHashes.get(rpc);
+    if (!configHashes) ownCardConfigHashes.set(rpc, (configHashes = new Map()));
+    const slice = new TimeSlice();
+    for (const acc of accounts) {
+      if (slice.isOver()) await slice.next();
+      if (acc.owner !== programId || acc.data.length !== CARD_ACCOUNT_SIZE) continue;
+      let parsed;
+      try {
+        parsed = parseCardState(acc.data);
+      } catch {
         continue;
       }
-      return {
-        displayCardNonce,
-        effectiveCardNonce,
-        status: "active",
-        address: canonicalAddress,
-        ataAddress: isSol ? canonicalAddress : cardAtaPda(programId, canonicalAddress).address,
-        closedNonces,
-      };
+      if (parsed.tombstone) continue;
+      if (parsed.assetKind !== ASSET_KIND.NATIVE_SOL) everyTokenCardAta.add(parsed.cardAtaKey);
+      const matched = await matchCardAccountToMasterSeed(masterSeed, parsed, scope, configHashes);
+      if (!matched) continue;
+      // The address is where the user sends money: take it only if it is the one these card parameters derive.
+      if (acc.pubkey !== cardPda(programId, parsed.cardId, parsed.configHash).address) continue;
+      if (parsed.assetKind !== ASSET_KIND.NATIVE_SOL && parsed.cardAtaKey !== cardAtaPda(programId, acc.pubkey).address) continue;
+      own.push({ address: acc.pubkey, lamports: acc.lamports, parsed, cardNumber: matched.cardNumber });
     }
-    return {
-      displayCardNonce,
-      effectiveCardNonce,
-      status: "uninitialized",
-      address: canonicalAddress,
-      ataAddress: isSol ? canonicalAddress : cardAtaPda(programId, canonicalAddress).address,
-      closedNonces,
-    };
-  }
-  throw new Error(`All scanned card nonces (${start}..${start + maxScan - 1}) are closed tombstones`);
-}
 
-/**
- * Exhaustive fresh-card nonce finder over the complete display-nonce range `0..255` (wrapping once
- * from `startDisplayNonce % 256` and stopping after at most 256 distinct candidates).
- *
- * Unlike `findNextUnusedCardNonce` (which preserves resumption semantics by returning `"active"` cards),
- * `findNextFreshCardNonce` skips BOTH active cards and permanently closed tombstones, returning strictly
- * an uninitialized PDA ready for `0x0C InitSpendingCard`. RPC lookup failures propagate immediately and
- * are never confused with an uninitialized PDA.
- */
-export async function findNextFreshCardNonce(
-  masterSeed32: Uint8Array,
-  rpc: PortfolioRpcReader,
-  params: {
-    assetKind: number;
-    mintKey: string | Uint8Array;
-    reclaimDest: string;
-    inactivitySlots: bigint;
-    cluster?: AudrenClusterId;
-    programId?: string;
-    commitment?: "processed" | "confirmed" | "finalized";
-    startDisplayNonce?: number;
-    nonceOffset?: number;
-  },
-): Promise<{
-  displayCardNonce: number;
-  effectiveCardNonce: number;
-  status: "uninitialized";
-  address: string;
-  ataAddress: string;
-  activeNonces: number[];
-  closedNonces: number[];
-}> {
-  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
-  const programId = params.programId ?? DEFAULT_PROGRAM_ID;
-  const cluster = params.cluster ?? "mainnet-beta";
-  const commitment = params.commitment ?? "confirmed";
-  const offset = params.nonceOffset ?? clusterCardNonceOffset(cluster);
-  const rawStart = Math.trunc(params.startDisplayNonce ?? 0);
-  const start = ((rawStart % CARD_NUMBERS) + CARD_NUMBERS) % CARD_NUMBERS;
-  assertClusterCardNonce(offset, cluster);
-  assertClusterCardNonce(offset + CARD_NUMBERS - 1, cluster);
-  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
-  const mintBytes = isSol ? new Uint8Array(32) : pubkeyBytes(params.mintKey);
-  const activeNonces: number[] = [];
-  const closedNonces: number[] = [];
-
-  for (let step = 0; step < CARD_NUMBERS; step++) {
-    const displayCardNonce = (start + step) % CARD_NUMBERS;
-    const effectiveCardNonce = offset + displayCardNonce;
-    const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
-    const derivePdaForId = (cid: Uint8Array) => {
-      const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cid, 0);
-      const cfgHash = computeCardConfigHash({
-        assetKind: params.assetKind,
-        mintKey: mintBytes,
-        wotsRoot: signer.root,
-        recoveryRoot: signer.recoveryRoot,
-        reclaimDest: params.reclaimDest,
-        inactivitySlots: params.inactivitySlots,
-      });
-      return cardPda(programId, cid, cfgHash).address;
-    };
-    const canonicalAddress = derivePdaForId(
-      deriveCardId({
-        cardSeed,
-        recoverySeed,
-        nonce32,
-        assetKind: params.assetKind,
-        mintKey: mintBytes,
-        reclaimDest: params.reclaimDest,
-        inactivitySlots: params.inactivitySlots,
-      }),
+    // The balance read must not tell the RPC which cards are this wallet's: the rent call is always
+    // made, and the token accounts requested are a cover set chosen independently of ownership.
+    const tokenCardAtas = cardBalanceCoverSet(
+      masterSeed,
+      everyTokenCardAta,
+      own.filter((c) => c.parsed.assetKind !== ASSET_KIND.NATIVE_SOL).map((c) => c.parsed.cardAtaKey),
     );
-    const acc = await rpc.getAccountInfo(canonicalAddress, commitment);
-    if (acc && acc.owner === programId) {
-      if (parseCardState(acc.data).tombstone) {
-        closedNonces.push(displayCardNonce);
-      } else {
-        activeNonces.push(displayCardNonce);
-      }
-    } else {
-      return {
-        displayCardNonce,
-        effectiveCardNonce,
-        status: "uninitialized",
-        address: canonicalAddress,
-        ataAddress: isSol ? canonicalAddress : cardAtaPda(programId, canonicalAddress).address,
-        activeNonces,
-        closedNonces,
-      };
-    }
+    const [cardRent, ataInfos] = await Promise.all([
+      readCardRent(rpc, warnings),
+      readAccountsBatched(rpc, tokenCardAtas, commitment),
+    ]);
+    const ataBalances = new Map(tokenCardAtas.map((ata, i) => [ata, readSplTokenAmount(ataInfos[i]?.data)]));
+    const balanceOf = ({ parsed, lamports }: (typeof own)[number]): bigint =>
+      parsed.assetKind !== ASSET_KIND.NATIVE_SOL
+        ? (ataBalances.get(parsed.cardAtaKey) ?? 0n)
+        : lamports > cardRent
+          ? lamports - cardRent
+          : 0n;
+
+    const active = own
+      .map((c) => describe(c.address, c.parsed, c.cardNumber, balanceOf(c)))
+      .sort((a, b) =>
+        a.isNativeSol !== b.isNativeSol ? (a.isNativeSol ? -1 : 1) : a.mint.localeCompare(b.mint) || a.address.localeCompare(b.address),
+      );
+    return { active, searched: true, warnings };
+  } catch (err) {
+    warnings.push(
+      `Spending Cards could not be looked up (${remoteErrorText(err)}). The funds on them are safe. Try again, or use an RPC that ` +
+        "allows getProgramAccounts for this program.",
+    );
+    return { active: [], searched: false, warnings };
   }
-  throw new Error(
-    `All ${CARD_NUMBERS} card nonces (0..${CARD_NUMBERS - 1}) are occupied (${activeNonces.length} active, ${closedNonces.length} closed)`,
-  );
-}
-
-/**
- * Exhaustive paginated wrapper around opt-in `discoverSpendingCards(..., { mode: "gma" })`.
- * Loops up to 16 windows of 16 nonces (covering `startNonce .. startNonce + maxNonce - 1`, default `0..255`)
- * using actual `searchedDisplayNonces.count` with gap termination disabled and a zero-progress guard.
- * Note: `mode: "gma"` reveals derived card PDAs to the RPC; prefer default `mode: "gpa"` unless `gPA` is unavailable.
- */
-export async function discoverSpendingCardsGmaAll(
-  masterSeed32: Uint8Array,
-  rpc: PortfolioRpcReader,
-  opts: {
-    programId?: string;
-    cluster?: AudrenClusterId;
-    commitment?: "processed" | "confirmed" | "finalized";
-    ownerPubkey: string;
-    assets: readonly PortfolioKnownAsset[];
-    nonceOffsets?: readonly number[];
-    inactivitySlotsCandidates?: readonly bigint[];
-    reclaimDestCandidates?: readonly string[];
-    startNonce?: number;
-    maxNonce?: number;
-  },
-): Promise<CardDiscoveryResult> {
-  const start = Math.max(0, Math.trunc(opts.startNonce ?? 0));
-  const totalRequested = Math.min(Math.max(1, Math.trunc(opts.maxNonce ?? CARD_NUMBERS)), CARD_NUMBERS);
-  const activeByAddr = new Map<string, DiscoveredSpendingCard>();
-  const closedByAddr = new Map<string, ClosedSpendingCardRef>();
-  const warnings: string[] = [];
-  let cursor = start;
-  let totalSearched = 0;
-
-  for (let window = 0; window < 16 && totalSearched < totalRequested; window++) {
-    const remaining = totalRequested - totalSearched;
-    const res = await discoverSpendingCards(masterSeed32, rpc, {
-      ...opts,
-      mode: "gma",
-      startNonce: cursor,
-      maxNonce: Math.min(16, remaining),
-      gmaGapLimit: undefined,
-    });
-    for (const w of res.warnings) if (!warnings.includes(w)) warnings.push(w);
-    for (const c of res.active) activeByAddr.set(c.address, c);
-    for (const c of res.closed) closedByAddr.set(c.address, c);
-    const step = res.searchedDisplayNonces.count;
-    if (step <= 0) {
-      warnings.push(`gMA pagination stopped early at nonce ${cursor} due to zero progress`);
-      break;
-    }
-    cursor += step;
-    totalSearched += step;
-  }
-
-  return {
-    active: Array.from(activeByAddr.values()).sort((a, b) =>
-      a.isNativeSol !== b.isNativeSol
-        ? a.isNativeSol
-          ? -1
-          : 1
-        : a.mint.localeCompare(b.mint) || a.displayCardNonce - b.displayCardNonce,
-    ),
-    closed: Array.from(closedByAddr.values()),
-    method: totalSearched > 0 ? "gma" : "skipped",
-    searchedDisplayNonces: { start, count: totalSearched },
-    warnings,
-  };
 }
 
 // =============================================================================
@@ -1566,19 +834,17 @@ export interface DiscoveredDefiEscrow {
   fundedDelta: bigint;
   expirySlot: bigint;
   currentSlot: number | null;
-  /** True iff `currentSlot > expirySlot` (matches on-chain `0x0E SettleDefiEscrow mode=1` rule). */
+  /** True iff `currentSlot > expirySlot`: anybody can now refund it (`ixSettleDefiEscrow` without a route or key). */
   isExpired: boolean;
-  canTimeoutRefund: boolean;
   refundLeftover: boolean;
   ticket: ParsedDefiTicket;
 }
 
 /**
- * Privacy-preserving discovery of ALL open or expired 2-TX Private DeFi Escrow Tickets (`AUDRTKT1`)
- * belonging to a wallet or watch-only `FullViewingKey` (`fvk`).
+ * Finds the open swaps of a wallet, or of a `FullViewingKey`. The wallet's owner can end each of them at any time and gets
+ * the input back: pass `AudrenWallet.ticketCancelKey(ticket)` as `cancelKey` to `ixSettleDefiEscrow`.
  *
- * - **Default (`mode: "gpa"`):** Fetches all live short-lived `AUDRTKT1` (`480 B`) ticket accounts on the
- *   Audren program and matches `parsed.nf1` against the caller's spent nullifier set **100% locally in memory** —
+ * - **Default (`mode: "gpa"`):** Fetches all open tickets of the Audren program and matches `parsed.nf1` against the caller's spent nullifier set **100% locally in memory** —
  *   ZERO spent nullifiers are ever sent to the RPC!
  * - **Explicit opt-in (`mode: "gma"`):** Queries `defiTicketPda(programId, epoch, nf1)` directly via
  *   `getMultipleAccounts` (useful only on RPCs that disable `getProgramAccounts`; note that querying individual
@@ -1620,7 +886,7 @@ export async function discoverOpenDefiEscrows(
   if (mode === "gpa") {
     if (typeof rpc.getProgramAccounts !== "function") {
       throw new Error(
-        'RPC reader does not implement getProgramAccounts for privacy-preserving AUDRTKT1 discovery (pass mode: "gma" explicitly if you accept per-nullifier PDA lookups).',
+        'RPC reader does not implement getProgramAccounts for privacy-preserving swap discovery (pass mode: "gma" explicitly if you accept per-nullifier PDA lookups).',
       );
     }
     const scanTickets = rpc.getProgramAccounts.bind(rpc);
@@ -1698,7 +964,8 @@ export async function discoverOpenDefiEscrows(
     const acc = vaultAccs[i];
     if (!acc || (acc.owner && acc.owner !== programId)) continue;
     try {
-      parsedVaults.set(vaultList[i], parseAssetVault(acc.data));
+      const vault = parseAssetVault(acc.data);
+      if (assetVaultPda(programId, epoch, vault.assetId).address === vaultList[i]) parsedVaults.set(vaultList[i], vault);
     } catch {
       // ignore
     }
@@ -1714,7 +981,7 @@ export async function discoverOpenDefiEscrows(
     const isExpired = liveSlot !== null && BigInt(liveSlot) > ticket.expirySlot;
     return {
       ticketAddress,
-      escrowAuthAddress: escrowAuthPda(programId, epoch, nf1).address,
+      escrowAuthAddress: escrowAuthPda(programId, epoch, nf1, ticket.escrowSalt).address,
       epoch,
       nf1,
       nf1Hex,
@@ -1726,8 +993,8 @@ export async function discoverOpenDefiEscrows(
       dstMint,
       srcTokenProgram: srcV?.tokProgKey,
       dstTokenProgram: dstV?.tokProgKey,
-      srcDecimals: registryDecimals(srcMint) ?? srcV?.decimals,
-      dstDecimals: registryDecimals(dstMint) ?? dstV?.decimals,
+      srcDecimals: srcV?.decimals,
+      dstDecimals: dstV?.decimals,
       srcIsNativeSol: srcV ? srcV.assetKind === ASSET_KIND.NATIVE_SOL : undefined,
       dstIsNativeSol: dstV ? dstV.assetKind === ASSET_KIND.NATIVE_SOL : undefined,
       swapInAmount: ticket.swapInAmount,
@@ -1736,7 +1003,6 @@ export async function discoverOpenDefiEscrows(
       expirySlot: ticket.expirySlot,
       currentSlot: liveSlot,
       isExpired,
-      canTimeoutRefund: isExpired,
       refundLeftover: ticket.refundLeftover,
       ticket,
     };
@@ -1788,33 +1054,39 @@ export interface WalletPortfolioSnapshot {
     truncated: boolean;
   };
   openDefiEscrows: DiscoveredDefiEscrow[];
+  /** The receiving directory entry of `ownerPubkey`, as a sender sees it. */
   stealthDir?: {
     address: string;
-    status: "matched" | "mismatched" | "none" | "unavailable";
-    /** True ONLY when an on-chain `StealthDir` exists AND both its keys (`ownerPk` and `xwingPk`) are this Vault's. */
-    registered: boolean;
     /**
-     * Which key of a `"mismatched"` entry is not this Vault's. `"encryption_key"` means the entry names this Vault but
-     * payments to its short address are encrypted for somebody else: do not share that address, and register again.
+     * - `"matched"`: signed by the wallet and holds this Vault's keys, so payments to the Solana address arrive here.
+     * - `"mismatched"`: signed by the wallet, but for the keys of another Vault.
+     * - `"revoked"`: switched off for good.
+     * - `"wrong_signature"`: this Vault's keys, but the stored signature is wrong, so senders who only have the Solana address
+     *   refuse it. Registering again (`ixRegisterStealthDir`) repairs it; `compactAddress` works meanwhile.
+     * - `"not_genuine"`: other keys, not signed by the wallet, so senders refuse it.
+     * - `"none"`: not registered. `"unavailable"`: the RPC did not answer.
      */
-    mismatch?: "owner_key" | "encryption_key";
+    status: "matched" | "mismatched" | "revoked" | "wrong_signature" | "not_genuine" | "none" | "unavailable";
+    /** The short address (`aud1…`), when the entry holds this Vault's keys. */
     compactAddress?: string;
-    parsed?: ParsedStealthDir;
+    /** The registered keys, when they are signed by the wallet or this Vault's own. */
+    keys?: ReceivingKeys;
   };
   warnings: string[];
 }
 
+/** The cluster id of a pool. A cluster with a name must be the one the pool was made for; a local one has only the pool's. */
+function poolCluster(ledger: AudrenLedgerState, cluster: AudrenClusterId): Uint8Array {
+  const own = ledger.config.clusterId;
+  if (cluster !== "localnet" && !bytesEqual(clusterId(cluster), own)) {
+    throw new Error(`This RPC serves an Audren pool of another Solana network than ${cluster}. Nothing was changed; check the RPC address and try again.`);
+  }
+  return own;
+}
+
 /**
- * One-call, zero-indexer, zero-lock-in portfolio recovery from a user's 32-byte `masterSeed` (or `AudrenWallet`)
- * and any standard Solana RPC.
- *
- * Recovers in a single pass:
- *   - Verified `AudrenLedgerState` (via direct Solana RPC `gMA`, OR optional RPC-verified Gateway `GET /v1/ledger/pages`)
- *   - Shielded Vault notes, grouped per-asset balances, and incoming Contact Channels
- *   - Active Spending Cards within the scanned nonce window (`0..maxCardNonce-1`, paginated via `startCardNonce`)
- *   - Deterministic outbound Bearer Claim Links (`claimable` + `claimed` + `nextUnusedIndex`)
- *   - Open or expired 2-TX Private DeFi Escrow Tickets (`AUDRTKT1`) matched locally with zero nullifiers sent to RPC
- *   - Optional `StealthDir` (`aud1…` short receiving address verified against this Vault's `ownerPk` and `xwingPk`)
+ * Everything a wallet owns, from its 32-byte `masterSeed` (or `AudrenWallet`) and any Solana RPC, in one call: vault notes,
+ * balances and incoming channels, open Spending Cards, claim links, open swaps, and the directory entry of `ownerPubkey`.
  *
  * Balances are named only after their mint was compared with the on-chain vault; `warnings` says when one was not.
  */
@@ -1830,20 +1102,13 @@ export async function recoverWalletPortfolio(
     ledger?: AudrenLedgerState;
     /** Optional community Gateway client to load public pages via `GET /v1/ledger/pages` (verified against `rpc`!). */
     gatewayClient?: Pick<AudrenGatewayClient, "ledgerPages">;
-    /** Optional connected Solana public key (checks the `StealthDir` match; `cardMode: "gma"` needs it to derive card addresses). */
+    /** The connected Solana address: its receiving directory entry is compared with this Vault. */
     ownerPubkey?: string;
-    /**
-     * Assets to name besides SOL and the curated tokens; `cardMode: "gma"` also looks up a card for each of all of these.
-     * To look for cards of a few tokens only, which is faster, call `discoverSpendingCards` with `assets`.
-     */
+    /** Assets to name besides SOL and the curated tokens. */
     knownAssets?: readonly PortfolioKnownAsset[];
     includeCards?: boolean;
-    /** `"gpa"` (default) never reveals card addresses; `"gma"` looks this wallet's card addresses up one by one. */
-    cardMode?: "gpa" | "gma";
     /** High-water marks this wallet persisted from earlier syncs (`ledger.floors()`); a snapshot behind any of them is refused as stale. */
     floors?: LedgerFloors;
-    startCardNonce?: number;
-    maxCardNonce?: number;
     includeClaimLinks?: boolean;
     /** Defaults to `BEARER_LINK_GAP_LIMIT`. */
     claimLinkGapLimit?: number;
@@ -1901,6 +1166,7 @@ export async function recoverWalletPortfolio(
     ledgerSource = "rpc";
   }
 
+  const network = poolCluster(ledger, cluster);
   const vaultRec = wallet.recoverFromLedger(ledger, {
     maxChannelRotations: opts?.maxChannelRotations,
     maxChannelChecks: opts?.maxChannelChecks,
@@ -1915,26 +1181,6 @@ export async function recoverWalletPortfolio(
     knownAssets: opts?.knownAssets,
     warnings,
   });
-
-  // `cardMode: "gma"` looks a card up per asset: SOL, the curated tokens and the caller's own.
-  const cardLookupAssets: PortfolioKnownAsset[] = (() => {
-    const list: PortfolioKnownAsset[] = [
-      { mint: WSOL_MINT, symbol: "SOL", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID, isNativeSol: true },
-    ];
-    for (const wk of getWellKnownTokens(cluster)) {
-      list.push({
-        mint: wk.mint,
-        symbol: wk.mint === WSOL_MINT ? "WSOL" : wk.symbol,
-        decimals: wk.decimals,
-        tokenProgram: wk.tokenProgram,
-        isNativeSol: false,
-        isToken2022: wk.isToken2022,
-      });
-    }
-    const id = (a: PortfolioKnownAsset): string => `${a.isNativeSol === true}:${a.mint}`;
-    const listed = new Set(list.map(id));
-    return [...list, ...(opts?.knownAssets ?? []).filter((a) => !listed.has(id(a)) && listed.add(id(a)))];
-  })();
 
   const claimLinksRaw =
     opts?.includeClaimLinks === false
@@ -1951,23 +1197,8 @@ export async function recoverWalletPortfolio(
 
   const [cards, openDefiEscrows, stealthDir] = await Promise.all([
     opts?.includeCards === false
-      ? Promise.resolve<CardDiscoveryResult>({
-          active: [],
-          closed: [],
-          method: "skipped",
-          searchedDisplayNonces: { start: 0, count: 0 },
-          warnings: [],
-        })
-      : discoverSpendingCards(wallet.masterSeed, rpc, {
-          programId,
-          cluster,
-          commitment,
-          mode: opts?.cardMode ?? "gpa",
-          startNonce: opts?.startCardNonce,
-          maxNonce: opts?.maxCardNonce,
-          ownerPubkey: opts?.ownerPubkey,
-          assets: cardLookupAssets,
-        }),
+      ? Promise.resolve<CardDiscoveryResult>({ active: [], searched: false, warnings: [] })
+      : discoverSpendingCards(wallet.masterSeed, rpc, { programId, cluster: network, commitment }),
     opts?.includeOpenDefiEscrows === false
       ? Promise.resolve<DiscoveredDefiEscrow[]>([])
       : discoverOpenDefiEscrows(spentNotes, rpc, {
@@ -1982,40 +1213,7 @@ export async function recoverWalletPortfolio(
           return [] as DiscoveredDefiEscrow[];
         }),
     opts?.ownerPubkey
-      ? (async () => {
-          const dirAddr = stealthDirPda(programId, opts.ownerPubkey!).address;
-          try {
-            const acc = await rpc.getAccountInfo(dirAddr, commitment);
-            if (!acc || acc.owner !== programId) {
-              return { address: dirAddr, status: "none" as const, registered: false };
-            }
-            const parsed = parseStealthDir(acc.data);
-            const mismatch = !digestEqual(parsed.ownerPk, wallet.ownerPk)
-              ? ("owner_key" as const)
-              : !bytesEqual(parsed.xwingPk, wallet.xwingPk)
-                ? ("encryption_key" as const)
-                : undefined;
-            if (mismatch) {
-              if (mismatch === "encryption_key") {
-                warnings.push(
-                  `The directory entry of ${opts.ownerPubkey} names this Vault but holds somebody else's encryption key. Payments to ` +
-                    "your aud1… or Solana address would be readable by them and invisible to you. Do not share those addresses; " +
-                    "register the entry again, and treat that Solana wallet as compromised if you did not change it. Funds already in this Vault are safe.",
-                );
-              }
-              return { address: dirAddr, status: "mismatched" as const, registered: false, mismatch, parsed };
-            }
-            return {
-              address: dirAddr,
-              status: "matched" as const,
-              registered: true,
-              compactAddress: encodeCompactAddress(digestToBytes(wallet.ownerPk), base58Decode(opts.ownerPubkey!)),
-              parsed,
-            };
-          } catch {
-            return { address: dirAddr, status: "unavailable" as const, registered: false };
-          }
-        })()
+      ? inspectDirectoryEntry(wallet, opts.ownerPubkey, rpc, { programId, cluster: network, commitment }, warnings)
       : Promise.resolve(undefined),
   ]);
 
@@ -2048,6 +1246,47 @@ export async function recoverWalletPortfolio(
   };
 }
 
+async function inspectDirectoryEntry(
+  wallet: AudrenWallet,
+  owner: string,
+  rpc: PortfolioRpcReader,
+  scope: { programId: string; cluster: ClusterRef; commitment: string },
+  warnings: string[],
+): Promise<NonNullable<WalletPortfolioSnapshot["stealthDir"]>> {
+  const address = stealthDirPda(scope.programId, owner).address;
+  try {
+    const keys = await lookupReceivingKeys(owner, rpc, scope);
+    if (bytesEqual(keys.keyId, wallet.keyId)) return { address, status: "matched", compactAddress: wallet.compactAddress(owner), keys };
+    warnings.push(
+      `The directory entry of ${owner} holds the keys of another Vault, so payments to that Solana address do not arrive here. If ` +
+        "that is not a Vault of yours, revoke the entry and stop using that Solana wallet. Funds already in this Vault are safe.",
+    );
+    return { address, status: "mismatched", keys };
+  } catch (err) {
+    const code = err instanceof ReceivingKeysError ? err.code : undefined;
+    if (code === "NOT_REGISTERED") return { address, status: "none" };
+    if (code === "REVOKED") return { address, status: "revoked" };
+    if (code === "KEYS_NOT_GENUINE") {
+      // The short address names this Vault's keys, so its lookup succeeds exactly when only the signature is wrong.
+      const compactAddress = wallet.compactAddress(owner);
+      const keys = await lookupReceivingKeys(compactAddress, rpc, scope).catch(() => null);
+      if (keys) {
+        warnings.push(
+          `The directory entry of ${owner} holds your keys but a wrong signature, so nobody can pay you at that Solana address. ` +
+            "Register again to repair it. Your short address (aud1…) and the funds in this Vault are not affected.",
+        );
+        return { address, status: "wrong_signature", compactAddress, keys };
+      }
+      warnings.push(
+        `The directory entry of ${owner} is not signed by that wallet, so nobody can pay you at that Solana address. Give senders ` +
+          "your long address (audpq1…) instead. Funds in this Vault are safe.",
+      );
+      return { address, status: "not_genuine" };
+    }
+    return { address, status: "unavailable" };
+  }
+}
+
 // =============================================================================
 // Read-Only Viewing Key Inspection (`audivk1…` / `audfvk1…`) &
 // One-Front-Door Auditor Verifier (`verifyAudrenDisclosure`)
@@ -2059,18 +1298,8 @@ export interface ReadOnlyViewingKeyInspection {
   keyKind?: "ivk" | "fvk";
   /** `"incoming_only"` for `audivk1…` (merchant receipts, no spent tracking); `"full_watch_only"` for `audfvk1…` (all notes + spentness). */
   scope?: "incoming_only" | "full_watch_only";
-  /**
-   * `true` for `audfvk1…` (which holds `nk` to check nullifiers); `false` for `audivk1…` (incoming-only cannot determine
-   * spent status). Read it together with `spentStatusTrust`.
-   */
+  /** `true` for `audfvk1…`, whose proof shows that it tells spent notes from unspent ones; `false` for `audivk1…`. */
   spentStatusAvailable: boolean;
-  /**
-   * `"holder_claimed"` whenever a spent status is given. That the notes were received is checked against Solana. Which of
-   * them are spent depends on the `nk` inside the key, and nothing shows that it is the vault's real one: a key with
-   * another `nk` shows every spent note as unspent. Rely on `unspentNotes` and unspent balances only for your own key or
-   * a holder you trust. For proof of current holdings, ask for a threshold proof (`verifyPresentationAgainstRpc`).
-   */
-  spentStatusTrust?: "holder_claimed";
   /** Whether the key was compared with `expectedRecipientAddress` (`false` means nobody checked whose vault this is). */
   recipientChecked: boolean;
   recipientMatches?: boolean;
@@ -2084,7 +1313,10 @@ export interface ReadOnlyViewingKeyInspection {
   notes: Array<RecoveredNote & { spent?: boolean }>;
   /** Populated ONLY when `spentStatusAvailable === true` (`audfvk1…`). Empty for `audivk1…` so spent incoming notes are never misclassified as unspent! */
   unspentNotes: RecoveredNote[];
-  /** Unspent balances for `audfvk1…` (see `spentStatusTrust`), or total incoming received amounts for `audivk1…` (`spentStatusAvailable === false`). */
+  /**
+   * Unspent balances for `audfvk1…`, or everything ever received for `audivk1…`. What is listed is real, but it is a lower
+   * bound: a holder can hand out a key that does not open every note.
+   */
   balancesByAsset: PortfolioAssetBalance[];
   incomingChannelCount: number;
   /** What a reader has to know before relying on the result, in words. */
@@ -2102,6 +1334,8 @@ export async function inspectReadOnlyViewingKeyOnChain(
   viewKeyBech32: string,
   rpc: PortfolioRpcReader,
   opts?: {
+    /** Checks the proof inside an `audfvk1…` key. Required for one: without the check its spent status would mean nothing. */
+    prover?: Pick<AudrenWasmProver, "verifyMode3">;
     cluster?: AudrenClusterId;
     epoch?: number;
     programId?: string;
@@ -2147,14 +1381,17 @@ export async function inspectReadOnlyViewingKeyOnChain(
   let ivk: IncomingViewingKey | null = null;
   try {
     if (trimmed.toLowerCase().startsWith("audfvk1")) {
-      fvk = FullViewingKey.fromBech32(trimmed);
+      if (!opts?.prover) {
+        return failed("A full viewing key is only read after its proof was checked. Pass an AudrenWasmProver as prover");
+      }
+      fvk = verifyFvk(opts.prover, trimmed);
     } else if (trimmed.toLowerCase().startsWith("audivk1")) {
       ivk = IncomingViewingKey.fromBech32(trimmed);
     } else {
       return failed("Expected a Bech32m audivk1… (incoming-only) or audfvk1… (full watch-only) viewing key");
     }
   } catch (err) {
-    return failed(`Invalid viewing key: ${err instanceof Error ? err.message : String(err)}`);
+    return failed(err instanceof Error ? err.message : String(err));
   }
 
   const viewKey = fvk ?? ivk!;
@@ -2163,7 +1400,7 @@ export async function inspectReadOnlyViewingKeyOnChain(
     ownerPkHex: bytesToHex(digestToBytes(viewKey.ownerPk)),
   };
   if (recipientChecked) {
-    const expected = await resolveExpectedRecipient(expectedRecipient, programId, rpc, commitment, true);
+    const expected = await resolveExpectedRecipient(expectedRecipient, { cluster, programId, commitment }, rpc);
     // Anyone can put a public owner key next to an encryption key of their own, so the owner key alone is not enough.
     const problem = !expected.ok
       ? expected.error
@@ -2204,8 +1441,8 @@ export async function inspectReadOnlyViewingKeyOnChain(
       spent: Boolean(n.nullifierBytes && ledger.imt.contains(n.nullifierBytes)),
     }));
     warnings.push(
-      "The received notes are confirmed on Solana. Which of them are still unspent is only what the key holder claims: a changed key " +
-        "shows spent notes as unspent. For proof of current holdings, ask for a threshold proof.",
+      "Every note shown is confirmed on Solana, and so is whether it was spent. The holder may have more than this key shows, and " +
+        "swap results are listed as notes but not counted, because a viewing key cannot confirm them.",
       ...channelScanWarnings(scan.channelScan, false),
     );
     const balancesByAsset = await nameBalances(scan.unspent, rpc, naming);
@@ -2215,7 +1452,6 @@ export async function inspectReadOnlyViewingKeyOnChain(
       ...recipient,
       scope: "full_watch_only",
       spentStatusAvailable: true,
-      spentStatusTrust: "holder_claimed",
       canSpend: false,
       cluster,
       epoch: ledger.epoch,
@@ -2262,19 +1498,20 @@ export type AudrenDisclosureVerification =
  *
  * Accepts ANY Audren disclosure format — auto-detecting cleanly with ZERO mode switching:
  *   1. Scoped Single-TX View Key (`audtx1…`) or `#verify=audtx1…` link -> checked against its `LeafPage` PDA
- *   2. Mode 1 `PaymentReceiptEnvelope` JSON (`audren-receipt/v2`) -> checked against its `LeafPage` PDA
+ *   2. Mode 1 `PaymentReceiptEnvelope` JSON (`audren-receipt/v3`) -> checked against its `LeafPage` PDA
  *   3. Multi-TX `SelectiveDisclosureBundle` JSON (`audren-disclosure-bundle/v1`) -> its `LeafPage` PDAs are read 100 at a time
  *   4. Read-Only Viewing Key (`audivk1…` incoming-only or `audfvk1…` full watch-only) -> the notes it opens, via direct RPC sync
  *
- * Formats 1 to 3 also read the token's `AssetVault`, and the mint account of a token other than SOL and WSOL for its symbol and
- * decimals. Every expectation is met or the result is `ok: false`. A viewing key is compared with `expectedRecipientAddress`; it proves
+ * Formats 1 to 3 also read the token's `AssetVault`, and the mint account of a token the SDK does not know for its symbol. Every expectation is met or the result is `ok: false`. A viewing key is compared with `expectedRecipientAddress`; it proves
  * no particular payment, so with `expectedMint` or `expectedMinAmount` it is refused. Without them `ok` says that the key could be
- * read, not that anything was paid: check `kind`, and see `ReadOnlyViewingKeyInspection.spentStatusTrust` before relying on a balance.
+ * read, not that anything was paid: check `kind`. An `audfvk1…` key needs `prover`.
  */
 export async function verifyAudrenDisclosure(
   input: string | PaymentReceiptEnvelope | SelectiveDisclosureBundle,
   rpc: PortfolioRpcReader,
   opts?: {
+    /** Needed for an `audfvk1…` key, as in `inspectReadOnlyViewingKeyOnChain`. */
+    prover?: Pick<AudrenWasmProver, "verifyMode3">;
     cluster?: AudrenClusterId;
     epoch?: number;
     programId?: string;
@@ -2353,7 +1590,7 @@ export async function verifyAudrenDisclosure(
     return { kind: "viewing_key", ...res };
   }
 
-  // 3. JSON Envelope (`audren-receipt/v2` or `audren-disclosure-bundle/v1`)
+  // 3. JSON Envelope (`audren-receipt/v3` or `audren-disclosure-bundle/v1`)
   if (trimmed.startsWith("{")) {
     let parsed: unknown;
     try {
@@ -2375,7 +1612,7 @@ export async function verifyAudrenDisclosure(
     return {
       kind: "unknown",
       ok: false,
-      reason: 'JSON must be a valid Audren Payment Receipt ("audren-receipt/v2") or Audit Bundle ("audren-disclosure-bundle/v1").',
+      reason: 'JSON must be a valid Audren Payment Receipt ("audren-receipt/v3") or Audit Bundle ("audren-disclosure-bundle/v1").',
     };
   }
 

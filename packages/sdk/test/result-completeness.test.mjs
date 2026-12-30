@@ -3,109 +3,98 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as sdk from "../dist/index.js";
-import { buildMockLedgerAccounts, mockAssetVault } from "./mock-ledger.mjs";
+import { buildMockLedgerAccounts, mockAsset, mockAssetVault } from "./mock-ledger.mjs";
 
 const PID = sdk.DEFAULT_PROGRAM_ID;
 const SOL = sdk.SYSTEM_PROGRAM_ID;
+const wasmProver = async () =>
+  sdk.AudrenWasmProver.fromModule(await WebAssembly.compile(readFileSync(new URL("../wasm/audren_prover.wasm", import.meta.url))));
 const fill = (n, len = 32) => new Uint8Array(len).fill(n);
 const key = (n) => sdk.base58Encode(fill(n));
-const emptyLedger = () => ({ epoch: 0, leaves: [], mails: [], memos: [], imt: new sdk.ImtClient() });
+const emptyLedger = () => ({ epoch: 0, leaves: [], mails: [], memos: [], imt: new sdk.ImtClient(), config: { clusterId: sdk.clusterId("mainnet-beta") } });
 
-/** An open native Card #0 of `seed` on mainnet, holding 7,104,640 lamports above its rent. */
-function nativeCard(seed) {
-  const terms = { assetKind: sdk.ASSET_KIND.NATIVE_SOL, mintKey: fill(0), reclaimDest: key(11), inactivitySlots: 432_000n };
-  const card = sdk.AudrenWallet.fromSeed(seed).deriveSpendingCard({ cardNonce: 0, ...terms });
-  const config = sdk.computeCardConfigHash({ ...terms, wotsRoot: card.root, recoveryRoot: card.recoveryRoot });
+/** An open Card of `seed` on mainnet, holding 6,993,280 lamports above its rent, or tokens of `mint`. */
+function openCard(seed, mint) {
+  const terms = {
+    cluster: "mainnet-beta", assetKind: mint ? sdk.ASSET_KIND.SPL_TOKEN : sdk.ASSET_KIND.NATIVE_SOL, mintKey: mint ?? SOL, reclaimDest: key(11), inactivitySlots: 432_000n,
+  };
+  const card = sdk.AudrenWallet.fromSeed(seed).deriveSpendingCard(terms);
   const data = new Uint8Array(sdk.CARD_ACCOUNT_SIZE);
+  const ata = sdk.cardAtaPda(PID, card.address).address;
   for (const [offset, bytes] of [
     [0, sdk.utf8(sdk.MAGIC.CARD)],
     [8, card.cardId],
     [40, card.root],
-    [73, [9]],
+    [72, [terms.assetKind, mint ? 6 : 9]],
+    [80, mint ? sdk.pubkeyBytes(mint) : fill(0)],
+    [112, mint ? sdk.pubkeyBytes(sdk.SPL_TOKEN_PROGRAM_ID) : fill(0)],
     [144, card.recoveryRoot],
     [176, sdk.pubkeyBytes(terms.reclaimDest)],
     [208, sdk.u64le(terms.inactivitySlots)],
-    [256, config],
+    [224, mint ? sdk.pubkeyBytes(ata) : fill(0)],
+    [256, card.configHash],
+    [288, card.hint],
   ]) {
     data.set(bytes, offset);
   }
-  return { address: sdk.cardPda(PID, card.cardId, config).address, data, owner: PID, lamports: 10_000_000n, terms };
+  return { pubkey: card.address, ata, data, owner: PID, lamports: 10_000_000n };
 }
+const RENT = 3_006_720n;
 
-test("a card balance is right, or said to be unknown, when a batch reader leaves out lamports", async () => {
+test("a card scan that could not be made says so, and does not look like a wallet without cards", async () => {
   const seed = fill(4);
-  const card = nativeCard(seed);
-  const { address, lamports, terms, ...account } = card;
-  const find = (reader) =>
-    sdk.discoverSpendingCards(
-      seed,
-      { getMinimumBalanceForRentExemption: async () => 2_895_360n, ...reader },
-      {
-        cluster: "mainnet-beta",
-        mode: "gma",
-        ownerPubkey: terms.reclaimDest,
-        assets: [{ mint: sdk.WSOL_MINT, isNativeSol: true }],
-        maxNonce: 1,
-        inactivitySlotsCandidates: [terms.inactivitySlots],
-      },
-    );
-  const batch = async (keys) => keys.map((k) => (k === address ? account : null));
-  const single = (acc) => async (k) => (k === address ? acc : null);
+  const card = openCard(seed);
+  const reader = { getAccountInfo: async () => null, getMultipleAccountsRich: async (keys) => keys.map(() => null), getMinimumBalanceForRentExemption: async () => RENT };
+  const found = await sdk.discoverSpendingCards(seed, { ...reader, getProgramAccounts: async () => [card] });
+  assert.deepEqual([found.searched, found.active[0].balance, found.warnings], [true, 10_000_000n - RENT, []]);
 
-  const read = await find({ getAccountInfo: single({ ...account, lamports }), getMultipleAccountsRich: batch });
-  assert.deepEqual([read.active[0].balance, read.warnings], [7_104_640n, []]);
-  const unknown = await find({ getAccountInfo: single(account), getMultipleAccountsRich: batch });
-  assert.equal(unknown.active.length, 1);
-  assert.match(unknown.warnings.join("\n"), /balance of Card #0 could not be read/);
+  const none = await sdk.discoverSpendingCards(seed, reader);
+  assert.deepEqual([none.searched, none.active], [false, []]);
+  assert.match(none.warnings.join("\n"), /not looked up.*no getProgramAccounts.*funds on them are safe/);
+  const refused = await sdk.discoverSpendingCards(seed, { ...reader, getProgramAccounts: async () => { throw new Error("410 disabled"); } });
+  assert.deepEqual([refused.searched, refused.active], [false, []]);
+  assert.match(refused.warnings.join("\n"), /could not be looked up \(410 disabled\).*funds on them are safe.*allows getProgramAccounts/);
+  const noRent = await sdk.discoverSpendingCards(seed, { ...reader, getProgramAccounts: async () => [card], getMinimumBalanceForRentExemption: async () => { throw new Error("503"); } });
+  assert.equal(noRent.active.length, 1);
+  assert.match(noRent.warnings.join("\n"), /rent could not be read/);
 });
 
-test("naming further tokens does not hide a card", async () => {
+test("a token card is found with its balance, and a portfolio lists every card whatever tokens it is told about", async () => {
   const seed = fill(4);
-  const { address, terms, ...account } = nativeCard(seed);
-  const getAccountInfo = async (k) => (k === address ? account : null);
+  const cards = [openCard(seed), openCard(seed, key(77))];
+  const tokenAccount = new Uint8Array(165);
+  new DataView(tokenAccount.buffer).setBigUint64(64, 2_500_000n, true);
+  const accounts = new Map([...cards.map((c) => [c.pubkey, c]), [cards[1].ata, { data: tokenAccount, owner: sdk.SPL_TOKEN_PROGRAM_ID, lamports: 1n }]]);
   const rpc = {
-    getAccountInfo,
-    getMultipleAccountsRich: (keys) => Promise.all(keys.map(getAccountInfo)),
-    getMinimumBalanceForRentExemption: async () => 2_895_360n,
+    getAccountInfo: async (k) => accounts.get(k) ?? null,
+    getMultipleAccountsRich: async (keys) => keys.map((k) => accounts.get(k) ?? null),
+    getProgramAccounts: async () => cards,
+    getMinimumBalanceForRentExemption: async () => RENT,
   };
   const found = await sdk.recoverWalletPortfolio(seed, rpc, {
     ledger: emptyLedger(),
     includeClaimLinks: false,
     includeOpenDefiEscrows: false,
-    maxCardNonce: 1,
-    cardMode: "gma",
-    ownerPubkey: terms.reclaimDest,
-    knownAssets: [{ mint: sdk.USDC_MINT }, { mint: key(23) }, { mint: key(23) }],
+    knownAssets: [mockAsset(sdk.USDC_MINT), { mint: key(23), decimals: 6 }, { mint: key(23), decimals: 6 }],
   });
-  assert.deepEqual(found.cards.active.map((c) => c.balance), [7_104_640n]);
-});
-
-test("the last card number of a cluster is searched without an error about the next one", async () => {
-  const seed = fill(4);
-  const last = 999_999;
-  const window = sdk.precomputeCardNonceSeeds(seed, { nonceOffsets: [last], maxNonce: 4_096, cluster: "mainnet-beta" });
-  assert.deepEqual(window.map((c) => c.effectiveCardNonce), [last]);
-  assert.throws(() => sdk.precomputeCardNonceSeeds(seed, { nonceOffsets: [last + 1], cluster: "mainnet-beta" }), /does not belong to mainnet-beta/);
-  const rpc = { getAccountInfo: async () => null, getMultipleAccountsRich: async (keys) => keys.map(() => null), getMinimumBalanceForRentExemption: async () => 1n };
-  const search = (startNonce) =>
-    sdk.discoverSpendingCards(seed, rpc, {
-      cluster: "mainnet-beta", mode: "gma", ownerPubkey: key(11), startNonce, maxNonce: 16,
-      assets: [{ mint: sdk.WSOL_MINT, isNativeSol: true }], inactivitySlotsCandidates: [432_000n],
-    });
-  assert.deepEqual((await search(last - 1)).searchedDisplayNonces, { start: last - 1, count: 2 });
-  await assert.rejects(search(last + 1), /does not belong to mainnet-beta/);
+  assert.deepEqual(found.cards.active.map((c) => [c.address, c.mint, c.balance]), [
+    [cards[0].pubkey, sdk.WSOL_MINT, 10_000_000n - RENT],
+    [cards[1].pubkey, key(77), 2_500_000n],
+  ]);
 });
 
 /** Alice pays the shop once by mail, and `pay` adds repeat payments, rotating after each. */
 function channelLedger() {
   const seed = fill(7);
   const shop = sdk.AudrenWallet.fromSeed(fill(9));
-  const asset = sdk.deriveAssetId(SOL);
+  const asset = sdk.deriveNativeSolAssetId();
   const scope = { cluster: "mainnet-beta" };
-  const ledger = { ...emptyLedger(), leaves: [], mails: [] };
+  const ledger = emptyLedger();
+  const salts = [];
   let first;
   const open = (amount) => {
-    first = sdk.sendStealthXwingSeedRecoverable(seed, shop.ownerPk, shop.xwingPk, amount, asset, ledger, scope);
+    first = sdk.sendFirstContact({ senderSeed: seed, recipient: shop, amount, assetId: asset, ...scope });
+    salts.push(first.salt);
     ledger.mails.push({ globalPos: ledger.leaves.push(first.cm) - 1, mail: first.mail1166 });
   };
   open(100n);
@@ -116,8 +105,8 @@ function channelLedger() {
     first.channel.rotate();
   };
   const recover = (opts) =>
-    sdk.recoverOutgoingContactChannel(seed, shop.ownerPk, shop.xwingPk, ledger, { ...scope, ...opts });
-  return { shop, ledger, open, pay, recover, channel: first.channel };
+    sdk.recoverOutgoingContactChannel(seed, shop.ownerPk, shop.xwingPk, ledger, { ...scope, salts, ...opts });
+  return { shop, ledger, open, pay, recover, channel: first.channel, salts };
 }
 
 test("the sender finds every repeat payment the recipient finds, however often the channel was rotated", () => {
@@ -144,7 +133,7 @@ test("a sender's search that runs out of checks says so, and the channel stays u
 });
 
 test("the sender finds what they paid on every channel they opened to the recipient, not only on the newest", () => {
-  const { ledger, pay, recover, open } = channelLedger();
+  const { ledger, pay, recover, open, salts } = channelLedger();
   pay(101n);
   pay(102n);
   for (const amount of [200n, 300n]) {
@@ -153,7 +142,7 @@ test("the sender finds what they paid on every channel they opened to the recipi
     pay(amount + 2n);
   }
   const listed = ({ earlierChannels, ...newest }) =>
-    [newest, ...earlierChannels].map((c) => [c.channelIndex, c.firstContactNote.amount, c.repeatPayments.map((p) => p.note.amount), c.complete]);
+    [newest, ...earlierChannels].map((c) => [salts.findIndex((s) => sdk.bytesToHex(s) === sdk.bytesToHex(c.salt)), c.firstContactNote.amount, c.repeatPayments.map((p) => p.note.amount), c.complete]);
   const all = recover({ maxRotations: 8 });
   assert.deepEqual(listed(all), [[2, 300n, [301n, 302n], true], [1, 200n, [201n, 202n], true], [0, 100n, [101n, 102n], true]]);
   assert.equal(all.nextRotEpoch, 2);
@@ -223,9 +212,10 @@ test("a partial scan of a pasted viewing key names the only way to finish it", a
 
 test("a viewing key in capitals, as a QR code carries it, is read like any other", async () => {
   const wallet = sdk.AudrenWallet.fromSeed(fill(7));
+  const prover = await wasmProver();
   const rpc = { getAccountInfo: async () => null, getMultipleAccountsRich: async (keys) => keys.map(() => null) };
-  for (const viewKey of [wallet.exportIvk(), wallet.exportFvk()]) {
-    const read = await sdk.verifyAudrenDisclosure(viewKey.toBech32().toUpperCase(), rpc, { ledger: emptyLedger() });
+  for (const viewKey of [wallet.ivkBech32(), await sdk.proveFvk(prover, wallet.identity)]) {
+    const read = await sdk.verifyAudrenDisclosure(viewKey.toUpperCase(), rpc, { ledger: emptyLedger(), prover });
     assert.deepEqual([read.kind, read.ok], ["viewing_key", true]);
   }
 });
@@ -240,17 +230,15 @@ test("reading many token vaults one by one keeps few requests open", async () =>
     return null;
   };
   const mints = Array.from({ length: 150 }, (_, i) => sdk.base58Encode(Uint8Array.from({ length: 32 }, (_, j) => (j < 2 ? i + 1 : j))));
-  assert.deepEqual(await sdk.readAssetVaults({ getAccountInfo }, { mints }), []);
+  assert.deepEqual(await sdk.readAssetVaults({ getAccountInfo }, { assets: mints.map((mint) => ({ mint, decimals: 6 })) }), []);
   assert.ok(most <= 20, `${most} requests at once`);
 });
 
 test("a proof is accepted over RPC when its request was issued with more shards than it uses", async () => {
-  const prover = await sdk.AudrenWasmProver.fromModule(
-    await WebAssembly.compile(readFileSync(new URL("../wasm/audren_prover.wasm", import.meta.url))),
-  );
+  const prover = await wasmProver();
   const wallet = sdk.AudrenWallet.fromSeed(fill(65));
   const now = 1_800_000_000;
-  const asset = sdk.deriveAssetId(sdk.USDC_MINT);
+  const asset = sdk.deriveAssetId(sdk.USDC_MINT, 6);
   const notes = Array.from({ length: 128 }, (_, i) =>
     sdk.sealSelfBackupDeterministic(wallet.selfBackupKey, wallet.ownerPk, 100n, asset, fill(i + 1, 12)),
   );
@@ -258,9 +246,9 @@ test("a proof is accepted over RPC when its request was issued with more shards 
   const memos = notes.map((n, globalPos) => ({ globalPos, flags: sdk.MEMO_FLAG.DEPOSIT_SB, viewTag: n.viewTag, payload: n.backup55 }));
   const own = wallet.recoverFromLedger({ ...emptyLedger(), leaves, memos }).notes;
   const spent = own.slice(0, 64).map((n) => n.nullifierBytes);
-  const populated = new Set(spent.map((nf) => nf[0]));
-  const unspent = own.slice(64).find((n) => populated.has(n.nullifierBytes[0]));
-  const shard = unspent.nullifierBytes[0];
+  const populated = new Set(spent.map(sdk.imtShardOf));
+  const unspent = own.slice(64).find((n) => populated.has(sdk.imtShardOf(n.nullifierBytes)));
+  const shard = sdk.imtShardOf(unspent.nullifierBytes);
   const { accounts } = buildMockLedgerAccounts({ leaves, memos, nullifiers: spent });
   const clock = new Uint8Array(40);
   new DataView(clock.buffer).setBigUint64(0, 1_000n, true);
@@ -269,12 +257,12 @@ test("a proof is accepted over RPC when its request was issued with more shards 
   accounts.set(...mockAssetVault(sdk.USDC_MINT));
   const rpc = { getMultipleAccountsRich: async (keys) => keys.map((k) => accounts.get(k) ?? null) };
   const forest = sdk.RedundantForestClient.fromLeafCommitments(leaves);
-  const terms = { recipient: "shop.example", mint: sdk.USDC_MINT, minAmount: 100n };
+  const terms = { recipient: "shop.example", ...mockAsset(sdk.USDC_MINT), minAmount: 100n };
   const holder = new sdk.WalletPermissionController();
   const grant = holder.approveGrant({ ...terms, purpose: "membership", validFromSec: now, proofTtlSec: 300 });
 
   const answer = async (shardIds, change = (p) => p) => {
-    const snap = await sdk.fetchFinalizedPoolSnapshot(rpc, { shardIds, mints: [sdk.USDC_MINT] });
+    const snap = await sdk.fetchFinalizedPoolSnapshot(rpc, { shardIds, assets: [mockAsset(sdk.USDC_MINT)] });
     const { forestRoots, forestBasePos, assetVaults: _vaults, ...snapshot } = snap;
     const verifier = new sdk.PermissionProofVerifier();
     verifier.registerGrant(grant, terms);
@@ -303,7 +291,7 @@ test("issuing a request looks only at the open requests of its own grant", () =>
   const now = 1_800_000_000;
   const holder = new sdk.WalletPermissionController();
   const verifier = new sdk.PermissionProofVerifier();
-  const terms = { recipient: "shop.example", mint: SOL, minAmount: 1n };
+  const terms = { recipient: "shop.example", ...sdk.NATIVE_SOL_ASSET, minAmount: 1n };
   const snapshot = { slot: 1n, epoch: 0, forestSeq: 0, forestHash: fill(0), imtShards: [] };
   const grants = Array.from({ length: 3 }, () => holder.approveGrant({ ...terms, purpose: "p", validFromSec: now, proofTtlSec: 60 }));
   for (const grant of grants) verifier.registerGrant(grant, terms);

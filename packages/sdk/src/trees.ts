@@ -1,6 +1,6 @@
 /**
  * `O(1)` `<= 1`-Hash Regular Redundant 4-ary `16 × 16` MASP Forest (`889,192,448` notes/epoch),
- * `256`-Shard Depth-30 SHA-256 Indexed Merkle Tree (`$0` permanent nullifier rent),
+ * 64-shard depth-30 SHA-256 indexed nullifier tree with a queue for spends that land together,
  * parsers for Audren accounts read with `getMultipleAccounts` (`gMA`),
  * and Seed-Only Cold Wallet Recovery.
  *
@@ -15,6 +15,7 @@ import {
   ASSET_KIND,
   ASSET_VAULT_SIZE,
   CARD_ACCOUNT_SIZE,
+  CARD_HINT_LEN,
   CARD_TOMBSTONE_SIZE,
   CHECKPOINT_RING_SIZE,
   CKPT_RING_CAP,
@@ -29,20 +30,29 @@ import {
   CT_REC_HDR,
   CT_REC_TOTAL,
   DEFAULT_PROGRAM_ID,
+  DEFI_TICKET_CANCEL_HASH_OFF,
+  DEFI_TICKET_SALT_OFF,
   DEFI_TICKET_SIZE,
+  DIR_REVOKED,
   DOM_MAIL_CHAIN,
   DOM_MEMO_CHAIN,
   EPOCH_CAPACITY,
   FOREST_SUBTREES,
   IMT_DEPTH,
+  IMT_FRONTIER_OFF,
+  IMT_LOG_OFF,
   IMT_MAX_LEAVES_PER_SHARD,
+  IMT_RING,
+  IMT_ROOTS_OFF,
   IMT_SHARDS,
   IMT_SHARD_SIZE,
+  IMT_WITNESS_HDR,
   KEM_MODE_XWING,
   LEAF_PAGE_CAP,
   LEAF_PAGE_HDR,
   LEAF_PAGE_SIZE,
   MAGIC,
+  MAX_ASSET_ID_ATTEMPT,
   MASP_ACT_BP_OFF,
   MASP_POOL_SIZE,
   MASP_ROOTS_OFF,
@@ -55,23 +65,30 @@ import {
   POOL_CFG_AUTH_MEMO_COUNT_OFF,
   POOL_CFG_AUTH_VERSION_OFF,
   POOL_CFG_AUTH_VERSION_V1,
+  POOL_CFG_CLUSTER_ID_OFF,
   POOL_CFG_CT_HEAD_OFF,
   POOL_CFG_MEMO_HEAD_OFF,
   POOL_CONFIG_SIZE,
   PROOF_STATE_SIZE,
   SEALED_SLOTS,
   SELF_BACKUP_LEN,
+  SPEND_EXT_FLAGS,
+  SPEND_FLAGS,
   STEALTH_DIR_HDR,
+  STEALTH_DIR_SIG_OFF,
   STEALTH_DIR_SIZE,
   STEALTH_XWING_MAIL_LEN,
+  SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID,
   UNOCCUPIED_BASE_POS,
+  VAULT_ATTEMPT_OFF,
   VIEW_TAG_LEN,
   XWING_CT_LEN,
   XWING_PK_LEN,
 } from "./constants.js";
+import { isNotCreated } from "./internal.js";
 import { encodeCompactAddress, encodeFullAddress } from "./address.js";
-import { PqSpendingCard, deriveCardId, deriveCardSeedsFromMaster, matchesDerivedCardId } from "./card.js";
+import { PqSpendingCard, randomCardNumber, type CardTerms } from "./card.js";
 import {
   assetVaultPda,
   base58Encode,
@@ -81,9 +98,10 @@ import {
   checkpointRingPda,
   ctPagePda,
   deriveAssetId,
+  deriveKeyId,
+  imtShardOf,
   imtShardPda,
   isByteArray,
-  kemIdFromPk,
   leafPagePda,
   maspPoolPda,
   memoPagePda,
@@ -93,6 +111,7 @@ import {
   sha256Slices,
   u32le,
   utf8,
+  type AssetRef,
 } from "./pda.js";
 import {
   UNOCCUPIED_ROOT,
@@ -114,8 +133,10 @@ import {
   IncomingViewingKey,
   DEFAULT_CHANNEL_ROTATION_GAP,
   MAX_CHANNEL_ROTATIONS,
+  deriveTicketCancelKey,
   openDefiDynMemo,
   openSelfBackupWithKey,
+  ticketCancelHash,
   type DecryptedNote,
 } from "./xwing.js";
 
@@ -324,7 +345,7 @@ export class RedundantForestClient {
 }
 
 // =============================================================================
-// 2. 256-Shard Depth-30 SHA-256 Indexed Nullifier Merkle Tree (`$0` Permanent Rent)
+// 2. Spent notes: 64 shards, each an indexed Merkle tree (SHA-256, depth 30) plus a short queue
 // =============================================================================
 
 function hashImtLeaf(val: Uint8Array, nextVal: Uint8Array, nextIdx: number): Uint8Array {
@@ -365,35 +386,45 @@ export function imtActiveDepth(nextIdx: number): number {
   return 32 - Math.clz32((nextIdx - 1) >>> 0);
 }
 
-export function imtWitnessLen(nextIdx: number): number {
-  return 72 + imtActiveDepth(nextIdx) * 32;
+/** Length of a witness made from a tree that holds `base` nullifiers. */
+export function imtWitnessLen(base: number): number {
+  return IMT_WITNESS_HDR + imtActiveDepth(base + 1) * 32;
 }
 
-/** Pure read-only verification of a Depth-30 IMT shard non-membership witness (`72 + active_depth * 32` B). */
-export function verifyImtNonMembershipBytes(
-  shardRoot32: Uint8Array,
-  nextIdx: number,
-  nf32: Uint8Array,
-  witnessBytes: Uint8Array,
-): boolean {
+/**
+ * One nullifier shard as of one moment. A note is spent when its nullifier is in the tree under `root` OR in `pending`:
+ * a spend that lands while others do is queued first and folded into the tree later.
+ */
+export interface ImtShardSnapshot {
+  shardId: number;
+  /** Leaves of the tree, the sentinel included. */
+  nextIdx: number;
+  root: Uint8Array; // 32 B
+  /** Spent, but not in the tree yet, oldest first (at most `IMT_RING`). */
+  pending: Uint8Array[];
+}
+
+/** Checks that `nf32` is NOT spent as of `shard`: the witness excludes it from the tree, and it is not pending. */
+export function verifyImtUnspent(shard: ImtShardSnapshot, nf32: Uint8Array, witnessBytes: Uint8Array): boolean {
+  const { nextIdx, root, pending } = shard;
   if (!Number.isInteger(nextIdx) || nextIdx <= 0 || nextIdx > IMT_MAX_LEAVES_PER_SHARD) return false;
-  if (!isByteArray(shardRoot32, 32) || !isByteArray(nf32, 32)) return false;
-  const actD = imtActiveDepth(nextIdx);
-  if (!isByteArray(witnessBytes, 72 + actD * 32)) return false;
+  if (!isByteArray(root, 32) || !isByteArray(nf32, 32) || imtShardOf(nf32) !== shard.shardId) return false;
+  if (!Array.isArray(pending) || !pending.every((p) => isByteArray(p, 32) && !bytesEqual(p, nf32))) return false;
+  if (!isByteArray(witnessBytes, imtWitnessLen(nextIdx - 1))) return false;
   const lowVal = witnessBytes.subarray(0, 32);
   const lowNextVal = witnessBytes.subarray(32, 64);
-  const dv = new DataView(witnessBytes.buffer, witnessBytes.byteOffset, 72);
+  const dv = new DataView(witnessBytes.buffer, witnessBytes.byteOffset, IMT_WITNESS_HDR);
   const lowNextIdx = dv.getUint32(64, true);
   const lowIdx = dv.getUint32(68, true);
-  if (lowIdx >= nextIdx || !(bytesCompare(lowVal, nf32) < 0 && bytesCompare(nf32, lowNextVal) < 0)) {
-    return false;
-  }
+  if (dv.getUint32(72, true) !== nextIdx - 1 || lowIdx >= nextIdx) return false;
+  if (!(bytesCompare(lowVal, nf32) < 0 && bytesCompare(nf32, lowNextVal) < 0)) return false;
   let h = hashImtLeaf(lowVal, lowNextVal, lowNextIdx);
   for (let k = 0; k < IMT_DEPTH; k++) {
-    const sib = k < actD ? witnessBytes.subarray(72 + k * 32, 72 + (k + 1) * 32) : EMPTY_IMT_NODES[k];
+    const off = IMT_WITNESS_HDR + k * 32;
+    const sib = off < witnessBytes.length ? witnessBytes.subarray(off, off + 32) : EMPTY_IMT_NODES[k];
     h = ((lowIdx >>> k) & 1) === 0 ? hashImtNode(k, h, sib) : hashImtNode(k, sib, h);
   }
-  return bytesEqual(h, shardRoot32);
+  return bytesEqual(h, root);
 }
 
 export interface ImtLeaf {
@@ -404,8 +435,11 @@ export interface ImtLeaf {
 
 const IMT_MAX_VALUE: Uint8Array = new Uint8Array(32).fill(0xff);
 
+/** Mirror of one shard: the tree, and the nullifiers that are spent but not folded into it yet. */
 export class ImtShardClient {
   readonly leaves: ImtLeaf[];
+  /** Spent and not in the tree yet, oldest first. */
+  readonly pending: Uint8Array[] = [];
   private readonly byHex = new Map<string, number>();
   private readonly nodes: Array<Map<number, Uint8Array>>;
   /**
@@ -427,16 +461,29 @@ export class ImtShardClient {
   }
 
   /**
-   * Builds a shard from all of its nullifiers, given in the order they were spent. The tree is the one that calling
-   * `insert` for each of them gives, but every leaf is linked and every node is hashed once.
+   * Builds a shard from all of its nullifiers, given in the order they were spent. The first `folded` of them (all, unless
+   * told otherwise) are in the tree and the rest are pending. Every leaf is linked and every node is hashed once.
    */
-  static fromNullifiers(nullifiers: readonly Uint8Array[]): ImtShardClient {
+  static fromNullifiers(claims: readonly Uint8Array[], folded = claims.length): ImtShardClient {
+    if (!Number.isInteger(folded) || folded < 0 || folded > claims.length || claims.length - folded > IMT_RING) {
+      throw new RangeError(`A shard with ${claims.length} nullifiers cannot have ${folded} of them in its tree`);
+    }
     const shard = new ImtShardClient();
-    if (nullifiers.length === 0) return shard;
+    const nullifiers = claims.slice(0, folded);
+    if (nullifiers.length > 0) shard.buildTree(nullifiers);
+    for (const nf of claims.slice(folded)) {
+      assertNullifier(nf);
+      if (shard.contains(nf)) throw new Error("Nullifier already present in IMT shard");
+      shard.pending.push(nf.slice());
+    }
+    return shard;
+  }
+
+  private buildTree(nullifiers: readonly Uint8Array[]): void {
     if (nullifiers.length >= IMT_MAX_LEAVES_PER_SHARD) throw new Error("IMT shard capacity reached");
-    const { leaves, byHex, nodes } = shard;
+    const { leaves, byHex, nodes } = this;
     for (const nf of nullifiers) {
-      if (nf.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf.length})`);
+      assertNullifier(nf);
       const hex = bytesToHex(nf);
       if (byHex.has(hex)) throw new Error("Nullifier already present in IMT shard");
       byHex.set(hex, leaves.length);
@@ -452,27 +499,46 @@ export class ImtShardClient {
       leaf.nextIdx = order[i + 1];
     }
     // The first leaf in order is always the zero sentinel; the last one keeps the closing link set above.
-    shard.order = order;
+    this.order = order;
     leaves.forEach((leaf, i) => nodes[0].set(i, hashImtLeaf(leaf.val, leaf.nextVal, leaf.nextIdx)));
     for (let k = 0, width = leaves.length; k < IMT_DEPTH; k++) {
       width = Math.ceil(width / 2);
       for (let pos = 0; pos < width; pos++) {
-        nodes[k + 1].set(pos, hashImtNode(k, shard.nodeAt(k, pos * 2), shard.nodeAt(k, pos * 2 + 1)));
+        nodes[k + 1].set(pos, hashImtNode(k, this.nodeAt(k, pos * 2), this.nodeAt(k, pos * 2 + 1)));
       }
     }
-    return shard;
+  }
+
+  private clone(): ImtShardClient {
+    const copy = new ImtShardClient();
+    copy.leaves.length = 0;
+    for (const leaf of this.leaves) copy.leaves.push({ ...leaf });
+    for (const [hex, idx] of this.byHex) copy.byHex.set(hex, idx);
+    this.nodes.forEach((level, k) => {
+      for (const [pos, node] of level) copy.nodes[k].set(pos, node);
+    });
+    copy.order = this.order.slice();
+    copy.pending.push(...this.pending);
+    return copy;
   }
 
   root(): Uint8Array {
     return (this.nodes[IMT_DEPTH].get(0) ?? IMT_INIT_ROOT).slice();
   }
 
+  /** Leaves of the tree, the sentinel included. */
   nextIdx(): number {
     return this.leaves.length;
   }
 
+  /** Nullifiers spent into this shard so far, in the tree or not. */
+  claimed(): number {
+    return this.leaves.length - 1 + this.pending.length;
+  }
+
+  /** Whether `nf32` is spent: in the tree or pending. */
   contains(nf32: Uint8Array): boolean {
-    return this.byHex.has(bytesToHex(nf32));
+    return this.byHex.has(bytesToHex(nf32)) || this.pending.some((p) => bytesEqual(p, nf32));
   }
 
   private nodeAt(level: number, idx: number): Uint8Array {
@@ -493,9 +559,7 @@ export class ImtShardClient {
 
   /** Position in `order` of the greatest value below `nf32`. Throws when `nf32` is present or is not a valid nullifier. */
   private findLowOrder(nf32: Uint8Array): number {
-    if (nf32.length !== 32) {
-      throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf32.length})`);
-    }
+    assertNullifier(nf32);
     if (this.contains(nf32)) throw new Error("Nullifier already present in IMT shard");
     let lo = 0;
     let hi = this.order.length;
@@ -512,25 +576,33 @@ export class ImtShardClient {
     return lo - 1;
   }
 
+  /**
+   * Witness that `nf32` is not in the tree as it is now. Throws when the nullifier is spent, pending ones included. The
+   * program accepts it while fewer than `IMT_RING` other spends land in the shard. When one transaction spends two notes,
+   * make both witnesses from the same mirror, without `claim` in between: then the second one stays valid too when somebody
+   * else's spend lands first.
+   */
   buildWitness(nf32: Uint8Array): Uint8Array {
     const lowIdx = this.order[this.findLowOrder(nf32)];
     const leaf = this.leaves[lowIdx];
-    const actD = imtActiveDepth(this.nextIdx());
-    const out = new Uint8Array(72 + actD * 32);
+    const base = this.nextIdx() - 1;
+    const actD = imtActiveDepth(base + 1);
+    const out = new Uint8Array(imtWitnessLen(base));
     const dv = new DataView(out.buffer);
     out.set(leaf.val, 0);
     out.set(leaf.nextVal, 32);
     dv.setUint32(64, leaf.nextIdx >>> 0, true);
     dv.setUint32(68, lowIdx >>> 0, true);
+    dv.setUint32(72, base, true);
     let pos = lowIdx;
     for (let k = 0; k < actD; k++) {
-      out.set(this.nodeAt(k, pos ^ 1), 72 + k * 32);
+      out.set(this.nodeAt(k, pos ^ 1), IMT_WITNESS_HDR + k * 32);
       pos >>>= 1;
     }
     return out;
   }
 
-  insert(nf32: Uint8Array): number {
+  private insert(nf32: Uint8Array): void {
     const n = this.leaves.length;
     if (n >= IMT_MAX_LEAVES_PER_SHARD) throw new Error("IMT shard capacity reached");
     const lowOrder = this.findLowOrder(nf32);
@@ -546,16 +618,62 @@ export class ImtShardClient {
     this.byHex.set(bytesToHex(nf32), n);
     this.order.splice(lowOrder + 1, 0, n);
     this.setLeafHash(n, hashImtLeaf(nf32, oldNextVal, oldNextIdx));
-    return n;
   }
 
-  buildWitnessAndInsert(nf32: Uint8Array): Uint8Array {
-    const wit = this.buildWitness(nf32);
-    this.insert(nf32);
-    return wit;
+  /**
+   * Repeats what the program does with a spend whose witness was made from this mirror as it is now: into the tree when
+   * nothing is pending, else to the end of the queue. The program also queues a spend that came with an older witness, which
+   * cannot be told from the nullifier; `ImtClient.matchShard` takes that over from the account.
+   */
+  claim(nf32: Uint8Array): void {
+    if (this.pending.length === 0) return this.insert(nf32);
+    this.findLowOrder(nf32);
+    if (this.pending.length >= IMT_RING) throw new Error("This nullifier shard has no room before pending spends are folded");
+    this.pending.push(nf32.slice());
+  }
+
+  /** Folds up to `max` pending nullifiers into the tree and returns the witnesses that make the program do the same. */
+  fold(max: number = IMT_RING): Uint8Array[] {
+    const out: Uint8Array[] = [];
+    while (out.length < max && this.pending.length > 0) {
+      const nf = this.pending.shift()!;
+      out.push(this.buildWitness(nf));
+      this.insert(nf);
+    }
+    return out;
+  }
+
+  /** The witnesses `fold` returns, without changing this mirror. */
+  foldWitnesses(max: number = IMT_RING): Uint8Array[] {
+    return this.pending.length > 0 ? this.clone().fold(max) : [];
+  }
+
+  /**
+   * This mirror as the on-chain account has it, or an error when the two do not belong together. The account may have been
+   * read later than the nullifiers: it still knows its last `IMT_RING` trees and spends.
+   */
+  matchedTo(account: ParsedImtShard): ImtShardClient {
+    const claims = [...this.leaves.slice(1).map((leaf) => leaf.val), ...this.pending];
+    const accountFolded = account.nextIdx - 1;
+    const folded = Math.min(accountFolded, claims.length);
+    const mirror = folded === this.leaves.length - 1 ? this : ImtShardClient.fromNullifiers(claims, folded);
+    if (
+      account.claimed < claims.length ||
+      accountFolded - folded >= IMT_RING ||
+      !bytesEqual(mirror.root(), account.roots[folded % IMT_RING]) ||
+      !mirror.pending.every((nf, i) => bytesEqual(nf, account.log[(folded + i) % IMT_RING]))
+    ) {
+      throw new Error(`ImtShard #${account.shard} on-chain verification mismatch`);
+    }
+    return mirror;
   }
 }
 
+function assertNullifier(nf: Uint8Array): void {
+  if (nf.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf.length})`);
+}
+
+/** Mirror of all nullifier shards. */
 export class ImtClient {
   readonly shards: ImtShardClient[];
 
@@ -563,48 +681,63 @@ export class ImtClient {
     this.shards = Array.from({ length: IMT_SHARDS }, () => new ImtShardClient());
   }
 
-  /** The tree that holds these nullifiers, given in the order they were spent. */
+  /** The shards that hold these nullifiers, given in the order they were spent, all of them folded into the trees. */
   static fromNullifiers(nullifiers: readonly Uint8Array[]): ImtClient {
     const byShard = new Map<number, Uint8Array[]>();
     for (const nf of nullifiers) {
-      if (nf.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nf.length})`);
-      const group = byShard.get(nf[0]);
+      const shardId = imtShardOf(nf);
+      const group = byShard.get(shardId);
       if (group) group.push(nf);
-      else byShard.set(nf[0], [nf]);
+      else byShard.set(shardId, [nf]);
     }
     const imt = new ImtClient();
     for (const [shardId, group] of byShard) imt.shards[shardId] = ImtShardClient.fromNullifiers(group);
     return imt;
   }
 
-  static shardId(nf32: Uint8Array): number {
-    return nf32[0];
+  /** The mirror of the shard `nf32` belongs to. */
+  shardFor(nf32: Uint8Array): ImtShardClient {
+    return this.shards[imtShardOf(nf32)];
   }
 
+  /**
+   * Checks the mirror of one shard against its on-chain account, and takes over which of its spends are still pending.
+   * Throws when the account does not hold these nullifiers.
+   */
+  matchShard(account: ParsedImtShard): void {
+    this.shards[account.shard] = this.shards[account.shard].matchedTo(account);
+  }
+
+  /** Whether `nf32` is spent: in a tree or pending. */
   contains(nf32: Uint8Array): boolean {
-    return this.shards[nf32[0]].contains(nf32);
+    return this.shardFor(nf32).contains(nf32);
   }
 
   /** True once a nullifier has been spent into the shard, which is when its on-chain account exists. */
   isShardOpen(shardId: number): boolean {
-    return this.shards[shardId].nextIdx() > 1;
+    return this.shards[shardId].claimed() > 0;
   }
 
   /** How many shards these nullifiers would be the first to use. */
   countNewShards(nullifiers: readonly Uint8Array[]): number {
-    return new Set(nullifiers.map((nf) => nf[0]).filter((id) => !this.isShardOpen(id))).size;
+    return new Set(nullifiers.map(imtShardOf).filter((id) => !this.isShardOpen(id))).size;
+  }
+
+  /** The shards of these nullifiers as a permission snapshot lists them. */
+  snapshotFor(nullifiers: readonly Uint8Array[]): ImtShardSnapshot[] {
+    return [...new Set(nullifiers.map(imtShardOf))].map((shardId) => {
+      const shard = this.shards[shardId];
+      return { shardId, nextIdx: shard.nextIdx(), root: shard.root(), pending: shard.pending.map((nf) => nf.slice()) };
+    });
   }
 
   buildWitness(nf32: Uint8Array): Uint8Array {
-    return this.shards[nf32[0]].buildWitness(nf32);
+    return this.shardFor(nf32).buildWitness(nf32);
   }
 
-  insert(nf32: Uint8Array): number {
-    return this.shards[nf32[0]].insert(nf32);
-  }
-
-  buildWitnessAndInsert(nf32: Uint8Array): Uint8Array {
-    return this.shards[nf32[0]].buildWitnessAndInsert(nf32);
+  /** See `ImtShardClient.claim`. */
+  claim(nf32: Uint8Array): void {
+    this.shardFor(nf32).claim(nf32);
   }
 }
 
@@ -631,14 +764,14 @@ export interface ParsedPoolConfig {
   activeMemoPage: number;
   activeCtPage: number;
   minCkptIntervalSlots: bigint;
-  /** Rolling SHA-256 head over authenticated `CompactMemoPage` records `[0..authMemoCount)`. */
+  /** Rolling SHA-256 head over all `authMemoCount` memos written so far. */
   memoChainHead: Uint8Array;
-  /** Rolling SHA-256 head over authenticated `CiphertextPage` records `[0..authCtCount)`. */
+  /** Rolling SHA-256 head over all `authCtCount` mails written so far. */
   ctChainHead: Uint8Array;
   authMemoCount: number;
   authCtCount: number;
-  /** `0` = pre-upgrade all-zero reservation; `1` = rolling SHA-256 history authentication active. */
-  authVersion: number;
+  /** Genesis hash of the cluster this pool is on (`clusterId`). */
+  clusterId: Uint8Array;
 }
 
 function isAllZeroSlice(bytes: Uint8Array, start = 0, end = bytes.length): boolean {
@@ -652,29 +785,31 @@ export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
     throw new Error("Invalid PoolConfig account");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const authVersion = data[POOL_CFG_AUTH_VERSION_OFF];
   const authMemoCount = dv.getUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, true);
   const authCtCount = dv.getUint32(POOL_CFG_AUTH_CT_COUNT_OFF, true);
   const memoChainHead = data.slice(POOL_CFG_MEMO_HEAD_OFF, POOL_CFG_MEMO_HEAD_OFF + 32);
   const ctChainHead = data.slice(POOL_CFG_CT_HEAD_OFF, POOL_CFG_CT_HEAD_OFF + 32);
+  const activeMemoPage = dv.getUint32(160, true);
+  const activeCtPage = dv.getUint32(164, true);
+  const clusterId = data.slice(POOL_CFG_CLUSTER_ID_OFF, POOL_CFG_CLUSTER_ID_OFF + 32);
 
-  if (authVersion === 0) {
-    if (!isAllZeroSlice(data, POOL_CFG_MEMO_HEAD_OFF, POOL_CONFIG_SIZE)) {
-      throw new Error("Invalid PoolConfig: authVersion=0 has non-zero reservation bytes");
-    }
-  } else if (authVersion === POOL_CFG_AUTH_VERSION_V1) {
-    if (!isAllZeroSlice(data, POOL_CFG_AUTH_VERSION_OFF + 1, POOL_CONFIG_SIZE)) {
-      throw new Error("Invalid PoolConfig: non-zero reserved tail bytes");
-    }
-    if (authMemoCount === 0 && !isAllZeroSlice(memoChainHead)) {
-      throw new Error("Invalid PoolConfig: non-zero memoChainHead with authMemoCount=0");
-    }
-    if (authCtCount === 0 && !isAllZeroSlice(ctChainHead)) {
-      throw new Error("Invalid PoolConfig: non-zero ctChainHead with authCtCount=0");
-    }
-  } else {
-    throw new Error(`Unsupported PoolConfig authVersion ${authVersion}`);
+  if (data[POOL_CFG_AUTH_VERSION_OFF] !== POOL_CFG_AUTH_VERSION_V1) {
+    throw new Error(`Invalid PoolConfig: unknown history version ${data[POOL_CFG_AUTH_VERSION_OFF]}`);
   }
+  if (!isAllZeroSlice(data, POOL_CFG_AUTH_VERSION_OFF + 1, POOL_CFG_CLUSTER_ID_OFF)) {
+    throw new Error("Invalid PoolConfig: non-zero reserved bytes");
+  }
+  if (authMemoCount === 0 && !isAllZeroSlice(memoChainHead)) {
+    throw new Error("Invalid PoolConfig: non-zero memoChainHead with authMemoCount=0");
+  }
+  if (authCtCount === 0 && !isAllZeroSlice(ctChainHead)) {
+    throw new Error("Invalid PoolConfig: non-zero ctChainHead with authCtCount=0");
+  }
+  // Every memo and mail is counted and hashed when it is written, so the counts also say which pages are being written to.
+  if (activeMemoPage !== Math.floor(authMemoCount / COMPACT_MEMO_CAP) || activeCtPage !== Math.floor(authCtCount / CT_PAGE_CAP)) {
+    throw new Error("Invalid PoolConfig: the active pages do not match the number of memos and mails");
+  }
+  if (isAllZeroSlice(clusterId)) throw new Error("Invalid PoolConfig: no cluster id");
 
   return {
     epoch: dv.getUint32(8, true),
@@ -686,14 +821,14 @@ export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
     guardian: base58Encode(data.subarray(64, 96)),
     pendingAuthority: base58Encode(data.subarray(96, 128)),
     pendingActionHash: data.slice(128, 160),
-    activeMemoPage: dv.getUint32(160, true),
-    activeCtPage: dv.getUint32(164, true),
+    activeMemoPage,
+    activeCtPage,
     minCkptIntervalSlots: dv.getBigUint64(168, true),
     memoChainHead,
     ctChainHead,
     authMemoCount,
     authCtCount,
-    authVersion,
+    clusterId,
   };
 }
 
@@ -722,14 +857,14 @@ export function computeHistoryChainStep(
 
 /**
  * Versioned snapshot identity binding program, epoch, `nextSeq`, `nfCount`, active memo/ct page cursors,
- * `authVersion`, authenticated memo/ct counts, and both rolling SHA-256 chain heads.
+ * memo/ct counts, and both rolling SHA-256 chain heads.
  */
 export function computeLedgerSnapshotId(
   programId: string | Uint8Array,
   pool: Pick<ParsedMaspPool, "epoch" | "nextSeq" | "nfCount">,
   config: Pick<
     ParsedPoolConfig,
-    "activeMemoPage" | "activeCtPage" | "authVersion" | "authMemoCount" | "authCtCount" | "memoChainHead" | "ctChainHead"
+    "activeMemoPage" | "activeCtPage" | "authMemoCount" | "authCtCount" | "memoChainHead" | "ctChainHead"
   >,
 ): string {
   return bytesToHex(
@@ -741,7 +876,7 @@ export function computeLedgerSnapshotId(
       u32le(pool.nfCount),
       u32le(config.activeMemoPage),
       u32le(config.activeCtPage),
-      new Uint8Array([config.authVersion & 0xff]),
+      new Uint8Array([POOL_CFG_AUTH_VERSION_V1]),
       u32le(config.authMemoCount),
       u32le(config.authCtCount),
       config.memoChainHead,
@@ -793,6 +928,10 @@ export function parseCheckpointRing(data: Uint8Array): ParsedCheckpointRing {
   };
 }
 
+/**
+ * What the first half of a spend (`0x13`) fixed for its second half (`0x14`). A field the spend does not have is `null`:
+ * the account holds filler bytes there, for a missing note not even zeros.
+ */
 export interface ParsedProofStateHeader {
   epoch: number;
   suiteId: number;
@@ -805,7 +944,23 @@ export interface ParsedProofStateHeader {
   payer: string;
   proofHash: Uint8Array;
   nf1: Uint8Array;
-  nf2: Uint8Array;
+  /** The second nullifier of a spend with two inputs. */
+  nf2: Uint8Array | null;
+  /** The commitment of the change note, and of the note for the payee. */
+  cmChg: Uint8Array | null;
+  cmBob: Uint8Array | null;
+  /** Who gets `pubAmount`: a wallet for SOL, a token account otherwise. */
+  recipient: string | null;
+  /** Who gets `relayerFee`. */
+  feeDest: string | null;
+  /** The only payer the spend was signed for. */
+  boundRelayer: string | null;
+  /** The vault that `pubAmount` and `relayerFee` leave. */
+  assetVault: string | null;
+  /** `sha256(view tag || self backup)` of the change note's memo. */
+  sbHash: Uint8Array | null;
+  /** `sha256("CH|" || view tag || memo)` of a channel payment, or `sha256("XW|" || mail)` of a first contact. */
+  bobMailHash: Uint8Array | null;
   nonce: bigint;
 }
 
@@ -814,11 +969,17 @@ export function parseProofStateHeader(data: Uint8Array): ParsedProofStateHeader 
     throw new Error("Invalid ProofState account");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const [flags, extFlags] = [data[13]!, data[14]!];
+  const { HAS_PUB_AMOUNT, HAS_RELAYER_FEE } = SPEND_EXT_FLAGS;
+  const bytesAt = (off: number, present: boolean) => (present ? data.slice(off, off + 32) : null);
+  const keyAt = (off: number, present: boolean) => (present ? base58Encode(data.subarray(off, off + 32)) : null);
+  const has = (mask: number) => (flags & mask) !== 0;
+  const hasExt = (mask: number) => (extFlags & mask) !== 0;
   return {
     epoch: dv.getUint32(8, true),
     suiteId: data[12],
-    flags: data[13],
-    extFlags: data[14],
+    flags,
+    extFlags,
     bump: data[15],
     expirySlot: dv.getBigUint64(16, true),
     pubAmount: dv.getBigUint64(24, true),
@@ -826,7 +987,15 @@ export function parseProofStateHeader(data: Uint8Array): ParsedProofStateHeader 
     payer: base58Encode(data.subarray(40, 72)),
     proofHash: data.slice(72, 104),
     nf1: data.slice(104, 136),
-    nf2: data.slice(136, 168),
+    nf2: bytesAt(136, data[12] === SUITE_2IN_UNION),
+    cmChg: bytesAt(168, has(SPEND_FLAGS.HAS_CHG)),
+    cmBob: bytesAt(200, has(SPEND_FLAGS.HAS_BOB)),
+    recipient: keyAt(232, hasExt(HAS_PUB_AMOUNT)),
+    feeDest: keyAt(264, hasExt(HAS_RELAYER_FEE)),
+    boundRelayer: keyAt(296, has(SPEND_FLAGS.BOUND_RELAYER)),
+    assetVault: keyAt(328, hasExt(HAS_PUB_AMOUNT | HAS_RELAYER_FEE)),
+    sbHash: bytesAt(360, has(SPEND_FLAGS.HAS_SB55)),
+    bobMailHash: bytesAt(392, has(SPEND_FLAGS.HAS_BOB_CH55 | SPEND_FLAGS.HAS_BOB_XWING)),
     nonce: dv.getBigUint64(4272, true),
   };
 }
@@ -881,13 +1050,17 @@ export function parseMaspPool(data: Uint8Array): ParsedMaspPool {
   };
 }
 
-export interface ParsedImtShard {
+export interface ParsedImtShard extends ImtShardSnapshot {
   epoch: number;
   shard: number;
   bump: number;
-  nextIdx: number;
-  root: Uint8Array;
+  /** Nullifiers spent into this shard so far. The first `nextIdx - 1` are in the tree, the rest are `pending`. */
+  claimed: number;
   frontier: Uint8Array[];
+  /** `roots[f % IMT_RING]` is the root of the tree when it held `f` nullifiers. */
+  roots: Uint8Array[];
+  /** `log[i % IMT_RING]` is the nullifier that was spent as number `i` (from 0). */
+  log: Uint8Array[];
 }
 
 export function parseImtShard(data: Uint8Array): ParsedImtShard {
@@ -895,17 +1068,37 @@ export function parseImtShard(data: Uint8Array): ParsedImtShard {
     throw new Error("Invalid ImtShard account");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const frontier: Uint8Array[] = [];
-  for (let k = 0; k < IMT_DEPTH; k++) {
-    frontier.push(data.slice(64 + k * 32, 64 + (k + 1) * 32));
+  const list = (off: number, count: number): Uint8Array[] =>
+    Array.from({ length: count }, (_, i) => data.slice(off + i * 32, off + (i + 1) * 32));
+  const shard = data[12];
+  const nextIdx = dv.getUint32(16, true);
+  const claimed = dv.getUint32(20, true);
+  const folded = nextIdx - 1;
+  const root = data.slice(32, 64);
+  const roots = list(IMT_ROOTS_OFF, IMT_RING);
+  const log = list(IMT_LOG_OFF, IMT_RING);
+  if (
+    shard >= IMT_SHARDS ||
+    nextIdx < 1 ||
+    nextIdx > IMT_MAX_LEAVES_PER_SHARD ||
+    claimed < folded ||
+    claimed - folded > IMT_RING ||
+    !bytesEqual(roots[folded % IMT_RING], root)
+  ) {
+    throw new Error(`Invalid ImtShard #${shard}: its counters or roots contradict each other`);
   }
   return {
     epoch: dv.getUint32(8, true),
-    shard: data[12],
+    shard,
+    shardId: shard,
     bump: data[13],
-    nextIdx: dv.getUint32(16, true),
-    root: data.slice(32, 64),
-    frontier,
+    nextIdx,
+    claimed,
+    root,
+    frontier: list(IMT_FRONTIER_OFF, IMT_DEPTH),
+    roots,
+    log,
+    pending: Array.from({ length: claimed - folded }, (_, i) => log[(folded + i) % IMT_RING].slice()),
   };
 }
 
@@ -914,6 +1107,8 @@ export interface ParsedAssetVault {
   assetId: AssetIdKb;
   assetKind: number;
   decimals: number;
+  /** Which attempt of `deriveAssetId` this vault uses: 0, unless a colliding mint already had the vault before it. */
+  attempt: number;
   vaultBump: number;
   vaBump: number;
   guardEnabled: boolean;
@@ -936,22 +1131,32 @@ export interface ParsedAssetVault {
   depositAttester: string;
 }
 
+/** Reads an `AssetVault`. Throws unless its mint, decimals and attempt give its asset id. */
 export function parseAssetVault(data: Uint8Array): ParsedAssetVault {
   if (data.length !== ASSET_VAULT_SIZE || !magicMatches(data, MAGIC.VAULT)) {
     throw new Error("Invalid AssetVault account");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const assetId: AssetIdKb = [dv.getUint32(12, true), dv.getUint32(16, true)];
+  const assetKind = data[20];
+  const decimals = data[21];
+  const attempt = data[VAULT_ATTEMPT_OFF];
+  const mintKey = base58Encode(data.subarray(32, 64));
+  if (!assetIdIsOf(assetId, { mintKey, decimals, attempt, assetKind })) {
+    throw new Error(`Invalid AssetVault account: mint ${mintKey} with ${decimals} decimals is not the asset it claims to hold`);
+  }
   return {
     epoch: dv.getUint32(8, true),
-    assetId: [dv.getUint32(12, true), dv.getUint32(16, true)],
-    assetKind: data[20],
-    decimals: data[21],
+    assetId,
+    assetKind,
+    decimals,
+    attempt,
     vaultBump: data[22],
     vaBump: data[23],
     guardEnabled: data[24] !== 0,
     allowFreezable: data[25] !== 0,
     vataBump: data[26],
-    mintKey: base58Encode(data.subarray(32, 64)),
+    mintKey,
     tokProgKey: base58Encode(data.subarray(64, 96)),
     canonVaultKey: base58Encode(data.subarray(96, 128)),
     minDeposit: dv.getBigUint64(128, true),
@@ -967,36 +1172,65 @@ export function parseAssetVault(data: Uint8Array): ParsedAssetVault {
   };
 }
 
-/** What an on-chain `AssetVault` says about the token behind an asset id. */
-export type AssetVaultMint = Pick<ParsedAssetVault, "epoch" | "assetId" | "assetKind" | "mintKey">;
+/** @internal Whether these vault fields give `assetId`, and native SOL and tokens are not mixed up. */
+export function assetIdIsOf(
+  assetId: AssetIdKb,
+  vault: Pick<ParsedAssetVault, "mintKey" | "decimals" | "attempt" | "assetKind">,
+): boolean {
+  if ((vault.assetKind === ASSET_KIND.NATIVE_SOL) !== (vault.mintKey === SYSTEM_PROGRAM_ID)) return false;
+  try {
+    const own = deriveAssetId(vault.mintKey, vault.decimals, vault.attempt);
+    return own[0] === assetId[0] && own[1] === assetId[1];
+  } catch {
+    return false;
+  }
+}
 
 /**
- * Why notes with the asset id of `mint` (`SYSTEM_PROGRAM_ID` for native SOL) cannot be taken for `mint` in `epoch`, or
- * `null` when they can.
+ * Why notes of `asset` cannot be taken for that token in `epoch`, or `null` when they can.
  *
- * A note names its token by a 62-bit hash of the mint, short enough that somebody with a lot of hardware can make a
- * worthless mint with the same id. The program keeps one vault per id and epoch, and the vault stores the full mint, so
- * only the vault tells which of the two the notes hold.
+ * A note names its token by a 62-bit hash, short enough that somebody with a lot of hardware can make a worthless mint
+ * with the same id. The program keeps one vault per id and epoch, and the vault stores the full mint, so only the vault
+ * tells which of the two the notes hold.
  */
 export function assetMintProblem(
-  vaults: readonly AssetVaultMint[] | undefined,
+  vaults: readonly ParsedAssetVault[] | undefined,
   epoch: number,
-  mint: string,
+  asset: AssetRef,
 ): string | null {
+  const { mint, decimals, attempt = 0 } = asset;
   if (!vaults) {
     return `Token ${mint} is not confirmed: pass its on-chain AssetVault (readAssetVaults), because an asset id alone does not identify a mint`;
   }
-  const assetId = deriveAssetId(mint);
-  const vault = vaults.find((v) => v.epoch === epoch && v.assetId[0] === assetId[0] && v.assetId[1] === assetId[1]);
-  if (!vault) return `Token ${mint} is not confirmed: no AssetVault for it was found in epoch ${epoch}`;
-  const isNativeSol = mint === SYSTEM_PROGRAM_ID;
-  if (vault.mintKey === mint && (vault.assetKind === ASSET_KIND.NATIVE_SOL) === isNativeSol) return null;
+  let assetId: AssetIdKb;
+  try {
+    assetId = deriveAssetId(mint, decimals, attempt);
+  } catch (err) {
+    return `Token ${mint} is not confirmed: ${err instanceof Error ? err.message : "its decimals are not valid"}`;
+  }
+  const vault = vaults.find(
+    (v) => v.epoch === epoch && v.assetId[0] === assetId[0] && v.assetId[1] === assetId[1] && assetIdIsOf(assetId, v),
+  );
+  if (!vault) return `Token ${mint} with ${decimals} decimals is not confirmed: no AssetVault for it was found in epoch ${epoch}`;
+  if (vault.mintKey === mint && vault.decimals === decimals && vault.attempt === attempt) return null;
   return `This is a different token: the on-chain AssetVault behind this asset id holds mint ${vault.mintKey}, not ${mint}`;
 }
 
-/** @internal Addresses of the `AssetVault` accounts that belong to the asset ids of `mints`. */
-export function assetVaultAddresses(programId: string, epoch: number, mints: readonly string[]): string[] {
-  return [...new Set(mints)].map((mint) => assetVaultPda(programId, epoch, deriveAssetId(mint)).address);
+/** The attempts an `AssetRef` can mean: its own, or every one when it names none. */
+function assetAttempts(asset: AssetRef): number[] {
+  if (asset.attempt !== undefined) return [asset.attempt];
+  return asset.mint === SYSTEM_PROGRAM_ID ? [0] : Array.from({ length: MAX_ASSET_ID_ATTEMPT + 1 }, (_, i) => i);
+}
+
+/** @internal Addresses of the vaults that can belong to `assets`. */
+export function assetVaultAddresses(programId: string, epoch: number, assets: readonly AssetRef[]): string[] {
+  return [
+    ...new Set(
+      assets.flatMap((a) =>
+        assetAttempts(a).map((i) => assetVaultPda(programId, epoch, deriveAssetId(a.mint, a.decimals, i)).address),
+      ),
+    ),
+  ];
 }
 
 /** @internal The vaults among `accounts`; anything that is missing, not the program's or not a vault is left out. */
@@ -1015,34 +1249,88 @@ export function parseAssetVaultAccounts(
 }
 
 /**
- * Reads the `AssetVault` accounts that belong to the asset ids of `mints` (`SYSTEM_PROGRAM_ID` for native SOL), for
- * `assetMintProblem` and the verifiers. Ids without a vault are left out. Ask for a fixed list of tokens, not for the
- * ones a wallet holds: the RPC sees which vaults are read.
+ * Reads the vaults of `assets`, for `assetMintProblem` and the verifiers. An asset without an `attempt` is looked up under
+ * every attempt. Ids without a vault are left out. Ask for a fixed list of tokens, not for the ones a wallet holds: the RPC
+ * sees which vaults are read.
  */
 export async function readAssetVaults(
   rpc: Pick<GmaRpcAccountReader, "getAccountInfo" | "getMultipleAccountsRich">,
-  opts: { mints: readonly string[]; programId?: string; epoch?: number; commitment?: string },
+  opts: { assets: readonly AssetRef[]; programId?: string; epoch?: number; commitment?: string },
 ): Promise<ParsedAssetVault[]> {
   const programId = opts.programId ?? DEFAULT_PROGRAM_ID;
-  const addresses = assetVaultAddresses(programId, opts.epoch ?? 0, opts.mints);
+  const addresses = assetVaultAddresses(programId, opts.epoch ?? 0, opts.assets);
+  return parseAssetVaultAccounts(await readAccounts(rpc, addresses, opts.commitment), programId);
+}
+
+async function readAccounts(
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo" | "getMultipleAccountsRich">,
+  addresses: readonly string[],
+  commitment: string | undefined,
+): Promise<Array<{ data: Uint8Array; owner?: string } | null>> {
   const accounts: Array<{ data: Uint8Array; owner?: string } | null> = [];
   if (typeof rpc.getMultipleAccountsRich === "function") {
     for (let i = 0; i < addresses.length; i += 100) {
-      accounts.push(...(await rpc.getMultipleAccountsRich(addresses.slice(i, i + 100), opts.commitment)));
+      accounts.push(...(await rpc.getMultipleAccountsRich(addresses.slice(i, i + 100), commitment)));
     }
   } else {
     for (let i = 0; i < addresses.length; i += 20) {
-      accounts.push(...(await Promise.all(addresses.slice(i, i + 20).map((a) => rpc.getAccountInfo(a, opts.commitment)))));
+      accounts.push(...(await Promise.all(addresses.slice(i, i + 20).map((a) => rpc.getAccountInfo(a, commitment)))));
     }
   }
-  return parseAssetVaultAccounts(accounts, programId);
+  if (accounts.length !== addresses.length) throw new Error("The RPC did not answer for every account. Try again.");
+  return accounts;
 }
 
+/** Where a token's vault is, or where it goes when the token is not registered yet. */
+export interface FoundAsset {
+  /** The token with its attempt: pass it to `ixDepositMasp` and `ixRegisterAssetVault`. */
+  asset: Required<AssetRef>;
+  assetId: AssetIdKb;
+  /** The token's vault, or `null` when `ixRegisterAssetVault` has to create it first. */
+  vault: ParsedAssetVault | null;
+}
+
+/**
+ * Finds the vault of a token before a deposit or a registration. It is the one of attempt 0, unless a colliding mint has
+ * that vault: then the next attempt that is the token's own or still free. A wrong answer from the RPC cannot move funds to
+ * another token: the program derives the asset id from the mint account itself and rejects any other vault.
+ */
+export async function findAsset(
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo" | "getMultipleAccountsRich">,
+  opts: { mint: string; decimals: number; programId?: string; epoch?: number; commitment?: string },
+): Promise<FoundAsset> {
+  const { mint, decimals } = opts;
+  const programId = opts.programId ?? DEFAULT_PROGRAM_ID;
+  const epoch = opts.epoch ?? 0;
+  const attempts = assetAttempts({ mint, decimals });
+  const addresses = attempts.map((i) => assetVaultPda(programId, epoch, deriveAssetId(mint, decimals, i)).address);
+  const accounts = await readAccounts(rpc, addresses, opts.commitment);
+  for (const attempt of attempts) {
+    const found = { asset: { mint, decimals, attempt }, assetId: deriveAssetId(mint, decimals, attempt) };
+    const acc = accounts[attempt];
+    if (isNotCreated(acc)) return { ...found, vault: null };
+    if (acc.owner !== programId) throw new Error(`The vault address of token ${mint} is not an Audren account on this RPC`);
+    const vault = parseAssetVault(acc.data);
+    if (vault.epoch !== epoch || !assetIdIsOf(found.assetId, vault)) {
+      throw new Error(`The RPC returned the vault of another asset for token ${mint}`);
+    }
+    if (vault.mintKey === mint) return { ...found, vault };
+  }
+  throw new Error(`Token ${mint} cannot be registered: other mints already hold all ${attempts.length} of its asset ids`);
+}
+
+/**
+ * A receiving directory entry as its account has it. Its keys are NOT verified: only the signature of the Solana wallet
+ * (`verifyDirectoryEntry`) or an `aud1…` address shows whose they are. To pay somebody, use `lookupReceivingKeys`.
+ */
 export interface ParsedStealthDir {
   owner: string;
+  /** Switched off for good by its owner. The keys and the signature are then all zero. */
+  revoked: boolean;
   ownerPk: DigestKb;
-  kemMode: number;
   bump: number;
+  /** Ed25519 signature of `owner` over `directoryText`. */
+  signature: Uint8Array; // 64 B
   xwingPk: Uint8Array;
 }
 
@@ -1050,13 +1338,16 @@ export function parseStealthDir(data: Uint8Array): ParsedStealthDir {
   if (data.length !== STEALTH_DIR_SIZE || !magicMatches(data, MAGIC.DIR)) {
     throw new Error("Invalid StealthDir account");
   }
+  const state = data[72];
+  if (state !== KEM_MODE_XWING && state !== DIR_REVOKED) throw new Error(`Unknown StealthDir state ${state}`);
   const ownerPk = digestFromBytes(data.subarray(40, 72));
   if (!ownerPk) throw new Error("Non-canonical ownerPk in StealthDir");
   return {
     owner: base58Encode(data.subarray(8, 40)),
+    revoked: state === DIR_REVOKED,
     ownerPk,
-    kemMode: data[72],
     bump: data[73],
+    signature: data.slice(STEALTH_DIR_SIG_OFF, STEALTH_DIR_SIG_OFF + 64),
     xwingPk: data.slice(STEALTH_DIR_HDR, STEALTH_DIR_HDR + XWING_PK_LEN),
   };
 }
@@ -1077,6 +1368,8 @@ export interface ParsedCardAccount {
   reclaimAfterSlot: bigint;
   cardAtaKey: string;
   configHash: Uint8Array;
+  /** The Card's number, encrypted for its owner (`openCardHint`). */
+  hint: Uint8Array;
 }
 
 export type ParsedCardState = { tombstone: true } | ParsedCardAccount;
@@ -1105,6 +1398,7 @@ export function parseCardState(data: Uint8Array): ParsedCardState {
     reclaimAfterSlot: dv.getBigUint64(216, true),
     cardAtaKey: base58Encode(data.subarray(224, 256)),
     configHash: data.slice(256, 288),
+    hint: data.slice(288, 288 + CARD_HINT_LEN),
   };
 }
 
@@ -1126,6 +1420,11 @@ export interface ParsedDefiTicket {
   routerProg: string;
   routerIxHash: Uint8Array;
   routerAccsHash: Uint8Array;
+  /** `EphemeralDefiBundle.defiNonce` of the swap. The spend key and this give every other secret of it. */
+  defiNonce: Uint8Array; // 12 B
+  escrowSalt: Uint8Array;
+  /** Hash of the key that cancels this swap (`AudrenWallet.ticketCancelKey`). */
+  cancelHash: Uint8Array;
 }
 
 export function parseDefiTicket(data: Uint8Array): ParsedDefiTicket {
@@ -1148,9 +1447,12 @@ export function parseDefiTicket(data: Uint8Array): ParsedDefiTicket {
     routerProg: base58Encode(data.subarray(152, 184)),
     routerIxHash: data.slice(184, 216),
     routerAccsHash: data.slice(216, 248),
+    defiNonce: data.slice(344, 356),
     fundedDelta: dv.getBigUint64(394, true),
     escrowSrcAta: base58Encode(data.subarray(402, 434)),
     escrowDstAta: base58Encode(data.subarray(434, 466)),
+    escrowSalt: data.slice(DEFI_TICKET_SALT_OFF, DEFI_TICKET_SALT_OFF + 32),
+    cancelHash: data.slice(DEFI_TICKET_CANCEL_HASH_OFF, DEFI_TICKET_CANCEL_HASH_OFF + 32),
   };
 }
 
@@ -1269,51 +1571,20 @@ function pageAsOfHeader(
   config: ParsedPoolConfig,
 ): Uint8Array {
   const dv = new DataView(page.buffer, page.byteOffset, page.byteLength);
-  const withCount = (countOff: number, count: number): Uint8Array => {
-    const copy = new Uint8Array(page);
-    new DataView(copy.buffer).setUint16(countOff, count, true);
-    return copy;
-  };
-  if (kind === "leaf" || kind === "nf") {
-    if (page.length !== (kind === "leaf" ? LEAF_PAGE_SIZE : NF_PAGE_SIZE)) return page;
-    const expected = kind === "leaf" ? pool.nextSeq - pageId * LEAF_PAGE_CAP : pool.nfCount - pageId * NF_PAGE_CAP;
-    return dv.getUint16(16, true) > expected ? withCount(16, expected) : page;
-  }
-  // `PoolConfig` counts pages, not entries. A memo or mail is written with its note, so one that is newer than the
-  // header points at or past `nextSeq`; entries the authenticated history covers are never newer.
-  const memo = kind === "memo";
-  if (page.length !== (memo ? COMPACT_MEMO_PAGE_SIZE : CT_PAGE_SIZE)) return page;
-  const countOff = memo ? 16 : 18;
-  const cap = memo ? COMPACT_MEMO_CAP : CT_PAGE_CAP;
-  const covered = memo ? config.authMemoCount : config.authCtCount;
-  const count = dv.getUint16(countOff, true);
-  if (count > cap) return page;
-  const posOff = (i: number): number =>
-    memo ? COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY + 1 : CT_PAGE_HDR + i * CT_REC_TOTAL + 4;
-  let keep = count;
-  while (keep > 0 && pageId * cap + keep > covered && dv.getUint32(posOff(keep - 1), true) >= pool.nextSeq) keep--;
-  if (keep === count) return page;
-  const out = withCount(countOff, keep);
-  if (!memo) new DataView(out.buffer).setUint16(16, CT_PAGE_HDR + keep * CT_REC_TOTAL, true);
-  return out;
-}
-
-/** Nullifiers written after the first `nfCount`, read from consecutive pages starting with the one that holds entry `nfCount`. */
-function nullifiersAfter(nfCount: number, epoch: number, tailPages: ReadonlyArray<Uint8Array | null>): Uint8Array[] {
-  const out: Uint8Array[] = [];
-  const firstPage = Math.floor(nfCount / NF_PAGE_CAP);
-  for (let i = 0; i < tailPages.length; i++) {
-    const d = tailPages[i];
-    if (!d || d.length !== NF_PAGE_SIZE || !magicMatches(d, MAGIC.NF_PAGE)) break;
-    const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-    const count = dv.getUint16(16, true);
-    if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== firstPage + i || count > NF_PAGE_CAP) break;
-    for (let slot = i === 0 ? nfCount - firstPage * NF_PAGE_CAP : 0; slot < count; slot++) {
-      out.push(d.slice(NF_PAGE_HDR + slot * 32, NF_PAGE_HDR + (slot + 1) * 32));
-    }
-    if (count < NF_PAGE_CAP) break;
-  }
-  return out;
+  const [size, countOff, cap, total] = {
+    leaf: [LEAF_PAGE_SIZE, 16, LEAF_PAGE_CAP, pool.nextSeq],
+    nf: [NF_PAGE_SIZE, 16, NF_PAGE_CAP, pool.nfCount],
+    memo: [COMPACT_MEMO_PAGE_SIZE, 16, COMPACT_MEMO_CAP, config.authMemoCount],
+    ct: [CT_PAGE_SIZE, 18, CT_PAGE_CAP, config.authCtCount],
+  }[kind];
+  if (page.length !== size) return page;
+  const expected = total - pageId * cap;
+  if (dv.getUint16(countOff, true) <= expected) return page;
+  const copy = new Uint8Array(page);
+  const out = new DataView(copy.buffer);
+  out.setUint16(countOff, expected, true);
+  if (kind === "ct") out.setUint16(16, CT_PAGE_HDR + expected * CT_REC_TOTAL, true);
+  return copy;
 }
 
 export type LedgerPageKind = "leaf" | "nf" | "memo" | "ct";
@@ -1483,7 +1754,6 @@ export class AudrenLedgerState {
   readonly spentNullifiers: Uint8Array[];
   readonly memos: CompactMemoEntry[];
   readonly mails: CiphertextMailEntry[];
-  readonly imtShards = new Map<number, ParsedImtShard>();
 
   private constructor(
     epoch: number,
@@ -1509,7 +1779,7 @@ export class AudrenLedgerState {
     this.mails = mails;
   }
 
-  /** Reconstruct & cryptographically verify full epoch ledger (Forest + 256-Shard IMT + Memos + X-Wing Mails) purely from raw `gMA` account bytes. */
+  /** Reconstruct & cryptographically verify full epoch ledger (forest, spent notes, memos and X-Wing mails) purely from raw `gMA` account bytes. */
   static fromGmaVerified(params: {
     programId?: string;
     poolData: Uint8Array;
@@ -1602,9 +1872,7 @@ export class AudrenLedgerState {
     const memos: CompactMemoEntry[] = [];
     const computedMemoHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
     let memoChainHead: Uint8Array = new Uint8Array(32);
-    let memoHashedCount = 0;
     let memoCacheContiguous = true;
-    const verifyMemoChain = config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authMemoCount > 0;
     for (let pageId = 0; pageId < params.memoPages.length; pageId++) {
       const d = params.memoPages[pageId];
       if (!d || (d.length === 0 && pageId === config.activeMemoPage)) {
@@ -1627,18 +1895,13 @@ export class AudrenLedgerState {
         throw new Error(`Active CompactMemoPage #${pageId} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
       }
       const baseOrd = pageId * COMPACT_MEMO_CAP;
-      const pageAuthEnd = verifyMemoChain ? Math.min(baseOrd + count, config.authMemoCount) : 0;
-      const isFullAuthenticatedPage =
-        verifyMemoChain &&
-        pageId < config.activeMemoPage &&
-        count === COMPACT_MEMO_CAP &&
-        pageAuthEnd === baseOrd + COMPACT_MEMO_CAP;
+      const isFullPage = pageId < config.activeMemoPage;
       const cachedHead =
-        isFullAuthenticatedPage && memoCacheContiguous
+        isFullPage && memoCacheContiguous
           ? params.verifiedBoundaryHeads?.memo?.get(pageId)
           : undefined;
       const useCachedPageHead = Boolean(cachedHead && bytesEqual(cachedHead.startHead, memoChainHead));
-      const pageStartHead = verifyMemoChain && isFullAuthenticatedPage ? memoChainHead.slice() : null;
+      const pageStartHead = isFullPage ? memoChainHead.slice() : null;
 
       for (let i = 0; i < count; i++) {
         const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
@@ -1653,7 +1916,7 @@ export class AudrenLedgerState {
         if (flags > MEMO_FLAG.CONTACT_CH) {
           throw new Error(`Invalid CompactMemoPage #${pageId} entry ${i}: unknown flags ${flags}`);
         }
-        if (verifyMemoChain && !useCachedPageHead && baseOrd + i < config.authMemoCount) {
+        if (!useCachedPageHead) {
           memoChainHead = computeHistoryChainStep(
             DOM_MEMO_CHAIN,
             pidBytes,
@@ -1662,7 +1925,6 @@ export class AudrenLedgerState {
             memoChainHead,
             d.subarray(off, off + COMPACT_MEMO_ENTRY),
           );
-          memoHashedCount += 1;
         }
         memos.push({
           globalPos,
@@ -1671,28 +1933,21 @@ export class AudrenLedgerState {
           payload: d.slice(off + 9, off + 9 + SELF_BACKUP_LEN),
         });
       }
-      if (verifyMemoChain) {
-        if (useCachedPageHead && cachedHead) {
-          memoChainHead = cachedHead.endHead.slice();
-          memoHashedCount += count;
-          computedMemoHeads.set(pageId, { startHead: cachedHead.startHead.slice(), endHead: cachedHead.endHead.slice() });
-        } else {
-          memoCacheContiguous = false;
-          if (isFullAuthenticatedPage && pageStartHead) {
-            computedMemoHeads.set(pageId, { startHead: pageStartHead, endHead: memoChainHead.slice() });
-          }
+      if (useCachedPageHead && cachedHead) {
+        memoChainHead = cachedHead.endHead.slice();
+        computedMemoHeads.set(pageId, { startHead: cachedHead.startHead.slice(), endHead: cachedHead.endHead.slice() });
+      } else {
+        memoCacheContiguous = false;
+        if (pageStartHead) {
+          computedMemoHeads.set(pageId, { startHead: pageStartHead, endHead: memoChainHead.slice() });
         }
       }
     }
-    if (config.authMemoCount > memos.length) {
-      throw new Error(
-        `PoolConfig.authMemoCount (${config.authMemoCount}) exceeds observed memos (${memos.length})`,
-      );
+    if (config.authMemoCount !== memos.length) {
+      throw new Error(`PoolConfig counts ${config.authMemoCount} memos, but the pages hold ${memos.length}`);
     }
-    if (verifyMemoChain) {
-      if (memoHashedCount !== config.authMemoCount || !bytesEqual(memoChainHead, config.memoChainHead)) {
-        throw new Error("CompactMemoPage rolling SHA-256 history mismatch against PoolConfig.memoChainHead");
-      }
+    if (!bytesEqual(memoChainHead, config.memoChainHead)) {
+      throw new Error("CompactMemoPage rolling SHA-256 history mismatch against PoolConfig.memoChainHead");
     }
 
     if (params.ctPages.length !== config.activeCtPage + 1) {
@@ -1703,9 +1958,7 @@ export class AudrenLedgerState {
     const mails: CiphertextMailEntry[] = [];
     const computedCtHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
     let ctChainHead: Uint8Array = new Uint8Array(32);
-    let ctHashedCount = 0;
     let ctCacheContiguous = true;
-    const verifyCtChain = config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authCtCount > 0;
     for (let pageId = 0; pageId < params.ctPages.length; pageId++) {
       const d = params.ctPages[pageId];
       if (!d || (d.length === 0 && pageId === config.activeCtPage)) {
@@ -1731,18 +1984,13 @@ export class AudrenLedgerState {
         throw new Error(`Active CiphertextPage #${pageId} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
       }
       const baseOrd = pageId * CT_PAGE_CAP;
-      const pageAuthEnd = verifyCtChain ? Math.min(baseOrd + count, config.authCtCount) : 0;
-      const isFullAuthenticatedPage =
-        verifyCtChain &&
-        pageId < config.activeCtPage &&
-        count === CT_PAGE_CAP &&
-        pageAuthEnd === baseOrd + CT_PAGE_CAP;
+      const isFullPage = pageId < config.activeCtPage;
       const cachedHead =
-        isFullAuthenticatedPage && ctCacheContiguous
+        isFullPage && ctCacheContiguous
           ? params.verifiedBoundaryHeads?.ct?.get(pageId)
           : undefined;
       const useCachedPageHead = Boolean(cachedHead && bytesEqual(cachedHead.startHead, ctChainHead));
-      const pageStartHead = verifyCtChain && isFullAuthenticatedPage ? ctChainHead.slice() : null;
+      const pageStartHead = isFullPage ? ctChainHead.slice() : null;
 
       for (let i = 0; i < count; i++) {
         const off = CT_PAGE_HDR + i * CT_REC_TOTAL;
@@ -1765,7 +2013,7 @@ export class AudrenLedgerState {
         if (!bytesEqual(viewTag, embeddedVt)) {
           throw new Error(`Invalid CiphertextPage #${pageId} record: viewTag mismatch`);
         }
-        if (verifyCtChain && !useCachedPageHead && baseOrd + i < config.authCtCount) {
+        if (!useCachedPageHead) {
           ctChainHead = computeHistoryChainStep(
             DOM_MAIL_CHAIN,
             pidBytes,
@@ -1774,7 +2022,6 @@ export class AudrenLedgerState {
             ctChainHead,
             d.subarray(off, off + CT_REC_TOTAL),
           );
-          ctHashedCount += 1;
         }
         mails.push({
           globalPos,
@@ -1783,28 +2030,21 @@ export class AudrenLedgerState {
           mail: d.slice(off + CT_REC_HDR, off + CT_REC_HDR + recLen),
         });
       }
-      if (verifyCtChain) {
-        if (useCachedPageHead && cachedHead) {
-          ctChainHead = cachedHead.endHead.slice();
-          ctHashedCount += count;
-          computedCtHeads.set(pageId, { startHead: cachedHead.startHead.slice(), endHead: cachedHead.endHead.slice() });
-        } else {
-          ctCacheContiguous = false;
-          if (isFullAuthenticatedPage && pageStartHead) {
-            computedCtHeads.set(pageId, { startHead: pageStartHead, endHead: ctChainHead.slice() });
-          }
+      if (useCachedPageHead && cachedHead) {
+        ctChainHead = cachedHead.endHead.slice();
+        computedCtHeads.set(pageId, { startHead: cachedHead.startHead.slice(), endHead: cachedHead.endHead.slice() });
+      } else {
+        ctCacheContiguous = false;
+        if (pageStartHead) {
+          computedCtHeads.set(pageId, { startHead: pageStartHead, endHead: ctChainHead.slice() });
         }
       }
     }
-    if (config.authCtCount > mails.length) {
-      throw new Error(
-        `PoolConfig.authCtCount (${config.authCtCount}) exceeds observed ciphertext mails (${mails.length})`,
-      );
+    if (config.authCtCount !== mails.length) {
+      throw new Error(`PoolConfig counts ${config.authCtCount} mails, but the pages hold ${mails.length}`);
     }
-    if (verifyCtChain) {
-      if (ctHashedCount !== config.authCtCount || !bytesEqual(ctChainHead, config.ctChainHead)) {
-        throw new Error("CiphertextPage rolling SHA-256 history mismatch against PoolConfig.ctChainHead");
-      }
+    if (!bytesEqual(ctChainHead, config.ctChainHead)) {
+      throw new Error("CiphertextPage rolling SHA-256 history mismatch against PoolConfig.ctChainHead");
     }
 
     const spentNullifiers: Uint8Array[] = [];
@@ -1855,11 +2095,7 @@ export class AudrenLedgerState {
         if (parsed.epoch !== epoch || parsed.shard !== shardId) {
           throw new Error(`ImtShard #${shardId} epoch/id mismatch`);
         }
-        const cs = imt.shards[shardId];
-        if (cs.nextIdx() !== parsed.nextIdx || !bytesEqual(cs.root(), parsed.root)) {
-          throw new Error(`ImtShard #${shardId} reconstructed root/nextIdx mismatch against on-chain account`);
-        }
-        state.imtShards.set(shardId, parsed);
+        imt.matchShard(parsed);
       }
     }
     if (params.outBoundaryHeads) {
@@ -1869,7 +2105,7 @@ export class AudrenLedgerState {
     return state;
   }
 
-  /** Fetch & verify full epoch ledger (Forest + 256-Shard IMT + Memos + X-Wing Mails) directly from any standard Solana RPC via `getMultipleAccounts`. */
+  /** Fetch & verify full epoch ledger (forest, spent notes, memos and X-Wing mails) directly from any standard Solana RPC via `getMultipleAccounts`. */
   static async syncFromRpc(
     rpc: GmaRpcAccountReader,
     opts?: {
@@ -2093,11 +2329,8 @@ export class AudrenLedgerState {
       }
     }
     for (let i = 0; i < config.activeMemoPage + 1; i++) {
-      const completedAuth =
-        config.authVersion === POOL_CFG_AUTH_VERSION_V1 &&
-        i < config.activeMemoPage &&
-        (i + 1) * COMPACT_MEMO_CAP <= config.authMemoCount;
-      const cached = completedAuth ? kept("memo", i) : null;
+      const completed = i < config.activeMemoPage;
+      const cached = completed ? kept("memo", i) : null;
       if (cached) {
         memoPages[i] = cached.data;
         if (cached.startHead && cached.endHead) {
@@ -2110,11 +2343,8 @@ export class AudrenLedgerState {
       }
     }
     for (let i = 0; i < config.activeCtPage + 1; i++) {
-      const completedAuth =
-        config.authVersion === POOL_CFG_AUTH_VERSION_V1 &&
-        i < config.activeCtPage &&
-        (i + 1) * CT_PAGE_CAP <= config.authCtCount;
-      const cached = completedAuth ? kept("ct", i) : null;
+      const completed = i < config.activeCtPage;
+      const cached = completed ? kept("ct", i) : null;
       if (cached) {
         ctPages[i] = cached.data;
         if (cached.startHead && cached.endHead) {
@@ -2176,40 +2406,7 @@ export class AudrenLedgerState {
 
     let shardsOwnerVerified = true;
     if (verifyShards && state.spentNullifiers.length > 0) {
-      const touched = Array.from(new Set(state.spentNullifiers.map((nf) => nf[0])));
-      // Notes may have been spent since the header was read. Each batch also reads the nullifier pages being written
-      // to, so a shard that has grown is checked with the spends that made it grow: its root covers the earlier ones.
-      const tailPage = Math.floor(pool.nfCount / NF_PAGE_CAP);
-      const tailKeys = [tailPage, tailPage + 1].map((i) => nfPagePda(pid, epoch, i).address);
-      const batchSize = 100 - tailKeys.length;
-      for (let start = 0; start < touched.length; start += batchSize) {
-        const batch = touched.slice(start, start + batchSize);
-        const read = await readManyVerified([...tailKeys, ...batch.map((s) => imtShardPda(pid, epoch, s).address)]);
-        shardsOwnerVerified = shardsOwnerVerified && read.ownerVerified;
-        const laterSpends = nullifiersAfter(pool.nfCount, epoch, read.data.slice(0, tailKeys.length));
-        batch.forEach((s, i) => {
-          const d = read.data[tailKeys.length + i];
-          if (!d) throw new Error(`ImtShard #${s} missing on RPC`);
-          const parsed = parseImtShard(d);
-          if (parsed.epoch !== epoch || parsed.shard !== s) {
-            throw new Error(`ImtShard #${s} epoch/id mismatch`);
-          }
-          const local = state.imt.shards[s];
-          const root = local.root();
-          const grownBy = parsed.nextIdx - local.nextIdx();
-          const added = grownBy > 0 ? laterSpends.filter((nf) => nf[0] === s).slice(0, grownBy) : [];
-          const rootNow =
-            added.length === 0
-              ? root
-              : ImtShardClient.fromNullifiers([...local.leaves.slice(1).map((leaf) => leaf.val), ...added]).root();
-          if (added.length !== grownBy || !bytesEqual(parsed.root, rootNow)) {
-            throw new Error(`ImtShard #${s} on-chain verification mismatch`);
-          }
-          // A shard that has grown is recorded as of this ledger's own nullifiers, like the rest of the state. Its
-          // frontier belongs to the later tree, so it is left out.
-          state.imtShards.set(s, grownBy > 0 ? { ...parsed, nextIdx: local.nextIdx(), root, frontier: [] } : parsed);
-        });
-      }
+      ({ ownerVerified: shardsOwnerVerified } = await state.matchTouchedShards(pid, readManyVerified));
     }
 
     // Promote strictly verified, owner-authenticated completed pages into the bounded session cache.
@@ -2224,64 +2421,39 @@ export class AudrenLedgerState {
           if (d) defaultLedgerPageCache.set(cacheScope, pid, epoch, "nf", i, d);
         }
       }
-      if (config.authVersion === POOL_CFG_AUTH_VERSION_V1) {
-        for (let i = 0; i < config.activeMemoPage; i++) {
-          if ((i + 1) * COMPACT_MEMO_CAP > config.authMemoCount) break;
-          const d = memoPages[i];
-          const heads = outBoundaryHeads.memo.get(i);
-          if (d && heads) defaultLedgerPageCache.set(cacheScope, pid, epoch, "memo", i, d, heads);
-        }
-        for (let i = 0; i < config.activeCtPage; i++) {
-          if ((i + 1) * CT_PAGE_CAP > config.authCtCount) break;
-          const d = ctPages[i];
-          const heads = outBoundaryHeads.ct.get(i);
-          if (d && heads) defaultLedgerPageCache.set(cacheScope, pid, epoch, "ct", i, d, heads);
-        }
+      for (let i = 0; i < config.activeMemoPage; i++) {
+        const d = memoPages[i];
+        const heads = outBoundaryHeads.memo.get(i);
+        if (d && heads) defaultLedgerPageCache.set(cacheScope, pid, epoch, "memo", i, d, heads);
+      }
+      for (let i = 0; i < config.activeCtPage; i++) {
+        const d = ctPages[i];
+        const heads = outBoundaryHeads.ct.get(i);
+        if (d && heads) defaultLedgerPageCache.set(cacheScope, pid, epoch, "ct", i, d, heads);
       }
     }
 
     return state;
   }
 
-  /** Fetch & attach on-chain `ImtShard` accounts for the specified shard IDs (`0..255`), batched in chunks of 100. */
-  async fetchImtShards(
-    rpc: GmaRpcAccountReader,
-    shardIds: readonly number[],
-    opts?: { programId?: string; commitment?: string },
-  ): Promise<void> {
-    const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
-    const commitment = opts?.commitment ?? "confirmed";
-    const uniq = Array.from(new Set(shardIds));
-    const keys = uniq.map((s) => imtShardPda(pid, this.epoch, s).address);
-    const BATCH = 100;
-    const raw: Array<Uint8Array | null> = [];
-    for (let start = 0; start < keys.length; start += BATCH) {
-      const batch = keys.slice(start, start + BATCH);
-      if (rpc.getMultipleAccountsWithContext) {
-        const res = await rpc.getMultipleAccountsWithContext(batch, commitment);
-        for (const a of res.accounts) raw.push(a && a.owner === pid ? a.data : null);
-      } else if (rpc.getMultipleAccountsRich) {
-        const res = await rpc.getMultipleAccountsRich(batch, commitment);
-        for (const a of res) raw.push(a && a.owner === pid ? a.data : null);
-      } else if (typeof rpc.getAccountInfo === "function") {
-        const res = await Promise.all(batch.map((k) => rpc.getAccountInfo(k, commitment)));
-        for (const a of res) raw.push(a && (!a.owner || a.owner === pid) ? a.data : null);
-      } else if (rpc.getMultipleAccounts) {
-        const res = await rpc.getMultipleAccounts(batch, commitment);
-        for (const d of res) raw.push(d);
-      } else {
-        for (let j = 0; j < batch.length; j++) raw.push(null);
-      }
-    }
-    for (let i = 0; i < uniq.length; i++) {
-      const d = raw[i];
-      if (!d) continue;
+  /**
+   * @internal Checks this ledger's spent notes against the shard accounts, and learns which of them are still pending. The
+   * accounts may be read later than the pages: spends that landed in between are recognized and left out.
+   */
+  async matchTouchedShards(
+    programId: string,
+    readMany: (keys: string[]) => Promise<{ data: Array<Uint8Array | null>; ownerVerified: boolean }>,
+  ): Promise<{ ownerVerified: boolean }> {
+    const touched = [...new Set(this.spentNullifiers.map(imtShardOf))];
+    const { data, ownerVerified } = await readMany(touched.map((s) => imtShardPda(programId, this.epoch, s).address));
+    touched.forEach((s, i) => {
+      const d = data[i];
+      if (!d) throw new Error(`ImtShard #${s} missing on RPC`);
       const parsed = parseImtShard(d);
-      if (parsed.epoch !== this.epoch || parsed.shard !== uniq[i]) {
-        throw new Error(`ImtShard #${uniq[i]} epoch/id mismatch`);
-      }
-      this.imtShards.set(uniq[i], parsed);
-    }
+      if (parsed.epoch !== this.epoch || parsed.shard !== s) throw new Error(`ImtShard #${s} epoch/id mismatch`);
+      this.imt.matchShard(parsed);
+    });
+    return { ownerVerified };
   }
 
   forestSnapshotHash(): Uint8Array {
@@ -2730,24 +2902,28 @@ export class AudrenWallet {
     return this.identity.defiViewKey();
   }
 
-  get kemId(): Uint8Array {
-    return kemIdFromPk(this.identity.xwingPk);
+  /** Names both receiving keys of this wallet (`deriveKeyId`): what the short address and the directory signature commit to. */
+  get keyId(): Uint8Array {
+    return deriveKeyId(this.ownerPk, this.xwingPk);
   }
 
   fullAddress(): string {
     return encodeFullAddress(digestToBytes(this.ownerPk), this.xwingPk);
   }
 
-  compactAddress(dirOwnerPubkey32: Uint8Array): string {
-    return encodeCompactAddress(digestToBytes(this.ownerPk), dirOwnerPubkey32);
-  }
-
-  fvkBech32(): string {
-    return this.identity.fvk.toBech32();
+  /** The short `aud1…` address. It works once `solanaOwner` has registered these keys (`ixRegisterStealthDir`). */
+  compactAddress(solanaOwner: string | Uint8Array): string {
+    return encodeCompactAddress(this.keyId, solanaOwner);
   }
 
   ivkBech32(): string {
     return this.identity.fvk.ivk.toBech32();
+  }
+
+  /** The key that cancels an open swap and returns its input (`ixSettleDefiEscrow`), or `null` when the swap is not this wallet's. */
+  ticketCancelKey(ticket: Pick<ParsedDefiTicket, "defiNonce" | "cancelHash">): Uint8Array | null {
+    const key = deriveTicketCancelKey(this.spendSk, ticket.defiNonce);
+    return bytesEqual(ticketCancelHash(key), ticket.cancelHash) ? key : null;
   }
 
   exportFvk(): FullViewingKey {
@@ -2759,51 +2935,13 @@ export class AudrenWallet {
   }
 
   /**
-   * Derive deterministic 1,024-tap WOTS+ Spending Card (`cardNonce`) matching Rust `AudrenWallet::derive_spending_card`.
-   * The returned signer signs only for the card address these terms derive under `programId`. On devnet, number cards
-   * from `clusterCardNonceOffset("devnet")` up, and on a local validator from `clusterCardNonceOffset("localnet")` up: a
-   * signature made there would otherwise be valid for the mainnet card.
+   * Makes a new Spending Card, or opens one of this wallet's own by its `cardNumber`. A new Card gets a random number, and
+   * its account keeps that number encrypted, so the seed alone finds the Card again (`matchCardAccountToMasterSeed`).
+   * The signer signs only for the Card these terms describe.
    */
-  deriveSpendingCard(params: {
-    /** Defaults to `DEFAULT_PROGRAM_ID`. */
-    programId?: string;
-    cardNonce: bigint | number;
-    assetKind: number;
-    mintKey: string | Uint8Array;
-    reclaimDest: string | Uint8Array;
-    inactivitySlots: bigint;
-    persistedNextTap?: number;
-    /** Optional verified on-chain `cardId` (must match the canonical derived Spending Card ID). */
-    expectedCardId?: Uint8Array;
-  }): PqSpendingCard {
-    const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(this.masterSeed, params.cardNonce);
-    const cardId =
-      params.expectedCardId !== undefined
-        ? matchesDerivedCardId({
-            cardSeed,
-            recoverySeed,
-            nonce32,
-            assetKind: params.assetKind,
-            mintKey: params.mintKey,
-            reclaimDest: params.reclaimDest,
-            inactivitySlots: params.inactivitySlots,
-            expectedCardId: params.expectedCardId,
-          })
-        : deriveCardId({
-            cardSeed,
-            recoverySeed,
-            nonce32,
-            assetKind: params.assetKind,
-            mintKey: params.mintKey,
-            reclaimDest: params.reclaimDest,
-            inactivitySlots: params.inactivitySlots,
-          });
-    if (!cardId) {
-      throw new Error("expectedCardId does not match canonical derived Spending Card ID.");
-    }
-    const card = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, params.persistedNextTap ?? 0);
-    card.bindToCard(params);
-    return card;
+  deriveSpendingCard(params: CardTerms & { cardNumber?: bigint; nextTap?: number }): PqSpendingCard {
+    const { cardNumber = randomCardNumber(), nextTap, ...terms } = params;
+    return PqSpendingCard.fromSeed({ masterSeed: this.masterSeed, cardNumber, terms, nextTap });
   }
 
   /**

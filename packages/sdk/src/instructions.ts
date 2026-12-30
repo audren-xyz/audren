@@ -1,5 +1,5 @@
 /**
- * Canonical Solana Instruction Builders (`0x01..=0x16`), Fiat-Shamir `domain_ctx` Helpers,
+ * Canonical Solana Instruction Builders (`0x01..=0x17`), Fiat-Shamir `domain_ctx` Helpers,
  * and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
  *
  * Matches `crates/audren-client/src/ix.rs` and `program/src/` byte-for-byte.
@@ -11,10 +11,12 @@ import {
   CARD_RECLAIM_SIG_LEN,
   DEFAULT_PROGRAM_ID,
   DEP_FLAGS,
+  DIR_REVOKED,
   EXEC_EXT_FLAGS,
   EXEC_FLAGS,
   FINISH_FLAGS,
-  HISTORY_CATCH_UP_MODE,
+  IMT_RING,
+  IMT_WITNESS_HDR,
   IX_TAG,
   KB_P,
   KEM_MODE_XWING,
@@ -22,6 +24,7 @@ import {
   MLKEM768_EK_LEN,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
+  SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID,
@@ -30,18 +33,23 @@ import {
   XWING_PK_LEN,
   RESERVED_ACCOUNT_KEYS,
 } from "./constants.js";
-import { computeCardConfigHash } from "./card.js";
+import { computeCardConfigHash, type PqSpendingCard } from "./card.js";
+import { verifyDirectoryEntry, type DirectoryKeys } from "./directory.js";
 import {
   assetVaultPda,
+  base58Encode,
   cardAtaPda,
   cardPda,
   checkpointRingPda,
+  clusterId,
   concatBytes,
   ctPagePda,
   defiTicketPda,
   deriveAssetId,
   escrowAuthPda,
+  imtShardOf,
   imtShardPda,
+  isByteArray,
   leafPagePda,
   maspPoolPda,
   memoPagePda,
@@ -60,13 +68,38 @@ import {
   utf8,
   vaultAtaPda,
   vaultAuthPda,
+  type AssetRef,
+  type ClusterRef,
+  type PdaResult,
 } from "./pda.js";
 import { digestToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { isValidMlKem768PublicKey } from "./xwing.js";
 import type { AccountMeta, SolanaInstruction } from "./solana-tx.js";
+import { imtWitnessLen, type ImtClient } from "./trees.js";
 import { hashDefiRecBundle } from "./xwing.js";
 
 const ZERO32 = new Uint8Array(32);
+
+function bytes32(value: Uint8Array, name: string): Uint8Array {
+  if (!isByteArray(value, 32)) throw new RangeError(`${name} must be 32 bytes`);
+  return value;
+}
+
+function assertCancelHash(hash: Uint8Array): Uint8Array {
+  if (bytes32(hash, "cancelHash").every((b) => b === 0)) {
+    throw new RangeError("cancelHash must not be zero: without it nobody could cancel the swap. Make it with ticketCancelHash.");
+  }
+  return hash;
+}
+
+/** The kind and id of a token as the instructions need them. */
+function resolveAsset(asset: AssetRef, tokenProg: string | undefined): { assetKind: number; assetId: AssetIdKb } {
+  const assetId = deriveAssetId(asset.mint, asset.decimals, asset.attempt);
+  if (asset.mint === SYSTEM_PROGRAM_ID) return { assetKind: ASSET_KIND.NATIVE_SOL, assetId };
+  if (tokenProg === SPL_TOKEN_PROGRAM_ID) return { assetKind: ASSET_KIND.SPL_TOKEN, assetId };
+  if (tokenProg === TOKEN_2022_PROGRAM_ID) return { assetKind: ASSET_KIND.TOKEN_2022, assetId };
+  throw new RangeError("tokenProg must be the owner of the mint account: the SPL Token or the Token-2022 program");
+}
 
 /** Compute exact `0x10 AdminControl` timelock action hash: `SHA256("AUDR-TL|" || epoch_le || sub_payload)`. */
 export function computeTimelockHash(epoch: number, subPayload: Uint8Array): Uint8Array {
@@ -113,6 +146,18 @@ function validUntilParts(validUntilSlot: bigint | undefined): Uint8Array[] {
   return validUntilSlot === undefined ? [] : [utf8("VUS|"), u64le(validUntilSlot)];
 }
 
+const WHAT_IS_NEEDED = {
+  feeDest: "feeDest is missing: a fee above 0 needs the account it is paid to. Pass `feeDest` of the gateway's quote.",
+  recipient: "recipient is missing: a pubAmount above 0 needs the account it is paid to. Pass a wallet address for SOL, a token account otherwise.",
+  assetVault: "assetVault is missing: a public amount or a fee is paid out of the token's vault. Pass `assetVaultPda(programId, epoch, assetId).address`.",
+} as const;
+
+/** An account that is optional only while its amount is 0. A proof over a missing one would be refused by the program. */
+function needed(name: keyof typeof WHAT_IS_NEEDED, address: string | undefined): string {
+  if (!address) throw new Error(WHAT_IS_NEEDED[name]);
+  return address;
+}
+
 /** Compute `0x04 SpendMasp` & `0x13 StartResumableSpend` 32-byte Fiat-Shamir `domain_ctx` matching `program/src/spend.rs` byte-for-byte. */
 export function computeSpendCtx(params: {
   programId?: string;
@@ -123,6 +168,7 @@ export function computeSpendCtx(params: {
   pubAmount: bigint;
   relayerFee: bigint;
   recipient?: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
   feeDest?: string;
   assetVault?: string;
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array };
@@ -134,9 +180,9 @@ export function computeSpendCtx(params: {
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
   const pubTotal = params.pubAmount + params.relayerFee;
-  const recipK = params.pubAmount > 0n && params.recipient ? pubkeyBytes(params.recipient) : ZERO32;
-  const feeK = params.relayerFee > 0n && params.feeDest ? pubkeyBytes(params.feeDest) : ZERO32;
-  const vaultK = pubTotal > 0n && params.assetVault ? pubkeyBytes(params.assetVault) : ZERO32;
+  const recipK = params.pubAmount > 0n ? pubkeyBytes(needed("recipient", params.recipient)) : ZERO32;
+  const feeK = params.relayerFee > 0n ? pubkeyBytes(needed("feeDest", params.feeDest)) : ZERO32;
+  const vaultK = pubTotal > 0n ? pubkeyBytes(needed("assetVault", params.assetVault)) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const bobMailHash = params.bobCh55
     ? sha256Slices(utf8("CH|"), params.bobCh55.viewTag, params.bobCh55.memo55)
@@ -178,7 +224,8 @@ export function computeDefiCtx(params: {
   escrowSrcAta: string;
   escrowDstAta: string;
   recBundle: Uint8Array;
-  feeAta?: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
+  feeDest?: string;
   routerProg: string;
   routerIxData: Uint8Array;
   routerAccs: readonly AccountMeta[];
@@ -186,9 +233,10 @@ export function computeDefiCtx(params: {
   boundRelayer?: string;
   /** Optional user-set on-chain proof expiry slot (`EXEC_EXT_FLAGS.HAS_VALID_UNTIL = 0x02`). */
   validUntilSlot?: bigint;
+  escrowSalt: Uint8Array;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
-  const feeK = params.relayerFee > 0n && params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
+  const feeK = params.relayerFee > 0n ? pubkeyBytes(needed("feeDest", params.feeDest)) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const recHash = hashDefiRecBundle(params.recBundle);
   const rIxHash = sha256Slices(params.routerIxData);
@@ -218,6 +266,7 @@ export function computeDefiCtx(params: {
     sbHash,
     boundK,
     ...validUntilParts(params.validUntilSlot),
+    bytes32(params.escrowSalt, "escrowSalt"),
   );
 }
 
@@ -238,15 +287,18 @@ export function computeTicketOpenCtx(params: {
   escrowSrcAta: string;
   escrowDstAta: string;
   recBundle: Uint8Array;
-  feeAta?: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
+  feeDest?: string;
   routerProg: string;
   routerIxHash: Uint8Array;
   routerAccsHash: Uint8Array;
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array };
   boundRelayer?: string;
+  escrowSalt: Uint8Array;
+  cancelHash: Uint8Array;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
-  const feeK = params.relayerFee > 0n && params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
+  const feeK = params.relayerFee > 0n ? pubkeyBytes(needed("feeDest", params.feeDest)) : ZERO32;
   const sbHash = params.sb55 ? sha256Slices(params.sb55.viewTag, params.sb55.backup55) : ZERO32;
   const recHash = hashDefiRecBundle(params.recBundle);
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
@@ -273,6 +325,8 @@ export function computeTicketOpenCtx(params: {
     params.routerAccsHash,
     sbHash,
     boundK,
+    bytes32(params.escrowSalt, "escrowSalt"),
+    assertCancelHash(params.cancelHash),
   );
 }
 
@@ -322,10 +376,10 @@ export function planProofChunks(
 }
 
 // =============================================================================
-// All 22 Canonical Solana Instruction Builders (`0x01 ..= 0x16`)
+// All 23 Canonical Solana Instruction Builders (`0x01 ..= 0x17`)
 // =============================================================================
 
-/** `0x01 InitMaspEpoch` (`57 B`) — initializes `MaspPool`, `RootHistory`, `CheckpointRing`, and `PoolConfig`. */
+/** `0x01 InitMaspEpoch` (`89 B`) — initializes `MaspPool`, `RootHistory`, `CheckpointRing`, and `PoolConfig`. */
 export function ixInitMaspEpoch(params: {
   programId?: string;
   authorityPayer: string;
@@ -333,6 +387,8 @@ export function ixInitMaspEpoch(params: {
   timelockDelaySlots: bigint;
   minCkptIntervalSlots?: bigint;
   guardian: string;
+  /** The cluster this pool is on. It can never be changed, and every Spending Card is bound to it. */
+  cluster: ClusterRef;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const pool = maspPoolPda(pid, params.epoch);
@@ -347,6 +403,7 @@ export function ixInitMaspEpoch(params: {
     u64le(params.timelockDelaySlots),
     u64le(params.minCkptIntervalSlots ?? 60n),
     pubkeyBytes(params.guardian),
+    clusterId(params.cluster),
   );
   return {
     programId: pid,
@@ -363,13 +420,17 @@ export function ixInitMaspEpoch(params: {
   };
 }
 
-/** `0x02 RegisterAssetVault` (`83 B`) — permissionless safe-default OR governance custom guard / TVL cap / deposit attester! */
+/**
+ * `0x02 RegisterAssetVault` (`84 B`) — permissionless safe-default OR governance custom guard / TVL cap / deposit attester!
+ * `findAsset` tells whether a token still needs it, and with which `attempt`.
+ */
 export function ixRegisterAssetVault(params: {
   programId?: string;
   payerOrAuth: string;
   epoch: number;
-  assetKind: number;
-  mint?: string;
+  /** The token (`NATIVE_SOL_ASSET` for SOL). `decimals` must be those of its mint account, or the program refuses. */
+  asset: AssetRef;
+  /** Owner of the mint account. Not used for SOL. */
   tokenProg?: string;
   guardEnabled?: boolean;
   allowFreezable?: boolean;
@@ -381,9 +442,9 @@ export function ixRegisterAssetVault(params: {
   depositAttester?: string;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
-  const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
-  const assetId = deriveAssetId(mintBytes);
+  const { mint, decimals, attempt = 0 } = params.asset;
+  const { assetKind, assetId } = resolveAsset(params.asset, params.tokenProg);
+  const isSol = assetKind === ASSET_KIND.NATIVE_SOL;
   const pool = maspPoolPda(pid, params.epoch);
   const cfg = poolConfigPda(pid, params.epoch);
   const vault = assetVaultPda(pid, params.epoch, assetId);
@@ -395,7 +456,7 @@ export function ixRegisterAssetVault(params: {
     new Uint8Array([IX_TAG.RegisterAssetVault]),
     u32le(params.epoch),
     new Uint8Array([
-      params.assetKind & 0xff,
+      assetKind,
       vault.bump,
       vauth.bump,
       isSol ? 0 : vata.bump,
@@ -408,6 +469,7 @@ export function ixRegisterAssetVault(params: {
     u64le(params.guardWindowSlots ?? 0n),
     u64le(params.vaultTvlCap ?? 0n),
     attBytes,
+    new Uint8Array([attempt]),
   );
   const keys: AccountMeta[] = [
     { pubkey: params.payerOrAuth, isSigner: true, isWritable: true },
@@ -419,9 +481,15 @@ export function ixRegisterAssetVault(params: {
   ];
   if (!isSol) {
     keys.push(
-      { pubkey: params.mint!, isSigner: false, isWritable: false },
+      { pubkey: mint, isSigner: false, isWritable: false },
       { pubkey: params.tokenProg!, isSigner: false, isWritable: false },
       { pubkey: vata.address, isSigner: false, isWritable: true },
+      // The vaults of the attempts before: the program checks that each belongs to another mint.
+      ...Array.from({ length: attempt }, (_, i) => ({
+        pubkey: assetVaultPda(pid, params.epoch, deriveAssetId(mint, decimals, i)).address,
+        isSigner: false,
+        isWritable: false,
+      })),
     );
   }
   return { programId: pid, keys, data };
@@ -432,8 +500,9 @@ export function ixDepositMasp(params: {
   programId?: string;
   depositor: string;
   epoch: number;
-  assetKind: number;
-  mint?: string;
+  /** The token as its vault has it (`findAsset`), or `NATIVE_SOL_ASSET`. */
+  asset: AssetRef;
+  /** Owner of the mint account. Not used for SOL. */
   tokenProg?: string;
   userAta?: string;
   grossAmount: bigint;
@@ -449,9 +518,8 @@ export function ixDepositMasp(params: {
     throw new RangeError("ixDepositMasp cannot combine sb55 (0x01) and defiDst (0x04)");
   }
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
-  const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
-  const assetId = deriveAssetId(mintBytes);
+  const { assetKind, assetId } = resolveAsset(params.asset, params.tokenProg);
+  const isSol = assetKind === ASSET_KIND.NATIVE_SOL;
   let flags = 0;
   if (params.sb55) flags |= DEP_FLAGS.HAS_SB55;
   if (params.xwingMail) flags |= DEP_FLAGS.HAS_XWING;
@@ -486,7 +554,7 @@ export function ixDepositMasp(params: {
     keys.push(
       { pubkey: params.userAta!, isSigner: false, isWritable: true },
       { pubkey: vaultAtaPda(pid, params.epoch, assetId).address, isSigner: false, isWritable: true },
-      { pubkey: params.mint!, isSigner: false, isWritable: false },
+      { pubkey: params.asset.mint, isSigner: false, isWritable: false },
       { pubkey: params.tokenProg!, isSigner: false, isWritable: false },
     );
   }
@@ -546,6 +614,7 @@ export function ixSpendMasp(p: {
   mint?: string;
   tokenProg?: string;
   recipient?: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
   feeDest?: string;
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array };
   bobCh55?: { viewTag: Uint8Array; memo55: Uint8Array };
@@ -631,7 +700,7 @@ export function ixSpendMasp(p: {
     { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
     { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: poolW },
     { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: cfgW },
-    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: imtShardPda(pid, p.epoch, imtShardOf(p.nf1)).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
   if (p.useCheckpoint) {
@@ -650,8 +719,8 @@ export function ixSpendMasp(p: {
         { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
       );
     }
-    if (pubAmount > 0n) keys.push({ pubkey: p.recipient!, isSigner: false, isWritable: true });
-    if (relayerFee > 0n) keys.push({ pubkey: p.feeDest!, isSigner: false, isWritable: true });
+    if (pubAmount > 0n) keys.push({ pubkey: needed("recipient", p.recipient), isSigner: false, isWritable: true });
+    if (relayerFee > 0n) keys.push({ pubkey: needed("feeDest", p.feeDest), isSigner: false, isWritable: true });
   }
   if (hasChg || hasBob) {
     const lp1 = p.liveNextSeq >>> 8;
@@ -710,7 +779,10 @@ export function ixExecViaEscrowMasp(p: {
   routerAccs: readonly AccountMeta[];
   routerIxData: Uint8Array;
   recBundle: Uint8Array;
-  feeAta?: string;
+  /** `deriveEscrowSalt`: keeps the escrow address unguessable until the swap is sent. */
+  escrowSalt: Uint8Array;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
+  feeDest?: string;
   memoPage1: number;
   memoPage2?: number;
   proofBuf?: { address: string; autoClose: boolean };
@@ -732,7 +804,7 @@ export function ixExecViaEscrowMasp(p: {
     throw new Error("0x05 ExecViaEscrowMasp useCheckpoint requires an explicit non-sentinel targetSeq.");
   }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
-  const escAuth = escrowAuthPda(pid, p.epoch, p.nf1);
+  const escAuth = escrowAuthPda(pid, p.epoch, p.nf1, p.escrowSalt);
   let flags = EXEC_FLAGS.PRIVATE_OUT;
   if (p.proofBuf) flags |= EXEC_FLAGS.PROOF_IN_ACC;
   if (p.cmChg) flags |= EXEC_FLAGS.HAS_CHG;
@@ -755,6 +827,7 @@ export function ixExecViaEscrowMasp(p: {
     u32le(p.targetSeq),
     p.nf1,
     u16le(p.imtWit1.length),
+    p.escrowSalt,
   ];
   if (p.cmChg) parts.push(digestToBytes(p.cmChg));
   parts.push(p.recBundle, p.imtWit1);
@@ -768,7 +841,7 @@ export function ixExecViaEscrowMasp(p: {
     { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
     { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: true },
     { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: true },
-    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: imtShardPda(pid, p.epoch, imtShardOf(p.nf1)).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAuthPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: false },
@@ -786,7 +859,7 @@ export function ixExecViaEscrowMasp(p: {
   if (p.useCheckpoint) {
     keys.push({ pubkey: checkpointRingPda(pid, p.epoch).address, isSigner: false, isWritable: false });
   }
-  if (p.relayerFee > 0n) keys.push({ pubkey: p.feeAta!, isSigner: false, isWritable: true });
+  if (p.relayerFee > 0n) keys.push({ pubkey: needed("feeDest", p.feeDest), isSigner: false, isWritable: true });
   keys.push(
     { pubkey: assetVaultPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAtaPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
@@ -811,13 +884,15 @@ export function ixExecViaEscrowMasp(p: {
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
-/** `0x06 RegisterStealthDir` (`1,251 B`) — enforces canonical nonzero `ownerPk`, nonzero `xwingPk`, and FIPS 203 §7.2 `EncapsulationKeyCheck`. */
-export function ixRegisterStealthDir(params: {
-  programId?: string;
-  owner: string;
-  ownerPk: DigestKb;
-  xwingPk: Uint8Array;
-}): SolanaInstruction {
+/**
+ * `0x06 RegisterStealthDir` (`1,315 B`) — registers the receiving keys of the Solana wallet `owner`. The keys are final:
+ * registering again with the same ones only replaces the signature, and other keys are refused (`7150`).
+ *
+ * `signature` is that wallet's signature of `directoryText`. The program stores it unchecked, and payers refuse an entry whose
+ * signature is wrong, so this throws instead of returning an instruction with a wrong one. A hardware wallet that signs
+ * messages in its own envelope gives such a signature; the `audpq1…` address needs no entry.
+ */
+export function ixRegisterStealthDir(params: DirectoryKeys & { signature: Uint8Array }): SolanaInstruction {
   if (params.xwingPk.length !== XWING_PK_LEN) throw new RangeError(`Expected ${XWING_PK_LEN} B xwingPk`);
   if (params.ownerPk.length !== 8) throw new RangeError("Expected 8-limb canonical ownerPk");
   let ownerNonZero = 0;
@@ -833,6 +908,12 @@ export function ixRegisterStealthDir(params: {
   let xwingNonZero = 0;
   for (let i = 0; i < params.xwingPk.length; i++) xwingNonZero |= params.xwingPk[i];
   if (xwingNonZero === 0) throw new RangeError("xwingPk must not be all-zero");
+  if (!verifyDirectoryEntry(params)) {
+    throw new RangeError(
+      `The signature is not the one of ${params.owner} over these keys, so nobody could pay that address. Let that wallet sign ` +
+        "directoryText(…) as a message and pass its 64-byte signature.",
+    );
+  }
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const sdir = stealthDirPda(pid, params.owner);
   return {
@@ -846,7 +927,23 @@ export function ixRegisterStealthDir(params: {
       new Uint8Array([IX_TAG.RegisterStealthDir, KEM_MODE_XWING, sdir.bump]),
       digestToBytes(params.ownerPk),
       params.xwingPk,
+      params.signature,
     ),
+  };
+}
+
+/** `0x06 RegisterStealthDir` (`3 B`) — switches the receiving keys of `owner` off for good. No keys can be registered after. */
+export function ixRevokeStealthDir(params: { programId?: string; owner: string }): SolanaInstruction {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const sdir = stealthDirPda(pid, params.owner);
+  return {
+    programId: pid,
+    keys: [
+      { pubkey: params.owner, isSigner: true, isWritable: true },
+      { pubkey: sdir.address, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: new Uint8Array([IX_TAG.RegisterStealthDir, DIR_REVOKED, sdir.bump]),
   };
 }
 
@@ -871,31 +968,6 @@ export function ixInitCiphertextPage(params: {
   };
 }
 
-/** `0x07` Maintenance Mode (`11 B`, `mode=1`, permissionless, idempotent): advance rolling SHA-256 `ct_chain_head` over `CiphertextPage`. */
-export function ixCatchUpCiphertextPage(params: {
-  programId?: string;
-  payer: string;
-  epoch: number;
-  pageId: number;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const page = ctPagePda(pid, params.epoch, params.pageId);
-  return {
-    programId: pid,
-    keys: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: true },
-      { pubkey: page.address, isSigner: false, isWritable: false },
-    ],
-    data: concatBytes(
-      new Uint8Array([IX_TAG.InitCiphertextPage]),
-      u32le(params.epoch),
-      u32le(params.pageId),
-      new Uint8Array([page.bump, HISTORY_CATCH_UP_MODE]),
-    ),
-  };
-}
-
 /** `0x08 InitCompactMemoPage` (`10 B`, idempotent) */
 export function ixInitCompactMemoPage(params: {
   programId?: string;
@@ -914,31 +986,6 @@ export function ixInitCompactMemoPage(params: {
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
     data: concatBytes(new Uint8Array([IX_TAG.InitCompactMemoPage]), u32le(params.epoch), u32le(params.pageId), new Uint8Array([page.bump])),
-  };
-}
-
-/** `0x08` Maintenance Mode (`11 B`, `mode=1`, permissionless, idempotent): advance rolling SHA-256 `memo_chain_head` over `CompactMemoPage`. */
-export function ixCatchUpCompactMemoPage(params: {
-  programId?: string;
-  payer: string;
-  epoch: number;
-  pageId: number;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const page = memoPagePda(pid, params.epoch, params.pageId);
-  return {
-    programId: pid,
-    keys: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: true },
-      { pubkey: page.address, isSigner: false, isWritable: false },
-    ],
-    data: concatBytes(
-      new Uint8Array([IX_TAG.InitCompactMemoPage]),
-      u32le(params.epoch),
-      u32le(params.pageId),
-      new Uint8Array([page.bump, HISTORY_CATCH_UP_MODE]),
-    ),
   };
 }
 
@@ -1008,68 +1055,72 @@ export function ixInitLeafPage(params: {
   };
 }
 
-/** `0x0C InitSpendingCard` (`141 B`) — atomically creates canonical `card_ata = PDA(["audren_crda", card_pda])`. */
+/** What describes a Card on chain. A `PqSpendingCard` has all of it. */
+export type CardDescription = Pick<PqSpendingCard, "terms" | "cardId" | "root" | "recoveryRoot" | "hint">;
+
+/** The Card's address, from everything it is made of. */
+function cardOf(card: CardDescription): { pid: string; pda: PdaResult; mintKey: Uint8Array; isSol: boolean } {
+  const { terms, cardId, root, recoveryRoot, hint } = card;
+  const pid = terms.programId ?? DEFAULT_PROGRAM_ID;
+  const isSol = terms.assetKind === ASSET_KIND.NATIVE_SOL;
+  const configHash = computeCardConfigHash({ ...terms, cardId, wotsRoot: root, recoveryRoot, hint });
+  return { pid, pda: cardPda(pid, cardId, configHash), mintKey: isSol ? ZERO32 : pubkeyBytes(terms.mintKey), isSol };
+}
+
+/** `0x0C InitSpendingCard` (`157 B`) — atomically creates canonical `card_ata = PDA(["audren2_crda", card_pda])`. */
 export function ixInitSpendingCard(params: {
-  programId?: string;
   payer: string;
-  assetKind: number;
+  card: CardDescription;
   allowFreezable?: boolean;
-  mint?: string;
+  /** Owner of the mint account. Not used for SOL. */
   tokenProg?: string;
-  cardId: Uint8Array;
-  wotsRoot: Uint8Array;
-  recoveryRoot: Uint8Array;
-  reclaimDest: string;
-  inactivitySlots: bigint;
+  /** Epoch of any pool on this cluster: its `PoolConfig` tells the program which cluster this is. */
+  epoch?: number;
 }): { instruction: SolanaInstruction; cardAddress: string; cardAtaAddress: string } {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
-  const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
-  const configHash = computeCardConfigHash({
-    assetKind: params.assetKind,
-    mintKey: mintBytes,
-    wotsRoot: params.wotsRoot,
-    recoveryRoot: params.recoveryRoot,
-    reclaimDest: params.reclaimDest,
-    inactivitySlots: params.inactivitySlots,
-  });
-  const card = cardPda(pid, params.cardId, configHash);
-  const cAta = cardAtaPda(pid, card.address);
+  const { terms, cardId, root, recoveryRoot, hint } = params.card;
+  const { pid, pda, mintKey, isSol } = cardOf(params.card);
+  const reclaimDest = pubkeyBytes(terms.reclaimDest);
+  const cAta = cardAtaPda(pid, pda.address);
   const data = concatBytes(
     new Uint8Array([
       IX_TAG.InitSpendingCard,
-      params.assetKind & 0xff,
-      card.bump,
+      terms.assetKind & 0xff,
+      pda.bump,
       params.allowFreezable === false ? 0 : 1,
       isSol ? 0 : cAta.bump,
     ]),
-    params.cardId,
-    params.wotsRoot,
-    params.recoveryRoot,
-    pubkeyBytes(params.reclaimDest),
-    u64le(params.inactivitySlots),
+    cardId,
+    root,
+    recoveryRoot,
+    reclaimDest,
+    u64le(terms.inactivitySlots),
+    hint,
   );
   const keys: AccountMeta[] = [
     { pubkey: params.payer, isSigner: true, isWritable: true },
-    { pubkey: card.address, isSigner: false, isWritable: true },
+    { pubkey: pda.address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
   if (!isSol) {
     keys.push(
-      { pubkey: params.mint!, isSigner: false, isWritable: false },
+      { pubkey: base58Encode(mintKey), isSigner: false, isWritable: false },
       { pubkey: params.tokenProg!, isSigner: false, isWritable: false },
       { pubkey: cAta.address, isSigner: false, isWritable: true },
-      { pubkey: params.reclaimDest, isSigner: false, isWritable: false },
+      { pubkey: base58Encode(reclaimDest), isSigner: false, isWritable: false },
     );
   }
+  keys.push({ pubkey: poolConfigPda(pid, params.epoch ?? 0).address, isSigner: false, isWritable: false });
   return {
     instruction: { programId: pid, keys, data },
-    cardAddress: card.address,
-    cardAtaAddress: isSol ? card.address : cAta.address,
+    cardAddress: pda.address,
+    cardAtaAddress: isSol ? pda.address : cAta.address,
   };
 }
 
-/** `0x0D OpenDefiEscrow` (TX 1 of 2-TX Heavy-DeFi Ticket, `SUITE_1IN_UNION`, optional `CheckpointRing`) */
+/**
+ * `0x0D OpenDefiEscrow` (TX 1 of 2-TX Heavy-DeFi Ticket, `SUITE_1IN_UNION`, optional `CheckpointRing`). `payer` pays the rent of
+ * the ticket and the escrow accounts; whoever sends `ixSettleDefiEscrow` (settle, refund or cancel) receives it.
+ */
 export function ixOpenDefiEscrow(p: {
   programId?: string;
   payer: string;
@@ -1099,7 +1150,12 @@ export function ixOpenDefiEscrow(p: {
   routerIxHash: Uint8Array;
   routerAccsHash: Uint8Array;
   recBundle: Uint8Array;
-  feeAta?: string;
+  /** `deriveEscrowSalt`: keeps the escrow address unguessable until the swap is sent. */
+  escrowSalt: Uint8Array;
+  /** `ticketCancelHash` of the key (`deriveTicketCancelKey`) with which the owner can end the swap at any time. */
+  cancelHash: Uint8Array;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
+  feeDest?: string;
   memoPage?: number;
   proofBuf?: { address: string; autoClose: boolean };
   proofInline: Uint8Array;
@@ -1118,7 +1174,7 @@ export function ixOpenDefiEscrow(p: {
   }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const ticket = defiTicketPda(pid, p.epoch, p.nf1);
-  const esc = escrowAuthPda(pid, p.epoch, p.nf1);
+  const esc = escrowAuthPda(pid, p.epoch, p.nf1, p.escrowSalt);
   const hasChg = Boolean(p.cmChg);
   const hasSb55 = Boolean(p.sb55);
 
@@ -1145,6 +1201,8 @@ export function ixOpenDefiEscrow(p: {
     p.routerIxHash,
     p.routerAccsHash,
     p.recBundle,
+    p.escrowSalt,
+    assertCancelHash(p.cancelHash),
   ];
   if (p.cmChg) parts.push(digestToBytes(p.cmChg));
   parts.push(p.imtWit1);
@@ -1157,7 +1215,7 @@ export function ixOpenDefiEscrow(p: {
     { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
     { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: hasChg },
     { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: hasSb55 },
-    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: imtShardPda(pid, p.epoch, imtShardOf(p.nf1)).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: ticket.address, isSigner: false, isWritable: true },
     { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
@@ -1173,7 +1231,7 @@ export function ixOpenDefiEscrow(p: {
   if (p.useCheckpoint) {
     keys.push({ pubkey: checkpointRingPda(pid, p.epoch).address, isSigner: false, isWritable: false });
   }
-  if (p.relayerFee > 0n) keys.push({ pubkey: p.feeAta!, isSigner: false, isWritable: true });
+  if (p.relayerFee > 0n) keys.push({ pubkey: needed("feeDest", p.feeDest), isSigner: false, isWritable: true });
   if (hasChg) {
     keys.push({ pubkey: leafPagePda(pid, p.epoch, p.liveNextSeq >>> 8).address, isSigner: false, isWritable: true });
   }
@@ -1190,12 +1248,18 @@ export function ixOpenDefiEscrow(p: {
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
-/** `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket — `executeRouter` set for `mode=0`, omitted for `mode=1` timeout refund) */
+/**
+ * `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket). With `executeRouter` it runs the swap. With `cancelKey` it ends the
+ * swap and refunds the owner's note at once, also while the pool is paused. With neither it refunds after the expiry slot,
+ * which anyone may do. In every case `payer` receives the rent of the ticket and the escrow accounts.
+ */
 export function ixSettleDefiEscrow(p: {
   programId?: string;
   payer: string;
   epoch: number;
   nf1: Uint8Array;
+  /** `DefiTicket.escrowSalt`. */
+  escrowSalt: Uint8Array;
   srcAssetId: AssetIdKb;
   srcMint: string;
   srcMintWritable?: boolean;
@@ -1211,11 +1275,14 @@ export function ixSettleDefiEscrow(p: {
   memoPage1: number;
   memoPage2?: number;
   executeRouter?: { routerProg: string; routerAccs: readonly AccountMeta[]; routerIxData: Uint8Array };
-  /** `depositAttester` of the destination vault. Execute mode needs its signature (else `7148`); the timeout refund never does. */
+  /** `deriveTicketCancelKey`. The transaction shows it to everyone, which is harmless: it is good for this ticket only. */
+  cancelKey?: Uint8Array;
+  /** `depositAttester` of the destination vault. Execute mode needs its signature (else `7148`); a refund never does. */
   dstDepositAttester?: string;
   /** `depositAttester` of the source vault. Execute mode needs its signature only when that vault has one and the swap may leave input over (else `7148`). */
   srcDepositAttester?: string;
 }): SolanaInstruction {
+  if (p.executeRouter && p.cancelKey) throw new RangeError("0x0E SettleDefiEscrow either runs the swap or cancels it, not both");
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const lp1 = p.liveNextSeq >>> 8;
   const keys: AccountMeta[] = [
@@ -1228,7 +1295,7 @@ export function ixSettleDefiEscrow(p: {
     { pubkey: vaultAtaPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
     { pubkey: p.srcMint, isSigner: false, isWritable: p.srcMintWritable ?? (p.srcTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
-    { pubkey: escrowAuthPda(pid, p.epoch, p.nf1).address, isSigner: false, isWritable: false },
+    { pubkey: escrowAuthPda(pid, p.epoch, p.nf1, p.escrowSalt).address, isSigner: false, isWritable: false },
     { pubkey: p.escrowSrcAta, isSigner: false, isWritable: true },
     { pubkey: p.escrowDstAta, isSigner: false, isWritable: true },
     { pubkey: assetVaultPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
@@ -1260,7 +1327,10 @@ export function ixSettleDefiEscrow(p: {
       ),
     };
   }
-  return { programId: pid, keys, data: new Uint8Array([IX_TAG.SettleDefiEscrow, 1]) };
+  const data = p.cancelKey
+    ? concatBytes(new Uint8Array([IX_TAG.SettleDefiEscrow, 2]), bytes32(p.cancelKey, "cancelKey"))
+    : new Uint8Array([IX_TAG.SettleDefiEscrow, 1]);
+  return { programId: pid, keys, data };
 }
 
 /** `0x0F CardPay` (`924 B` exact!) */
@@ -1274,6 +1344,7 @@ export function ixCardPay(p: {
   mintWritable?: boolean;
   tokenProg?: string;
   recipient: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
   feeDest?: string;
   flags: number;
   leafIdx: number;
@@ -1296,7 +1367,7 @@ export function ixCardPay(p: {
     );
   }
   keys.push({ pubkey: p.recipient, isSigner: false, isWritable: true });
-  if (p.fee > 0n) keys.push({ pubkey: p.feeDest!, isSigner: false, isWritable: true });
+  if (p.fee > 0n) keys.push({ pubkey: needed("feeDest", p.feeDest), isSigner: false, isWritable: true });
   return {
     programId: pid,
     keys,
@@ -1369,42 +1440,33 @@ export function ixCardReclaim(p: {
 }
 
 /**
- * `0x11 CardReclaim` (`mode=2`, `140 B`): sends SOL that reached a Card after it was closed to the Card's `reclaimDest`.
+ * `0x11 CardReclaim` (`mode=2`, `188 B`): sends SOL that reached a Card after it was closed to the Card's `reclaimDest`.
  *
  * Anyone may submit it. The Card's address commits to every parameter, so the program accepts only the Card's own
- * `reclaimDest`. Omit `mint` for a native SOL Card. Programs up to `v1.2.0` answer `7101`.
+ * `reclaimDest`.
  */
-export function ixCardSweepClosed(p: {
-  programId?: string;
-  payer: string;
-  assetKind: number;
-  mint?: string;
-  cardId: Uint8Array;
-  wotsRoot: Uint8Array;
-  recoveryRoot: Uint8Array;
-  reclaimDest: string;
-  inactivitySlots: bigint;
-}): SolanaInstruction {
-  if (p.cardId.length !== 32 || p.wotsRoot.length !== 32 || p.recoveryRoot.length !== 32) {
-    throw new RangeError("ixCardSweepClosed requires 32-byte cardId, wotsRoot and recoveryRoot");
+export function ixCardSweepClosed(p: { payer: string; card: CardDescription }): SolanaInstruction {
+  const { terms, cardId, root, recoveryRoot, hint } = p.card;
+  if (cardId.length !== 32 || root.length !== 32 || recoveryRoot.length !== 32) {
+    throw new RangeError("ixCardSweepClosed requires 32-byte cardId, root and recoveryRoot");
   }
-  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
-  const mintKey = p.assetKind === ASSET_KIND.NATIVE_SOL ? ZERO32 : pubkeyBytes(p.mint!);
-  const card = cardPda(pid, p.cardId, computeCardConfigHash({ ...p, mintKey }));
+  const { pid, pda, mintKey } = cardOf(p.card);
   return {
     programId: pid,
     keys: [
       { pubkey: p.payer, isSigner: true, isWritable: true },
-      { pubkey: card.address, isSigner: false, isWritable: true },
-      { pubkey: p.reclaimDest, isSigner: false, isWritable: true },
+      { pubkey: pda.address, isSigner: false, isWritable: true },
+      { pubkey: base58Encode(pubkeyBytes(terms.reclaimDest)), isSigner: false, isWritable: true },
     ],
     data: concatBytes(
-      new Uint8Array([IX_TAG.CardReclaim, 2, card.bump, p.assetKind & 0xff]),
-      p.cardId,
+      new Uint8Array([IX_TAG.CardReclaim, 2, pda.bump, terms.assetKind & 0xff]),
+      cardId,
       mintKey,
-      p.wotsRoot,
-      p.recoveryRoot,
-      u64le(p.inactivitySlots),
+      root,
+      recoveryRoot,
+      u64le(terms.inactivitySlots),
+      clusterId(terms.cluster),
+      hint,
     ),
   };
 }
@@ -1432,6 +1494,8 @@ export function ixCardSwap(p: {
   routerIxData: Uint8Array;
   reShield?: {
     epoch: number;
+    /** Asset id of the destination vault (`findAsset`). */
+    assetId: AssetIdKb;
     ownerPk: DigestKb;
     rho: DigestKb;
     defiNonce: Uint8Array;
@@ -1467,7 +1531,7 @@ export function ixCardSwap(p: {
   }
   const flags = p.flags & 0xff;
   if (rs) {
-    const expectedVaultAta = vaultAtaPda(pid, rs.epoch, deriveAssetId(pubkeyBytes(p.dstMint))).address;
+    const expectedVaultAta = vaultAtaPda(pid, rs.epoch, rs.assetId).address;
     if (p.dstAta !== expectedVaultAta) {
       throw new RangeError(
         `ixCardSwap reShield requires canonical dstVaultAta (${expectedVaultAta}), got ${p.dstAta}`,
@@ -1497,12 +1561,11 @@ export function ixCardSwap(p: {
     p.routerIxData,
   ];
   if (rs) {
-    const dstAssetId = deriveAssetId(pubkeyBytes(p.dstMint));
     keys.push(
       { pubkey: maspPoolPda(pid, rs.epoch).address, isSigner: false, isWritable: true },
       { pubkey: rootHistPda(pid, rs.epoch).address, isSigner: false, isWritable: true },
       { pubkey: poolConfigPda(pid, rs.epoch).address, isSigner: false, isWritable: true },
-      { pubkey: assetVaultPda(pid, rs.epoch, dstAssetId).address, isSigner: false, isWritable: true },
+      { pubkey: assetVaultPda(pid, rs.epoch, rs.assetId).address, isSigner: false, isWritable: true },
       { pubkey: leafPagePda(pid, rs.epoch, rs.leafPageId).address, isSigner: false, isWritable: true },
       { pubkey: memoPagePda(pid, rs.epoch, rs.memoPageId).address, isSigner: false, isWritable: true },
     );
@@ -1544,6 +1607,7 @@ export function ixStartResumableSpend(p: {
   relayerFee?: bigint;
   assetId: AssetIdKb;
   recipient?: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
   feeDest?: string;
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array };
   bobCh55?: { viewTag: Uint8Array; memo55: Uint8Array };
@@ -1607,8 +1671,8 @@ export function ixStartResumableSpend(p: {
   }
   if (p.cmChg) parts.push(digestToBytes(p.cmChg));
   if (p.cmBob) parts.push(digestToBytes(p.cmBob));
-  if (pubAmount > 0n) parts.push(pubkeyBytes(p.recipient!));
-  if (relayerFee > 0n) parts.push(pubkeyBytes(p.feeDest!));
+  if (pubAmount > 0n) parts.push(pubkeyBytes(needed("recipient", p.recipient)));
+  if (relayerFee > 0n) parts.push(pubkeyBytes(needed("feeDest", p.feeDest)));
   if (p.sb55) parts.push(sha256Slices(p.sb55.viewTag, p.sb55.backup55));
   if (p.bobCh55) {
     parts.push(sha256Slices(utf8("CH|"), p.bobCh55.viewTag, p.bobCh55.memo55));
@@ -1661,6 +1725,7 @@ export function ixFinishResumableSpend(p: {
   mint?: string;
   tokenProg?: string;
   recipient?: string;
+  /** The account the fee is paid to: `feeDest` of the gateway's quote. Required when there is a fee. */
   feeDest?: string;
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array };
   bobCh55?: { viewTag: Uint8Array; memo55: Uint8Array };
@@ -1720,11 +1785,11 @@ export function ixFinishResumableSpend(p: {
     { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: cfgW },
     { pubkey: p.proofState, isSigner: false, isWritable: true },
     { pubkey: p.proofBuf, isSigner: false, isWritable: autoClose },
-    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: imtShardPda(pid, p.epoch, imtShardOf(p.nf1)).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
-  if (is2In && p.nf2 && p.nf2.nf[0] !== p.nf1[0]) {
-    keys.push({ pubkey: imtShardPda(pid, p.epoch, p.nf2.nf[0]).address, isSigner: false, isWritable: true });
+  if (is2In && p.nf2 && imtShardOf(p.nf2.nf) !== imtShardOf(p.nf1)) {
+    keys.push({ pubkey: imtShardPda(pid, p.epoch, imtShardOf(p.nf2.nf)).address, isSigner: false, isWritable: true });
   }
   if (pubAmount + relayerFee > 0n) {
     const isSol = p.assetKind === ASSET_KIND.NATIVE_SOL;
@@ -1739,8 +1804,8 @@ export function ixFinishResumableSpend(p: {
         { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
       );
     }
-    if (pubAmount > 0n) keys.push({ pubkey: p.recipient!, isSigner: false, isWritable: true });
-    if (relayerFee > 0n) keys.push({ pubkey: p.feeDest!, isSigner: false, isWritable: true });
+    if (pubAmount > 0n) keys.push({ pubkey: needed("recipient", p.recipient), isSigner: false, isWritable: true });
+    if (relayerFee > 0n) keys.push({ pubkey: needed("feeDest", p.feeDest), isSigner: false, isWritable: true });
   }
   if (hasChg || hasBob) {
     const lp1 = p.liveNextSeq >>> 8;
@@ -1797,4 +1862,73 @@ export function ixPinCheckpoint(params?: { programId?: string; epoch?: number })
     ],
     data: new Uint8Array([IX_TAG.PinCheckpoint]),
   };
+}
+
+/**
+ * `0x17 FoldNullifiers` — moves pending nullifiers of one shard into its tree, oldest first. Needs no signer and changes
+ * nothing about what is spent. Witnesses that somebody else's fold made obsolete are skipped by the program.
+ */
+export function ixFoldNullifiers(params: {
+  programId?: string;
+  epoch: number;
+  shard: number;
+  /** From `ImtShardClient.foldWitnesses`. */
+  witnesses: readonly Uint8Array[];
+}): SolanaInstruction {
+  const { witnesses } = params;
+  if (witnesses.length === 0 || witnesses.length > IMT_RING) {
+    throw new RangeError(`ixFoldNullifiers takes 1..=${IMT_RING} witnesses, got ${witnesses.length}`);
+  }
+  for (const w of witnesses) {
+    if (w.length < IMT_WITNESS_HDR || w.length !== imtWitnessLen(new DataView(w.buffer, w.byteOffset).getUint32(72, true))) {
+      throw new RangeError("A nullifier witness has the wrong length. Take the witnesses from buildFoldInstructions or foldWitnesses.");
+    }
+  }
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  return {
+    programId: pid,
+    keys: [{ pubkey: imtShardPda(pid, params.epoch, params.shard).address, isSigner: false, isWritable: true }],
+    data: concatBytes(
+      new Uint8Array([IX_TAG.FoldNullifiers]),
+      u32le(params.epoch),
+      new Uint8Array([params.shard, witnesses.length]),
+      ...witnesses,
+    ),
+  };
+}
+
+/** Instruction data that fits a fold into a 1,232-byte transaction of its own. */
+const FOLD_DATA_BYTES = 900;
+
+/**
+ * The folds that make room in the shards of `nullifiers` before they are spent. Normally there is nothing to fold and the
+ * result is empty. Put them in front of the spend, or in a transaction of their own when the spend leaves no room. Folding at
+ * most `IMT_RING - 1` per shard keeps the spend's witnesses from the same `imt` valid.
+ *
+ * When a relayer sends the spend, let the relayer fold: a fold paid by the user would show which shard the user is about to
+ * spend in.
+ */
+export function buildFoldInstructions(params: {
+  programId?: string;
+  epoch: number;
+  imt: ImtClient;
+  nullifiers: readonly Uint8Array[];
+  /** Room for the instruction data of all folds together. */
+  maxDataBytes?: number;
+}): SolanaInstruction[] {
+  let room = params.maxDataBytes ?? FOLD_DATA_BYTES;
+  const out: SolanaInstruction[] = [];
+  for (const shard of new Set(params.nullifiers.map(imtShardOf))) {
+    const witnesses: Uint8Array[] = [];
+    let left = room - 7;
+    for (const witness of params.imt.shards[shard].foldWitnesses(IMT_RING - 1)) {
+      if (witness.length > left) break;
+      witnesses.push(witness);
+      left -= witness.length;
+    }
+    if (witnesses.length === 0) continue;
+    out.push(ixFoldNullifiers({ programId: params.programId, epoch: params.epoch, shard, witnesses }));
+    room = left;
+  }
+  return out;
 }

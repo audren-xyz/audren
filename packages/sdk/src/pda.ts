@@ -8,11 +8,17 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   BPF_LOADER_UPGRADEABLE_ID,
+  CLUSTER_ID_DEVNET,
+  CLUSTER_ID_MAINNET,
+  IMT_SHARDS,
   KB_P,
+  MAX_ASSET_ID_ATTEMPT,
   SEEDS,
   SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  XWING_PK_LEN,
 } from "./constants.js";
-import type { AssetIdKb, DigestKb } from "./poseidon2.js";
+import { digestToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 
 const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const B58_MAP = new Int8Array(128).fill(-1);
@@ -257,21 +263,79 @@ export function digestFromSeed(tag: string | Uint8Array, seed: Uint8Array): Dige
   return out;
 }
 
+/** A token as Audren names it. `attempt` is 0 unless a colliding mint already took the vault of attempt 0 (`findAsset`). */
+export interface AssetRef {
+  /** Base58 mint, or `SYSTEM_PROGRAM_ID` for native SOL. */
+  mint: string;
+  decimals: number;
+  attempt?: number;
+}
+
 /**
- * Derive collision-resistant 62-bit MASP `AssetIdKb` from a 32-byte Solana mint pubkey
- * (or `[0; 32]` / `"11111111111111111111111111111111"` for Native SOL).
+ * The asset a note is in: a 62-bit hash of the token's mint, its decimals and `attempt`.
+ *
+ * `decimals` has no default. It is part of the id, so a wrong value (from an RPC, for example) gives the id of another
+ * asset, which no vault and no note has, instead of a wrong amount. Native SOL is the zero mint with 9 decimals and attempt 0.
  */
-export function deriveAssetId(mint: string | Uint8Array): AssetIdKb {
-  const d = digestFromSeed("AUDR-ASSET-ID|", pubkeyBytes(mint));
+export function deriveAssetId(mint: string | Uint8Array, decimals: number, attempt = 0): AssetIdKb {
+  const mintBytes = pubkeyBytes(mint);
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) {
+    throw new RangeError("deriveAssetId needs the token's decimals (0..=255), as its mint account states them");
+  }
+  if (!Number.isInteger(attempt) || attempt < 0 || attempt > MAX_ASSET_ID_ATTEMPT) {
+    throw new RangeError(`Asset id attempt must be 0..=${MAX_ASSET_ID_ATTEMPT}`);
+  }
+  if (mintBytes.every((b) => b === 0) && (decimals !== 9 || attempt !== 0)) {
+    throw new RangeError("Native SOL has 9 decimals and attempt 0");
+  }
+  const d = digestFromSeed("AUDR-ASSET-ID2|", concatBytes(mintBytes, new Uint8Array([decimals, attempt])));
   return [d[0], d[1]];
 }
 
+/** Native SOL. Wrapped SOL is another asset: `{ mint: WSOL_MINT, decimals: 9 }`. */
+export const NATIVE_SOL_ASSET: Readonly<Required<AssetRef>> = Object.freeze({ mint: SYSTEM_PROGRAM_ID, decimals: 9, attempt: 0 });
+
 export function deriveNativeSolAssetId(): AssetIdKb {
-  return deriveAssetId(new Uint8Array(32));
+  return deriveAssetId(NATIVE_SOL_ASSET.mint, NATIVE_SOL_ASSET.decimals);
 }
 
-export function kemIdFromPk(xwingPk: Uint8Array): Uint8Array {
-  return sha256Slices(utf8("AUDR-KEM-ID|"), xwingPk);
+/**
+ * Names both receiving keys of a wallet at once: `sha256("AUDR-KEY-ID|", owner_pk, xwing_pk)`. A short address and the
+ * wallet's signature in the receiving directory commit to it.
+ */
+export function deriveKeyId(ownerPk: DigestKb | Uint8Array, xwingPk: Uint8Array): Uint8Array {
+  const owner = isByteArray(ownerPk, 32) ? ownerPk : digestToBytes(ownerPk as DigestKb);
+  if (!isByteArray(xwingPk, XWING_PK_LEN)) throw new RangeError(`xwingPk must be ${XWING_PK_LEN} bytes`);
+  return sha256Slices(utf8("AUDR-KEY-ID|"), owner, xwingPk);
+}
+
+/** A cluster by name (`"mainnet-beta"`, `"devnet"`), or by its genesis hash as 32 bytes or as `getGenesisHash` returns it. */
+export type ClusterRef = string | Uint8Array;
+
+/**
+ * The 32-byte id of a cluster, its genesis hash. A local validator makes a new genesis on every start, so its id has no
+ * name here: pass what `getGenesisHash` returns.
+ */
+export function clusterId(cluster: ClusterRef): Uint8Array {
+  if (typeof cluster === "string") {
+    const name = cluster.trim().toLowerCase();
+    if (name === "mainnet-beta" || name === "mainnet") return base58Decode(CLUSTER_ID_MAINNET);
+    if (name === "devnet") return base58Decode(CLUSTER_ID_DEVNET);
+  }
+  const id = typeof cluster === "string" && isPubkeyString(cluster) ? base58Decode(cluster) : cluster;
+  if (!isByteArray(id, 32) || id.every((b) => b === 0)) {
+    throw new RangeError(
+      'Name the cluster as "mainnet-beta" or "devnet", or pass its genesis hash (32 bytes, or the text getGenesisHash returns). ' +
+        "A local validator has only the genesis hash.",
+    );
+  }
+  return new Uint8Array(id);
+}
+
+/** The nullifier shard a nullifier belongs to. */
+export function imtShardOf(nullifier: Uint8Array): number {
+  if (!isByteArray(nullifier, 32)) throw new RangeError("A nullifier is 32 bytes");
+  return nullifier[0] & (IMT_SHARDS - 1);
 }
 
 // =============================================================================
@@ -291,7 +355,7 @@ export const checkpointRingPda = (pid: string | Uint8Array, epoch = 0): PdaResul
   findProgramAddress([utf8(SEEDS.CKPT), u32le(epoch)], pid);
 
 export const imtShardPda = (pid: string | Uint8Array, epoch: number, shard: number): PdaResult => {
-  if (!Number.isInteger(shard) || shard < 0 || shard > 255) throw new RangeError(`Invalid IMT shard ${shard}`);
+  if (!Number.isInteger(shard) || shard < 0 || shard >= IMT_SHARDS) throw new RangeError(`Invalid IMT shard ${shard}`);
   return findProgramAddress([utf8(SEEDS.IMT), u32le(epoch), new Uint8Array([shard])], pid);
 };
 
@@ -325,9 +389,15 @@ export const proofBufPda = (pid: string | Uint8Array, authority: string | Uint8A
 export const proofStatePda = (pid: string | Uint8Array, payer: string | Uint8Array, nonce: bigint): PdaResult =>
   findProgramAddress([utf8(SEEDS.PROOF_STATE), pubkeyBytes(payer), u64le(nonce)], pid);
 
-export const escrowAuthPda = (pid: string | Uint8Array, epoch: number, nf1: Uint8Array): PdaResult => {
-  if (nf1.length !== 32) throw new RangeError("nf1 must be 32 bytes");
-  return findProgramAddress([utf8(SEEDS.ESCROW_AUTH), u32le(epoch), nf1], pid);
+/** The address a private swap trades from. `escrowSalt` keeps an address that was only quoted from being linked to the note later. */
+export const escrowAuthPda = (
+  pid: string | Uint8Array,
+  epoch: number,
+  nf1: Uint8Array,
+  escrowSalt: Uint8Array,
+): PdaResult => {
+  if (nf1.length !== 32 || escrowSalt?.length !== 32) throw new RangeError("nf1 and escrowSalt must be 32 bytes each");
+  return findProgramAddress([utf8(SEEDS.ESCROW_AUTH), u32le(epoch), nf1, escrowSalt], pid);
 };
 
 export const defiTicketPda = (pid: string | Uint8Array, epoch: number, nf1: Uint8Array): PdaResult => {

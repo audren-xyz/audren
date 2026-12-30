@@ -12,7 +12,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { hkdfSha256 } from "./aead.js";
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
 import { DEFAULT_PROGRAM_ID, MEMO_FLAG, SELF_BACKUP_LEN, VIEW_TAG_LEN } from "./constants.js";
-import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, u16le, u32le, u64le, U64_MAX, utf8 } from "./pda.js";
+import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, u16le, u32le, u64le, U64_MAX, utf8, type AssetRef } from "./pda.js";
 import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
 import { sealSelfBackupDeterministic, sealSelfBackupRandom } from "./xwing.js";
@@ -21,7 +21,8 @@ const SELF_BACKUP_HKDF_INFO = utf8("AUDREN-SELF|");
 const BEARER_ID_TAG = utf8("AUDR-BEARER-ID|");
 const SELF_BK_TAG = utf8("AUDR-SELF-BK|");
 
-export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER-V2|";
+/** A claim link key must never be used twice, so every change to what goes into it needs a new tag. */
+export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER-V3|";
 
 export interface SenderBearerScope {
   /** Canonical Solana cluster identifier (e.g. "mainnet-beta", "devnet", "localnet"). Required to isolate Claim Links across clusters. */
@@ -102,12 +103,12 @@ export function deriveSenderBearerSeed(
 export function createSenderBearerClaimLink(
   masterSeed32: Uint8Array,
   linkIndex: number | bigint,
-  mint: string | Uint8Array,
+  asset: AssetRef,
   scope: SenderBearerScope,
 ): BearerClaimLinkCreated {
   const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
   const seed = deriveSenderBearerSeed(masterSeed32, idx, scope);
-  return { ...createBearerClaimLink(mint, seed), linkIndex: idx };
+  return { ...createBearerClaimLink(asset, seed), linkIndex: idx };
 }
 
 /**
@@ -347,14 +348,14 @@ export function deriveBearerNoteKeys(bearerSeed32: Uint8Array): {
   return { wallet, rho };
 }
 
-/** Creates a fresh zero-KEM portable bearer claim link (`audb1…`) for any Solana mint (or `[0;32]` for Native SOL). */
+/** Creates a fresh zero-KEM portable bearer claim link (`audb1…`) for any token (or native SOL). */
 export function createBearerClaimLink(
-  mint: string | Uint8Array,
+  asset: AssetRef,
   bearerSeed?: Uint8Array,
 ): BearerClaimLinkCreated {
   const seed = bearerSeed ? bearerSeed.slice() : crypto.getRandomValues(new Uint8Array(32));
   if (seed.length !== 32) throw new RangeError("bearerSeed must be exactly 32 bytes");
-  const assetId = deriveAssetId(mint);
+  const assetId = deriveAssetId(asset.mint, asset.decimals, asset.attempt);
   const assetHint = assetIdToBytes(assetId).slice(0, 2);
   const link = encodeBearerLink(seed, assetHint);
   const { wallet } = deriveBearerNoteKeys(seed);

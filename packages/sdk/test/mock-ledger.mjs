@@ -1,6 +1,8 @@
 import {
   ASSET_KIND,
   ASSET_VAULT_SIZE,
+  CARD_ACCOUNT_SIZE,
+  CLUSTER_ID_MAINNET,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_ENTRY,
   COMPACT_MEMO_HDR,
@@ -11,9 +13,17 @@ import {
   CT_REC_HDR,
   CT_REC_TOTAL,
   DEFAULT_PROGRAM_ID,
+  DEFI_TICKET_CANCEL_HASH_OFF,
+  DEFI_TICKET_SALT_OFF,
+  DEFI_TICKET_SIZE,
   DOM_MAIL_CHAIN,
   DOM_MEMO_CHAIN,
   KEM_MODE_XWING,
+  IMT_LOG_OFF,
+  IMT_RING,
+  IMT_ROOTS_OFF,
+  IMT_SHARD_SIZE,
+  ImtShardClient,
   LEAF_PAGE_CAP,
   LEAF_PAGE_HDR,
   LEAF_PAGE_SIZE,
@@ -28,21 +38,31 @@ import {
   POOL_CFG_AUTH_MEMO_COUNT_OFF,
   POOL_CFG_AUTH_VERSION_OFF,
   POOL_CFG_AUTH_VERSION_V1,
+  POOL_CFG_CLUSTER_ID_OFF,
   POOL_CFG_CT_HEAD_OFF,
   POOL_CFG_MEMO_HEAD_OFF,
   POOL_CONFIG_SIZE,
   SPL_TOKEN_PROGRAM_ID,
+  STEALTH_DIR_HDR,
+  STEALTH_DIR_SIG_OFF,
+  STEALTH_DIR_SIZE,
   STEALTH_XWING_MAIL_LEN,
   SYSTEM_PROGRAM_ID,
+  VAULT_ATTEMPT_OFF,
+  WSOL_MINT,
   XWING_CT_LEN,
-  ImtClient,
   RedundantForestClient,
   assetVaultPda,
   base58Decode,
+  cardAtaPda,
+  cardPda,
+  computeCardConfigHash,
   computeHistoryChainStep,
   ctPagePda,
+  defiTicketPda,
   deriveAssetId,
   digestToBytes,
+  imtShardOf,
   imtShardPda,
   leafPagePda,
   maspPoolPda,
@@ -51,10 +71,14 @@ import {
   parseAssetVault,
   poolConfigPda,
   pubkeyBytes,
+  stealthDirPda,
   utf8,
 } from "../dist/index.js";
 
-/** Raw accounts of a small, fully consistent pool: what an honest RPC would return for these notes, spends and memos. */
+/**
+ * Raw accounts of a small, fully consistent pool: what an honest RPC would return for these notes, spends and memos. The
+ * last `unfolded` spends of every shard are still pending.
+ */
 export function buildMockLedgerAccounts({
   programId = DEFAULT_PROGRAM_ID,
   epoch = 0,
@@ -62,9 +86,8 @@ export function buildMockLedgerAccounts({
   nullifiers = [],
   memos = [],
   mails = [],
-  authVersion = POOL_CFG_AUTH_VERSION_V1,
-  authMemoCount = memos.length,
-  authCtCount = mails.length,
+  unfolded = 0,
+  clusterId = base58Decode(CLUSTER_ID_MAINNET),
 }) {
   const forest = RedundantForestClient.fromLeafCommitments(leaves);
   const poolData = new Uint8Array(MASP_POOL_SIZE);
@@ -100,7 +123,6 @@ export function buildMockLedgerAccounts({
   }
 
   const nfPages = [];
-  const imt = new ImtClient();
   for (let p = 0; p < nfPageCount; p++) {
     const page = new Uint8Array(NF_PAGE_SIZE);
     page.set(utf8(MAGIC.NF_PAGE), 0);
@@ -111,7 +133,6 @@ export function buildMockLedgerAccounts({
     dv.setUint16(16, slice.length, true);
     for (let i = 0; i < slice.length; i++) {
       page.set(slice[i], NF_PAGE_HDR + i * 32);
-      imt.insert(slice[i]);
     }
     nfPages.push(page);
   }
@@ -140,16 +161,7 @@ export function buildMockLedgerAccounts({
       page.set(slice[i].viewTag, off + 6);
       page.set(slice[i].payload, off + 9);
       const ord = p * COMPACT_MEMO_CAP + i;
-      if (authVersion === POOL_CFG_AUTH_VERSION_V1 && ord < authMemoCount) {
-        memoHead = computeHistoryChainStep(
-          DOM_MEMO_CHAIN,
-          pidBytes,
-          epoch,
-          ord,
-          memoHead,
-          page.subarray(off, off + COMPACT_MEMO_ENTRY),
-        );
-      }
+      memoHead = computeHistoryChainStep(DOM_MEMO_CHAIN, pidBytes, epoch, ord, memoHead, page.subarray(off, off + COMPACT_MEMO_ENTRY));
     }
     memoPages.push(page);
   }
@@ -181,16 +193,7 @@ export function buildMockLedgerAccounts({
       page[off + 11] = 0;
       page.set(slice[i].mail, off + CT_REC_HDR);
       const ord = p * CT_PAGE_CAP + i;
-      if (authVersion === POOL_CFG_AUTH_VERSION_V1 && ord < authCtCount) {
-        ctHead = computeHistoryChainStep(
-          DOM_MAIL_CHAIN,
-          pidBytes,
-          epoch,
-          ord,
-          ctHead,
-          page.subarray(off, off + CT_REC_TOTAL),
-        );
-      }
+      ctHead = computeHistoryChainStep(DOM_MAIL_CHAIN, pidBytes, epoch, ord, ctHead, page.subarray(off, off + CT_REC_TOTAL));
     }
     ctPages.push(page);
   }
@@ -201,13 +204,12 @@ export function buildMockLedgerAccounts({
   cdv.setUint32(8, epoch, true);
   cdv.setUint32(160, activeMemoPage, true);
   cdv.setUint32(164, activeCtPage, true);
-  if (authVersion === POOL_CFG_AUTH_VERSION_V1) {
-    cfgData.set(memoHead, POOL_CFG_MEMO_HEAD_OFF);
-    cfgData.set(ctHead, POOL_CFG_CT_HEAD_OFF);
-    cdv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, authMemoCount, true);
-    cdv.setUint32(POOL_CFG_AUTH_CT_COUNT_OFF, authCtCount, true);
-    cfgData[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
-  }
+  cfgData.set(memoHead, POOL_CFG_MEMO_HEAD_OFF);
+  cfgData.set(ctHead, POOL_CFG_CT_HEAD_OFF);
+  cdv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, memos.length, true);
+  cdv.setUint32(POOL_CFG_AUTH_CT_COUNT_OFF, mails.length, true);
+  cfgData[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+  cfgData.set(clusterId, POOL_CFG_CLUSTER_ID_OFF);
 
   const accounts = new Map();
   accounts.set(maspPoolPda(programId, epoch).address, { data: poolData, owner: programId });
@@ -221,27 +223,44 @@ export function buildMockLedgerAccounts({
     if (d) accounts.set(ctPagePda(programId, epoch, i).address, { data: d, owner: programId });
   });
 
-  const touchedShards = Array.from(new Set(nullifiers.map((nf) => nf[0])));
-  for (const s of touchedShards) {
-    const sh = new Uint8Array(1056);
-    sh.set(utf8(MAGIC.IMT), 0);
-    const sdv = new DataView(sh.buffer);
-    sdv.setUint32(8, epoch, true);
-    sh[12] = s;
-    sdv.setUint32(16, imt.shards[s].nextIdx(), true);
-    sh.set(imt.shards[s].root(), 32);
-    accounts.set(imtShardPda(programId, epoch, s).address, { data: sh, owner: programId });
+  for (const s of new Set(nullifiers.map(imtShardOf))) {
+    const claims = nullifiers.filter((nf) => imtShardOf(nf) === s);
+    const data = mockImtShard(s, claims, { epoch, folded: Math.max(0, claims.length - unfolded) });
+    accounts.set(imtShardPda(programId, epoch, s).address, { data, owner: programId });
   }
 
   return { poolData, cfgData, leafPages, nfPages, memoPages, ctPages, accounts, memoHead, ctHead };
 }
 
+/** The account of a shard into which `claims` were spent in this order, the first `folded` of them being in its tree. */
+export function mockImtShard(shard, claims, { epoch = 0, folded = claims.length } = {}) {
+  const data = new Uint8Array(IMT_SHARD_SIZE);
+  const oldest = Math.max(0, folded - IMT_RING + 1);
+  const tree = ImtShardClient.fromNullifiers(claims.slice(0, oldest));
+  for (let f = oldest; f <= folded; f++) {
+    if (f > oldest) tree.claim(claims[f - 1]);
+    data.set(tree.root(), IMT_ROOTS_OFF + (f % IMT_RING) * 32);
+  }
+  const dv = new DataView(data.buffer);
+  data.set(utf8(MAGIC.IMT), 0);
+  dv.setUint32(8, epoch, true);
+  data[12] = shard;
+  dv.setUint32(16, folded + 1, true);
+  dv.setUint32(20, claims.length, true);
+  data.set(tree.root(), 32);
+  claims.forEach((nf, i) => data.set(nf, IMT_LOG_OFF + (i % IMT_RING) * 32));
+  return data;
+}
+
+/** The tokens the tests use, with the decimals of their mints. */
+export const mockAsset = (mint, attempt = 0) => ({ mint, decimals: mint === SYSTEM_PROGRAM_ID || mint === WSOL_MINT ? 9 : 6, attempt });
+
 /**
  * `[address, account]` of the vault behind the asset id of `mint` (`SYSTEM_PROGRAM_ID` for native SOL). `heldMint` is the
- * mint stored in it: another one than `mint` stands for a token made to share the id.
+ * mint stored in it: another one than `mint` stands for a vault an RPC made up for that id.
  */
-export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0, decimals = mint === SYSTEM_PROGRAM_ID ? 9 : 6, heldMint = mint } = {}) {
-  const assetId = deriveAssetId(mint);
+export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0, attempt = 0, decimals = mockAsset(mint).decimals, heldMint = mint } = {}) {
+  const assetId = deriveAssetId(mint, decimals, attempt);
   const data = new Uint8Array(ASSET_VAULT_SIZE);
   const dv = new DataView(data.buffer);
   data.set(utf8(MAGIC.VAULT), 0);
@@ -250,6 +269,7 @@ export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0
   dv.setUint32(16, assetId[1], true);
   data[20] = heldMint === SYSTEM_PROGRAM_ID ? ASSET_KIND.NATIVE_SOL : ASSET_KIND.SPL_TOKEN;
   data[21] = decimals;
+  data[VAULT_ATTEMPT_OFF] = attempt;
   data.set(pubkeyBytes(heldMint), 32);
   if (heldMint !== SYSTEM_PROGRAM_ID) data.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 64);
   return [assetVaultPda(programId, epoch, assetId).address, { data, owner: programId, lamports: 1n }];
@@ -257,3 +277,67 @@ export function mockAssetVault(mint, { programId = DEFAULT_PROGRAM_ID, epoch = 0
 
 /** The same vaults parsed, as `readAssetVaults` returns them. */
 export const mockAssetVaults = (...mints) => mints.map((mint) => parseAssetVault(mockAssetVault(mint)[1].data));
+
+/** The account `InitSpendingCard` writes for `card`, whoever sends it. */
+export function mockCardAccount(card, { wotsRoot = card.root, reclaimDest = card.terms.reclaimDest, nextTap = 0, lamports = 10_000_000n } = {}) {
+  const { programId, assetKind, mintKey, inactivitySlots } = card.terms;
+  const configHash = computeCardConfigHash({ ...card.terms, cardId: card.cardId, wotsRoot, recoveryRoot: card.recoveryRoot, reclaimDest, hint: card.hint });
+  const pubkey = cardPda(programId, card.cardId, configHash).address;
+  const data = new Uint8Array(CARD_ACCOUNT_SIZE);
+  const dv = new DataView(data.buffer);
+  data.set(utf8(MAGIC.CARD), 0);
+  data.set(card.cardId, 8);
+  data.set(wotsRoot, 40);
+  data[72] = assetKind;
+  data[73] = 9;
+  dv.setUint16(76, nextTap, true);
+  if (assetKind !== ASSET_KIND.NATIVE_SOL) {
+    data[73] = 6;
+    data.set(pubkeyBytes(mintKey), 80);
+    data.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 112);
+    data.set(pubkeyBytes(cardAtaPda(programId, pubkey).address), 224);
+  }
+  data.set(card.recoveryRoot, 144);
+  data.set(pubkeyBytes(reclaimDest), 176);
+  dv.setBigUint64(208, inactivitySlots, true);
+  data.set(configHash, 256);
+  data.set(card.hint, 288);
+  return { pubkey, lamports, owner: programId, data };
+}
+
+/** An open swap ticket for the note with nullifier `nf`, from the vault at `srcVault` to the one at `dstVault`. */
+export function mockDefiTicket({ nf, srcVault, dstVault, keys, amount = 0n, minOut = 0n, expirySlot = 0n }) {
+  const data = new Uint8Array(DEFI_TICKET_SIZE);
+  const dv = new DataView(data.buffer);
+  data.set(utf8(MAGIC.TKT), 0);
+  data[14] = 1; // refund leftover
+  dv.setBigUint64(16, amount, true);
+  dv.setBigUint64(24, minOut, true);
+  dv.setBigUint64(32, expirySlot, true);
+  data.set(nf, 56);
+  data.set(pubkeyBytes(srcVault), 88);
+  data.set(pubkeyBytes(dstVault), 120);
+  dv.setBigUint64(394, amount, true);
+  if (keys) {
+    data.set(keys.defiNonce, 344);
+    data.set(keys.escrowSalt, DEFI_TICKET_SALT_OFF);
+    data.set(keys.cancelHash, DEFI_TICKET_CANCEL_HASH_OFF);
+  }
+  return { pubkey: defiTicketPda(DEFAULT_PROGRAM_ID, 0, nf).address, lamports: 4_000_000n, owner: DEFAULT_PROGRAM_ID, executable: false, data };
+}
+
+/** `[address, account]` of the directory entry the program writes for these keys, or of a revoked one. It checks no signature. */
+export function mockStealthDir({ owner, ownerPk, xwingPk, signature }, { revoked = false } = {}) {
+  const data = new Uint8Array(STEALTH_DIR_SIZE);
+  const pda = stealthDirPda(DEFAULT_PROGRAM_ID, owner);
+  data.set(utf8(MAGIC.DIR), 0);
+  data.set(pubkeyBytes(owner), 8);
+  data[73] = pda.bump;
+  if (!revoked) {
+    data.set(digestToBytes(ownerPk), 40);
+    data[72] = KEM_MODE_XWING;
+    data.set(signature, STEALTH_DIR_SIG_OFF);
+    data.set(xwingPk, STEALTH_DIR_HDR);
+  }
+  return [pda.address, { data, owner: DEFAULT_PROGRAM_ID, lamports: 1n }];
+}

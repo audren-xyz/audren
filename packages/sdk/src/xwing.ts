@@ -16,7 +16,7 @@ import {
   chacha20Poly1305EncryptDetached,
   hkdfSha256,
 } from "./aead.js";
-import { decodeFvk, decodeIvk, encodeFvk, encodeIvk } from "./address.js";
+import { decodeIvk, encodeIvk } from "./address.js";
 import {
   CHANNEL_MEMO_LEN,
   DEFAULT_PROGRAM_ID,
@@ -314,6 +314,9 @@ export class IncomingViewingKey {
  * Capability 2: Watch-Only `FullViewingKey` (`audfvk1…`, `192 B`) — ZERO `spendSk`!
  * Can decrypt ALL incoming X-Wing mails, Contact Channels, `55 B` SelfBackups, AND DeFi swap memos,
  * AND compute nullifiers `nf = H_NF(nk, rho, globalPos)` to tell which notes are spent.
+ *
+ * As text it travels with a proof that `nk` belongs to `ownerPk`: `proveFvk` writes it, `verifyFvk` reads it. Bytes from
+ * somebody else that come without that proof can name a wrong `nk`, under which every spent note looks unspent.
  */
 export class FullViewingKey {
   readonly ownerPk: DigestKb;
@@ -370,16 +373,6 @@ export class FullViewingKey {
     if (!ownerPk || !nk) throw new Error("Non-canonical digest in FullViewingKey");
     const ivk = new IncomingViewingKey(ownerPk, bytes192.subarray(96, 160), bytes192.subarray(160, 192));
     return new FullViewingKey(ownerPk, nk, bytes192.subarray(64, 96), ivk);
-  }
-
-  toBech32(): string {
-    return encodeFvk(this.toBytes());
-  }
-
-  static fromBech32(s: string): FullViewingKey {
-    const raw = decodeFvk(s);
-    if (!raw) throw new Error("Invalid audfvk1 Bech32m FullViewingKey");
-    return FullViewingKey.fromBytes(raw);
   }
 
   computeNullifier(rho: DigestKb, globalPos: number): DigestKb {
@@ -751,17 +744,6 @@ export function sendStealthXwingDeterministic(
   return { rho, cm, mail1166, channel };
 }
 
-export function sendStealthXwingRandom(
-  bobOwnerPk: DigestKb,
-  bobXwingPk: Uint8Array,
-  amount: bigint,
-  assetId: AssetIdKb,
-  invRef?: Uint8Array | string,
-): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel } {
-  const coins64 = crypto.getRandomValues(new Uint8Array(64));
-  return sendStealthXwingDeterministic(bobOwnerPk, bobXwingPk, amount, assetId, coins64, invRef);
-}
-
 export function receiveStealthXwingWithViewKeys(
   ownerPk: DigestKb,
   xwingPk: Uint8Array,
@@ -888,6 +870,29 @@ export interface EphemeralDefiBundle {
   viewTagRef: Uint8Array; // 3 B
   maskDst: Uint8Array; // 16 B
   maskRef: Uint8Array; // 16 B
+  /** Part of the escrow's address. Public once the swap is sent, not before. */
+  escrowSalt: Uint8Array; // 32 B
+  /** Ends an open swap at once (`ixSettleDefiEscrow` mode 2). SECRET until then. */
+  cancelKey: Uint8Array; // 32 B
+  /** `ticketCancelHash(cancelKey)`, stored in the ticket. */
+  cancelHash: Uint8Array; // 32 B
+}
+
+/** Salt of the escrow address of the swap with this nonce. Only the spend key gives it. */
+export function deriveEscrowSalt(spendSk: DigestKb, defiNonce12: Uint8Array): Uint8Array {
+  if (defiNonce12.length !== 12) throw new RangeError("defiNonce must be 12 bytes");
+  return sha256Slices(utf8("AUDR-DEFI-SALT|"), digestToBytes(spendSk), defiNonce12);
+}
+
+/** The key that cancels the swap ticket with this nonce. A viewing key cannot derive it. */
+export function deriveTicketCancelKey(spendSk: DigestKb, defiNonce12: Uint8Array): Uint8Array {
+  if (defiNonce12.length !== 12) throw new RangeError("defiNonce must be 12 bytes");
+  return sha256Slices(utf8("AUDR-DEFI-CANCEL|"), digestToBytes(spendSk), defiNonce12);
+}
+
+export function ticketCancelHash(cancelKey: Uint8Array): Uint8Array {
+  if (cancelKey.length !== 32) throw new RangeError("cancelKey must be 32 bytes");
+  return sha256Slices(utf8("AUDR-TKT-CANCEL|"), cancelKey);
 }
 
 function deriveDefiViewParts(defiViewKey32: Uint8Array, defiNonce12: Uint8Array) {
@@ -915,6 +920,7 @@ export function deriveDefiEphemeral(
   const ephemSk = digestFromSeed("AUDR-DEFI-SK|", skSeed);
   const view = deriveDefiViewParts(defiViewKey32, defiNonce12);
   const ephemPk = hashPk(ephemSk, view.ephemNk);
+  const cancelKey = deriveTicketCancelKey(spendSk, defiNonce12);
   return {
     defiNonce: defiNonce12.slice(),
     ephemSk,
@@ -926,6 +932,9 @@ export function deriveDefiEphemeral(
     maskRef: view.maskRef,
     viewTagDst: view.viewTagDst,
     viewTagRef: view.viewTagRef,
+    escrowSalt: deriveEscrowSalt(spendSk, defiNonce12),
+    cancelKey,
+    cancelHash: ticketCancelHash(cancelKey),
   };
 }
 
@@ -1028,7 +1037,7 @@ export function openDefiDynMemoWatchOnly(
 }
 
 export interface OutgoingContactChannelScope {
-  /** Canonical Solana cluster identifier (e.g. `"mainnet-beta"`, `"devnet"`, `"localnet"`). Required so shared seeds never reuse X-Wing `(key, nonce)` across clusters! */
+  /** Cluster name (`"mainnet-beta"`, `"devnet"`, `"localnet"`). Always write it the same way: recovery needs the same text. */
   cluster: string;
   /** Audren program ID (Base58 or 32 bytes; defaults to canonical `DEFAULT_PROGRAM_ID`). */
   programId?: string | Uint8Array;
@@ -1064,22 +1073,24 @@ function encodeChannelScopeParts(scope: OutgoingContactChannelScope): {
 }
 
 /**
- * Deterministically derive a fresh 64-byte X-Wing encapsulation seed for outgoing Contact Channel recovery
- * (`channelIndex = 0, 1, ...`), strictly scoped to `(programId, cluster, epoch)` so that a
- * ChaCha20-Poly1305 `(key, nonce)` is never reused on another cluster or in another epoch.
+ * The 64 bytes that decide the keys of one first contact. `salt` is 11 random bytes, new for every payment, so two first
+ * contacts never share a key, whatever the sender's device forgot. The sender keeps the salt as the `invRef` of the
+ * payment's change note, where the seed finds it again.
  */
-export function deriveDeterministicContactChannelCoins(
+export function deriveFirstContactCoins(
   senderSeed32: Uint8Array,
   recipientOwnerPk32: Uint8Array,
   recipientXwingPk: Uint8Array,
-  channelIndex: number,
+  salt: Uint8Array,
   scope: OutgoingContactChannelScope,
 ): Uint8Array {
-  const ep = u32le(channelIndex);
+  if (senderSeed32.length !== 32) throw new RangeError("senderSeed must be exactly 32 bytes");
+  if (recipientXwingPk.length !== XWING_PK_LEN) throw new RangeError(`Expected ${XWING_PK_LEN}-byte X-Wing public key`);
+  if (salt.length !== INV_REF_LEN) throw new RangeError(`salt must be ${INV_REF_LEN} bytes`);
   const { pidBytes, clLenBuf, clBytes, epBuf } = encodeChannelScopeParts(scope);
   const half = (domain: string): Uint8Array =>
-    sha256Slices(utf8(domain), pidBytes, clLenBuf, clBytes, epBuf, senderSeed32, recipientOwnerPk32, recipientXwingPk, ep);
-  return concatBytes(half("AUDR-CHAN-COINS0-V2|"), half("AUDR-CHAN-COINS1-V2|"));
+    sha256Slices(utf8(domain), pidBytes, clLenBuf, clBytes, epBuf, senderSeed32, recipientOwnerPk32, recipientXwingPk, salt);
+  return concatBytes(half("AUDR-CHAN-COINS0-V3|"), half("AUDR-CHAN-COINS1-V3|"));
 }
 
 /**
@@ -1095,7 +1106,8 @@ export interface ContactChannelRepeatPayment {
 }
 
 export interface RecoveredOutgoingContactChannel {
-  channelIndex: number;
+  /** The salt this channel was opened with. */
+  salt: Uint8Array;
   /** The channel at `nextRotEpoch`, ready for the next payment. */
   channel: ContactChannel;
   /** The channel as its first message set it up, before any rotation. */
@@ -1161,15 +1173,8 @@ function defaultScanReaches(used: Iterable<number>, next: number): boolean {
 export const DEFAULT_MAX_CHANNEL_CHECKS = 1 << 23;
 
 /**
- * How many first contacts one sender can make with one recipient (per program, cluster and epoch).
- * Sending picks its index from this range and recovery looks at every index in it: indices are skipped
- * whenever a first contact did not land, so a run of missing ones never means that no later one exists.
- */
-export const CONTACT_CHANNEL_INDICES = 64;
-
-/**
  * Finds every mail that starts with a given X-Wing ciphertext, in ledger order. The mails are indexed once: anyone can
- * add mails to the pool, and both callers look up 64 ciphertexts.
+ * add mails to the pool, and recovery looks up one ciphertext per change note.
  */
 function mailsByCiphertext<M extends { mail: Uint8Array }>(mails: readonly M[]): (ct: Uint8Array) => M[] {
   const byPrefix = new Map<string, M[]>();
@@ -1185,16 +1190,18 @@ function mailsByCiphertext<M extends { mail: Uint8Array }>(mails: readonly M[]):
 }
 
 /**
- * Recover an outgoing seed-derived Contact Channel to a recipient purely from
- * `(senderSeed32, recipientOwnerPk, recipientXwingPk, scope)` and an on-chain `AudrenLedgerState`
- * (ZERO localStorage, ZERO public sender-recipient linkage!).
+ * Finds the contact channels this wallet opened to a recipient, from its seed and the ledger alone. Nothing on chain links
+ * the two for anybody else.
  *
- * Goes through the channel indices from the highest to the lowest. For each one it looks at EVERY mail that carries
- * the index's X-Wing ciphertext, in ledger order, and takes the first that decrypts to a note whose commitment is the
- * leaf the mail points at. A ciphertext is public before it lands and a deposit can carry any mail bytes, so somebody
- * may have placed a copy ahead of the real one; a copy next to another note does not open, and says nothing. An index
- * with no mail that opens has no channel the recipient could know. The highest index that has one is the channel to pay
- * on, and the lower ones are its `earlierChannels`.
+ * `salts` are the `invRef`s of the sender's own change notes: `wallet.recoverFromLedger(ledger).notes.map((n) => n.invRef)`.
+ * A payment without change left no salt on chain, so add the ones from a wallet backup. Salts of other payments are
+ * tried too and find nothing. `null` means that no first contact was found.
+ *
+ * For each salt it looks at EVERY mail that carries the salt's X-Wing ciphertext, in ledger order, and takes the first
+ * that decrypts to a note whose commitment is the leaf the mail points at. A ciphertext is public before it lands and a
+ * deposit can carry any mail bytes, so somebody may have placed a copy ahead of the real one; a copy next to another note
+ * does not open, and says nothing. The channel whose first message landed last is the one to pay on, and the others are
+ * its `earlierChannels`.
  *
  * Then, newest channel first, scans the `55 B` repeat `CompactMemoPage` payments from the base channel epoch (never skipping out-of-order
  * lower-epoch memos!) to `maxRotations` (default 128) past the last one found, and returns the channel fast-forwarded to
@@ -1214,6 +1221,7 @@ export function recoverOutgoingContactChannel(
     memos: ReadonlyArray<{ globalPos: number; flags: number; viewTag: Uint8Array; payload: Uint8Array }>;
   },
   opts: {
+    salts: Iterable<Uint8Array>;
     cluster: string;
     programId?: string | Uint8Array;
     epoch?: number;
@@ -1224,40 +1232,36 @@ export function recoverOutgoingContactChannel(
     newestOnly?: boolean;
   },
 ): RecoveredOutgoingContactChannel | null {
-  if (senderSeed32.length !== 32) throw new RangeError("senderSeed must be exactly 32 bytes");
-  if (recipientXwingPk.length !== XWING_PK_LEN) throw new RangeError(`Expected ${XWING_PK_LEN}-byte X-Wing public key`);
   const scope: OutgoingContactChannelScope = {
     cluster: opts.cluster,
     programId: opts.programId,
     epoch: opts.epoch ?? ledger.epoch ?? 0,
   };
-  encodeChannelScopeParts(scope);
   const maxRot = Math.max(1, opts.maxRotations ?? 128);
   const ownerBytes = digestToBytes(recipientOwnerPk);
 
   const mailsWith = mailsByCiphertext(ledger.mails);
+  const salts = new Map([...opts.salts].filter((s) => s.some((b) => b !== 0)).map((s) => [bytesToHex(s), s] as const));
+  const firstContacts: { salt: Uint8Array; globalPos: number; note: DecryptedNote; baseChannel: ContactChannel }[] = [];
+  for (const salt of salts.values()) {
+    const coins64 = deriveFirstContactCoins(senderSeed32, ownerBytes, recipientXwingPk, salt, scope);
+    const { sharedSecret: ssXwing, ciphertext: ctXwing } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
+    for (const { globalPos, mail } of mailsWith(ctXwing)) {
+      if (globalPos >= ledger.leaves.length) continue;
+      const note = openXwingMailWithSecret(ssXwing, recipientOwnerPk, recipientXwingPk, mail, ledger.leaves[globalPos]);
+      if (!note) continue;
+      const baseChannel = ContactChannel.fromXwingSharedSecret(recipientOwnerPk, ssXwing, ctXwing);
+      firstContacts.push({ salt: salt.slice(), globalPos, note, baseChannel });
+      break;
+    }
+  }
+  firstContacts.sort((a, b) => b.globalPos - a.globalPos);
+
   // Every CONTACT_CH memo is checked from `baseChannel` (rotEpoch = 0) so out-of-order lower-epoch memos are never missed!
   const candidates = ledger.memos.filter((m) => m.flags === MEMO_FLAG.CONTACT_CH && m.globalPos < ledger.leaves.length);
   let checksLeft = opts.maxChannelChecks ?? DEFAULT_MAX_CHANNEL_CHECKS;
   const channels: RecoveredOutgoingContactChannel["earlierChannels"] = [];
-  for (let channelIndex = CONTACT_CHANNEL_INDICES - 1; channelIndex >= 0; channelIndex--) {
-    const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, channelIndex, scope);
-    const { sharedSecret: ssXwing, ciphertext: ctXwing } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
-    const openFirstContact = (m: { globalPos: number; mail: Uint8Array }): DecryptedNote | null =>
-      m.globalPos < ledger.leaves.length
-        ? openXwingMailWithSecret(ssXwing, recipientOwnerPk, recipientXwingPk, m.mail, ledger.leaves[m.globalPos])
-        : null;
-    let firstContact: { globalPos: number; note: DecryptedNote } | null = null;
-    for (const m of mailsWith(ctXwing)) {
-      const note = openFirstContact(m);
-      if (note) {
-        firstContact = { globalPos: m.globalPos, note };
-        break;
-      }
-    }
-    if (!firstContact) continue;
-    const baseChannel = ContactChannel.fromXwingSharedSecret(recipientOwnerPk, ssXwing, ctXwing);
-
+  for (const { salt, globalPos, note: firstContactNote, baseChannel } of firstContacts) {
     const repeats = new Map<number, { rotEpoch: number; note: DecryptedNote }>();
     const probe = baseChannel.clone();
     let complete = true;
@@ -1287,11 +1291,11 @@ export function recoverOutgoingContactChannel(
     const targetRot = maxUsedEpoch >= 0 ? maxUsedEpoch + 1 : 0;
     while (readyChannel.rotEpoch < targetRot) readyChannel.rotate();
     channels.push({
-      channelIndex,
+      salt,
       channel: readyChannel,
       baseChannel,
-      firstContactGlobalPos: firstContact.globalPos,
-      firstContactNote: firstContact.note,
+      firstContactGlobalPos: globalPos,
+      firstContactNote,
       repeatPayments,
       nextRotEpoch: readyChannel.rotEpoch,
       recipientCanFollow: defaultScanReaches(repeatPayments.map((p) => p.rotEpoch), readyChannel.rotEpoch),
@@ -1304,86 +1308,27 @@ export function recoverOutgoingContactChannel(
 }
 
 /**
- * Send a seed-recoverable first-contact Hybrid X-Wing stealth mail (`1,166 B`), strictly scoped to
- * `(programId, cluster, epoch)`.
+ * Pays somebody for the first time: a hybrid X-Wing mail (`1,166 B`) that also opens a contact channel for later payments.
  *
- * Nonce-reuse hygiene: callers MUST pass a fresh verified `ledger` AND persist `channelIndex + 1` in
- * durable local state BEFORE broadcasting, then pass it back as `minChannelIndex`, so an in-flight,
- * timed-out or hidden transaction can never lead to `(aeadKey, nonce)` being reused with a different
- * plaintext. The floor is per (sender seed, recipient, program, cluster, epoch): keep one per recipient.
- * Without a floor, two sends to one recipient built before the first is visible on chain pick the same index.
+ * Every call draws a new `salt`, so no key is ever used for two payments. Store it as the `invRef` of this payment's change
+ * note (`sealSelfBackupRandom(..., salt)`). Then the wallet seed alone finds the channel again
+ * (`recoverOutgoingContactChannel`). When the payment leaves no change, only your own backup of `salt` or `channel` does.
  */
-export function sendStealthXwingSeedRecoverable(
-  senderSeed32: Uint8Array,
-  recipientOwnerPk: DigestKb,
-  recipientXwingPk: Uint8Array,
-  amount: bigint,
-  assetId: AssetIdKb,
-  ledger: { epoch?: number; mails: ReadonlyArray<{ mail: Uint8Array }> },
-  opts: {
-    cluster: string;
-    programId?: string | Uint8Array;
-    epoch?: number;
-    invRef?: Uint8Array | string;
-    channelIndex?: number;
-    /**
-     * One past the highest channel index this sender has ever used, from the sender's own durable
-     * record. While `PoolConfig` authenticates covered ciphertext prefixes via rolling SHA-256,
-     * mutable active pages, uncovered records, and unanchored or stale ledger sources can still omit
-     * an in-flight or recent first contact; with this floor a hidden or pending mail can never cause
-     * an index (and its key and nonce) to be reused.
-     */
-    minChannelIndex?: number;
-  },
-): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel; channelIndex: number } {
-  if (senderSeed32.length !== 32) throw new RangeError("senderSeed must be exactly 32 bytes");
-  if (recipientXwingPk.length !== XWING_PK_LEN) throw new RangeError(`Expected ${XWING_PK_LEN}-byte X-Wing public key`);
-  const scope: OutgoingContactChannelScope = {
-    cluster: opts.cluster,
-    programId: opts.programId,
-    epoch: opts.epoch ?? ledger.epoch ?? 0,
-  };
-  encodeChannelScopeParts(scope);
-  const ownerBytes = digestToBytes(recipientOwnerPk);
-
-  // Any copy counts here, whoever put it on chain: an index whose ciphertext was seen once must not be used again.
-  const mailsWith = mailsByCiphertext(ledger.mails);
-  const isCtOnChain = (ct: Uint8Array): boolean => mailsWith(ct).length > 0;
-
-  const floor = opts.minChannelIndex ?? 0;
-  if (!Number.isInteger(floor) || floor < 0) throw new RangeError("minChannelIndex must be a non-negative integer");
-
-  // One past the highest index seen on chain, and never below the caller's floor. Gaps below it are
-  // never filled, by either path: a gap may be a first contact the ledger source is hiding.
-  let next = floor;
-  for (let idx = CONTACT_CHANNEL_INDICES - 1; idx >= next; idx--) {
-    const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, idx, scope);
-    const { ciphertext: ct } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
-    if (isCtOnChain(ct)) {
-      next = idx + 1;
-      break;
-    }
-  }
-
-  if (opts.channelIndex !== undefined) {
-    const idx = opts.channelIndex;
-    if (!Number.isInteger(idx) || idx < 0 || idx >= CONTACT_CHANNEL_INDICES) {
-      throw new RangeError(`channelIndex must be an integer in 0..${CONTACT_CHANNEL_INDICES - 1}`);
-    }
-    if (idx < next) {
-      throw new Error(
-        `Outgoing contact channelIndex ${idx} is below ${next}, the first index that is neither on-chain nor under minChannelIndex: it may already have been used. Use ${next} or higher to prevent AEAD nonce reuse.`,
-      );
-    }
-    const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, idx, scope);
-    const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);
-    return { ...built, channelIndex: idx };
-  }
-
-  if (next >= CONTACT_CHANNEL_INDICES) {
-    throw new Error(`No unused outgoing contact channelIndex found within 0..${CONTACT_CHANNEL_INDICES - 1}`);
-  }
-  const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, next, scope);
-  const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);
-  return { ...built, channelIndex: next };
+export function sendFirstContact(params: {
+  senderSeed: Uint8Array;
+  /** The verified receiving keys of the recipient (`lookupReceivingKeys`). */
+  recipient: { ownerPk: DigestKb; xwingPk: Uint8Array };
+  amount: bigint;
+  assetId: AssetIdKb;
+  /** Cluster name, as recovery will be told it. */
+  cluster: string;
+  programId?: string | Uint8Array;
+  epoch?: number;
+  /** Reference the recipient sees with the payment. */
+  invRef?: Uint8Array | string;
+}): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel; salt: Uint8Array } {
+  const { ownerPk, xwingPk } = params.recipient;
+  const salt = crypto.getRandomValues(new Uint8Array(INV_REF_LEN));
+  const coins64 = deriveFirstContactCoins(params.senderSeed, digestToBytes(ownerPk), xwingPk, salt, params);
+  return { ...sendStealthXwingDeterministic(ownerPk, xwingPk, params.amount, params.assetId, coins64, params.invRef), salt };
 }

@@ -3,17 +3,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { ed25519 } from "@noble/curves/ed25519.js";
 
 import * as sdk from "../dist/index.js";
 import { AudrenWasmProver, serializeMode3VerifyWire, serializeSpendPublicWire } from "../dist/prover-entry.js";
-import { buildMockLedgerAccounts, mockAssetVault, mockAssetVaults } from "./mock-ledger.mjs";
+import { buildMockLedgerAccounts, mockAsset, mockAssetVault, mockAssetVaults } from "./mock-ledger.mjs";
 
 const {
-  AudrenWallet, DEFAULT_MAX_SNAPSHOT_AGE_SLOTS, DEFAULT_PROGRAM_ID, DEFI_TICKET_SIZE, FullViewingKey, IncomingViewingKey, ImtClient, KEM_MODE_XWING, MAGIC, MEMO_FLAG,
+  AudrenWallet, DEFAULT_MAX_SNAPSHOT_AGE_SLOTS, DEFAULT_PROGRAM_ID, DEFI_TICKET_SIZE, IMT_SHARDS, IncomingViewingKey, ImtClient, KEM_MODE_XWING, MAGIC, MEMO_FLAG,
   MAX_PERMISSION_PURPOSE_BYTES, PermissionProofVerifier, RedundantForestClient, SPL_TOKEN_PROGRAM_ID, STEALTH_DIR_HDR, STEALTH_DIR_SIZE, SUITE_1IN_UNION, SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, USDC_MINT, USDT_MINT_MAINNET, WSOL_MINT, WalletPermissionController, base58Encode, bytesToHex,
   computeForestSnapshotHash, createPaymentReceipt, createSelectiveDisclosureBundle, defiTicketPda, deriveAssetId, digestToBytes,
-  discoverOpenDefiEscrows, fetchFinalizedPoolSnapshot, hashNullifier, imtShardPda, maspPoolPda, pubkeyBytes, recoverWalletPortfolio, sealSelfBackupDeterministic, stealthDirPda, utf8,
+  discoverOpenDefiEscrows, fetchFinalizedPoolSnapshot, hashNullifier, imtShardOf, imtShardPda, maspPoolPda, proveFvk, pubkeyBytes, recoverWalletPortfolio, sealSelfBackupDeterministic, stealthDirPda, utf8,
   verifyAudrenDisclosure, verifyMode3ThresholdProof, verifyPaymentReceipt, verifyPaymentReceiptOnChain, verifySelectiveDisclosureBundle,
   verifySelectiveDisclosureBundleOnChain,
 } = sdk;
@@ -21,12 +22,15 @@ const {
 const prover = await AudrenWasmProver.fromModule(await WebAssembly.compile(fs.readFileSync(new URL("../wasm/audren_prover.wasm", import.meta.url))));
 const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x41));
 const mallory = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x4d));
-const solanaOwner = base58Encode(new Uint8Array(32).fill(0x42));
+const solanaSecret = new Uint8Array(32).fill(0x42);
+const solanaOwner = base58Encode(ed25519.getPublicKey(solanaSecret));
+/** The registry's token as an asset, with the id its notes carry. */
+const idOf = (mint) => deriveAssetId(mint, mockAsset(mint).decimals);
 const worthlessMint = base58Encode(new Uint8Array(32).fill(0x66));
 
 /** Notes `alice` holds at positions 0, 1, …, each `[mint, amount]`, on a small honest chain. */
 function chainWith(notes, { spent = [], vaults = notes.map(([mint]) => mockAssetVault(mint)), extra = [] } = {}) {
-  const sealed = notes.map(([mint, amount], i) => sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, amount, deriveAssetId(mint), new Uint8Array(12).fill(i + 1)));
+  const sealed = notes.map(([mint, amount], i) => sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, amount, idOf(mint), new Uint8Array(12).fill(i + 1)));
   const nullifiers = sealed.map((s, i) => digestToBytes(hashNullifier(alice.nk, s.rho, i)));
   const { accounts } = buildMockLedgerAccounts({
     leaves: sealed.map((s) => s.cm),
@@ -42,24 +46,32 @@ function chainWith(notes, { spent = [], vaults = notes.map(([mint]) => mockAsset
     getProgramAccounts: async () => (calls.push(["gpa"]), []),
     getSlot: async () => 100,
   };
-  const receipts = notes.map(([mint, amount], i) => createPaymentReceipt({ globalPos: i, mint, amount, ownerPk: alice.ownerPk, rho: sealed[i].rho }));
+  const receipts = notes.map(([mint, amount], i) => createPaymentReceipt({ globalPos: i, asset: mockAsset(mint), amount, ownerPk: alice.ownerPk, rho: sealed[i].rho }));
   return { rpc, sealed, nullifiers, receipts, accounts };
 }
 
+/** The directory entry of `solanaOwner` for these keys, signed by that wallet. */
 function directoryEntry(ownerPk, xwingPk) {
   const data = new Uint8Array(STEALTH_DIR_SIZE);
   data.set(utf8(MAGIC.DIR), 0);
   data.set(pubkeyBytes(solanaOwner), 8);
   data.set(digestToBytes(ownerPk), 40);
   data[72] = KEM_MODE_XWING;
+  data.set(ed25519.sign(utf8(sdk.directoryText({ owner: solanaOwner, ownerPk, xwingPk, cluster: "mainnet-beta" })), solanaSecret), sdk.STEALTH_DIR_SIG_OFF);
   data.set(xwingPk, STEALTH_DIR_HDR);
   return [stealthDirPda(DEFAULT_PROGRAM_ID, solanaOwner).address, { data, owner: DEFAULT_PROGRAM_ID, lamports: 1n }];
 }
 
+const aliceFvk = await proveFvk(prover, alice.identity);
+const malloryFvk = await proveFvk(prover, mallory.identity);
 const USDT = USDT_MINT_MAINNET;
+/**
+ * What an RPC would have to answer to pass USDT notes off as another token, or the other way round: a vault at the address of
+ * the notes' id that holds another mint. Its fields do not hash to that id, so it is no vault at all.
+ */
 const counterfeitVault = () => mockAssetVault(USDT, { heldMint: worthlessMint });
 
-test("a payment in a worthless mint that shares USDT's asset id is not verified as USDT", async () => {
+test("a payment is not verified as USDT when the vault of its asset id does not hold USDT", async () => {
   const { rpc, receipts, sealed } = chainWith([[USDT, 5_000_000n]], { vaults: [counterfeitVault()] });
   const bundle = createSelectiveDisclosureBundle({ label: "invoice", receipts });
   for (const res of [
@@ -69,7 +81,7 @@ test("a payment in a worthless mint that shares USDT's asset id is not verified 
     await verifyAudrenDisclosure(JSON.stringify(bundle), rpc),
   ]) {
     assert.equal(res.ok, false);
-    assert.match(res.reason, new RegExp(`holds mint ${worthlessMint}, not ${USDT}`));
+    assert.match(res.reason, new RegExp(`${USDT} .*not confirmed: no AssetVault`));
     assert.notEqual(res.verifiedToken, true);
   }
 
@@ -82,8 +94,12 @@ test("a payment in a worthless mint that shares USDT's asset id is not verified 
   const ledger = { epoch: 0, leaves: [sealed[0].cm] };
   assert.match(verifyPaymentReceipt(receipts[0], anchor).reason ?? "", /readAssetVaults/);
   assert.match(verifySelectiveDisclosureBundle(bundle, { ledger }).reason ?? "", /readAssetVaults/);
-  const counterfeit = [sdk.parseAssetVault(counterfeitVault()[1].data)];
+  assert.throws(() => sdk.parseAssetVault(counterfeitVault()[1].data), /not the asset it claims to hold/);
+  const counterfeit = mockAssetVaults(USDT).map((v) => ({ ...v, mintKey: worthlessMint }));
   assert.equal(verifyPaymentReceipt(receipts[0], { ...anchor, assetVaults: counterfeit }).ok, false);
+  // The decimals are part of the commitment: a receipt that claims others describes another note.
+  const inflated = verifyPaymentReceipt({ ...receipts[0], decimals: 0 }, { ...anchor, assetVaults: mockAssetVaults(USDT) });
+  assert.equal(inflated.ok, false);
   assert.equal(verifyPaymentReceipt(receipts[0], { ...anchor, assetVaults: mockAssetVaults(USDT) }).ok, true);
   assert.equal(verifySelectiveDisclosureBundle(bundle, { ledger, assetVaults: mockAssetVaults(USDT) }).ok, true);
   assert.equal(verifyPaymentReceipt(receipts[0], { ...anchor, assetVaults: mockAssetVaults(USDT).map((v) => ({ ...v, epoch: 1 })) }).ok, false, "the vault of another epoch");
@@ -99,12 +115,12 @@ test("portfolio: a balance is named after the mint in its vault, and reading the
   const { vault, warnings } = await recoverWalletPortfolio(alice, fake.rpc);
   const byId = new Map(vault.balancesByAsset.map((b) => [b.assetIdHex, b]));
   const usdt = byId.get(fake.receipts[0].assetIdHex);
-  assert.deepEqual([usdt.mint, usdt.symbol, usdt.totalAtomic], [worthlessMint, undefined, 5_000_000n]);
+  assert.deepEqual([usdt.mint, usdt.symbol, usdt.decimals, usdt.totalAtomic], [undefined, undefined, undefined, 5_000_000n]);
   assert.deepEqual([byId.get(fake.receipts[1].assetIdHex).mint, byId.get(fake.receipts[1].assetIdHex).symbol], [USDC_MINT, "USDC"]);
-  assert.ok(warnings.some((w) => w.includes(USDT) && w.includes(worthlessMint)), warnings.join("\n"));
+  assert.ok(!warnings.join("\n").includes(worthlessMint), "the made-up mint is not repeated to the user");
 
   // A viewing key's balances go through the same check.
-  const viewed = await verifyAudrenDisclosure(alice.exportFvk().toBech32(), fake.rpc);
+  const viewed = await verifyAudrenDisclosure(aliceFvk, fake.rpc, { prover });
   assert.equal(viewed.balancesByAsset.find((b) => b.assetIdHex === usdt.assetIdHex).symbol, undefined);
 
   const vaultReads = ({ rpc }) => rpc.calls.filter((keys) => keys.includes(mockAssetVault(USDC_MINT)[0]));
@@ -126,7 +142,7 @@ test("portfolio: a balance is named after the mint in its vault, and reading the
   assert.ok(unnamed.warnings.some((w) => /could not be confirmed \(503  from the node\).*funds are safe/.test(w)), unnamed.warnings.join("\n"));
 });
 
-test("a registry token keeps the registry's decimals and loses its verified mark when the RPC reports others", async () => {
+test("an amount is scaled with the decimals in the note's own asset id, whatever the RPC says about the mint", async () => {
   const mintAccount = (decimals, owner = SPL_TOKEN_PROGRAM_ID) => {
     const data = new Uint8Array(82);
     data[44] = decimals;
@@ -136,19 +152,18 @@ test("a registry token keeps the registry's decimals and loses its verified mark
   const check = async (extra) => {
     const { rpc, receipts } = chainWith([[USDC_MINT, 5_000_000_000n]], { extra });
     const res = await verifyPaymentReceiptOnChain(receipts[0], rpc);
-    return [res.ok, res.formattedAmount, res.verifiedToken, Boolean(res.metadataWarning)];
+    return [res.ok, res.formattedAmount, res.verifiedToken];
   };
-  assert.deepEqual(await check([mintAccount(6)]), [true, "5000", true, false]);
-  assert.deepEqual(await check([]), [true, "5000", true, false]);
-  assert.deepEqual(await check([mintAccount(9)]), [true, "5000", false, true]);
-  assert.deepEqual(await check([mintAccount(6, TOKEN_2022_PROGRAM_ID)]), [true, "5000", false, true]);
+  for (const extra of [[], [mintAccount(6)], [mintAccount(9)], [mintAccount(6, TOKEN_2022_PROGRAM_ID)]]) {
+    assert.deepEqual(await check(extra), [true, "5000", true]);
+  }
 });
 
 test("a viewing key is compared with the expected recipient, and never stands in for an expected payment", async () => {
   const { rpc } = chainWith([[USDC_MINT, 5n]], { extra: [directoryEntry(alice.ownerPk, alice.xwingPk)] });
-  const door = (key, opts) => verifyAudrenDisclosure(key.toBech32(), rpc, opts);
-  for (const key of [mallory.exportIvk(), mallory.exportFvk()]) {
-    for (const expectedRecipientAddress of [alice.fullAddress(), alice.compactAddress(pubkeyBytes(solanaOwner)), solanaOwner, bytesToHex(digestToBytes(alice.ownerPk))]) {
+  const door = (key, opts) => verifyAudrenDisclosure(key, rpc, { prover, ...opts });
+  for (const key of [mallory.ivkBech32(), malloryFvk]) {
+    for (const expectedRecipientAddress of [alice.fullAddress(), alice.compactAddress(solanaOwner), solanaOwner, bytesToHex(digestToBytes(alice.ownerPk))]) {
       const res = await door(key, { expectedRecipientAddress });
       assert.deepEqual([res.kind, res.ok, res.recipientChecked, res.recipientMatches], ["viewing_key", false, true, false]);
       assert.match(res.reason, /another vault/);
@@ -158,53 +173,41 @@ test("a viewing key is compared with the expected recipient, and never stands in
   // Alice's public owner key next to the presenter's own encryption key.
   const m = mallory.exportIvk();
   const grafted = new IncomingViewingKey(alice.ownerPk, m.kem768Seed, m.x25519Sk);
-  for (const expectedRecipientAddress of [alice.fullAddress(), alice.compactAddress(pubkeyBytes(solanaOwner)), solanaOwner]) {
-    const res = await door(grafted, { expectedRecipientAddress });
+  for (const expectedRecipientAddress of [alice.fullAddress(), alice.compactAddress(solanaOwner), solanaOwner]) {
+    const res = await door(grafted.toBech32(), { expectedRecipientAddress });
     assert.equal(res.ok, false);
     assert.match(res.reason, /another encryption key/);
   }
-  for (const expectedRecipientAddress of [alice.fullAddress(), alice.compactAddress(pubkeyBytes(solanaOwner)), solanaOwner, bytesToHex(digestToBytes(alice.ownerPk))]) {
-    const res = await door(alice.exportIvk(), { expectedRecipientAddress });
+  for (const expectedRecipientAddress of [alice.fullAddress(), alice.compactAddress(solanaOwner), solanaOwner, bytesToHex(digestToBytes(alice.ownerPk))]) {
+    const res = await door(alice.ivkBech32(), { expectedRecipientAddress });
     assert.deepEqual([res.ok, res.recipientChecked, res.recipientMatches], [true, true, true]);
   }
-  const unchecked = await door(alice.exportIvk());
+  const unchecked = await door(alice.ivkBech32());
   assert.deepEqual([unchecked.ok, unchecked.recipientChecked, unchecked.recipientMatches], [true, false, undefined]);
 
   for (const expected of [{ expectedMint: USDC_MINT }, { expectedMinAmount: 1n }, { expectedMint: USDC_MINT, expectedRecipientAddress: alice.fullAddress() }]) {
-    const res = await door(alice.exportIvk(), expected);
+    const res = await door(alice.ivkBech32(), expected);
     assert.equal(res.ok, false);
     assert.match(res.reason, /does not prove that the expected token or amount was paid/);
   }
 });
 
-test("a full viewing key with a changed nullifier key: the unspent balance is marked as the holder's claim", async () => {
-  const { rpc } = chainWith([[USDC_MINT, 5n], [USDC_MINT, 6n]], { spent: [0, 1] });
-  const real = alice.exportFvk();
-  const honest = await verifyAudrenDisclosure(real.toBech32(), rpc);
-  assert.deepEqual([honest.notes.length, honest.unspentNotes.length], [2, 0]);
-  const forged = new FullViewingKey(real.ownerPk, mallory.nk, real.selfBackupKey, real.ivk);
-  const shown = await verifyAudrenDisclosure(forged.toBech32(), rpc);
-  assert.equal(shown.unspentNotes.length, 2, "nothing in the key or on chain gives the change away");
-  for (const res of [honest, shown]) {
-    assert.equal(res.spentStatusTrust, "holder_claimed");
-    assert.ok(res.warnings.some((w) => /only what the key holder claims/.test(w)));
-  }
-  const incoming = await verifyAudrenDisclosure(alice.exportIvk().toBech32(), rpc);
-  assert.equal(incoming.spentStatusTrust, undefined);
-});
-
-test("StealthDir: an entry with the wallet's owner key and somebody else's encryption key is reported, without an address to share", async () => {
-  const check = async (entry) => {
-    const { rpc } = chainWith([[USDC_MINT, 5n]], { extra: [entry] });
-    return recoverWalletPortfolio(alice, rpc, { ownerPubkey: solanaOwner, includeCards: false });
-  };
-  const hijacked = await check(directoryEntry(alice.ownerPk, mallory.xwingPk));
-  const { status, registered, mismatch, compactAddress } = hijacked.stealthDir;
-  assert.deepEqual([status, registered, mismatch, compactAddress], ["mismatched", false, "encryption_key", undefined]);
-  assert.ok(hijacked.warnings.some((w) => /encryption key/.test(w) && /Do not share/.test(w)));
-  assert.equal((await check(directoryEntry(mallory.ownerPk, mallory.xwingPk))).stealthDir.mismatch, "owner_key");
-  const own = await check(directoryEntry(alice.ownerPk, alice.xwingPk));
-  assert.deepEqual([own.stealthDir.status, own.stealthDir.registered], ["matched", true]);
+test("a full viewing key shows what is spent, and only after its proof was checked", async () => {
+  const { rpc } = chainWith([[USDC_MINT, 5n], [USDC_MINT, 6n]], { spent: [0] });
+  const shown = await verifyAudrenDisclosure(aliceFvk, rpc, { prover });
+  assert.deepEqual([shown.ok, shown.notes.length, shown.unspentNotes.map((n) => n.amount)], [true, 2, [6n]]);
+  assert.equal(shown.spentStatusAvailable, true);
+  const incoming = await verifyAudrenDisclosure(alice.ivkBech32(), rpc);
+  assert.deepEqual([incoming.ok, incoming.spentStatusAvailable], [true, false]);
+  // Without a prover, and with a key whose nk is another vault's, nothing is shown.
+  const without = await verifyAudrenDisclosure(aliceFvk, rpc);
+  assert.deepEqual([without.ok, without.notes], [false, []]);
+  assert.match(without.reason, /prover/);
+  const { proof } = sdk.decodeFvk(aliceFvk);
+  const forged = sdk.encodeFvk(new sdk.FullViewingKey(alice.ownerPk, mallory.nk, alice.selfBackupKey, alice.ivk).toBytes(), proof);
+  const refused = await verifyAudrenDisclosure(forged, rpc, { prover });
+  assert.deepEqual([refused.ok, refused.notes, refused.balancesByAsset], [false, [], []]);
+  assert.match(refused.reason, /does not belong to the vault/);
 });
 
 test("DeFi ticket discovery sends the RPC the same requests whether or not a ticket is this wallet's", async () => {
@@ -232,8 +235,11 @@ test("DeFi ticket discovery sends the RPC the same requests whether or not a tic
   const empty = await run([]);
   assert.deepEqual([own.found.length, stranger.found.length, empty.found.length], [1, 0, 0]);
   assert.equal(own.found[0].srcMint, USDC_MINT);
-  byKey.set(...mockAssetVault(USDC_MINT, { decimals: 0 }));
-  assert.equal((await run([nf])).found[0].srcDecimals, 6, "a registry token keeps the registry's decimals");
+  const wrong = { ...vaults[0][1], data: vaults[0][1].data.slice() };
+  wrong.data[21] = 0;
+  byKey.set(vaults[0][0], wrong);
+  const shown = (await run([nf])).found[0];
+  assert.deepEqual([shown.srcMint, shown.srcDecimals], [undefined, undefined], "a vault with other decimals is no vault");
   byKey.set(...vaults[0]);
   assert.ok(own.calls.some(([name]) => name === "getMultipleAccounts"));
   assert.deepEqual(stranger.calls, own.calls);
@@ -241,20 +247,20 @@ test("DeFi ticket discovery sends the RPC the same requests whether or not a tic
 });
 
 /** A holdings proof over one small unspent note and one large spent note, and everything a verifier would check it with. */
-function spentHoldings() {
-  const assetId = deriveAssetId(USDC_MINT);
+function spentHoldings({ pending = false } = {}) {
+  const assetId = idOf(USDC_MINT);
   const { sealed, nullifiers } = chainWith([[USDC_MINT, 1n], [USDC_MINT, 100n]]);
   const forest = new RedundantForestClient();
   for (const s of sealed) forest.append(s.cm);
   const imt = new ImtClient();
-  imt.insert(nullifiers[1]);
-  const shardIds = [...new Set(nullifiers.map((nf) => nf[0]))];
+  const spentShard = imtShardOf(nullifiers[1]);
+  imt.shards[spentShard] = sdk.ImtShardClient.fromNullifiers([nullifiers[1]], pending ? 0 : 1);
   const roots = forest.forestRoots();
   const bp = forest.forestBasePos();
-  const terms = { programId: DEFAULT_PROGRAM_ID, mint: USDC_MINT, minThreshold: 100n, verifierId: new Uint8Array(32).fill(1), challenge: new Uint8Array(32).fill(2) };
+  const terms = { programId: DEFAULT_PROGRAM_ID, asset: mockAsset(USDC_MINT), minThreshold: 100n, verifierId: new Uint8Array(32).fill(1), challenge: new Uint8Array(32).fill(2) };
   const snapshot = {
     slot: 5n, epoch: 0, forestSeq: 2, forestHash: computeForestSnapshotHash(roots, bp),
-    imtShards: shardIds.map((s) => ({ shardId: s, nextIdx: imt.shards[s].nextIdx(), root: imt.shards[s].root() })),
+    imtShards: imt.snapshotFor(nullifiers),
   };
   const input = (i, amount) => forest.witnessFor(alice.spendSk, alice.nk, sealed[i].rho, amount, assetId, i);
   const prove = (suiteId, in1, in2) =>
@@ -263,10 +269,10 @@ function spentHoldings() {
     suiteId, programId: DEFAULT_PROGRAM_ID, epoch: 0, expiresAtSlot: 50n, verifierId: terms.verifierId, scopeId: 1, proofBytes: proved.proofBytes,
     nf1: proved.nf1, cmSurplus: proved.remCm, threshold: 100n, assetId, challenge: terms.challenge, ...fields,
   });
-  const nonMembership = (nf) => ({ shardId: nf[0], nextIdx: imt.shards[nf[0]].nextIdx(), witnessBytes: imt.buildWitness(nf) });
+  const nonMembership = (nf) => ({ shardId: imtShardOf(nf), nextIdx: imt.shardFor(nf).nextIdx(), witnessBytes: imt.buildWitness(nf) });
   const verify = (proof, assetVaults = mockAssetVaults(USDC_MINT)) =>
     verifyMode3ThresholdProof({ prover, proof, forestRoots: roots, forestBasePos: bp, snapshot, currentSlot: 6n, assetVaults, expected: terms });
-  return { input, prove, present, nonMembership, verify, nullifiers };
+  return { input, prove, present, nonMembership, verify, nullifiers, snapshot };
 }
 
 test("threshold proof: a spent note cannot hide behind fields of another type or length", () => {
@@ -300,6 +306,21 @@ test("threshold proof: a spent note cannot hide behind fields of another type or
   assert.match(verify(present(SUITE_1IN_UNION, one, { nf1: spentNf, imtProof1: nonMembership(above) })).reason, /is spent/);
 });
 
+test("threshold proof: a note whose spend is still pending is spent", () => {
+  const { input, prove, present, verify, nullifiers, snapshot } = spentHoldings({ pending: true });
+  const [, spentNf] = nullifiers;
+  const one = prove(SUITE_1IN_UNION, input(1, 100n));
+  // The tree itself does not have it yet, so a witness against the tree's root can be made and is correct.
+  const treeOnly = new ImtClient();
+  const imtProof1 = { shardId: imtShardOf(spentNf), nextIdx: 1, witnessBytes: treeOnly.buildWitness(spentNf) };
+  const shard = snapshot.imtShards.find((s) => s.shardId === imtProof1.shardId);
+  assert.deepEqual([bytesToHex(shard.root), shard.pending.map(bytesToHex)], [bytesToHex(treeOnly.shardFor(spentNf).root()), [bytesToHex(spentNf)]]);
+  assert.match(verify(present(SUITE_1IN_UNION, one, { imtProof1 })).reason, /is spent/);
+  // The same proof with a snapshot that hides the pending list would pass: that is why the list is part of what is signed.
+  shard.pending = [];
+  assert.equal(verify(present(SUITE_1IN_UNION, one, { imtProof1 })).ok, true);
+});
+
 test("prover wire formats refuse fields that would shift their neighbours", () => {
   const b32 = new Uint8Array(32);
   const forest = new RedundantForestClient();
@@ -321,21 +342,20 @@ test("prover wire formats refuse fields that would shift their neighbours", () =
 
 /** A wallet, its grant and a valid answer to one request, and a way to make a relying party's verifier objects. */
 function permission({ cadenceSec = 0, maxUses = null, singleUse = true } = {}) {
-  const assetId = deriveAssetId(USDC_MINT);
+  const assetId = idOf(USDC_MINT);
   const { sealed, nullifiers } = chainWith([[USDC_MINT, 100n]]);
   const forest = new RedundantForestClient();
   forest.append(sealed[0].cm);
   const imt = new ImtClient();
   const forestRoots = forest.forestRoots();
   const forestBasePos = forest.forestBasePos();
-  const s = nullifiers[0][0];
-  const snapshot = { slot: 5n, epoch: 0, forestSeq: 1, forestHash: computeForestSnapshotHash(forestRoots, forestBasePos), imtShards: [{ shardId: s, nextIdx: imt.shards[s].nextIdx(), root: imt.shards[s].root() }] };
+  const snapshot = { slot: 5n, epoch: 0, forestSeq: 1, forestHash: computeForestSnapshotHash(forestRoots, forestBasePos), imtShards: imt.snapshotFor(nullifiers) };
   const wallet = new WalletPermissionController();
   const T = 1_800_000_000;
-  const grant = wallet.approveGrant({ recipient: "shop.example", purpose: "reward", mint: USDC_MINT, minAmount: 100n, validFromSec: T, cadenceSec, maxUses, proofTtlSec: 300, singleUse });
+  const grant = wallet.approveGrant({ recipient: "shop.example", purpose: "reward", ...mockAsset(USDC_MINT), minAmount: 100n, validFromSec: T, cadenceSec, maxUses, proofTtlSec: 300, singleUse });
   const instance = () => {
     const verifier = new PermissionProofVerifier();
-    verifier.registerGrant(grant, { recipient: "shop.example", mint: USDC_MINT, minAmount: 100n, singleUse });
+    verifier.registerGrant(grant, { recipient: "shop.example", ...mockAsset(USDC_MINT), minAmount: 100n, singleUse });
     return verifier;
   };
   const answer = (request, nowSec, extra) => {
@@ -350,12 +370,12 @@ function permission({ cadenceSec = 0, maxUses = null, singleUse = true } = {}) {
   return { T, grant, snapshot, instance, answer, check };
 }
 
-test("permission: a proof of holdings in another mint with the same asset id is refused", () => {
+test("permission: a proof is refused unless the vault of its asset id holds the grant's token", () => {
   const { T, grant, snapshot, instance, answer, check } = permission();
   const verifier = instance();
   const request = verifier.issueRequest({ grantId: grant.grantId, nowSec: T, snapshot });
   const presentation = answer(request, T);
-  const counterfeit = [sdk.parseAssetVault(mockAssetVault(USDC_MINT, { heldMint: worthlessMint })[1].data)];
+  const counterfeit = mockAssetVaults(USDC_MINT).map((v) => ({ ...v, mintKey: worthlessMint }));
   for (const assetVaults of [counterfeit, [], undefined]) {
     assert.deepEqual([check(verifier, presentation, T, { assetVaults }).ok, check(verifier, presentation, T, { assetVaults }).code], [false, "mint_mismatch"]);
   }
@@ -406,9 +426,9 @@ test("permission: with the use keys in a shared table, a proof is accepted once 
 
 test("permission: an RPC whose nodes are a block apart does not make a spent note and its change count twice", async () => {
   // Alice owned 60, spent it, and holds the 60 of change. She proves "at least 120" from both notes.
-  const assetId = deriveAssetId(USDC_MINT);
+  const assetId = idOf(USDC_MINT);
   const { sealed, nullifiers } = chainWith([[USDC_MINT, 60n], [USDC_MINT, 60n]]);
-  const shardIds = nullifiers.map((nf) => nf[0]);
+  const shardIds = nullifiers.map(imtShardOf);
   assert.notEqual(shardIds[0], shardIds[1]);
   const earlier = shardIds.map((s) => new Uint8Array(32).fill(1).with(0, s).with(31, 0));
   const clock = new Uint8Array(40);
@@ -422,7 +442,7 @@ test("permission: an RPC whose nodes are a block apart does not make a spent not
   };
   const before = stateOf(1, earlier);
   const after = stateOf(2, [...earlier, nullifiers[0]]);
-  const shardKeys = new Set(Array.from({ length: 256 }, (_, s) => imtShardPda(DEFAULT_PROGRAM_ID, 0, s).address));
+  const shardKeys = new Set(Array.from({ length: IMT_SHARDS }, (_, s) => imtShardPda(DEFAULT_PROGRAM_ID, 0, s).address));
   /** Each call is answered from one whole state: single shard reads by a node a block behind, batches by `nodes` in turn. */
   const rpcWith = (...nodes) => {
     let calls = 0;
@@ -439,9 +459,9 @@ test("permission: an RPC whose nodes are a block apart does not make a spent not
   const forest = new RedundantForestClient();
   for (const s of sealed) forest.append(s.cm);
   const staleImt = new ImtClient();
-  for (const nf of earlier) staleImt.insert(nf);
+  for (const nf of earlier) staleImt.claim(nf);
   const T = 1_800_000_000;
-  const terms = { recipient: "desk.example", mint: USDC_MINT, minAmount: 120n };
+  const terms = { recipient: "desk.example", ...mockAsset(USDC_MINT), minAmount: 120n };
   const holder = new WalletPermissionController();
   const grant = holder.approveGrant({ ...terms, purpose: "margin", validFromSec: T, proofTtlSec: 300 });
   const verifier = new PermissionProofVerifier();
@@ -455,15 +475,18 @@ test("permission: an RPC whose nodes are a block apart does not make a spent not
   assert.equal(verdict.ok, false, "60 is not 120");
   assert.match(verdict.reason, /is spent/);
 
-  // All 256 shards take several calls. Calls answered from different states are noticed and made again.
-  const every = { shardIds: Array.from({ length: 256 }, (_, s) => s) };
+  // All shards and vaults of a larger question take several calls. Calls answered from different states are noticed and made again.
+  const someTokens = Array.from({ length: 10 }, (_, i) => ({ mint: base58Encode(new Uint8Array(32).fill(100 + i)), decimals: 6 }));
+  const every = { shardIds: Array.from({ length: IMT_SHARDS }, (_, s) => s), assets: someTokens };
   const rootOf = (s, read) => bytesToHex(read.imtShards.find((x) => x.shardId === s).root);
   const settled = await fetchFinalizedPoolSnapshot(rpcWith(before), every);
-  for (const mixed of [[after, before, after, after], [before, after, before, after]]) {
+  for (const mixed of [[after, before, after, after], [before, after, after, after]]) {
     const node = rpcWith(...mixed);
     const read = await fetchFinalizedPoolSnapshot(node, every);
-    assert.equal(node.calls(), 6);
-    assert.deepEqual([read.forestSeq, read.imtShards.length], [2, 2]);
+    assert.equal(node.calls(), 4);
+    assert.deepEqual([read.forestSeq, read.imtShards.length], [2, IMT_SHARDS]);
+    const untouched = read.imtShards.filter((s) => !shardIds.includes(s.shardId));
+    assert.deepEqual(untouched, new ImtClient().snapshotFor(untouched.map((s) => new Uint8Array(32).fill(s.shardId))), "nobody spent there yet");
     assert.notEqual(rootOf(shardIds[0], read), rootOf(shardIds[0], settled), "the shard shows the spend that made the change");
   }
   const restless = rpcWith(...Array.from({ length: 40 }, (_, i) => (i % 2 ? before : after)));
@@ -512,7 +535,7 @@ test("permission: the verdict names the proof's scope, and an expected scope is 
 
 test("permission: ended and removed grants are forgotten, their uses are not, and a grant has a bounded size", () => {
   const { T, grant, snapshot, instance, answer, check } = permission({ maxUses: 1 });
-  const terms = { recipient: "shop.example", mint: USDC_MINT, minAmount: 100n };
+  const terms = { recipient: "shop.example", ...mockAsset(USDC_MINT), minAmount: 100n };
   const id = (i) => new Uint8Array(32).fill(i);
   const known = (verifier, grantId) => verifier.revokeGrant(grantId, T);
 

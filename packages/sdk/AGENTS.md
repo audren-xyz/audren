@@ -1,6 +1,6 @@
 # `packages/sdk/` — `@audren-xyz/sdk` Agent Handbook
 
-Official optional TypeScript ESM SDK (`@audren-xyz/sdk@1.26.0`) exposing `.`, `/prover`, `/idl`, and `/worker`.
+Official optional TypeScript ESM SDK (`@audren-xyz/sdk@2.0.0`) exposing `.`, `/prover`, `/idl`, and `/worker`.
 
 ## Rules
 
@@ -8,3 +8,4 @@ Official optional TypeScript ESM SDK (`@audren-xyz/sdk@1.26.0`) exposing `.`, `/
 - Keep `packages/sdk/src/constants.ts` in step with `crates/audren-core/src/lib.rs` (`AUDREN_ERROR`, `SEEDS`, `MAGIC`, `JUPITER_CPI_EXCLUDED_DEXES` and every integer constant both files name), and `CANONICAL_WASM_BYTES` / `CANONICAL_WASM_SHA256` with the prover binary itself. `python3 idl/verify-idl.py` checks both.
 - Never depend on `@noble/curves/bls12-381`, `@noble/curves/bn254`, or any ceremony `.pk`/`.upk` key files.
 - Verify with `CI=1 npx --yes pnpm@10 --dir packages/sdk typecheck && CI=1 npx --yes pnpm@10 --dir packages/sdk test` and `python3 idl/verify-idl.py`.
+- `test/guide-examples.test.mjs` typechecks every `ts` example of `README.md` and `docs/INTEGRATION_GUIDE.md`. Change the examples together with the API.

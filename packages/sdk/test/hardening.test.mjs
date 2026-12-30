@@ -4,67 +4,54 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
-import { x25519 } from "@noble/curves/ed25519.js";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { shake256 } from "@noble/hashes/sha3.js";
 
 import {
   ASSET_KIND,
-  CARD_ACCOUNT_SIZE,
+  AudrenLedgerState,
+  AudrenWallet,
   CARD_FLAGS,
   CARD_RESHIELD_TAIL_LEN,
-  CARD_TOMBSTONE_SIZE,
   COMPACT_MEMO_HDR,
   CT_PAGE_HDR,
   DEFAULT_PROGRAM_ID,
   DEP_DEFI_DST_MEMO_LEN,
   DEP_FLAGS,
-  MAGIC,
   MEMO_FLAG,
   MLKEM768_EK_LEN,
+  NATIVE_SOL_ASSET,
   POOL_CFG_AUTH_MEMO_COUNT_OFF,
   POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_CLUSTER_ID_OFF,
   POOL_CFG_MEMO_HEAD_OFF,
-  POOL_CONFIG_SIZE,
-  SUITE_1IN_UNION,
-  WSOL_MINT,
-  AudrenLedgerState,
-  AudrenWallet,
-  PqSpendingCard,
   RedundantForestClient,
+  SPL_TOKEN_PROGRAM_ID,
+  SUITE_1IN_UNION,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  WSOL_MINT,
   XWingScanner,
   assertValidProverSeed,
-  base58Decode,
   base58Encode,
   cardPda,
   clearSenderBearerScanCache,
   clearVerifiedLedgerPageCache,
-  computeCardConfigHash,
   computeCardSwapReshieldDst,
   computeLedgerSnapshotId,
   createSenderBearerClaimLink,
   deriveAssetId,
-  deriveCardId,
-  deriveCardSeedsFromMaster,
   deriveDefiEphemeral,
   digestToBytes,
-  discoverSpendingCardsGmaAll,
-  findNextFreshCardNonce,
-  findNextUnusedCardNonce,
+  directoryText,
   getSenderBearerScanCacheStats,
   getVerifiedLedgerPageCacheStats,
   hashRouterSpec,
   hexToBytes,
   isValidMlKem768PublicKey,
   ixCardSwap,
-  ixCatchUpCiphertextPage,
-  ixCatchUpCompactMemoPage,
   ixDepositMasp,
   ixRegisterStealthDir,
-  SPL_TOKEN_PROGRAM_ID,
-  SYSTEM_PROGRAM_ID,
-  TOKEN_2022_PROGRAM_ID,
-  vaultAtaPda,
-  verifyCardSwapSig,
   memoPagePda,
   normalizeRouterAccountsForHash,
   parseMaspPool,
@@ -76,6 +63,8 @@ import {
   sha256Slices,
   syncLedgerFromGateway,
   utf8,
+  vaultAtaPda,
+  verifyCardSwapSig,
   xwingEncapsulateDeterministic,
 } from "../dist/index.js";
 import { buildMockLedgerAccounts } from "./mock-ledger.mjs";
@@ -118,20 +107,26 @@ test("Item 5: FIPS 203 §7.2 EncapsulationKeyCheck (all 768 positions), ixRegist
   }
 
   // ixRegisterStealthDir policy enforcement
-  const owner = makeFakeEdPubkey(0x11);
+  const secret = new Uint8Array(32).fill(0x11);
+  const owner = base58Encode(ed25519.getPublicKey(secret));
   const w = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x22));
-  assert.equal(ixRegisterStealthDir({ owner, ownerPk: w.ownerPk, xwingPk: w.xwingPk }).data.length, 1251);
-  assert.throws(() => ixRegisterStealthDir({ owner, ownerPk: new Uint32Array(8), xwingPk: w.xwingPk }), /all-zero/);
-  assert.throws(() => ixRegisterStealthDir({ owner, ownerPk: w.ownerPk, xwingPk: new Uint8Array(1216) }), /all-zero/);
+  /** With a genuine signature of the wallet over whatever keys are given, so only the keys can be the reason to refuse. */
+  const register = (ownerPk, xwingPk) => {
+    const keys = { owner, ownerPk, xwingPk, cluster: "devnet" };
+    return ixRegisterStealthDir({ ...keys, signature: ed25519.sign(utf8(directoryText(keys)), secret) });
+  };
+  assert.equal(register(w.ownerPk, w.xwingPk).data.length, 1315);
+  assert.throws(() => register(new Uint32Array(8), w.xwingPk), /all-zero/);
+  assert.throws(() => register(w.ownerPk, new Uint8Array(1216)), /all-zero/);
   const badXwing = w.xwingPk.slice();
   badXwing[0] = 0x01;
   badXwing[1] = (badXwing[1] & 0xf0) | 0x0d;
-  assert.throws(() => ixRegisterStealthDir({ owner, ownerPk: w.ownerPk, xwingPk: badXwing }), /FIPS 203/);
+  assert.throws(() => register(w.ownerPk, badXwing), /FIPS 203/);
 
-  // Sender-side encapsulation rejects invalid grandfathered ML-KEM-768 keys before payment prep
+  // Sender-side encapsulation rejects invalid ML-KEM-768 keys before payment prep
   assert.throws(() => xwingEncapsulateDeterministic(badXwing, new Uint8Array(64).fill(3)));
   assert.throws(() =>
-    sendStealthXwingDeterministic(w.ownerPk, badXwing, 1000n, deriveAssetId(WSOL_MINT), new Uint8Array(64).fill(5)),
+    sendStealthXwingDeterministic(w.ownerPk, badXwing, 1000n, deriveAssetId(WSOL_MINT, 9), new Uint8Array(64).fill(5)),
   );
 
   // Prepared XWingScanner matches all 3 official IETF X-Wing KATs & rejects malformed/mismatched inputs
@@ -165,7 +160,7 @@ test("Item 5: FIPS 203 §7.2 EncapsulationKeyCheck (all 768 positions), ixRegist
     xwingPk.set(kp.publicKey, 0);
     xwingPk.set(pkX, 1184);
     const scanner = new XWingScanner(w.ownerPk, xwingPk, kemSeed, xSk);
-    const sent = sendStealthXwingDeterministic(w.ownerPk, xwingPk, 42_000n, deriveAssetId(WSOL_MINT), hexToBytes(kat.eseed));
+    const sent = sendStealthXwingDeterministic(w.ownerPk, xwingPk, 42_000n, deriveAssetId(WSOL_MINT, 9), hexToBytes(kat.eseed));
     const got1 = scanner.scanMail(sent.mail1166, sent.cm);
     const got2 = scanner.scanMail(sent.mail1166, sent.cm); // second call exercises cached prepared matrix
     assert.ok(got1 && got2);
@@ -420,163 +415,13 @@ test("Item 2: Prover buffer hygiene, zero-seed rejection, direct WASM trap recov
   }
 });
 
-test("Item 3: findNextFreshCardNonce (wrap, tombstones, active skip, RPC error, exhaustion) & discoverSpendingCardsGmaAll", async () => {
-  const masterSeed = new Uint8Array(32).fill(0x73);
-  const owner = makeFakeEdPubkey(0x31);
-  const customDest = makeFakeEdPubkey(0x99);
-  const inactivity = 432_000n;
-  const programId = DEFAULT_PROGRAM_ID;
-
-  function makeCardAccount(displayNonce, reclaimDest, tombstone = false) {
-    const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed, displayNonce);
-    const cardId = deriveCardId({
-      cardSeed,
-      recoverySeed,
-      nonce32,
-      assetKind: ASSET_KIND.NATIVE_SOL,
-      mintKey: new Uint8Array(32),
-      reclaimDest,
-      inactivitySlots: inactivity,
-    });
-    const signer = PqSpendingCard.fromPersistedState(cardSeed, recoverySeed, cardId, 0);
-    const cfgHash = computeCardConfigHash({
-      assetKind: ASSET_KIND.NATIVE_SOL,
-      mintKey: new Uint8Array(32),
-      wotsRoot: signer.root,
-      recoveryRoot: signer.recoveryRoot,
-      reclaimDest,
-      inactivitySlots: inactivity,
-    });
-    const addr = cardPda(programId, cardId, cfgHash).address;
-    if (tombstone) {
-      const data = new Uint8Array(CARD_TOMBSTONE_SIZE);
-      data.set(utf8(MAGIC.CARD_CLOSED), 0);
-      return { addr, acc: { data, owner: programId, lamports: 950_000n } };
-    }
-    const data = new Uint8Array(CARD_ACCOUNT_SIZE);
-    data.set(utf8(MAGIC.CARD), 0);
-    const dv = new DataView(data.buffer);
-    data.set(cardId, 8);
-    data.set(signer.root, 40);
-    data[72] = ASSET_KIND.NATIVE_SOL;
-    data[73] = 9;
-    data.set(signer.recoveryRoot, 144);
-    data.set(base58Decode(reclaimDest), 176);
-    dv.setBigUint64(208, inactivity, true);
-    data.set(cfgHash, 256);
-    return { addr, acc: { data, owner: programId, lamports: 5_000_000n } };
-  }
-
-  // Sparse nonces 0 (active), 15 (tombstone), 16 (active), 254 (tombstone), 255 (active, customDest)
-  const store = new Map();
-  for (const [n, dest, tomb] of [
-    [0, owner, false],
-    [15, owner, true],
-    [16, owner, false],
-    [254, owner, true],
-    [255, owner, false],
-    [20, customDest, false],
-  ]) {
-    const { addr, acc } = makeCardAccount(n, dest, tomb);
-    store.set(addr, acc);
-  }
-
-  const rpc = {
-    async getAccountInfo(k) {
-      return store.get(k) ?? null;
-    },
-    async getMultipleAccountsRich(ks) {
-      return ks.map((k) => store.get(k) ?? null);
-    },
-    async getMinimumBalanceForRentExemption() {
-      return 2_500_000n;
-    },
-  };
-
-  // findNextUnusedCardNonce preserves resumption semantics (returns active nonce 0!)
-  const resumable = await findNextUnusedCardNonce(masterSeed, rpc, {
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: WSOL_MINT,
-    reclaimDest: owner,
-    inactivitySlots: inactivity,
-  });
-  assert.equal(resumable.displayCardNonce, 0);
-  assert.equal(resumable.status, "active");
-
-  // findNextFreshCardNonce skips active AND tombstones, wrapping from 254 -> 255 -> 0 -> 1!
-  const fresh = await findNextFreshCardNonce(masterSeed, rpc, {
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mintKey: WSOL_MINT,
-    reclaimDest: owner,
-    inactivitySlots: inactivity,
-    startDisplayNonce: 254,
-  });
-  assert.equal(fresh.displayCardNonce, 1);
-  assert.equal(fresh.status, "uninitialized");
-  assert.deepEqual(fresh.closedNonces, [254]);
-  assert.deepEqual(fresh.activeNonces, [255, 0]);
-
-  // RPC failure propagates (never treated as unused!)
-  const failingRpc = {
-    async getAccountInfo() {
-      throw new Error("RPC timeout");
-    },
-  };
-  await assert.rejects(
-    findNextFreshCardNonce(masterSeed, failingRpc, {
-      assetKind: ASSET_KIND.NATIVE_SOL,
-      mintKey: WSOL_MINT,
-      reclaimDest: owner,
-      inactivitySlots: inactivity,
-    }),
-    /RPC timeout/,
-  );
-
-  // Range exhaustion across all 256 slots reports cleanly
-  const fullRpc = {
-    async getAccountInfo() {
-      const tomb = new Uint8Array(CARD_TOMBSTONE_SIZE);
-      tomb.set(utf8(MAGIC.CARD_CLOSED), 0);
-      return { data: tomb, owner: programId };
-    },
-  };
-  await assert.rejects(
-    findNextFreshCardNonce(masterSeed, fullRpc, {
-      assetKind: ASSET_KIND.NATIVE_SOL,
-      mintKey: WSOL_MINT,
-      reclaimDest: owner,
-      inactivitySlots: inactivity,
-    }),
-    /All 256 card nonces/,
-  );
-
-  // discoverSpendingCardsGmaAll spans windows across 0..255 + explicit custom reclaimDestCandidates
-  const gmaAll = await discoverSpendingCardsGmaAll(masterSeed, rpc, {
-    ownerPubkey: owner,
-    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
-    inactivitySlotsCandidates: [inactivity],
-    reclaimDestCandidates: [customDest],
-    startNonce: 0,
-    maxNonce: 32,
-  });
-  assert.equal(gmaAll.searchedDisplayNonces.count, 32);
-  assert.deepEqual(
-    gmaAll.active.map((c) => c.displayCardNonce).sort((a, b) => a - b),
-    [0, 16, 20],
-  );
-  assert.deepEqual(
-    gmaAll.closed.map((c) => c.displayCardNonce),
-    [15],
-  );
-});
-
 test("Item 4: Rolling history auth, session page cache, Claim Link negative cache, & Gateway snapshotId interop", async () => {
   clearVerifiedLedgerPageCache();
   clearSenderBearerScanCache();
 
   const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x51));
   const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x62));
-  const asset = deriveAssetId(WSOL_MINT);
+  const asset = deriveAssetId(WSOL_MINT, 9);
 
   // Build 135 notes (forces 2 CompactMemoPages: page 0 full [128], page 1 active [7]) + 9 X-Wing mails (page 0 full [8], page 1 active [1])
   const leaves = [];
@@ -599,14 +444,19 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
   const nf0 = sha256Slices(utf8("test-nf-0"));
   const fixture = buildMockLedgerAccounts({ leaves, nullifiers: [nf0], memos, mails });
 
-  // 1. parsePoolConfig rejects bad authVersion / dirty v0 reservation / non-zero head with count=0
+  // 1. parsePoolConfig rejects an unknown history version, reserved bytes in use, a head without records and a pool without a cluster
   const badV2 = fixture.cfgData.slice();
   badV2[POOL_CFG_AUTH_VERSION_OFF] = 2;
-  assert.throws(() => parsePoolConfig(badV2), /Unsupported PoolConfig authVersion/);
-  const dirtyV0 = new Uint8Array(POOL_CONFIG_SIZE);
-  dirtyV0.set(utf8(MAGIC.CFG), 0);
-  dirtyV0[POOL_CFG_MEMO_HEAD_OFF] = 1;
-  assert.throws(() => parsePoolConfig(dirtyV0), /authVersion=0/);
+  assert.throws(() => parsePoolConfig(badV2), /unknown history version 2/);
+  const withByte = (at, value) => {
+    const data = fixture.cfgData.slice();
+    data[at] = value;
+    return () => parsePoolConfig(data);
+  };
+  assert.throws(withByte(POOL_CFG_AUTH_VERSION_OFF, 0), /unknown history version 0/);
+  assert.throws(withByte(POOL_CFG_AUTH_VERSION_OFF + 1, 1), /reserved bytes/);
+  assert.throws(() => parsePoolConfig(fixture.cfgData.slice().fill(0, POOL_CFG_CLUSTER_ID_OFF)), /no cluster id/);
+  assert.throws(() => parsePoolConfig(fixture.cfgData.slice(0, 256)), /Invalid PoolConfig/);
   const badZeroCount = fixture.cfgData.slice();
   new DataView(badZeroCount.buffer).setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, 0, true);
   assert.throws(() => parsePoolConfig(badZeroCount), /non-zero memoChainHead/);
@@ -693,7 +543,7 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
   await AudrenLedgerState.syncFromRpc(rawOnlyRpc, { usePageCache: true });
   assert.equal(getVerifiedLedgerPageCacheStats().pages, 0, "raw-only provider must not promote pages");
 
-  // syncFromRpc retries when ONLY PoolConfig changed (catch-up landing mid-read!)
+  // syncFromRpc retries when only the PoolConfig changed while it was reading
   let cfgReads = 0;
   let memoReads = 0;
   const memo0Addr = memoPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
@@ -701,12 +551,10 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
   const partialCfg = buildMockLedgerAccounts({
     leaves,
     nullifiers: [nf0],
-    memos,
-    mails,
-    authMemoCount: 128,
-    authCtCount: 8,
+    memos: memos.slice(0, 128),
+    mails: mails.slice(0, 8),
   }).cfgData;
-  const catchUpRaceRpc = {
+  const movingRpc = {
     async getAccountInfo(k) {
       return fixture.accounts.get(k) ?? null;
     },
@@ -718,15 +566,16 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
       });
     },
   };
-  const retried = await AudrenLedgerState.syncFromRpc(catchUpRaceRpc, { usePageCache: false });
+  const retried = await AudrenLedgerState.syncFromRpc(movingRpc, { usePageCache: false });
   assert.equal(retried.config.authMemoCount, 135);
 
   // 4. Claim Link negative-only prefilter cache equivalence across varying minNextIndex & partial windows!
   clearSenderBearerScanCache();
   const masterSeed = new Uint8Array(32).fill(0x88);
   const scope = { cluster: "mainnet-beta", epoch: 0 };
-  const link0 = createSenderBearerClaimLink(masterSeed, 0n, WSOL_MINT, scope);
-  const link150 = createSenderBearerClaimLink(masterSeed, 150n, WSOL_MINT, scope);
+  const WSOL = { mint: WSOL_MINT, decimals: 9 };
+  const link0 = createSenderBearerClaimLink(masterSeed, 0n, WSOL, scope);
+  const link150 = createSenderBearerClaimLink(masterSeed, 150n, WSOL, scope);
   const emptyLedger = AudrenLedgerState.fromGmaVerified(
     buildMockLedgerAccounts({ leaves: [], memos: [], mails: [] }),
   );
@@ -851,18 +700,6 @@ test("Item 4: Rolling history auth, session page cache, Claim Link negative cach
   const gwSynced = await syncLedgerFromGateway(restartingGateway, { rpc: ownerVerifiedRpc });
   assert.equal(gwCalls, 3);
   assert.equal(gwSynced.memos.length, cold.memos.length);
-
-  // Maintenance catch-up builders wire layout check (`11 B`, mode = 1, 3 accounts)
-  const cuMemo = ixCatchUpCompactMemoPage({ payer: makeFakeEdPubkey(1), epoch: 0, pageId: 0 });
-  const cuCt = ixCatchUpCiphertextPage({ payer: makeFakeEdPubkey(1), epoch: 0, pageId: 1 });
-  assert.equal(cuMemo.data.length, 11);
-  assert.equal(cuMemo.data[10], 1);
-  assert.equal(cuMemo.keys.length, 3);
-  assert.equal(cuMemo.keys[1].isWritable, true);
-  assert.equal(cuMemo.keys[2].isWritable, false);
-  assert.equal(cuCt.data.length, 11);
-  assert.equal(cuCt.data[10], 1);
-  assert.equal(cuCt.keys.length, 3);
 });
 
 test("Hardening regression: worker lifecycle never leaves promises pending on terminate, proving-abort, or proved-callback throw", async () => {
@@ -981,7 +818,7 @@ test("Hardening regression: worker lifecycle never leaves promises pending on te
 test("Hardening regression: syncFromRpc maxAttempts=1 evicts bad cached epoch & syncLedgerFromGateway backs off on 409", async () => {
   clearVerifiedLedgerPageCache();
   const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x71));
-  const asset = deriveAssetId(WSOL_MINT);
+  const asset = deriveAssetId(WSOL_MINT, 9);
   const leaves = [];
   const memos = [];
   for (let i = 0; i < 130; i++) {
@@ -1065,14 +902,17 @@ test("Hardening regression: syncFromRpc maxAttempts=1 evicts bad cached epoch & 
   assert.ok(timestamps[timestamps.length - 1] - timestamps[0] >= 20, "409 retry must apply backoff delay");
 });
 
-test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FLAGS.RE_SHIELD wire + WOTS+ binding", async () => {
+test("ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FLAGS.RE_SHIELD wire + WOTS+ binding", async () => {
   const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x73));
   const defi = deriveDefiEphemeral(wallet.spendSk, wallet.defiViewKey, new Uint8Array(12).fill(0x21));
   const payer = makeFakeEdPubkey(0x11);
   const srcMint = makeFakeEdPubkey(0x22);
   const dstMint = makeFakeEdPubkey(0x33);
   const userAta = makeFakeEdPubkey(0x44);
-  const cardPdaAddr = makeFakeEdPubkey(0x55);
+  const card = wallet.deriveSpendingCard({
+    cluster: "mainnet-beta", assetKind: ASSET_KIND.SPL_TOKEN, mintKey: srcMint, reclaimDest: payer, inactivitySlots: 1_000n,
+  });
+  const cardPdaAddr = card.address;
   const cardAtaAddr = makeFakeEdPubkey(0x66);
   const routerProg = makeFakeEdPubkey(0x77);
 
@@ -1080,7 +920,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
   const depIx = ixDepositMasp({
     depositor: payer,
     epoch: 0,
-    assetKind: ASSET_KIND.NATIVE_SOL,
+    asset: NATIVE_SOL_ASSET,
     grossAmount: 500_000n,
     ownerPk: defi.ephemPk,
     rho: defi.dstRho,
@@ -1104,8 +944,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
       ixDepositMasp({
         depositor: payer,
         epoch: 0,
-        assetKind: ASSET_KIND.SPL_TOKEN,
-        mint: srcMint,
+        asset: { mint: srcMint, decimals: 6 },
         tokenProg: SPL_TOKEN_PROGRAM_ID,
         userAta,
         grossAmount: 100n,
@@ -1124,7 +963,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
   );
 
   // 2. ixCardSwap with CARD_FLAGS.RE_SHIELD (0x04) + computeCardSwapReshieldDst WOTS+ verification
-  const dstAssetId = deriveAssetId(base58Decode(dstMint));
+  const dstAssetId = deriveAssetId(dstMint, 6, 1);
   const dstVaultAta = vaultAtaPda(DEFAULT_PROGRAM_ID, 0, dstAssetId).address;
   const sigDst = computeCardSwapReshieldDst({
     dstAta: dstVaultAta,
@@ -1137,13 +976,6 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
   });
   assert.equal(sigDst.length, 32);
 
-  const cardSeeds = deriveCardSeedsFromMaster(new Uint8Array(32).fill(0x73), 0);
-  const card = PqSpendingCard.fromPersistedState(
-    cardSeeds.cardSeed,
-    cardSeeds.recoverySeed,
-    new Uint8Array(32).fill(0x99),
-    0,
-  );
   const routerAccs = [
     { pubkey: cardPdaAddr, isSigner: false, isWritable: false },
     { pubkey: cardAtaAddr, isSigner: false, isWritable: true },
@@ -1157,7 +989,6 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
   });
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIx, normalizedRouterAccs);
   const { leafIdx, proof } = await card.signSwapPersisted({
-    cardPda: cardPdaAddr,
     dstAta: sigDst,
     routerProg,
     boundPayer: new Uint8Array(32),
@@ -1190,6 +1021,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
     routerIxData: routerIx,
     reShield: {
       epoch: 0,
+      assetId: dstAssetId,
       ownerPk: defi.ephemPk,
       rho: defi.dstRho,
       defiNonce: defi.defiNonce,
@@ -1217,7 +1049,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
   assert.equal(
     verifyCardSwapSig({
       cardId: card.cardId,
-      cardPda: cardPdaAddr,
+      configHash: card.configHash,
       expectedRoot: card.root,
       leafIdx,
       expirySlot: 999_999n,
@@ -1244,7 +1076,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
         routerProg, routerAccs: normalizedRouterAccs, flags: 0, leafIdx, maxIn: 10_000_000n,
         minOut: 9_000_000n, expirySlot: 999_999n, proof, routerIxData: routerIx,
         reShield: {
-          epoch: 0, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
+          epoch: 0, assetId: dstAssetId, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
           viewTag: defi.viewTagDst, mask16: defi.maskDst, leafPageId: 0, memoPageId: 0,
         },
       }),
@@ -1270,7 +1102,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
         routerProg, routerAccs: normalizedRouterAccs, flags: CARD_FLAGS.RE_SHIELD, leafIdx,
         maxIn: 10_000_000n, minOut: 9_000_000n, expirySlot: 999_999n, proof, routerIxData: routerIx,
         reShield: {
-          epoch: 0, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
+          epoch: 0, assetId: dstAssetId, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
           viewTag: defi.viewTagDst, mask16: defi.maskDst, leafPageId: 0, memoPageId: 0,
         },
       }),
@@ -1287,7 +1119,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
           flags: CARD_FLAGS.RE_SHIELD, leafIdx, maxIn: 10_000_000n, minOut: 9_000_000n,
           expirySlot: 999_999n, proof, routerIxData: routerIx,
           reShield: {
-            epoch: 0, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
+            epoch: 0, assetId: dstAssetId, ownerPk: defi.ephemPk, rho: defi.dstRho, defiNonce: defi.defiNonce,
             viewTag: defi.viewTagDst, mask16: defi.maskDst, leafPageId: 0, memoPageId: 0,
           },
         }),
@@ -1296,7 +1128,7 @@ test("Audren v1.2.0: ixDepositMasp DEP_FLAGS.HAS_DEFI_DST and ixCardSwap CARD_FL
   }
   // e) zero depositAttester normalized out in ixDepositMasp
   const depZeroAtt = ixDepositMasp({
-    depositor: payer, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 500_000n,
+    depositor: payer, epoch: 0, asset: NATIVE_SOL_ASSET, grossAmount: 500_000n,
     ownerPk: defi.ephemPk, rho: defi.dstRho, leafPageId: 0,
     defiDst: { defiNonce: defi.defiNonce, viewTag: defi.viewTagDst, mask16: defi.maskDst, memoPageId: 0 },
     depositAttester: SYSTEM_PROGRAM_ID,

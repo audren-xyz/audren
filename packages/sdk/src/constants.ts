@@ -1,11 +1,18 @@
 /**
- * Audren Protocol Constants & Wire Single Source of Truth (`PROTOCOL_VERSION = 1`).
+ * Audren Protocol Constants & Wire Single Source of Truth (`PROTOCOL_VERSION = 2`).
  * Matches `crates/audren-core/src/lib.rs` byte-for-byte.
  */
 
-export const PROTOCOL_VERSION = 1;
-export const PROTOCOL_VERSION_STR = "1.0.0";
+export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION_STR = "2.0.0";
 export const DEFAULT_PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
+
+/**
+ * Genesis hashes (`getGenesisHash`, base58) of Solana's public clusters. A pool stores the one of its cluster, and Spending
+ * Cards and directory entries are bound to it, so nothing signed on one cluster is valid on another. `clusterId` gives the bytes.
+ */
+export const CLUSTER_ID_MAINNET = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+export const CLUSTER_ID_DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 
 /** KoalaBear prime `p = 2^31 - 2^24 + 1 = 2,130,706,433`. */
 export const KB_P = 0x7f00_0001;
@@ -27,12 +34,16 @@ export const EPOCH_CAPACITY = SUBTREE_CAPACITY * SEALED_SLOTS; // 889,192,448
 export const UNOCCUPIED_BASE_POS = 1 << 30;
 
 /**
- * 256-Shard Depth-30 SHA-256 Indexed Nullifier Merkle Tree (`$0` permanent rent per spend):
- * `2^30 - 1 = 1,073,741,823` usable nullifiers PER SHARD (`2^30 = 1,073,741,824` leaf slots incl. genesis sentinel, `> 889M` epoch capacity).
+ * 64-shard, depth-30 SHA-256 indexed nullifier tree (no rent per spend). Each shard holds `2^30 - 1` nullifiers besides its
+ * sentinel leaf, more than an epoch has notes. `imtShardOf` names the shard of a nullifier.
  */
 export const IMT_DEPTH = 30;
-export const IMT_SHARDS = 256;
+export const IMT_SHARDS = 64;
 export const IMT_MAX_LEAVES_PER_SHARD = 1 << IMT_DEPTH;
+/** Tree roots and claimed nullifiers a shard remembers. A witness stays usable while up to `IMT_RING - 1` other spends land in its shard. */
+export const IMT_RING = 32;
+/** Fixed part of a nullifier witness, before its siblings. */
+export const IMT_WITNESS_HDR = 76;
 
 /** Dual-Ring `RootHistory` capacities (`>= 168` appends guaranteed worst-case, up to `256` typical). */
 export const HIST_OPS_CAP = 256;
@@ -57,61 +68,65 @@ export const CANONICAL_WASM_BYTES = 652_586;
 export const CANONICAL_WASM_SHA256 = "5d7666e20a3f3e61334d135e5287f12a271f3d9c989d64b0d572e0261fccaa3f";
 export const CANONICAL_PROVING_KEY_BYTES = 0;
 
-/** Canonical 19 PDA seeds (`audren_*`, 100% disjoint). */
+/** Canonical 19 PDA seeds (`audren2_*`, 100% disjoint). */
 export const SEEDS = {
-  CFG: "audren_cfg",
-  POOL: "audren_masp",
-  HIST: "audren_hist",
-  CKPT: "audren_ckpt",
-  IMT: "audren_imt",
-  VAULT: "audren_avlt",
-  VAULT_AUTH: "audren_vauth",
-  VAULT_ATA: "audren_vata",
-  LEAF_PAGE: "audren_leaf",
-  NF_PAGE: "audren_nfp",
-  MEMO_PAGE: "audren_memo",
-  CT_PAGE: "audren_ct",
-  STEALTH_DIR: "audren_sdir",
-  PROOF_BUF: "audren_pbuf",
-  PROOF_STATE: "audren_pstate",
-  ESCROW_AUTH: "audren_esca",
-  DEFI_TICKET: "audren_dtkt",
-  CARD: "audren_crd",
-  CARD_ATA: "audren_crda",
+  CFG: "audren2_cfg",
+  POOL: "audren2_masp",
+  HIST: "audren2_hist",
+  CKPT: "audren2_ckpt",
+  IMT: "audren2_imt",
+  VAULT: "audren2_avlt",
+  VAULT_AUTH: "audren2_vauth",
+  VAULT_ATA: "audren2_vata",
+  LEAF_PAGE: "audren2_leaf",
+  NF_PAGE: "audren2_nfp",
+  MEMO_PAGE: "audren2_memo",
+  CT_PAGE: "audren2_ct",
+  STEALTH_DIR: "audren2_sdir",
+  PROOF_BUF: "audren2_pbuf",
+  PROOF_STATE: "audren2_pstate",
+  ESCROW_AUTH: "audren2_esca",
+  DEFI_TICKET: "audren2_dtkt",
+  CARD: "audren2_crd",
+  CARD_ATA: "audren2_crda",
 } as const;
 
 /** Canonical 16 8-byte account magics (`AUDR*`). */
 export const MAGIC = {
-  CFG: "AUDRCFG1",
-  IMT: "AUDRIM30",
-  POOL: "AUDRMSP1",
-  HIST: "AUDRHST1",
-  CKPT: "AUDRCKP1",
-  PROOF_STATE: "AUDRPST1",
-  LEAF: "AUDRLFP1",
-  NF_PAGE: "AUDRNFP1",
-  CARD: "AUDRCRD1",
-  CARD_CLOSED: "AUDRCDCL",
-  TKT: "AUDRTKT1",
-  VAULT: "AUDRVLT1",
-  DIR: "AUDRSDR1",
-  CTP: "AUDRCTP1",
-  CMP: "AUDRMEM1",
-  PRF: "AUDRPBF1",
+  CFG: "AUDRCFG2",
+  IMT: "AUDRIMT2",
+  POOL: "AUDRMSP2",
+  HIST: "AUDRHST2",
+  CKPT: "AUDRCKP2",
+  PROOF_STATE: "AUDRPST2",
+  LEAF: "AUDRLFP2",
+  NF_PAGE: "AUDRNFP2",
+  CARD: "AUDRCRD2",
+  CARD_CLOSED: "AUDRCDC2",
+  TKT: "AUDRTKT2",
+  VAULT: "AUDRVLT2",
+  DIR: "AUDRSDR2",
+  CTP: "AUDRCTP2",
+  CMP: "AUDRMEM2",
+  PRF: "AUDRPBF2",
 } as const;
 
-export const POOL_CONFIG_SIZE = 256;
-/** On-chain rolling SHA-256 history authentication fields in `PoolConfig[176..256]`. */
+export const POOL_CONFIG_SIZE = 288;
+/** On-chain rolling SHA-256 history authentication fields in `PoolConfig[176..249]`. */
 export const POOL_CFG_MEMO_HEAD_OFF = 176;
 export const POOL_CFG_CT_HEAD_OFF = 208;
 export const POOL_CFG_AUTH_MEMO_COUNT_OFF = 240;
 export const POOL_CFG_AUTH_CT_COUNT_OFF = 244;
 export const POOL_CFG_AUTH_VERSION_OFF = 248;
 export const POOL_CFG_AUTH_VERSION_V1 = 1;
-export const HISTORY_CATCH_UP_MODE = 1;
+/** `PoolConfig[256..288]`: genesis hash of the cluster the pool is on. */
+export const POOL_CFG_CLUSTER_ID_OFF = 256;
 export const DOM_MEMO_CHAIN = "AUDREN-MEMO-V1|";
 export const DOM_MAIL_CHAIN = "AUDREN-MAIL-V1|";
-export const IMT_SHARD_SIZE = 1_056;
+export const IMT_FRONTIER_OFF = 64;
+export const IMT_ROOTS_OFF = IMT_FRONTIER_OFF + IMT_DEPTH * 32; // 1,024
+export const IMT_LOG_OFF = IMT_ROOTS_OFF + IMT_RING * 32; // 2,048
+export const IMT_SHARD_SIZE = IMT_LOG_OFF + IMT_RING * 32; // 3,072 B
 export const MASP_POOL_HDR = 64;
 export const MASP_ACT_BP_OFF = 64;
 export const MASP_ROOTS_OFF = 64 + ACTIVE_SLOTS * 4; // 240
@@ -163,8 +178,12 @@ export const XWING_SS_LEN = 32;
 export const XWING_LABEL = new Uint8Array([0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]);
 export const STEALTH_XWING_MAIL_LEN = XWING_CT_LEN + VIEW_TAG_LEN + 27 + 16; // 1,166 B
 
-export const STEALTH_DIR_HDR = 80;
-export const STEALTH_DIR_SIZE = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,296 B
+/** `StealthDir[72]`: `KEM_MODE_XWING` while the entry can be paid, `DIR_REVOKED` for good once its owner switched it off. */
+export const DIR_REVOKED = 0;
+/** Ed25519 signature of the Solana owner over the directory text. The program only stores it; every payer checks it. */
+export const STEALTH_DIR_SIG_OFF = 80;
+export const STEALTH_DIR_HDR = STEALTH_DIR_SIG_OFF + 64; // 144
+export const STEALTH_DIR_SIZE = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,360 B
 
 export const CT_PAGE_HDR = 48;
 export const CT_PAGE_SIZE = 9_600;
@@ -173,9 +192,16 @@ export const CT_REC_TOTAL = CT_REC_HDR + STEALTH_XWING_MAIL_LEN; // 1,178 B
 export const CT_PAGE_CAP = 8; // floor((9,600 - 48) / 1,178) = 8
 
 export const ASSET_VAULT_SIZE = 288;
-export const CARD_ACCOUNT_SIZE = 288;
+/** `AssetVault[27]`: which attempt of `deriveAssetId` this vault uses. Above 0 only when a colliding mint took the ones before. */
+export const VAULT_ATTEMPT_OFF = 27;
+export const MAX_ASSET_ID_ATTEMPT = 3;
+/** Encrypted Card number, so that the owner finds the Card again with only the wallet seed. */
+export const CARD_HINT_LEN = 16;
+export const CARD_ACCOUNT_SIZE = 288 + CARD_HINT_LEN; // 304 B
 export const CARD_TOMBSTONE_SIZE = 16;
-export const DEFI_TICKET_SIZE = 480;
+export const DEFI_TICKET_SALT_OFF = 480;
+export const DEFI_TICKET_CANCEL_HASH_OFF = 512;
+export const DEFI_TICKET_SIZE = 544;
 export const DEFI_REC_LEN = 146;
 export const PROOF_BUF_HDR = 48;
 export const PROOF_ASM_CAP = 32_768;
@@ -204,7 +230,7 @@ export const TIMELOCK_GRACE_SLOTS = SLOTS_PER_DAY;
 export const MAX_TICKET_EXPIRY_SLOTS = SLOTS_PER_DAY;
 export const MAX_PSTATE_TTL_SLOTS = 3_600n;
 
-/** Canonical production instruction tags (`0x01..=0x16`, fail-closed). */
+/** Canonical production instruction tags (`0x01..=0x17`, fail-closed). */
 export const IX_TAG = {
   InitMaspEpoch: 0x01,
   RegisterAssetVault: 0x02,
@@ -228,6 +254,7 @@ export const IX_TAG = {
   FinishResumableSpend: 0x14,
   CloseProofState: 0x15,
   PinCheckpoint: 0x16,
+  FoldNullifiers: 0x17,
 } as const;
 
 export const DEP_FLAGS = {
@@ -311,7 +338,7 @@ export const TL_SUB = {
   SET_VAULT_GUARD: 4,
 } as const;
 
-/** Canonical program error codes (`7101..=7149`). */
+/** Canonical program error codes (`7101..=7151`). */
 export const AUDREN_ERROR = {
   BadInstruction: 7101,
   BadOwner: 7102,
@@ -354,6 +381,8 @@ export const AUDREN_ERROR = {
   BadCheckpoint: 7147,
   MissingDepositAttester: 7148,
   ProofStateMismatch: 7149,
+  DirectoryEntryFinal: 7150,
+  NullifierQueueFull: 7151,
 } as const;
 
 /** 1,024-Tap Tweaked-SHA-256 WOTS+ Spending Card Constants. */
@@ -364,11 +393,14 @@ export const WOTS_CHAINS = 35; // 32 message nibbles + 3 checksum nibbles
 export const WOTS_SIG_LEN = WOTS_CHAINS * WOTS_N; // 560 B
 export const CARD_PROOF_LEN = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 896 B
 export const CARD_RECLAIM_SIG_LEN = 16 + WOTS_SIG_LEN; // 576 B
+/** Data length of `0x11` mode 2, which sweeps SOL from a closed Card to its `reclaim_dest`. */
+export const CARD_SWEEP_CLOSED_LEN = 188;
 
 export const FVK_BYTES_LEN = 192;
 export const IVK_BYTES_LEN = 128;
 
-export const ADDRESS_PAYLOAD_VERSION = 0x01;
+/** First payload byte of every Audren Bech32m string. */
+export const ADDRESS_PAYLOAD_VERSION = 0x02;
 export const HRP_ADDRESS_COMPACT = "aud";
 export const HRP_ADDRESS_FULL = "audpq";
 export const HRP_BEARER = "audb";
@@ -451,13 +483,16 @@ export const JUPITER_CPI_EXCLUDED_DEXES = [
   "Kipseli",
 ] as const;
 
-/** Empirically verified Compute Unit limits per instruction (`0x01..=0x16`, incl. worst-case Depth-30 IMT!). */
+/**
+ * Compute unit limits per instruction, measured with the worst-case depth-30 nullifier tree. `FOLD_NULLIFIERS` is for each
+ * witness in the instruction.
+ */
 export const CU_LIMITS = {
   INIT_EPOCH: 90_000,
   REGISTER_VAULT: 80_000,
   DEPOSIT: 120_000,
   INIT_PAGE: 30_000,
-  HISTORY_CATCH_UP: 60_000,
+  FOLD_NULLIFIERS: 25_000,
   UPLOAD_CHUNK: 20_000,
   SPEND_UNION: 1_380_000,
   START_RESUMABLE: 1_300_000,
