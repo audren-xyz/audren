@@ -99,7 +99,8 @@ fn write_leaf_with_rollover(
 }
 
 /// `0x05 ExecViaEscrowMasp`  — **Zero-Dust Private-to-Private Cross-Asset DeFi** with:
-/// - `256`-Shard Depth-30 SHA-256 IMT (`$0` rent!)
+/// - No rent per spend (nullifier shards)
+/// - An escrow address with a secret salt until the swap is sent: a quoted address says nothing about a later swap
 /// - Unlinkable Ephemeral DeFi Keys + Mandatory On-Chain Dynamic Encrypted Memos (`dst_cm` & `refund_cm`)!
 /// - Governance Pause & Compact-Suite Gate!
 ///
@@ -115,7 +116,7 @@ fn write_leaf_with_rollover(
 /// - `[8]`  `src_vault_ata` (writable)
 /// - `[9]`  `src_mint` (writable if T22 harvest needed, else readonly)
 /// - `[10]` `src_tok_prog` (readonly)
-/// - `[11]` `escrow_auth` (PDA `["audren_esca", epoch, nf1]`, readonly)
+/// - `[11]` `escrow_auth` (PDA `["audren2_esca", epoch, nf1, escrow_salt]`, readonly)
 /// - `[12]` `escrow_src_ata` (writable, owned by `escrow_auth`)
 /// - `[13]` `escrow_dst_ata` (writable, owned by `escrow_auth`)
 /// - `[14]` `dst_mint` (writable if T22 harvest needed, else readonly)
@@ -124,7 +125,6 @@ fn write_leaf_with_rollover(
 /// - `[17 .. 17 + n_router]` `router_accs` (`1..=64`)
 ///
 /// Tail accounts (in order):
-/// - `[imt_shard2]` if `is_2in && nf2[0] != nf1[0]`
 /// - `[fee_ata]` if `relayer_fee > 0`
 /// - `[dst_vault, dst_vault_ata]` (REQUIRED!)
 /// - `[leaf_page1]` (REQUIRED, writable!)
@@ -132,7 +132,6 @@ fn write_leaf_with_rollover(
 /// - `[memo_page1]` (REQUIRED, writable — stores dynamic encrypted `dst_cm`, `chg`, & `refund_cm` memos!)
 /// - `[memo_page2]` ONLY if `(flags & EXEC_FLAG_MEMO_PAGE2) != 0`
 /// - `[nf_page1]` (REQUIRED, writable — sequential `NullifierPage(epoch, nf_count >> 8)`, lazy auto-init!)
-/// - `[nf_page2]` ONLY if `is_2in && (live_nf_count & 255) == 255`
 /// - `[proof_buf]` if `proof_in_acc`
 /// - `[dst_deposit_attester]` (signer) ONLY if `dst_vault.deposit_attester != 0`
 /// - `[src_deposit_attester]` (signer) ONLY if `src_vault.deposit_attester != 0` and the swap leaves input over. Not needed
@@ -144,7 +143,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     data: &[u8],
     arena_token: ArenaToken,
 ) -> ProgramResult {
-    const FIXED_HDR: usize = 72;
+    const FIXED_HDR: usize = 72 + 32; // `escrow_salt` last
     if data.len() < FIXED_HDR || accounts.len() < 22 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -208,6 +207,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     }
     let nf1_bytes: [u8; 32] = data[38..70].try_into().unwrap();
     let imt_wit1_len = read_u16_le(data, 70) as usize;
+    let escrow_salt: [u8; 32] = data[72..104].try_into().unwrap();
     if is_all_zero(&nf1_bytes) {
         return Err(ProgramError::Custom(ERR_BAD_NOTE));
     }
@@ -332,7 +332,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
         }
         let pd = accounts[1].try_borrow()?;
         let ep_b = res.0.to_le_bytes();
-        check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        check_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
         res
     } else {
         load_forest_at_target_seq(
@@ -401,7 +401,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     check_pda(
         program_id,
         &accounts[7],
-        &[b"audren_vauth", &ep_b, &src_vm.asset_id[0].0.to_le_bytes(), &src_vm.asset_id[1].0.to_le_bytes(), &[src_vm.va_bump]],
+        &[b"audren2_vauth", &ep_b, &src_vm.asset_id[0].0.to_le_bytes(), &src_vm.asset_id[1].0.to_le_bytes(), &[src_vm.va_bump]],
     )?;
     if accounts[8].address().as_ref() != src_vm.canon_vault_key
         || accounts[9].address().as_ref() != src_vm.mint_key
@@ -409,7 +409,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     {
         return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
     }
-    check_canonical_pda(program_id, &accounts[11], &[b"audren_esca", &ep_b, &nf1_bytes], escrow_bump)?;
+    check_canonical_pda(program_id, &accounts[11], &[b"audren2_esca", &ep_b, &nf1_bytes, &escrow_salt], escrow_bump)?;
 
     let dst_mint_key: [u8; 32] = accounts[14].address().as_ref().try_into().unwrap();
     let dst_tp_key: [u8; 32] = accounts[15].address().as_ref().try_into().unwrap();
@@ -524,6 +524,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
             &bound_relayer,
             b"VUS|",
             &vus_b,
+            &escrow_salt,
         ])
     } else {
         SolSha256.hash_slices(&[
@@ -547,6 +548,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
             &rbuf.flags_buf[..n_router],
             &sb_hash,
             &bound_relayer,
+            &escrow_salt,
         ])
     };
 
@@ -604,7 +606,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let a1_b = src_vm.asset_id[1].0.to_le_bytes();
     let vab = [src_vm.va_bump];
     let va_seeds = [
-        Seed::from(b"audren_vauth".as_slice()),
+        Seed::from(b"audren2_vauth".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(a0_b.as_slice()),
         Seed::from(a1_b.as_slice()),
@@ -630,9 +632,10 @@ pub(crate) fn ix_exec_via_escrow_masp(
     // 7. CPI into DEX router signed ONLY by `escrow_auth` PDA (supports up to 64 router accounts via heap arena!)
     let esc_b = [escrow_bump];
     let esc_seeds = [
-        Seed::from(b"audren_esca".as_slice()),
+        Seed::from(b"audren2_esca".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(nf1_bytes.as_slice()),
+        Seed::from(escrow_salt.as_slice()),
         Seed::from(esc_b.as_slice()),
     ];
     let esc_signer = [Signer::from(&esc_seeds)];
@@ -764,13 +767,13 @@ pub(crate) fn ix_exec_via_escrow_masp(
 /// - `[3]`  `pool_config` (writable if `has_sb44`)
 /// - `[4]`  `imt_shard1` (writable)
 /// - `[5]`  `system_prog` (readonly)
-/// - `[6]`  `ticket_pda` (writable, PDA `["audren_dtkt", epoch, nf1]`, `480 B`)
+/// - `[6]`  `ticket_pda` (writable, PDA `["audren2_dtkt", epoch, nf1]`, `544 B`)
 /// - `[7]`  `src_vault` (writable)
 /// - `[8]`  `src_vauth` (readonly)
 /// - `[9]`  `src_vault_ata` (writable)
 /// - `[10]` `src_mint` (readonly)
 /// - `[11]` `src_tok_prog` (readonly)
-/// - `[12]` `escrow_auth` (PDA `["audren_esca", epoch, nf1]`, readonly)
+/// - `[12]` `escrow_auth` (PDA `["audren2_esca", epoch, nf1, escrow_salt]`, readonly)
 /// - `[13]` `escrow_src_ata` (writable, owned by `escrow_auth`)
 /// - `[14]` `escrow_dst_ata` (readonly, owned by `escrow_auth`)
 /// - `[15]` `dst_vault` (readonly)
@@ -784,7 +787,8 @@ pub(crate) fn ix_open_defi_escrow(
     data: &[u8],
     arena_token: ArenaToken,
 ) -> ProgramResult {
-    const FIXED_HDR: usize = 174 + DEFI_REC_LEN; // 320 B
+    const TERMS_LEN: usize = 174 + DEFI_REC_LEN; // 320 B
+    const FIXED_HDR: usize = TERMS_LEN + 64; // 384 B: `escrow_salt` and `cancel_hash` last
     if data.len() < FIXED_HDR || accounts.len() < 16 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -843,7 +847,12 @@ pub(crate) fn ix_open_defi_escrow(
     let router_prog_key: [u8; 32] = data[78..110].try_into().unwrap();
     let router_ix_hash: [u8; 32] = data[110..142].try_into().unwrap();
     let router_accs_hash: [u8; 32] = data[142..174].try_into().unwrap();
-    let (rec_b, _, _, _) = DefiRecBundle::parse(&data[174..174 + DEFI_REC_LEN])?;
+    let (rec_b, _, _, _) = DefiRecBundle::parse(&data[174..TERMS_LEN])?;
+    let escrow_salt: [u8; 32] = data[TERMS_LEN..TERMS_LEN + 32].try_into().unwrap();
+    let cancel_hash: [u8; 32] = data[TERMS_LEN + 32..FIXED_HDR].try_into().unwrap();
+    if is_all_zero(&cancel_hash) {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
 
     if is_all_zero(&nf1_bytes) {
         return Err(ProgramError::Custom(ERR_BAD_NOTE));
@@ -969,7 +978,7 @@ pub(crate) fn ix_open_defi_escrow(
             }
             let pd = accounts[1].try_borrow()?;
             let ep_b = res.0.to_le_bytes();
-            check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+            check_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
         }
         res
     } else {
@@ -988,11 +997,11 @@ pub(crate) fn ix_open_defi_escrow(
     }
 
     let ep_b = epoch.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[6], &[b"audren_dtkt", &ep_b, &nf1_bytes], ticket_bump)?;
+    check_canonical_pda(program_id, &accounts[6], &[b"audren2_dtkt", &ep_b, &nf1_bytes], ticket_bump)?;
     if accounts[6].owned_by(program_id) {
         return Err(ProgramError::Custom(ERR_DOUBLE_SPEND));
     }
-    check_canonical_pda(program_id, &accounts[12], &[b"audren_esca", &ep_b, &nf1_bytes], escrow_bump)?;
+    check_canonical_pda(program_id, &accounts[12], &[b"audren2_esca", &ep_b, &nf1_bytes, &escrow_salt], escrow_bump)?;
 
     let src_vm = read_asset_vault(program_id, &accounts[7], epoch)?;
     if src_vm.asset_kind != ASSET_SPL_TOKEN && src_vm.asset_kind != ASSET_TOKEN_2022 {
@@ -1004,7 +1013,7 @@ pub(crate) fn ix_open_defi_escrow(
     check_pda(
         program_id,
         &accounts[8],
-        &[b"audren_vauth", &ep_b, &src_vm.asset_id[0].0.to_le_bytes(), &src_vm.asset_id[1].0.to_le_bytes(), &[src_vm.va_bump]],
+        &[b"audren2_vauth", &ep_b, &src_vm.asset_id[0].0.to_le_bytes(), &src_vm.asset_id[1].0.to_le_bytes(), &[src_vm.va_bump]],
     )?;
     if accounts[9].address().as_ref() != src_vm.canon_vault_key
         || accounts[10].address().as_ref() != src_vm.mint_key
@@ -1070,6 +1079,8 @@ pub(crate) fn ix_open_defi_escrow(
         &router_accs_hash,
         &sb_hash,
         &bound_relayer,
+        &escrow_salt,
+        &cancel_hash,
     ]);
 
     let proof_slice: &[u8] = if let Some(pi) = prf_idx {
@@ -1125,7 +1136,7 @@ pub(crate) fn ix_open_defi_escrow(
     let a1_b = src_vm.asset_id[1].0.to_le_bytes();
     let vab = [src_vm.va_bump];
     let va_seeds = [
-        Seed::from(b"audren_vauth".as_slice()),
+        Seed::from(b"audren2_vauth".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(a0_b.as_slice()),
         Seed::from(a1_b.as_slice()),
@@ -1150,10 +1161,10 @@ pub(crate) fn ix_open_defi_escrow(
         )?;
     }
 
-    // Create `DefiTicket` PDA (`480 B` — stores ephemeral recovery bundle + bound escrow ATAs + funded_delta!)
+    // Create `DefiTicket` PDA (`544 B`: recovery bundle, bound escrow accounts, funded amount, escrow salt, cancel hash)
     let tb = [ticket_bump];
     let t_seeds = [
-        Seed::from(b"audren_dtkt".as_slice()),
+        Seed::from(b"audren2_dtkt".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(nf1_bytes.as_slice()),
         Seed::from(tb.as_slice()),
@@ -1194,6 +1205,8 @@ pub(crate) fn ix_open_defi_escrow(
         td[394..402].copy_from_slice(&funded_delta.to_le_bytes());
         td[402..434].copy_from_slice(&esc_src_k);
         td[434..466].copy_from_slice(&esc_dst_k);
+        td[DEFI_TICKET_SALT_OFF..DEFI_TICKET_CANCEL_HASH_OFF].copy_from_slice(&escrow_salt);
+        td[DEFI_TICKET_CANCEL_HASH_OFF..DEFI_TICKET_SIZE].copy_from_slice(&cancel_hash);
     }
 
     if has_chg {
@@ -1245,11 +1258,13 @@ pub(crate) fn ix_open_defi_escrow(
 /// - `[memo_page2]` ONLY if `mode == 0 && (data[2] & 1) != 0`
 /// - If `mode == 0`: `[router_prog, router_accs[0..n_router]]`, then `[dst_deposit_attester]` (signer) ONLY if
 ///   `dst_vault.deposit_attester != 0`, then `[src_deposit_attester]` (signer) ONLY if `src_vault.deposit_attester != 0`
-///   and the swap leaves input over. The timeout refund (`mode == 1`) never needs either.
+///   and the swap leaves input over. A refund (`mode == 1` or `2`) never needs either.
 ///
 /// Data:
 /// - `mode == 0`: `[0x0E, 0, settle_flags(1), router_ix_data(...)]` (`settle_flags bit 0 = has_memo_page2`)
-/// - `mode == 1`: `[0x0E, 1]` (permissionless timeout refund — ALWAYS permitted even if pool is paused!)
+/// - `mode == 1`: `[0x0E, 1]` (refund after `expiry_slot`, by anyone, also while the pool is paused)
+/// - `mode == 2`: `[0x0E, 2, cancel_key(32)]` (the same refund at any time, by whoever knows the key behind the ticket's
+///   `cancel_hash`: the owner ends a swap whose route does not work, instead of waiting for the expiry)
 #[inline(never)]
 pub(crate) fn ix_settle_defi_escrow(
     program_id: &Address,
@@ -1288,7 +1303,13 @@ pub(crate) fn ix_settle_defi_escrow(
     }
 
     let mode = data[1];
-    if mode > 1 || (mode == 1 && data.len() != 2) || (mode == 0 && data.len() < 3) {
+    let len_ok = match mode {
+        0 => data.len() >= 3,
+        1 => data.len() == 2,
+        2 => data.len() == 34,
+        _ => false,
+    };
+    if !len_ok {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
@@ -1296,11 +1317,16 @@ pub(crate) fn ix_settle_defi_escrow(
         epoch, ticket_bump, escrow_bump, refund_leftover, n_router, min_out, expiry_slot,
         _esc_src_bal_before, esc_dst_bal_before, nf1_bytes, src_vault_key, dst_vault_key,
         router_prog_key, router_ix_hash, router_accs_hash, rec_b,
-        funded_delta, esc_src_ata_key, esc_dst_ata_key,
+        funded_delta, esc_src_ata_key, esc_dst_ata_key, escrow_salt,
     ) = {
         let td = accounts[4].try_borrow()?;
         if td.len() != DEFI_TICKET_SIZE || td[0..8] != MAGIC_TKT {
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        if mode == 2
+            && SolSha256.hash_slices(&[DOM_TICKET_CANCEL, &data[2..34]]) != td[DEFI_TICKET_CANCEL_HASH_OFF..DEFI_TICKET_SIZE]
+        {
+            return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
         let rb = DefiRecBundle {
             ephem_pk_raw: <[u8; 32]>::try_from(&td[248..280]).unwrap(),
@@ -1332,6 +1358,7 @@ pub(crate) fn ix_settle_defi_escrow(
             read_u64_le(&td, 394),
             <[u8; 32]>::try_from(&td[402..434]).unwrap(),
             <[u8; 32]>::try_from(&td[434..466]).unwrap(),
+            <[u8; 32]>::try_from(&td[DEFI_TICKET_SALT_OFF..DEFI_TICKET_CANCEL_HASH_OFF]).unwrap(),
         )
     };
 
@@ -1341,16 +1368,16 @@ pub(crate) fn ix_settle_defi_escrow(
     }
 
     let ep_b = epoch.to_le_bytes();
-    check_pda(program_id, &accounts[4], &[b"audren_dtkt", &ep_b, &nf1_bytes, &[ticket_bump]])?;
-    check_pda(program_id, &accounts[9], &[b"audren_esca", &ep_b, &nf1_bytes, &[escrow_bump]])?;
+    check_pda(program_id, &accounts[4], &[b"audren2_dtkt", &ep_b, &nf1_bytes, &[ticket_bump]])?;
+    check_pda(program_id, &accounts[9], &[b"audren2_esca", &ep_b, &nf1_bytes, &escrow_salt, &[escrow_bump]])?;
 
     let live_next_seq = {
         let pd = accounts[1].try_borrow()?;
         if pd.len() != MASP_POOL_SIZE || pd[0..8] != MAGIC_POOL || read_u32_le(&pd, 8) != epoch {
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
-        check_pda(program_id, &accounts[1], &[b"audren_masp", &ep_b, &[pd[12]]])?;
-        check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        check_pda(program_id, &accounts[1], &[b"audren2_masp", &ep_b, &[pd[12]]])?;
+        check_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
         read_u32_le(&pd, 16)
     };
 
@@ -1380,18 +1407,19 @@ pub(crate) fn ix_settle_defi_escrow(
     let esc_key: [u8; 32] = accounts[9].address().as_ref().try_into().unwrap();
     let esc_b = [escrow_bump];
     let esc_seeds = [
-        Seed::from(b"audren_esca".as_slice()),
+        Seed::from(b"audren2_esca".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(nf1_bytes.as_slice()),
+        Seed::from(escrow_salt.as_slice()),
         Seed::from(esc_b.as_slice()),
     ];
     let esc_signer = [Signer::from(&esc_seeds)];
     let start_page = live_next_seq >> 8;
     let mut dst_side_open = true;
 
-    if mode == 1 {
-        // Permissionless Timeout Refund (`now_slot > expiry_slot`) — ALWAYS allowed + writes Dynamic Recovery Memo!
-        if now_slot <= expiry_slot {
+    if mode != 0 {
+        // Refund, with the dynamic recovery memo. Never held back by a pause.
+        if mode == 1 && now_slot <= expiry_slot {
             return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
         }
         let esc_src_bal =

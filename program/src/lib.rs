@@ -2,7 +2,7 @@
 //! Zero-Conjecture Mathematical Perfect Zero-Knowledge (`SUITE_1IN_UNION` + 2-Stage Resumable `SUITE_2IN_UNION`),
 //! Official Plonky3 `Poseidon2-KoalaBear-t32` (two-round SHA-256 tweaks), In-Circuit Split Viewing Keys (`nk` vs cold `spend_sk`),
 //! `889,192,448`-Note `O(1)` `<= 1`-Hash Redundant-Forest MASP Pool + `1.6 KB` Active-Peaks `CheckpointRing`,
-//! `256`-Shard Depth-30 SHA-256 IMT (`$0` Permanent Nullifier Rent!, `1.07B` leaves/shard) + Sequential `NullifierPage` Zero-Indexer Recovery,
+//! 64 nullifier shards (depth-30 SHA-256 indexed trees with a queue, no rent per spend) + Sequential `NullifierPage` Zero-Indexer Recovery,
 //! Full 64-bit `u64` Amounts, Dual-Ring `>= 168`-Guaranteed (`<= 256`)-Append `RootHistory`,
 //! Hybrid X-Wing (`ML-KEM-768 + X25519`) + 55 B Encrypted-Invoice Contact Channels + 24-bit View Tags,
 //! Unlinkable Ephemeral DeFi Keys + On-Chain Dynamic Cold-Recovery Memos,
@@ -26,7 +26,7 @@ use audren_stark_core::{
     gkr::FOREST_SUBTREES,
     poseidon2::hash_note,
     sha_backend::Sha256Backend,
-    wallet::{asset_id_from_mint, ACTIVE_SLOTS, UNOCCUPIED_BASE_POS, UNOCCUPIED_ROOT},
+    wallet::{derive_asset_id, ACTIVE_SLOTS, UNOCCUPIED_BASE_POS, UNOCCUPIED_ROOT},
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -125,7 +125,7 @@ impl Sha256Backend for SolSha256 {
 }
 
 // =============================================================================
-// ENTRYPOINT DISPATCH (`0x01..=0x16`, Fail-Closed)
+// ENTRYPOINT DISPATCH (`0x01..=0x17`, Fail-Closed)
 // =============================================================================
 pub fn process_instruction(
     program_id: &Address,
@@ -157,6 +157,7 @@ pub fn process_instruction(
         0x14 => resumable::ix_finish_resumable_spend(program_id, accounts, data, arena_token),
         0x15 => resumable::ix_close_proof_state(program_id, accounts, data),
         0x16 => ix_pin_checkpoint(program_id, accounts, data),
+        0x17 => ix_fold_nullifiers(program_id, accounts, data),
         _ => Err(ProgramError::Custom(ERR_BAD_IX)),
     }
 }
@@ -166,13 +167,14 @@ pub fn process_instruction(
 //   prev PoolConfig.authority for epoch > 0; creates `MaspPool` + Dual-Ring `RootHistory`
 //   + Active-Peaks `CheckpointRing` + `PoolConfig`):
 //   data: [disc(1), epoch(4), pool_bump(1), hist_bump(1), ckpt_bump(1), cfg_bump(1),
-//          timelock_delay_slots(8), min_ckpt_interval_slots(8), guardian(32)] = 57 B
+//          timelock_delay_slots(8), min_ckpt_interval_slots(8), guardian(32), cluster_id(32)] = 89 B
+//   `cluster_id` is the genesis hash of the cluster. No syscall tells it, so the authority states it once; it can never change.
 //   accounts: [authority_payer (signer, wr), masp_pool (wr), root_hist (wr), ckpt_ring (wr),
 //              pool_config (wr), system_prog, auth_gate (ro: ProgramData if ep==0, prev PoolConfig if ep>0)] (7)
 // =============================================================================
 #[inline(never)]
 fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() != 57 || accounts.len() < 7 {
+    if data.len() != 89 || accounts.len() < 7 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if !accounts[0].is_signer() {
@@ -188,7 +190,9 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
     let timelock_delay = read_u64_le(data, 9);
     let min_ckpt_interval = read_u64_le(data, 17);
     let guardian: [u8; 32] = data[25..57].try_into().unwrap();
+    let cluster_id = &data[57..89];
     if is_all_zero(&guardian)
+        || is_all_zero(cluster_id)
         || !(MIN_TIMELOCK_SLOTS..=MAX_TIMELOCK_SLOTS).contains(&timelock_delay)
         || min_ckpt_interval == 0
         || min_ckpt_interval > SLOTS_PER_DAY
@@ -219,28 +223,31 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
         if accounts[0].address().as_ref() != prev_cfg.authority {
             return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
+        if cluster_id != prev_cfg.cluster_id {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
     }
 
     let ep_b = epoch.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[1], &[b"audren_masp", &ep_b], pool_bump)?;
-    check_canonical_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b], hist_bump)?;
-    check_canonical_pda(program_id, &accounts[3], &[b"audren_ckpt", &ep_b], ckpt_bump)?;
-    check_canonical_pda(program_id, &accounts[4], &[b"audren_cfg", &ep_b], cfg_bump)?;
+    check_canonical_pda(program_id, &accounts[1], &[b"audren2_masp", &ep_b], pool_bump)?;
+    check_canonical_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b], hist_bump)?;
+    check_canonical_pda(program_id, &accounts[3], &[b"audren2_ckpt", &ep_b], ckpt_bump)?;
+    check_canonical_pda(program_id, &accounts[4], &[b"audren2_cfg", &ep_b], cfg_bump)?;
 
     let pb = [pool_bump];
-    let p_seeds = [Seed::from(b"audren_masp".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(pb.as_slice())];
+    let p_seeds = [Seed::from(b"audren2_masp".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(pb.as_slice())];
     create_pda_account_safe(&accounts[0], &accounts[1], program_id, MASP_POOL_SIZE, &[Signer::from(&p_seeds)])?;
 
     let hb = [hist_bump];
-    let h_seeds = [Seed::from(b"audren_hist".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(hb.as_slice())];
+    let h_seeds = [Seed::from(b"audren2_hist".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(hb.as_slice())];
     create_pda_account_safe(&accounts[0], &accounts[2], program_id, ROOT_HIST_SIZE, &[Signer::from(&h_seeds)])?;
 
     let kb = [ckpt_bump];
-    let k_seeds = [Seed::from(b"audren_ckpt".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(kb.as_slice())];
+    let k_seeds = [Seed::from(b"audren2_ckpt".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(kb.as_slice())];
     create_pda_account_safe(&accounts[0], &accounts[3], program_id, CHECKPOINT_RING_SIZE, &[Signer::from(&k_seeds)])?;
 
     let cb = [cfg_bump];
-    let c_seeds = [Seed::from(b"audren_cfg".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(cb.as_slice())];
+    let c_seeds = [Seed::from(b"audren2_cfg".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(cb.as_slice())];
     create_pda_account_safe(&accounts[0], &accounts[4], program_id, POOL_CONFIG_SIZE, &[Signer::from(&c_seeds)])?;
 
     let unoc_root_b = digest_to_bytes(&UNOCCUPIED_ROOT);
@@ -287,6 +294,7 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
         cd[64..96].copy_from_slice(&guardian);
         cd[168..176].copy_from_slice(&min_ckpt_interval.to_le_bytes());
         cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+        cd[POOL_CFG_CLUSTER_ID_OFF..].copy_from_slice(cluster_id);
     }
     Ok(())
 }
@@ -301,14 +309,16 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
 //   data: [disc(1), epoch(4), asset_kind(1), vault_bump(1), va_bump(1), vata_bump(1),
 //          guard_enabled(1), allow_freezable(1), min_deposit(8),
 //          guard_max_outflow(8), guard_max_single(8), guard_window_slots(8),
-//          vault_tvl_cap(8), deposit_attester(32)] = 83 B
+//          vault_tvl_cap(8), deposit_attester(32), attempt(1)] = 84 B
 //   accounts (SOL):     [payer_or_auth, masp_pool, pool_config, asset_vault, vault_auth, system_prog] (6)
 //   accounts (SPL/T22): [payer_or_auth, masp_pool, pool_config, asset_vault, vault_auth, system_prog,
-//                        mint, token_prog, vault_ata] (9)
+//                        mint, token_prog, vault_ata, (vaults of attempts 0..attempt, ro)] (9 + attempt)
+//   - `attempt` is 0, unless another mint with the same 62-bit asset id got there first. Then the mint takes the first free
+//     attempt, and the vaults before it are passed as proof that each one belongs to another mint.
 // =============================================================================
 #[inline(never)]
 fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() != 83 || accounts.len() < 6 {
+    if data.len() != 84 || accounts.len() < 6 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if !accounts[0].is_signer() {
@@ -330,7 +340,13 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
     let vault_tvl_cap = read_u64_le(data, 43);
     let deposit_attester: [u8; 32] = data[51..83].try_into().unwrap();
 
-    if guard_enabled > 1 || allow_freezable > 1 || min_deposit == 0 {
+    let attempt = data[83];
+    if guard_enabled > 1
+        || allow_freezable > 1
+        || min_deposit == 0
+        || attempt > audren_core::MAX_ASSET_ID_ATTEMPT
+        || (asset_kind == ASSET_NATIVE_SOL && attempt != 0)
+    {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if guard_enabled == 1
@@ -392,12 +408,19 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
         _ => return Err(ProgramError::Custom(ERR_BAD_IX)),
     };
 
-    let asset_id = asset_id_from_mint(SolSha256, &mint_key);
     let ep_b = epoch.to_le_bytes();
+    for earlier in 0..attempt {
+        let vault = accounts.get(9 + earlier as usize).ok_or(ProgramError::Custom(ERR_BAD_IX))?;
+        let vm = read_asset_vault(program_id, vault, epoch)?;
+        if vm.asset_id != derive_asset_id(SolSha256, &mint_key, decimals, earlier) || vm.mint_key == mint_key {
+            return Err(ProgramError::Custom(ERR_BAD_PDA));
+        }
+    }
+    let asset_id = derive_asset_id(SolSha256, &mint_key, decimals, attempt);
     let a0_b = asset_id[0].0.to_le_bytes();
     let a1_b = asset_id[1].0.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[3], &[b"audren_avlt", &ep_b, &a0_b, &a1_b], vault_bump)?;
-    check_canonical_pda(program_id, &accounts[4], &[b"audren_vauth", &ep_b, &a0_b, &a1_b], va_bump)?;
+    check_canonical_pda(program_id, &accounts[3], &[b"audren2_avlt", &ep_b, &a0_b, &a1_b], vault_bump)?;
+    check_canonical_pda(program_id, &accounts[4], &[b"audren2_vauth", &ep_b, &a0_b, &a1_b], va_bump)?;
 
     if accounts[3].owned_by(program_id) {
         let vm = read_asset_vault(program_id, &accounts[3], epoch)?;
@@ -417,7 +440,7 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
         canon_vault_key.copy_from_slice(accounts[4].address().as_ref());
         let vab = [va_bump];
         let va_seeds = [
-            Seed::from(b"audren_vauth".as_slice()),
+            Seed::from(b"audren2_vauth".as_slice()),
             Seed::from(ep_b.as_slice()),
             Seed::from(a0_b.as_slice()),
             Seed::from(a1_b.as_slice()),
@@ -428,12 +451,12 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
         if !accounts[8].is_writable() {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
-        check_canonical_pda(program_id, &accounts[8], &[b"audren_vata", &ep_b, &a0_b, &a1_b], vata_bump)?;
+        check_canonical_pda(program_id, &accounts[8], &[b"audren2_vata", &ep_b, &a0_b, &a1_b], vata_bump)?;
         let va_key: [u8; 32] = accounts[4].address().as_ref().try_into().unwrap();
         if accounts[8].data_len() == 0 {
             let vatab = [vata_bump];
             let vata_seeds = [
-                Seed::from(b"audren_vata".as_slice()),
+                Seed::from(b"audren2_vata".as_slice()),
                 Seed::from(ep_b.as_slice()),
                 Seed::from(a0_b.as_slice()),
                 Seed::from(a1_b.as_slice()),
@@ -460,7 +483,7 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
 
     let vb = [vault_bump];
     let v_seeds = [
-        Seed::from(b"audren_avlt".as_slice()),
+        Seed::from(b"audren2_avlt".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(a0_b.as_slice()),
         Seed::from(a1_b.as_slice()),
@@ -481,6 +504,7 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
     d[24] = guard_enabled;
     d[25] = allow_freezable;
     d[26] = vata_bump;
+    d[audren_core::VAULT_ATTEMPT_OFF] = attempt;
     d[32..64].copy_from_slice(&mint_key);
     d[64..96].copy_from_slice(&tok_prog_key);
     d[96..128].copy_from_slice(&canon_vault_key);
@@ -625,8 +649,8 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
         }
         let ep = read_u32_le(&pd, 8);
         let ep_b = ep.to_le_bytes();
-        check_pda(program_id, &accounts[1], &[b"audren_masp", &ep_b, &[pd[12]]])?;
-        check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        check_pda(program_id, &accounts[1], &[b"audren2_masp", &ep_b, &[pd[12]]])?;
+        check_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
         ep
     };
     let cfg = read_pool_config(program_id, &accounts[3], epoch)?;
@@ -645,7 +669,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     check_pda(
         program_id,
         &accounts[5],
-        &[b"audren_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
+        &[b"audren2_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
     )?;
 
     // Optional per-vault deposit attester co-signature gate (`[0; 32]` = 100% permissionless!)
@@ -720,70 +744,87 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
 }
 
 // =============================================================================
-// 0x06 RegisterStealthDir (registers/rotates Hybrid X-Wing `1,216 B` static address in-place!):
-//   data: [disc(1), kem_mode(1 == 3), bump(1), owner_pk(32), xwing_pk(1,216)] = 1,251 B
+// 0x06 RegisterStealthDir (the receiving keys of a Solana address, written once):
+//   register: data: [disc(1), 3, bump(1), owner_pk(32), xwing_pk(1,216), signature(64)] = 1,315 B
+//   revoke:   data: [disc(1), 0, bump(1)] = 3 B
 //   accounts: [owner_signer, stealth_dir_pda, system_prog] (3)
+//   The keys of an entry never change: whoever steals the Solana key later can switch the entry off, but cannot redirect
+//   payments. `signature` is the owner's Ed25519 signature of the directory text. Payers check it, so an RPC cannot invent
+//   an entry. The program only stores it.
 // =============================================================================
 #[inline(never)]
 fn ix_register_stealth_dir(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() != 35 + XWING_PK_BYTES || accounts.len() < 3 {
+    if data.len() < 3 || accounts.len() < 3 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
     check_sys_prog(&accounts[2])?;
-
-    let kem_mode = data[1];
     let bump = data[2];
-    if kem_mode != KEM_MODE_XWING {
+    let owner_key: [u8; 32] = accounts[0].address().as_ref().try_into().unwrap();
+    check_canonical_pda(program_id, &accounts[1], &[b"audren2_sdir", &owner_key], bump)?;
+
+    if data[1] == audren_core::DIR_REVOKED {
+        if data.len() != 3 || !accounts[1].is_writable() {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        if !accounts[1].owned_by(program_id) {
+            return Err(ProgramError::Custom(ERR_BAD_OWNER));
+        }
+        let mut d = accounts[1].try_borrow_mut()?;
+        if d.len() != STEALTH_DIR_SIZE || d[0..8] != MAGIC_DIR {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        d[40..73].fill(0); // keys and state (`DIR_REVOKED` = 0)
+        d[audren_core::STEALTH_DIR_SIG_OFF..].fill(0);
+        return Ok(());
+    }
+
+    const SIG_AT: usize = 35 + XWING_PK_BYTES;
+    if data[1] != KEM_MODE_XWING || data.len() != SIG_AT + 64 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let pk_b: [u8; 32] = data[3..35].try_into().unwrap();
-    let xwing_pk = &data[35..35 + XWING_PK_BYTES];
+    let xwing_pk = &data[35..SIG_AT];
     if is_all_zero(&pk_b) {
         return Err(ProgramError::Custom(ERR_BAD_NOTE));
     }
     validate_xwing_pk_onchain(xwing_pk)?;
-    let _ = digest_from_bytes(&pk_b).map_err(ProgramError::Custom)?;
-    let mut owner_key = [0u8; 32];
-    owner_key.copy_from_slice(accounts[0].address().as_ref());
-    check_canonical_pda(program_id, &accounts[1], &[b"audren_sdir", &owner_key], bump)?;
+    digest_from_bytes(&pk_b).map_err(ProgramError::Custom)?;
 
-    if !accounts[1].owned_by(program_id) {
-        let b = [bump];
-        let seeds = [Seed::from(b"audren_sdir".as_slice()), Seed::from(owner_key.as_slice()), Seed::from(b.as_slice())];
-        create_pda_account_safe(&accounts[0], &accounts[1], program_id, STEALTH_DIR_SIZE, &[Signer::from(&seeds)])?;
+    if accounts[1].owned_by(program_id) {
+        let d = accounts[1].try_borrow()?;
+        if d.len() != STEALTH_DIR_SIZE || d[0..8] != MAGIC_DIR {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        if d[72] != KEM_MODE_XWING || d[40..72] != pk_b || d[STEALTH_DIR_HDR..] != *xwing_pk {
+            return Err(ProgramError::Custom(ERR_DIR_FINAL));
+        }
+        return Ok(());
     }
+    let b = [bump];
+    let seeds = [Seed::from(b"audren2_sdir".as_slice()), Seed::from(owner_key.as_slice()), Seed::from(b.as_slice())];
+    create_pda_account_safe(&accounts[0], &accounts[1], program_id, STEALTH_DIR_SIZE, &[Signer::from(&seeds)])?;
     let mut d = accounts[1].try_borrow_mut()?;
-    if d.len() != STEALTH_DIR_SIZE {
-        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
-    }
-    if d[0..8] == MAGIC_DIR && d[8..40] != owner_key {
-        return Err(ProgramError::Custom(ERR_BAD_OWNER));
-    }
     d.fill(0);
     d[0..8].copy_from_slice(&MAGIC_DIR);
     d[8..40].copy_from_slice(&owner_key);
     d[40..72].copy_from_slice(&pk_b);
-    d[72] = kem_mode;
+    d[72] = KEM_MODE_XWING;
     d[73] = bump;
-    d[STEALTH_DIR_HDR..STEALTH_DIR_HDR + XWING_PK_BYTES].copy_from_slice(xwing_pk);
+    d[audren_core::STEALTH_DIR_SIG_OFF..STEALTH_DIR_HDR].copy_from_slice(&data[SIG_AT..]);
+    d[STEALTH_DIR_HDR..].copy_from_slice(xwing_pk);
     Ok(())
 }
 
 // =============================================================================
 // 0x07 InitCiphertextPage (`9,600 B`, sequential `page_id <= active_ct_page + 2`, idempotent!)
-//   Init form (10 B):    [disc(1), epoch(4), page_id(4), bump(1)]
-//     accounts (4):      [payer (SW), pool_config (R), ct_page (W), system_prog (R)]
-//   Catch-up form (11 B): [disc(1), epoch(4), page_id(4), bump(1), mode=1(1)]
-//     accounts (3):      [payer (SW), pool_config (W), ct_page (R)]
+//   data: [disc(1), epoch(4), page_id(4), bump(1)] = 10 B
+//   accounts: [payer (SW), pool_config (R), ct_page (W), system_prog (R)] (4)
 // =============================================================================
 #[inline(never)]
 fn ix_init_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() == 11 {
-        return ix_catch_up_ciphertext_page(program_id, accounts, data);
-    }
     if data.len() != 10 || accounts.len() < 4 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -800,7 +841,7 @@ fn ix_init_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], d
     }
     let ep_b = epoch.to_le_bytes();
     let pg_b = page_id.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[2], &[b"audren_ct", &ep_b, &pg_b], bump)?;
+    check_canonical_pda(program_id, &accounts[2], &[b"audren2_ct", &ep_b, &pg_b], bump)?;
     if accounts[2].owned_by(program_id) {
         let d = accounts[2].try_borrow()?;
         if d.len() == CT_PAGE_SIZE && d[0..8] == MAGIC_CTP && read_u32_le(&d, 8) == epoch && read_u32_le(&d, 12) == page_id {
@@ -810,7 +851,7 @@ fn ix_init_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], d
     }
     let b = [bump];
     let seeds = [
-        Seed::from(b"audren_ct".as_slice()),
+        Seed::from(b"audren2_ct".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(pg_b.as_slice()),
         Seed::from(b.as_slice()),
@@ -826,115 +867,13 @@ fn ix_init_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], d
     Ok(())
 }
 
-#[inline(never)]
-fn ix_catch_up_ciphertext_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data[10] != HISTORY_CATCH_UP_MODE || accounts.len() < 3 {
-        return Err(ProgramError::Custom(ERR_BAD_IX));
-    }
-    if !accounts[0].is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    if !accounts[1].is_writable() {
-        return Err(ProgramError::Custom(ERR_BAD_IX));
-    }
-    if !accounts[2].owned_by(program_id) {
-        return Err(ProgramError::Custom(ERR_BAD_OWNER));
-    }
-    let epoch = read_u32_le(data, 1);
-    let page_id = read_u32_le(data, 5);
-    let bump = data[9];
-    let cfg = read_pool_config(program_id, &accounts[1], epoch)?;
-    if page_id > cfg.active_ct_page {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    let ep_b = epoch.to_le_bytes();
-    let pg_b = page_id.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[2], &[b"audren_ct", &ep_b, &pg_b], bump)?;
-
-    let (auth_count, mut head) = {
-        let cd = accounts[1].try_borrow()?;
-        let mut h = [0u8; 32];
-        h.copy_from_slice(&cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32]);
-        (read_u32_le(&cd, POOL_CFG_AUTH_CT_COUNT_OFF), h)
-    };
-
-    let d = accounts[2].try_borrow()?;
-    if d.len() != CT_PAGE_SIZE || d[0..8] != MAGIC_CTP || read_u32_le(&d, 8) != epoch || d[20] != bump {
-        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
-    }
-    if read_u32_le(&d, 12) != page_id {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    let write_off = read_u16_le(&d, 16) as usize;
-    let count = read_u16_le(&d, 18) as usize;
-    if count > CT_PAGE_CAP || write_off != CT_PAGE_HDR + count * CT_REC_TOTAL {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    if page_id < cfg.active_ct_page {
-        if count != CT_PAGE_CAP {
-            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-        }
-    } else if count >= CT_PAGE_CAP {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    let base_ord = page_id
-        .checked_mul(CT_PAGE_CAP as u32)
-        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
-    let end_ord = base_ord
-        .checked_add(count as u32)
-        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
-    if auth_count < base_ord {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    if page_id == cfg.active_ct_page && auth_count > end_ord {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    for i in 0..count {
-        let off = CT_PAGE_HDR + i * CT_REC_TOTAL;
-        if read_u16_le(&d, off) as usize != STEALTH_XWING_MAIL_BYTES
-            || d[off + 2] != 0
-            || d[off + 3] != KEM_MODE_XWING
-            || d[off + 11] != 0
-            || d[off + 8..off + 11] != d[off + CT_REC_HDR + 1_120..off + CT_REC_HDR + 1_123]
-        {
-            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-        }
-    }
-    if auth_count >= end_ord {
-        return Ok(());
-    }
-    let start_idx = (auth_count - base_ord) as usize;
-    for i in start_idx..count {
-        let off = CT_PAGE_HDR + i * CT_REC_TOTAL;
-        head = hash_history_step(
-            DOM_MAIL_CHAIN,
-            program_id,
-            epoch,
-            base_ord + i as u32,
-            &head,
-            &d[off..off + CT_REC_TOTAL],
-        );
-    }
-    drop(d);
-    let mut cd = accounts[1].try_borrow_mut()?;
-    cd[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32].copy_from_slice(&head);
-    cd[POOL_CFG_AUTH_CT_COUNT_OFF..POOL_CFG_AUTH_CT_COUNT_OFF + 4].copy_from_slice(&end_ord.to_le_bytes());
-    cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
-    Ok(())
-}
-
 // =============================================================================
 // 0x08 InitCompactMemoPage (`8,256 B`, sequential `page_id <= active_memo_page + 2`, idempotent!)
-//   Init form (10 B):    [disc(1), epoch(4), page_id(4), bump(1)]
-//     accounts (4):      [payer (SW), pool_config (R), memo_page (W), system_prog (R)]
-//   Catch-up form (11 B): [disc(1), epoch(4), page_id(4), bump(1), mode=1(1)]
-//     accounts (3):      [payer (SW), pool_config (W), memo_page (R)]
+//   data: [disc(1), epoch(4), page_id(4), bump(1)] = 10 B
+//   accounts: [payer (SW), pool_config (R), memo_page (W), system_prog (R)] (4)
 // =============================================================================
 #[inline(never)]
 fn ix_init_compact_memo_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() == 11 {
-        return ix_catch_up_compact_memo_page(program_id, accounts, data);
-    }
     if data.len() != 10 || accounts.len() < 4 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -951,7 +890,7 @@ fn ix_init_compact_memo_page(program_id: &Address, accounts: &mut [AccountView],
     }
     let ep_b = epoch.to_le_bytes();
     let pg_b = page_id.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[2], &[b"audren_memo", &ep_b, &pg_b], bump)?;
+    check_canonical_pda(program_id, &accounts[2], &[b"audren2_memo", &ep_b, &pg_b], bump)?;
     if accounts[2].owned_by(program_id) {
         let d = accounts[2].try_borrow()?;
         if d.len() == COMPACT_MEMO_PAGE_SIZE && d[0..8] == MAGIC_CMP && read_u32_le(&d, 8) == epoch && read_u32_le(&d, 12) == page_id {
@@ -961,7 +900,7 @@ fn ix_init_compact_memo_page(program_id: &Address, accounts: &mut [AccountView],
     }
     let b = [bump];
     let seeds = [
-        Seed::from(b"audren_memo".as_slice()),
+        Seed::from(b"audren2_memo".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(pg_b.as_slice()),
         Seed::from(b.as_slice()),
@@ -973,97 +912,6 @@ fn ix_init_compact_memo_page(program_id: &Address, accounts: &mut [AccountView],
     d[8..12].copy_from_slice(&ep_b);
     d[12..16].copy_from_slice(&pg_b);
     d[18] = bump;
-    Ok(())
-}
-
-#[inline(never)]
-fn ix_catch_up_compact_memo_page(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data[10] != HISTORY_CATCH_UP_MODE || accounts.len() < 3 {
-        return Err(ProgramError::Custom(ERR_BAD_IX));
-    }
-    if !accounts[0].is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    if !accounts[1].is_writable() {
-        return Err(ProgramError::Custom(ERR_BAD_IX));
-    }
-    if !accounts[2].owned_by(program_id) {
-        return Err(ProgramError::Custom(ERR_BAD_OWNER));
-    }
-    let epoch = read_u32_le(data, 1);
-    let page_id = read_u32_le(data, 5);
-    let bump = data[9];
-    let cfg = read_pool_config(program_id, &accounts[1], epoch)?;
-    if page_id > cfg.active_memo_page {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    let ep_b = epoch.to_le_bytes();
-    let pg_b = page_id.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[2], &[b"audren_memo", &ep_b, &pg_b], bump)?;
-
-    let (auth_count, mut head) = {
-        let cd = accounts[1].try_borrow()?;
-        let mut h = [0u8; 32];
-        h.copy_from_slice(&cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32]);
-        (read_u32_le(&cd, POOL_CFG_AUTH_MEMO_COUNT_OFF), h)
-    };
-
-    let d = accounts[2].try_borrow()?;
-    if d.len() != COMPACT_MEMO_PAGE_SIZE || d[0..8] != MAGIC_CMP || read_u32_le(&d, 8) != epoch || d[18] != bump {
-        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
-    }
-    if read_u32_le(&d, 12) != page_id {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    let count = read_u16_le(&d, 16) as usize;
-    if count > COMPACT_MEMO_CAP {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    if page_id < cfg.active_memo_page {
-        if count != COMPACT_MEMO_CAP {
-            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-        }
-    } else if count >= COMPACT_MEMO_CAP {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    let base_ord = page_id
-        .checked_mul(COMPACT_MEMO_CAP as u32)
-        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
-    let end_ord = base_ord
-        .checked_add(count as u32)
-        .ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
-    if auth_count < base_ord {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    if page_id == cfg.active_memo_page && auth_count > end_ord {
-        return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-    }
-    for i in 0..count {
-        let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-        if d[off] != 0 || d[off + 5] > MEMO_FLAG_CONTACT_CH {
-            return Err(ProgramError::Custom(ERR_BAD_MEMO_PAGE));
-        }
-    }
-    if auth_count >= end_ord {
-        return Ok(());
-    }
-    let start_idx = (auth_count - base_ord) as usize;
-    for i in start_idx..count {
-        let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-        head = hash_history_step(
-            DOM_MEMO_CHAIN,
-            program_id,
-            epoch,
-            base_ord + i as u32,
-            &head,
-            &d[off..off + COMPACT_MEMO_ENTRY],
-        );
-    }
-    drop(d);
-    let mut cd = accounts[1].try_borrow_mut()?;
-    cd[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32].copy_from_slice(&head);
-    cd[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&end_ord.to_le_bytes());
-    cd[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
     Ok(())
 }
 
@@ -1086,7 +934,7 @@ fn ix_init_leaf_page(program_id: &Address, accounts: &mut [AccountView], data: &
     let bump = data[9];
     let ep_b = epoch.to_le_bytes();
     let pg_b = page_id.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[1], &[b"audren_leaf", &ep_b, &pg_b], bump)?;
+    check_canonical_pda(program_id, &accounts[1], &[b"audren2_leaf", &ep_b, &pg_b], bump)?;
     if accounts[1].owned_by(program_id) {
         let d = accounts[1].try_borrow()?;
         if d.len() == LEAF_PAGE_SIZE
@@ -1100,7 +948,7 @@ fn ix_init_leaf_page(program_id: &Address, accounts: &mut [AccountView], data: &
     }
     let b = [bump];
     let seeds = [
-        Seed::from(b"audren_leaf".as_slice()),
+        Seed::from(b"audren2_leaf".as_slice()),
         Seed::from(ep_b.as_slice()),
         Seed::from(pg_b.as_slice()),
         Seed::from(b.as_slice()),
@@ -1139,14 +987,14 @@ fn ix_write_proof_chunk(program_id: &Address, accounts: &mut [AccountView], data
     }
     let mut auth_key = [0u8; 32];
     auth_key.copy_from_slice(accounts[0].address().as_ref());
-    check_canonical_pda(program_id, &accounts[1], &[b"audren_pbuf", &auth_key, nonce_b], bump)?;
+    check_canonical_pda(program_id, &accounts[1], &[b"audren2_pbuf", &auth_key, nonce_b], bump)?;
 
     let req_space = PROOF_BUF_HDR + total_len;
     if !accounts[1].owned_by(program_id) {
         let init_space = req_space.min(10_240);
         let b = [bump];
         let seeds = [
-            Seed::from(b"audren_pbuf".as_slice()),
+            Seed::from(b"audren2_pbuf".as_slice()),
             Seed::from(auth_key.as_slice()),
             Seed::from(nonce_b),
             Seed::from(b.as_slice()),
@@ -1532,23 +1380,25 @@ mod tests {
             }
             let _ = validate_pool_config_history(&cfg);
         }
-        // 5. PoolConfig history invariants: v0 zero ok, v0 nonzero err, v1 zero ok, v1 bad tail err, v2 err
+        // 5. PoolConfig history fields
+        let bad = Err(ProgramError::Custom(ERR_BAD_MAGIC));
         let mut cfg = [0u8; POOL_CONFIG_SIZE];
-        cfg[0..8].copy_from_slice(&MAGIC_CFG);
-        assert_eq!(validate_pool_config_history(&cfg), Ok(0));
-        cfg[POOL_CFG_MEMO_HEAD_OFF] = 1;
-        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
-        cfg[POOL_CFG_MEMO_HEAD_OFF] = 0;
+        assert_eq!(validate_pool_config_history(&cfg), bad, "version 0");
         cfg[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
-        assert_eq!(validate_pool_config_history(&cfg), Ok(POOL_CFG_AUTH_VERSION_V1));
-        cfg[POOL_CFG_MEMO_HEAD_OFF] = 1; // count=0 with nonzero head -> reject
-        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
-        cfg[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(validate_pool_config_history(&cfg), Ok(POOL_CFG_AUTH_VERSION_V1));
-        cfg[POOL_CONFIG_SIZE - 1] = 1; // nonzero reserved tail -> reject
-        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
-        cfg[POOL_CONFIG_SIZE - 1] = 0;
-        cfg[POOL_CFG_AUTH_VERSION_OFF] = 2; // unsupported version -> reject
-        assert_eq!(validate_pool_config_history(&cfg), Err(ProgramError::Custom(ERR_BAD_MAGIC)));
+        cfg[POOL_CFG_CLUSTER_ID_OFF..].fill(0xC1); // not a reserved field
+        assert_eq!(validate_pool_config_history(&cfg), Ok(()));
+        for (count_off, head_off) in
+            [(POOL_CFG_AUTH_MEMO_COUNT_OFF, POOL_CFG_MEMO_HEAD_OFF), (POOL_CFG_AUTH_CT_COUNT_OFF, POOL_CFG_CT_HEAD_OFF)]
+        {
+            cfg[head_off] = 1;
+            assert_eq!(validate_pool_config_history(&cfg), bad, "a head without records");
+            cfg[count_off] = 1;
+            assert_eq!(validate_pool_config_history(&cfg), Ok(()));
+        }
+        cfg[POOL_CFG_CLUSTER_ID_OFF - 1] = 1;
+        assert_eq!(validate_pool_config_history(&cfg), bad, "reserved byte");
+        cfg[POOL_CFG_CLUSTER_ID_OFF - 1] = 0;
+        cfg[POOL_CFG_AUTH_VERSION_OFF] = 2;
+        assert_eq!(validate_pool_config_history(&cfg), bad, "unknown version");
     }
 }

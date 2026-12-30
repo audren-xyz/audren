@@ -15,14 +15,25 @@
 // 1. Protocol Version, Forest & IMT Geometry
 // =============================================================================
 
-pub const PROTOCOL_VERSION: u8 = 1;
-pub const PROTOCOL_VERSION_STR: &str = "1.0.0";
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION_STR: &str = "2.0.0";
 
 /// Canonical Audren Solana program ID (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`).
 pub const DEFAULT_PROGRAM_ID_STR: &str = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 pub const DEFAULT_PROGRAM_ID: [u8; 32] = [
     140, 177, 233, 195, 58, 121, 12, 11, 164, 218, 173, 58, 109, 181, 220, 161,
     101, 123, 147, 195, 98, 231, 27, 142, 67, 140, 75, 119, 6, 185, 127, 137,
+];
+
+/// Genesis hashes (`getGenesisHash`). A pool stores the one of its cluster (`PoolConfig[256..288]`), and Spending Cards and
+/// directory entries are bound to it, so nothing signed on one cluster is valid on another.
+pub const CLUSTER_ID_MAINNET: [u8; 32] = [
+    69, 41, 105, 152, 166, 248, 226, 167, 132, 219, 93, 159, 149, 225, 143, 194,
+    63, 112, 68, 26, 16, 57, 68, 104, 1, 8, 152, 121, 176, 140, 126, 240,
+];
+pub const CLUSTER_ID_DEVNET: [u8; 32] = [
+    206, 89, 219, 80, 128, 252, 44, 109, 59, 207, 124, 169, 7, 18, 211, 194,
+    229, 230, 194, 143, 39, 240, 223, 187, 153, 83, 189, 176, 137, 76, 3, 171,
 ];
 
 /// KoalaBear prime `p = 2^31 - 2^24 + 1 = 2,130,706,433`.
@@ -43,11 +54,18 @@ pub const EPOCH_CAPACITY: u32 = SUBTREE_CAPACITY * (SEALED_SLOTS as u32); // 889
 /// Canonical KoalaBear sentinel `< KB_P` strictly disjoint from all valid `global_pos ∈ [0, EPOCH_CAPACITY)`.
 pub const UNOCCUPIED_BASE_POS: u32 = 1u32 << 30;
 
-/// 256-Shard Depth-30 SHA-256 Indexed Nullifier Merkle Tree (`$0` permanent rent per spend):
-/// `2^30 = 1,073,741,824` nullifiers PER SHARD (`> 889M` epoch capacity).
+/// 64-shard, depth-30 SHA-256 indexed nullifier tree (no rent per spend): `2^30` nullifiers per shard, more than an epoch holds.
+/// `shard = nullifier[0] & 63` (`imt_shard_of`).
 pub const IMT_DEPTH: usize = 30;
-pub const IMT_SHARDS: usize = 256;
+pub const IMT_SHARDS: usize = 64;
 pub const IMT_MAX_LEAVES_PER_SHARD: u32 = 1u32 << IMT_DEPTH;
+/// Tree roots and claimed nullifiers a shard remembers. A witness stays usable while up to `IMT_RING - 1` other spends land in its shard.
+pub const IMT_RING: usize = 32;
+
+#[inline(always)]
+pub const fn imt_shard_of(nullifier: &[u8; 32]) -> u8 {
+    nullifier[0] & (IMT_SHARDS as u8 - 1)
+}
 
 /// Dual-Ring `RootHistory` capacities (`>= 168` appends guaranteed worst-case, up to `256` typical).
 pub const HIST_OPS_CAP: usize = 256;
@@ -67,58 +85,61 @@ pub const MAX_ROUTER_ACCOUNTS: usize = 64;
 // 2. Canonical PDA Seeds (`audren_*`, 100% Disjoint)
 // =============================================================================
 
-pub const SEED_CFG: &[u8] = b"audren_cfg";
-pub const SEED_POOL: &[u8] = b"audren_masp";
-pub const SEED_HIST: &[u8] = b"audren_hist";
-pub const SEED_CKPT: &[u8] = b"audren_ckpt";
-pub const SEED_IMT: &[u8] = b"audren_imt";
-pub const SEED_VAULT: &[u8] = b"audren_avlt";
-pub const SEED_VAULT_AUTH: &[u8] = b"audren_vauth";
-pub const SEED_VAULT_ATA: &[u8] = b"audren_vata";
-pub const SEED_LEAF_PAGE: &[u8] = b"audren_leaf";
-pub const SEED_NF_PAGE: &[u8] = b"audren_nfp";
-pub const SEED_MEMO_PAGE: &[u8] = b"audren_memo";
-pub const SEED_CT_PAGE: &[u8] = b"audren_ct";
-pub const SEED_STEALTH_DIR: &[u8] = b"audren_sdir";
-pub const SEED_PROOF_BUF: &[u8] = b"audren_pbuf";
-pub const SEED_PROOF_STATE: &[u8] = b"audren_pstate";
-pub const SEED_ESCROW_AUTH: &[u8] = b"audren_esca";
-pub const SEED_DEFI_TICKET: &[u8] = b"audren_dtkt";
-pub const SEED_CARD: &[u8] = b"audren_crd";
-pub const SEED_CARD_ATA: &[u8] = b"audren_crda";
+pub const SEED_CFG: &[u8] = b"audren2_cfg";
+pub const SEED_POOL: &[u8] = b"audren2_masp";
+pub const SEED_HIST: &[u8] = b"audren2_hist";
+pub const SEED_CKPT: &[u8] = b"audren2_ckpt";
+pub const SEED_IMT: &[u8] = b"audren2_imt";
+pub const SEED_VAULT: &[u8] = b"audren2_avlt";
+pub const SEED_VAULT_AUTH: &[u8] = b"audren2_vauth";
+pub const SEED_VAULT_ATA: &[u8] = b"audren2_vata";
+pub const SEED_LEAF_PAGE: &[u8] = b"audren2_leaf";
+pub const SEED_NF_PAGE: &[u8] = b"audren2_nfp";
+pub const SEED_MEMO_PAGE: &[u8] = b"audren2_memo";
+pub const SEED_CT_PAGE: &[u8] = b"audren2_ct";
+pub const SEED_STEALTH_DIR: &[u8] = b"audren2_sdir";
+pub const SEED_PROOF_BUF: &[u8] = b"audren2_pbuf";
+pub const SEED_PROOF_STATE: &[u8] = b"audren2_pstate";
+pub const SEED_ESCROW_AUTH: &[u8] = b"audren2_esca";
+pub const SEED_DEFI_TICKET: &[u8] = b"audren2_dtkt";
+pub const SEED_CARD: &[u8] = b"audren2_crd";
+pub const SEED_CARD_ATA: &[u8] = b"audren2_crda";
 
 // =============================================================================
 // 3. Canonical 8-Byte Account Magics & Exact Byte Layouts (`<= 10,240 B`)
 // =============================================================================
 
-pub const MAGIC_CFG: [u8; 8] = *b"AUDRCFG1";
-pub const MAGIC_IMT: [u8; 8] = *b"AUDRIM30";
-pub const MAGIC_POOL: [u8; 8] = *b"AUDRMSP1";
-pub const MAGIC_HIST: [u8; 8] = *b"AUDRHST1";
-pub const MAGIC_CKPT: [u8; 8] = *b"AUDRCKP1";
-pub const MAGIC_PROOF_STATE: [u8; 8] = *b"AUDRPST1";
-pub const MAGIC_LEAF: [u8; 8] = *b"AUDRLFP1";
-pub const MAGIC_NF_PAGE: [u8; 8] = *b"AUDRNFP1";
-pub const MAGIC_CARD: [u8; 8] = *b"AUDRCRD1";
-pub const MAGIC_CARD_CLOSED: [u8; 8] = *b"AUDRCDCL";
-pub const MAGIC_TKT: [u8; 8] = *b"AUDRTKT1";
-pub const MAGIC_VAULT: [u8; 8] = *b"AUDRVLT1";
-pub const MAGIC_DIR: [u8; 8] = *b"AUDRSDR1";
-pub const MAGIC_CTP: [u8; 8] = *b"AUDRCTP1";
-pub const MAGIC_CMP: [u8; 8] = *b"AUDRMEM1";
-pub const MAGIC_PRF: [u8; 8] = *b"AUDRPBF1";
+pub const MAGIC_CFG: [u8; 8] = *b"AUDRCFG2";
+pub const MAGIC_IMT: [u8; 8] = *b"AUDRIMT2";
+pub const MAGIC_POOL: [u8; 8] = *b"AUDRMSP2";
+pub const MAGIC_HIST: [u8; 8] = *b"AUDRHST2";
+pub const MAGIC_CKPT: [u8; 8] = *b"AUDRCKP2";
+pub const MAGIC_PROOF_STATE: [u8; 8] = *b"AUDRPST2";
+pub const MAGIC_LEAF: [u8; 8] = *b"AUDRLFP2";
+pub const MAGIC_NF_PAGE: [u8; 8] = *b"AUDRNFP2";
+pub const MAGIC_CARD: [u8; 8] = *b"AUDRCRD2";
+pub const MAGIC_CARD_CLOSED: [u8; 8] = *b"AUDRCDC2";
+pub const MAGIC_TKT: [u8; 8] = *b"AUDRTKT2";
+pub const MAGIC_VAULT: [u8; 8] = *b"AUDRVLT2";
+pub const MAGIC_DIR: [u8; 8] = *b"AUDRSDR2";
+pub const MAGIC_CTP: [u8; 8] = *b"AUDRCTP2";
+pub const MAGIC_CMP: [u8; 8] = *b"AUDRMEM2";
+pub const MAGIC_PRF: [u8; 8] = *b"AUDRPBF2";
 
-pub const POOL_CONFIG_SIZE: usize = 256;
+pub const POOL_CONFIG_SIZE: usize = 288;
 pub const POOL_CFG_MEMO_HEAD_OFF: usize = 176;
 pub const POOL_CFG_CT_HEAD_OFF: usize = 208;
 pub const POOL_CFG_AUTH_MEMO_COUNT_OFF: usize = 240;
 pub const POOL_CFG_AUTH_CT_COUNT_OFF: usize = 244;
 pub const POOL_CFG_AUTH_VERSION_OFF: usize = 248;
 pub const POOL_CFG_AUTH_VERSION_V1: u8 = 1;
-pub const HISTORY_CATCH_UP_MODE: u8 = 1;
+pub const POOL_CFG_CLUSTER_ID_OFF: usize = 256;
 pub const DOM_MEMO_CHAIN: &[u8] = b"AUDREN-MEMO-V1|";
 pub const DOM_MAIL_CHAIN: &[u8] = b"AUDREN-MAIL-V1|";
-pub const IMT_SHARD_SIZE: usize = 1056;
+pub const IMT_FRONTIER_OFF: usize = 64;
+pub const IMT_ROOTS_OFF: usize = IMT_FRONTIER_OFF + IMT_DEPTH * 32; // 1,024
+pub const IMT_LOG_OFF: usize = IMT_ROOTS_OFF + IMT_RING * 32; // 2,048
+pub const IMT_SHARD_SIZE: usize = IMT_LOG_OFF + IMT_RING * 32; // 3,072 B
 pub const MASP_POOL_HDR: usize = 64;
 pub const MASP_ACT_BP_OFF: usize = 64;
 pub const MASP_ROOTS_OFF: usize = 64 + ACTIVE_SLOTS * 4; // 240
@@ -196,8 +217,12 @@ pub fn is_valid_mlkem768_pk(pk_m: &[u8]) -> bool {
 }
 pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 27 + 16; // 1,166 B
 
-pub const STEALTH_DIR_HDR: usize = 80;
-pub const STEALTH_DIR_SIZE: usize = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,296 B
+/// `StealthDir[72]`: `KEM_MODE_XWING` while the entry can be paid, `DIR_REVOKED` for good once its owner switched it off.
+pub const DIR_REVOKED: u8 = 0;
+/// Ed25519 signature of the Solana owner over the directory text. Clients check it; the program only stores it.
+pub const STEALTH_DIR_SIG_OFF: usize = 80;
+pub const STEALTH_DIR_HDR: usize = STEALTH_DIR_SIG_OFF + 64; // 144
+pub const STEALTH_DIR_SIZE: usize = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,360 B
 
 pub const CT_PAGE_HDR: usize = 48;
 pub const CT_PAGE_SIZE: usize = 9_600;
@@ -206,9 +231,18 @@ pub const CT_REC_TOTAL: usize = CT_REC_HDR + STEALTH_XWING_MAIL_LEN; // 1,178 B
 pub const CT_PAGE_CAP: usize = (CT_PAGE_SIZE - CT_PAGE_HDR) / CT_REC_TOTAL; // 8 mails/page
 
 pub const ASSET_VAULT_SIZE: usize = 288;
-pub const CARD_ACCOUNT_SIZE: usize = 288;
+/// `AssetVault[27]`: which attempt of `derive_asset_id` this vault uses. Above 0 only when a colliding mint took the ones before.
+pub const VAULT_ATTEMPT_OFF: usize = 27;
+pub const MAX_ASSET_ID_ATTEMPT: u8 = 3;
+/// Encrypted card number, so that the owner finds the card again with only the wallet seed.
+pub const CARD_HINT_LEN: usize = 16;
+pub const CARD_ACCOUNT_SIZE: usize = 288 + CARD_HINT_LEN; // 304 B
 pub const CARD_TOMBSTONE_SIZE: usize = 16;
-pub const DEFI_TICKET_SIZE: usize = 480;
+pub const DEFI_TICKET_SALT_OFF: usize = 480;
+pub const DEFI_TICKET_CANCEL_HASH_OFF: usize = 512;
+pub const DEFI_TICKET_SIZE: usize = 544;
+/// `cancel_hash = sha256(DOM_TICKET_CANCEL, cancel_key)`. Whoever knows `cancel_key` can end an open swap at any time.
+pub const DOM_TICKET_CANCEL: &[u8] = b"AUDR-TKT-CANCEL|";
 pub const DEFI_REC_LEN: usize = 146;
 pub const PROOF_BUF_HDR: usize = 48;
 pub const PROOF_ASM_CAP: usize = 32_768;
@@ -234,7 +268,7 @@ pub const MAX_TICKET_EXPIRY_SLOTS: u64 = SLOTS_PER_DAY;
 pub const MAX_PSTATE_TTL_SLOTS: u64 = 3_600;
 
 // =============================================================================
-// 4. Canonical Production Instruction Tags (`0x01..=0x16`, Fail-Closed)
+// 4. Canonical Production Instruction Tags (`0x01..=0x17`, Fail-Closed)
 // =============================================================================
 
 #[repr(u8)]
@@ -262,6 +296,7 @@ pub enum IxTag {
     FinishResumableSpend = 0x14,
     CloseProofState = 0x15,
     PinCheckpoint = 0x16,
+    FoldNullifiers = 0x17,
 }
 
 impl IxTag {
@@ -290,6 +325,7 @@ impl IxTag {
             0x14 => Some(Self::FinishResumableSpend),
             0x15 => Some(Self::CloseProofState),
             0x16 => Some(Self::PinCheckpoint),
+            0x17 => Some(Self::FoldNullifiers),
             _ => None,
         }
     }
@@ -368,7 +404,7 @@ pub const TL_SUB_SET_PENDING_AUTHORITY: u8 = 3;
 pub const TL_SUB_SET_VAULT_GUARD: u8 = 4;
 
 // =============================================================================
-// 5. Canonical Program Error Codes (`7101..=7149`)
+// 5. Canonical Program Error Codes (`7101..=7151`)
 // =============================================================================
 
 #[repr(u32)]
@@ -415,6 +451,8 @@ pub enum AudrenError {
     BadCheckpoint = 7147,
     MissingDepositAttester = 7148,
     ProofStateMismatch = 7149,
+    DirectoryEntryFinal = 7150,
+    NullifierQueueFull = 7151,
 }
 
 impl AudrenError {
@@ -467,6 +505,8 @@ impl AudrenError {
             7147 => Some(Self::BadCheckpoint),
             7148 => Some(Self::MissingDepositAttester),
             7149 => Some(Self::ProofStateMismatch),
+            7150 => Some(Self::DirectoryEntryFinal),
+            7151 => Some(Self::NullifierQueueFull),
             _ => None,
         }
     }
@@ -484,16 +524,16 @@ pub const WOTS_SIG_LEN: usize = WOTS_CHAINS * WOTS_N; // 560 B
 pub const CARD_PROOF_LEN: usize = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 896 B
 pub const CARD_RECLAIM_SIG_LEN: usize = 16 + WOTS_SIG_LEN; // 576 B
 /// `0x11 CardReclaim` `mode = 2` (sweep SOL from a closed card to its `reclaim_dest`) instruction length:
-/// `[0x11, 2, card_bump(1), asset_kind(1), card_id(32), mint(32), wots_root(32), recovery_root(32), inactivity_slots(8)]`.
-pub const CARD_SWEEP_CLOSED_LEN: usize = 140;
+/// `[0x11, 2, card_bump(1), asset_kind(1), card_id(32), mint(32), wots_root(32), recovery_root(32), inactivity_slots(8), cluster_id(32), hint(16)]`.
+pub const CARD_SWEEP_CLOSED_LEN: usize = 188;
 
-/// Bech32m address & viewing-key HRPs & version byte (`0x01`).
+/// Bech32m address & viewing-key HRPs & version byte (`0x02`).
 pub const HRP_ADDRESS_COMPACT: &str = "aud";
 pub const HRP_ADDRESS_FULL: &str = "audpq";
 pub const HRP_BEARER: &str = "audb";
 pub const HRP_FVK: &str = "audfvk";
 pub const HRP_IVK: &str = "audivk";
-pub const ADDRESS_PAYLOAD_VERSION: u8 = 0x01;
+pub const ADDRESS_PAYLOAD_VERSION: u8 = 0x02;
 
 // =============================================================================
 // 7. Well-Known Solana Program / Mint IDs & Tight Compute Budgets
@@ -540,7 +580,7 @@ pub const CU_LIMIT_INIT_EPOCH: u32 = 90_000;
 pub const CU_LIMIT_REGISTER_VAULT: u32 = 80_000;
 pub const CU_LIMIT_DEPOSIT: u32 = 120_000;
 pub const CU_LIMIT_INIT_PAGE: u32 = 30_000;
-pub const CU_LIMIT_HISTORY_CATCH_UP: u32 = 60_000;
+pub const CU_LIMIT_FOLD_NULLIFIERS: u32 = 60_000;
 pub const CU_LIMIT_UPLOAD_CHUNK: u32 = 20_000;
 pub const CU_LIMIT_SPEND_UNION: u32 = 1_380_000;
 pub const CU_LIMIT_START_RESUMABLE: u32 = 1_300_000;

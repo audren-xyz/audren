@@ -27,6 +27,7 @@ use audren_stark_core::gkr::prover::{
 use audren_stark_core::poseidon2::{hash_note_u64, hash_pk};
 use audren_stark_core::sha_backend::Sha256Backend;
 use audren_stark_core::wallet::card_pq::{
+    CardSwap, CardTap,
     verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig,
 };
 use audren_stark_core::wallet::digest_from_seed;
@@ -468,14 +469,58 @@ fn fuzz_all_verifier_entrypoints_zero_panic() {
         let mut sig = vec![0u8; len];
         rng.fill(&mut sig);
         let leaf_idx = (rng.next_u64() % 1100) as u16;
-        assert!(verify_card_sig(
-            HostSha256, &[0xAA; 32], &[0xBB; 32], &[0xCC; 32], leaf_idx, 100, &[0xDD; 32], &[0xEE; 32], 10, 1, 0, &sig
-        ).is_err());
-        assert!(verify_card_swap_sig(
-            HostSha256, &[0xAA; 32], &[0xBB; 32], &[0xCC; 32], leaf_idx, 100, &[0xDD; 32], &[0x11; 32], &[0xEE; 32], 10, 5, 0, &[0x22; 32], &[0x33; 32], &sig
-        ).is_err());
+        let tap =
+            CardTap { leaf_idx, expiry_slot: 100, recipient: &[0xDD; 32], relayer: &[0xEE; 32], amount: 10, fee: 1, flags: 0 };
+        assert!(verify_card_sig(HostSha256, &[0xAA; 32], &[0xBB; 32], &[0xCC; 32], &tap, &sig).is_err());
+        let swap = CardSwap {
+            leaf_idx,
+            expiry_slot: 100,
+            dst_ata: &[0xDD; 32],
+            router_prog: &[0x11; 32],
+            bound_payer: &[0xEE; 32],
+            max_in: 10,
+            min_out: 5,
+            flags: 0,
+            router_ix_hash: &[0x22; 32],
+            router_accs_hash: &[0x33; 32],
+        };
+        assert!(verify_card_swap_sig(HostSha256, &[0xAA; 32], &[0xBB; 32], &[0xCC; 32], &swap, &sig).is_err());
         assert!(verify_card_reclaim_sig(
             HostSha256, &[0xAA; 32], &[0xBB; 32], &[0xCC; 32], &[0xDD; 32], &sig
         ).is_err());
+    }
+}
+
+/// The shard code never panics and never changes a shard on error, whatever the witness and the account bytes are.
+#[test]
+fn fuzz_nullifier_shard_zero_panic() {
+    use audren_stark_core::wallet::imt::{ImtShardMut, IMT_SHARD_SIZE};
+    let mut rng = XorShift64(0x1B7_5EED);
+    for i in 0..20_000u32 {
+        let mut acc = vec![0u8; IMT_SHARD_SIZE];
+        ImtShardMut::init(&mut acc, 0, 0, 255).unwrap();
+        if i % 2 == 0 {
+            rng.fill(&mut acc[16..24]); // counters that make no sense
+            if i % 4 == 0 {
+                acc[17..20].fill(0);
+                acc[21..24].fill(0);
+            }
+        }
+        let len = [76, 108, 140, 1036, (rng.next_u64() % 1200) as usize][i as usize % 5];
+        let mut wit = vec![0u8; len];
+        rng.fill(&mut wit);
+        if len >= 76 && i % 3 != 0 {
+            wit[73..76].fill(0);
+            wit[72] %= 4;
+            wit[69..72].fill(0);
+            wit[68] %= 4;
+        }
+        let mut nf = [0u8; 32];
+        rng.fill(&mut nf);
+        let before = acc.clone();
+        let mut shard = ImtShardMut::new(&mut acc).unwrap();
+        assert!(shard.claim(HostSha256, &nf, &wit).is_err());
+        assert!(!matches!(shard.fold(HostSha256, &wit), Ok(true)));
+        assert_eq!(acc, before);
     }
 }

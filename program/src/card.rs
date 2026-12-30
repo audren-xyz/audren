@@ -4,7 +4,7 @@
 //!   monotonic skip-forward `leaf_idx >= next_tap` + `expiry_slot` prevents on-chain replay of consumed tap indices;
 //!   preventing multi-signature WOTS+ leaf reuse requires exclusive durable local signing state on a single device,
 //!   with independent cards per device for multi-device use).
-//! - **Immutable PDA Seed `["audren_crd", card_id, config_hash]`**, canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`,
+//! - **Immutable PDA Seed `["audren2_crd", card_id, config_hash]`**, canonical program-derived `card_ata = PDA(["audren2_crda", card_pda])`,
 //!   validated `reclaim_dest`, and permanent `16 B` `MAGIC_CARD_CLOSED` tombstone —
 //!   zero init squatting, zero `card_ata` front-running, zero substitute-ATA hijack, zero post-close re-init.
 //! - **1 TX EVEN TODAY on Solana's `4,096 B` cap (`~1.3 KB` wire)**, `< 65,000 CU`, **ZERO per-coffee nullifier rent**,
@@ -29,8 +29,8 @@ use audren_stark_core::{
     poseidon2::hash_note,
     sha_backend::Sha256Backend,
     wallet::card_pq::{
-        compute_card_config_hash, compute_card_swap_reshield_dst, verify_card_reclaim_sig,
-        verify_card_sig, verify_card_swap_sig, CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
+        compute_card_swap_reshield_dst, verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, CardSwap, CardTap,
+        CardTerms, CARD_HINT_LEN, CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
     },
 };
 use pinocchio::{
@@ -44,30 +44,34 @@ use crate::helpers::*;
 use crate::SolSha256;
 
 /// `0x0C InitSpendingCard` — Initialize a `1,024`-tap Post-Quantum WOTS+ Spending Card PDA
-/// (`["audren_crd", card_id_32B, config_hash_32B]`, `288 B`) + atomically create canonical `card_ata` (`["audren_crda", card_pda]`)!
+/// (`["audren2_crd", card_id_32B, config_hash_32B]`, `304 B`) + atomically create canonical `card_ata` (`["audren2_crda", card_pda]`)!
 ///
-/// Data (`141 B`):
+/// Data (`157 B`):
 /// - `[0]`        `disc = 0x0C`
 /// - `[1]`        `asset_kind` (`0 = SOL, 1 = SPL, 2 = T22`)
 /// - `[2]`        `card_bump` (`u8`)
 /// - `[3]`        `allow_freezable` (`0` or `1`)
-/// - `[4]`        `card_ata_bump` (`u8`, canonical bump for `["audren_crda", card_pda]`; `0` for SOL)
-/// - `[5..37]`    `card_id` (`[u8; 32]`, unique config-bound ID via `derive_card_id`)
+/// - `[4]`        `card_ata_bump` (`u8`, canonical bump for `["audren2_crda", card_pda]`; `0` for SOL)
+/// - `[5..37]`    `card_id` (`[u8; 32]`, name of the key tree, see `CardTerms::card_id`)
 /// - `[37..69]`   `wots_root` (`[u8; 32]`, Depth-10 Merkle root of 1,024 tweaked WOTS+ keys bound to `card_id`)
 /// - `[69..101]`  `recovery_root` (`[u8; 32]`, deterministic single-key Cold-Seed WOTS+ recovery PK)
 /// - `[101..133]` `reclaim_dest` (`[u8; 32]`, validated cold destination for both `mode=0` & `mode=1` reclaim!)
 /// - `[133..141]` `inactivity_slots` (`u64`: `0` = timeout disabled, `> 0` = slots after last tap)
+/// - `[141..157]` `hint` (`[u8; 16]`, encrypted Card number for the owner's recovery from the seed)
 ///
 /// Accounts:
-/// - SOL:     `[payer (signer, wr), card_pda (wr), system_prog]` (3)
-/// - SPL/T22: `[payer (signer, wr), card_pda (wr), system_prog, mint (ro), token_prog (ro), card_ata (wr), reclaim_dest_acc (ro)]` (7)
+/// - SOL:     `[payer (signer, wr), card_pda (wr), system_prog, pool_config (ro)]` (4)
+/// - SPL/T22: `[payer (signer, wr), card_pda (wr), system_prog, mint (ro), token_prog (ro), card_ata (wr), reclaim_dest_acc (ro),
+///   pool_config (ro)]` (8)
+///
+/// `pool_config` (of any epoch) says which cluster this is.
 #[inline(never)]
 pub(crate) fn ix_init_spending_card(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    if data.len() != 141 || accounts.len() < 3 {
+    if data.len() != 157 || accounts.len() < 4 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if !accounts[0].is_signer() {
@@ -96,7 +100,7 @@ pub(crate) fn ix_init_spending_card(
     let decimals = match asset_kind {
         ASSET_NATIVE_SOL => 9u8,
         ASSET_SPL_TOKEN => {
-            if accounts.len() < 7 || accounts[4].address().as_ref() != SPL_TOKEN_ID {
+            if accounts.len() < 8 || accounts[4].address().as_ref() != SPL_TOKEN_ID {
                 return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
             }
             let dec = validate_classic_spl_mint(&accounts[3], allow_freezable == 1)?;
@@ -105,7 +109,7 @@ pub(crate) fn ix_init_spending_card(
             dec
         }
         ASSET_TOKEN_2022 => {
-            if accounts.len() < 7 || accounts[4].address().as_ref() != TOKEN_2022_ID {
+            if accounts.len() < 8 || accounts[4].address().as_ref() != TOKEN_2022_ID {
                 return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
             }
             let dec = validate_token_2022_mint(&accounts[3], allow_freezable == 1)?;
@@ -116,17 +120,20 @@ pub(crate) fn ix_init_spending_card(
         _ => return Err(ProgramError::Custom(ERR_BAD_IX)),
     };
 
-    // Bind ALL immutable Card parameters into PDA seed `config_hash`!
-    let config_hash = compute_card_config_hash(
-        SolSha256,
+    let cfg_idx = if asset_kind == ASSET_NATIVE_SOL { 3 } else { 7 };
+    let cluster_id = read_pool_config_of(program_id, &accounts[cfg_idx], None)?.cluster_id;
+    let hint: [u8; CARD_HINT_LEN] = data[141..157].try_into().unwrap();
+    // The address commits to every term of the Card.
+    let terms = CardTerms {
+        program_id: program_id.as_array(),
+        cluster_id: &cluster_id,
         asset_kind,
-        &mint_key,
-        &wots_root,
-        &recovery_root,
-        &reclaim_dest,
+        mint: &mint_key,
+        reclaim_dest: &reclaim_dest,
         inactivity_slots,
-    );
-    check_canonical_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash], card_bump)?;
+    };
+    let config_hash = terms.config_hash(SolSha256, &card_id, &wots_root, &recovery_root, &hint);
+    check_canonical_pda(program_id, &accounts[1], &[b"audren2_crd", &card_id, &config_hash], card_bump)?;
     // Rejects both live CardAccount AND `MAGIC_CARD_CLOSED` tombstones!
     if accounts[1].owned_by(program_id) {
         return Err(ProgramError::Custom(ERR_BAD_OWNER));
@@ -140,17 +147,17 @@ pub(crate) fn ix_init_spending_card(
             return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
         }
     } else {
-        // Enforce UNIQUE canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`
+        // Enforce UNIQUE canonical program-derived `card_ata = PDA(["audren2_crda", card_pda])`
         // AND atomically create+initialize it inside `0x0C` (eliminates init front-running 100%!).
         if !accounts[5].is_writable() {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
-        check_canonical_pda(program_id, &accounts[5], &[b"audren_crda", &card_pda_key], card_ata_bump)?;
+        check_canonical_pda(program_id, &accounts[5], &[b"audren2_crda", &card_pda_key], card_ata_bump)?;
         card_ata_key.copy_from_slice(accounts[5].address().as_ref());
         if accounts[5].data_len() == 0 {
             let ab = [card_ata_bump];
             let ata_seeds = [
-                Seed::from(b"audren_crda".as_slice()),
+                Seed::from(b"audren2_crda".as_slice()),
                 Seed::from(card_pda_key.as_slice()),
                 Seed::from(ab.as_slice()),
             ];
@@ -185,7 +192,7 @@ pub(crate) fn ix_init_spending_card(
 
     let cb = [card_bump];
     let seeds = [
-        Seed::from(b"audren_crd".as_slice()),
+        Seed::from(b"audren2_crd".as_slice()),
         Seed::from(card_id.as_slice()),
         Seed::from(config_hash.as_slice()),
         Seed::from(cb.as_slice()),
@@ -223,6 +230,7 @@ pub(crate) fn ix_init_spending_card(
     d[216..224].copy_from_slice(&reclaim_after.to_le_bytes());
     d[224..256].copy_from_slice(&card_ata_key);
     d[256..288].copy_from_slice(&config_hash);
+    d[288..304].copy_from_slice(&hint);
     Ok(())
 }
 
@@ -306,7 +314,7 @@ pub(crate) fn ix_card_pay(
             <[u8; 32]>::try_from(&d[256..288]).unwrap(),
         )
     };
-    check_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash, &[card_bump]])?;
+    check_pda(program_id, &accounts[1], &[b"audren2_crd", &card_id, &config_hash, &[card_bump]])?;
 
     let (recip_idx, fee_idx) = if asset_kind == ASSET_NATIVE_SOL {
         let need = 3 + usize::from(fee > 0);
@@ -351,22 +359,9 @@ pub(crate) fn ix_card_pay(
         [0u8; 32]
     };
 
-    // 1. Verify tweaked-SHA-256 WOTS+ + Depth-10 Merkle signature (`1,024` taps, bound to `card_id`, `card_pda`, `expiry_slot`!)
-    verify_card_sig(
-        SolSha256,
-        &card_id,
-        &card_pda_key,
-        &wots_root,
-        leaf_idx,
-        expiry_slot,
-        &recip_key,
-        &relayer_key,
-        amount,
-        fee,
-        flags,
-        proof,
-    )
-    .map_err(ProgramError::Custom)?;
+    // 1. Verify tweaked-SHA-256 WOTS+ + Depth-10 Merkle signature (`1,024` taps, bound to `card_id`, `config_hash`, `expiry_slot`)
+    let tap = CardTap { leaf_idx, expiry_slot, recipient: &recip_key, relayer: &relayer_key, amount, fee, flags };
+    verify_card_sig(SolSha256, &card_id, &config_hash, &wots_root, &tap, proof).map_err(ProgramError::Custom)?;
 
     // 2. Atomically advance `next_tap = leaf_idx + 1` + refresh `reclaim_after_slot` BEFORE transfers!
     {
@@ -414,7 +409,7 @@ pub(crate) fn ix_card_pay(
         )?;
         let cb = [card_bump];
         let seeds = [
-            Seed::from(b"audren_crd".as_slice()),
+            Seed::from(b"audren2_crd".as_slice()),
             Seed::from(card_id.as_slice()),
             Seed::from(config_hash.as_slice()),
             Seed::from(cb.as_slice()),
@@ -552,7 +547,7 @@ pub(crate) fn ix_card_reclaim(
             <[u8; 32]>::try_from(&d[256..288]).unwrap(),
         )
     };
-    check_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash, &[card_bump]])?;
+    check_pda(program_id, &accounts[1], &[b"audren2_crd", &card_id, &config_hash, &[card_bump]])?;
 
     let dest_idx = if asset_kind == ASSET_NATIVE_SOL {
         2usize
@@ -588,7 +583,7 @@ pub(crate) fn ix_card_reclaim(
         verify_card_reclaim_sig(
             SolSha256,
             &card_id,
-            &card_pda_key,
+            &config_hash,
             &recovery_root,
             &reclaim_dest,
             sig_opt.unwrap(),
@@ -617,7 +612,7 @@ pub(crate) fn ix_card_reclaim(
         )?;
         let cb = [card_bump];
         let seeds = [
-            Seed::from(b"audren_crd".as_slice()),
+            Seed::from(b"audren2_crd".as_slice()),
             Seed::from(card_id.as_slice()),
             Seed::from(config_hash.as_slice()),
             Seed::from(cb.as_slice()),
@@ -667,16 +662,22 @@ fn sweep_closed_card(program_id: &Address, accounts: &mut [AccountView], data: &
         }
     }
     let reclaim_dest: [u8; 32] = accounts[2].address().as_ref().try_into().unwrap();
-    let config_hash = compute_card_config_hash(
+    let terms = CardTerms {
+        program_id: program_id.as_array(),
+        cluster_id: data[140..172].try_into().unwrap(),
+        asset_kind: data[3],
+        mint: data[36..68].try_into().unwrap(),
+        reclaim_dest: &reclaim_dest,
+        inactivity_slots: read_u64_le(data, 132),
+    };
+    let config_hash = terms.config_hash(
         SolSha256,
-        data[3],
-        data[36..68].try_into().unwrap(),
+        data[4..36].try_into().unwrap(),
         data[68..100].try_into().unwrap(),
         data[100..132].try_into().unwrap(),
-        &reclaim_dest,
-        read_u64_le(data, 132),
+        data[172..188].try_into().unwrap(),
     );
-    check_pda(program_id, &accounts[1], &[b"audren_crd", &data[4..36], &config_hash, &[data[2]]])?;
+    check_pda(program_id, &accounts[1], &[b"audren2_crd", &data[4..36], &config_hash, &[data[2]]])?;
 
     let (mut card, mut dest) = (accounts[1], accounts[2]);
     let before = card.lamports();
@@ -747,8 +748,8 @@ fn validate_card_swap_reshield(
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
         let ep_b = epoch.to_le_bytes();
-        check_pda(program_id, &accounts[t], &[b"audren_masp", &ep_b, &[pd[12]]])?;
-        check_pda(program_id, &accounts[t + 1], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        check_pda(program_id, &accounts[t], &[b"audren2_masp", &ep_b, &[pd[12]]])?;
+        check_pda(program_id, &accounts[t + 1], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
     }
     let cfg = read_pool_config(program_id, &accounts[t + 2], epoch)?;
     if cfg.paused != PAUSE_LIVE {
@@ -943,7 +944,7 @@ pub(crate) fn ix_card_swap(
     if asset_kind != ASSET_SPL_TOKEN && asset_kind != ASSET_TOKEN_2022 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    check_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash, &[card_bump]])?;
+    check_pda(program_id, &accounts[1], &[b"audren2_crd", &card_id, &config_hash, &[card_bump]])?;
 
     if accounts[2].address().as_ref() != card_ata_key
         || accounts[4].address().as_ref() != mint_key
@@ -1028,24 +1029,19 @@ pub(crate) fn ix_card_swap(
     };
 
     // 1. Verify tweaked-SHA-256 WOTS+ + Depth-10 Merkle swap signature
-    verify_card_swap_sig(
-        SolSha256,
-        &card_id,
-        &card_pda_key,
-        &wots_root,
+    let swap = CardSwap {
         leaf_idx,
         expiry_slot,
-        &sig_dst_key,
-        router_id.as_ref().try_into().unwrap(),
-        &bound_payer,
+        dst_ata: &sig_dst_key,
+        router_prog: router_id.as_array(),
+        bound_payer: &bound_payer,
         max_in,
         min_out,
         flags,
-        &router_ix_hash,
-        &router_accs_hash,
-        proof,
-    )
-    .map_err(ProgramError::Custom)?;
+        router_ix_hash: &router_ix_hash,
+        router_accs_hash: &router_accs_hash,
+    };
+    verify_card_swap_sig(SolSha256, &card_id, &config_hash, &wots_root, &swap, proof).map_err(ProgramError::Custom)?;
 
     // 2. Checks-Effects-Interactions: advance `next_tap` & refresh `reclaim_after_slot` BEFORE CPI!
     {
@@ -1060,7 +1056,7 @@ pub(crate) fn ix_card_swap(
     // 3. CPI into DEX router signed ONLY by `card_pda` (readonly-signer!)
     let cb = [card_bump];
     let seeds = [
-        Seed::from(b"audren_crd".as_slice()),
+        Seed::from(b"audren2_crd".as_slice()),
         Seed::from(card_id.as_slice()),
         Seed::from(config_hash.as_slice()),
         Seed::from(cb.as_slice()),

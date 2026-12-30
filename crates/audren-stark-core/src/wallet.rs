@@ -321,10 +321,18 @@ pub fn digest_from_seed<H: Sha256Backend>(h: H, tag: &[u8], seed: &[u8]) -> Dige
     out
 }
 
-/// Convert a 32-byte Solana Mint pubkey (or `[0; 32]` for Native SOL) into a collision-resistant 62-bit MASP `asset_id: [Kb; 2]`.
-#[inline]
-pub fn asset_id_from_mint<H: Sha256Backend>(h: H, mint_bytes: &[u8; 32]) -> [Kb; 2] {
-    let d = digest_from_seed(h, b"AUDR-ASSET-ID|", mint_bytes);
+/// The asset a note is in: a 62-bit hash of the token's mint, its decimals and `attempt`.
+///
+/// `decimals` is part of it, so a wrong value for a token (from an RPC, for example) gives the id of a different asset
+/// instead of a wrong amount. `attempt` is 0 for every token, unless the vault of attempt 0 belongs to another mint with
+/// the same hash. The token then uses the next attempt, so nobody can keep a token out by grinding a colliding mint.
+/// Native SOL has a zero mint, 9 decimals and attempt 0.
+pub fn derive_asset_id<H: Sha256Backend>(h: H, mint: &[u8; 32], decimals: u8, attempt: u8) -> [Kb; 2] {
+    let mut seed = [0u8; 34];
+    seed[..32].copy_from_slice(mint);
+    seed[32] = decimals;
+    seed[33] = attempt;
+    let d = digest_from_seed(h, b"AUDR-ASSET-ID2|", &seed);
     [d[0], d[1]]
 }
 
@@ -488,17 +496,16 @@ pub const CKPT_RING_CAP: usize = 6;
 pub const CKPT_RING_SIZE: usize = CKPT_RING_HDR + CKPT_RING_CAP * ACTIVE_CKPT_SIZE; // 9,952 B <= 10,240 B!
 
 // =============================================================================
-// 256-SHARD DEPTH-30 SHA-256 INDEXED MERKLE TREE (`$0` PERMANENT NULLIFIER RENT!)
-// `1,073,741,824` CAPACITY PER SHARD (> 889M EPOCH CAPACITY -> ZERO GRINDING DOS!),
-// ZERO `ins_path` WIRE BYTES, `~13k CU` ON SOLANA!
+// SPENT NOTES: 64 SHARDS, EACH AN INDEXED MERKLE TREE (SHA-256, DEPTH 30) PLUS A SHORT QUEUE
+// No rent per spend. `2^30` nullifiers fit into one shard, more than a whole epoch holds.
 // =============================================================================
 
 pub mod imt {
     use crate::sha_backend::Sha256Backend;
-
-    pub const IMT_DEPTH: usize = 30; // 2^30 = 1,073,741,824 per shard > 889M epoch capacity!
-    pub const IMT_SHARDS: usize = 256;
-    pub const IMT_MAX_LEAVES_PER_SHARD: u32 = 1u32 << IMT_DEPTH; // 1,073,741,824 per shard!
+    pub use audren_core::{
+        imt_shard_of, IMT_DEPTH, IMT_FRONTIER_OFF, IMT_LOG_OFF, IMT_MAX_LEAVES_PER_SHARD, IMT_RING, IMT_ROOTS_OFF, IMT_SHARDS,
+        IMT_SHARD_SIZE, MAGIC_IMT,
+    };
 
     /// Minimal pure-Rust `const fn` FIPS 180-4 SHA-256 (used ONLY at compile time to precompute
     /// `EMPTY_IMT_NODES`, `IMT_SENTINEL_LEAF`, and `IMT_INIT_ROOT` -> `0 CU` on Solana!).
@@ -653,10 +660,13 @@ pub mod imt {
         }
     }
 
-    /// Exact byte length of one serialized `ImtWitness` when shard has `next_idx` leaves (`72 + active_depth * 32`).
+    /// Fixed part of a witness: `low_val(32) low_next_val(32) low_next_idx(4) low_idx(4) base(4)`.
+    pub const IMT_WITNESS_HDR: usize = 76;
+
+    /// Length of a witness made from a tree that holds `base` nullifiers.
     #[inline(always)]
-    pub const fn imt_witness_len(next_idx: u32) -> usize {
-        72 + imt_active_depth(next_idx) * 32
+    pub const fn imt_witness_len(base: u32) -> usize {
+        IMT_WITNESS_HDR + imt_active_depth(base + 1) * 32
     }
 
     #[inline(always)]
@@ -681,121 +691,287 @@ pub mod imt {
         h.hash_slices(&[b"AUDR-IMTN|", &lv, left, right])
     }
 
-    /// On-chain `#![no_std]` state of one of `256` IMT nullifier shards (`996 B` payload: `4 + 32 + 30*32`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ImtShardState {
-        pub next_idx: u32,
-        pub root: [u8; 32],
-        pub frontier: [[u8; 32]; IMT_DEPTH],
+    /// The nullifier was claimed before, or the witness does not show that it was not.
+    pub const IMT_DOUBLE_SPEND: u32 = 8510;
+    /// The shard holds as many nullifiers as it can.
+    pub const IMT_FULL: u32 = 8511;
+    /// The witness does not verify, or is older than the shard remembers.
+    pub const IMT_BAD_WITNESS: u32 = 8512;
+    /// The witness has the wrong length.
+    pub const IMT_BAD_WITNESS_LEN: u32 = 8513;
+    /// `IMT_RING` nullifiers wait to be folded into the tree.
+    pub const IMT_QUEUE_FULL: u32 = 8514;
+
+    struct Witness<'a> {
+        low_val: &'a [u8; 32],
+        low_next_val: &'a [u8; 32],
+        low_next_idx: u32,
+        low_idx: u32,
+        base: u32,
+        siblings: &'a [u8],
     }
 
-    impl ImtShardState {
-        pub const fn empty() -> Self {
-            let mut frontier = [[0u8; 32]; IMT_DEPTH];
-            frontier[0] = IMT_SENTINEL_LEAF;
-            Self {
-                next_idx: 1,
-                root: IMT_INIT_ROOT,
-                frontier,
+    #[inline(always)]
+    fn u32_at(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    #[inline(always)]
+    fn arr32(b: &[u8], off: usize) -> &[u8; 32] {
+        b[off..off + 32].try_into().unwrap()
+    }
+
+    /// Length of the witness at the start of `bytes`, read from its own `base`. `None` when it is cut off.
+    pub fn imt_witness_len_at(bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < IMT_WITNESS_HDR {
+            return None;
+        }
+        let base = u32_at(bytes, 72);
+        if base >= IMT_MAX_LEAVES_PER_SHARD {
+            return None;
+        }
+        let len = imt_witness_len(base);
+        (bytes.len() >= len).then_some(len)
+    }
+
+    fn parse_witness(bytes: &[u8]) -> Result<Witness<'_>, u32> {
+        if imt_witness_len_at(bytes) != Some(bytes.len()) {
+            return Err(IMT_BAD_WITNESS_LEN);
+        }
+        Ok(Witness {
+            low_val: arr32(bytes, 0),
+            low_next_val: arr32(bytes, 32),
+            low_next_idx: u32_at(bytes, 64),
+            low_idx: u32_at(bytes, 68),
+            base: u32_at(bytes, 72),
+            siblings: &bytes[IMT_WITNESS_HDR..],
+        })
+    }
+
+    impl Witness<'_> {
+        /// Whether `nf` lies strictly between two neighbours of a tree with `base` nullifiers (and the sentinel).
+        #[inline(always)]
+        fn leaves_room_for(&self, nf: &[u8; 32]) -> bool {
+            self.low_idx <= self.base && self.low_val < nf && nf < self.low_next_val
+        }
+
+        #[inline(always)]
+        fn sibling(&self, level: usize) -> &[u8; 32] {
+            if (level + 1) * 32 <= self.siblings.len() {
+                arr32(self.siblings, level * 32)
+            } else {
+                &EMPTY_IMT_NODES[level]
             }
         }
 
-        /// Atomic non-membership proof verification + ordered-linked-list insertion + append at `next_idx`!
-        /// Requires ONLY `low_path[0..active_depth]` (ZERO `ins_path` bytes on the wire!).
-        /// Returns `Err(8510)` on double-spend/range violation, `Err(8512)` on bad root/witness!
+        #[inline(always)]
+        fn parent<H: Sha256Backend>(&self, h: H, level: usize, node: &[u8; 32]) -> [u8; 32] {
+            if ((self.low_idx >> level) & 1) == 0 {
+                hash_imt_node(h, level as u8, node, self.sibling(level))
+            } else {
+                hash_imt_node(h, level as u8, self.sibling(level), node)
+            }
+        }
+
+        /// Root of the tree in which the low leaf sits at `low_idx` below these siblings.
         #[inline(never)]
-        pub fn verify_and_insert<H: Sha256Backend>(
-            &mut self,
-            h: H,
-            nf: &[u8; 32],
-            witness_bytes: &[u8],
-        ) -> Result<u32, u32> {
-            let n = self.next_idx;
-            if n == 0 || n >= IMT_MAX_LEAVES_PER_SHARD {
-                return Err(8511);
+        fn root<H: Sha256Backend>(&self, h: H) -> [u8; 32] {
+            let mut node = hash_imt_leaf(h, self.low_val, self.low_next_val, self.low_next_idx);
+            for level in 0..IMT_DEPTH {
+                node = self.parent(h, level, &node);
             }
+            node
+        }
+    }
+
+    /// One nullifier shard, worked on in place in its account bytes (`IMT_SHARD_SIZE`).
+    ///
+    /// Every claimed nullifier gets the next claim index. The first `folded = next_idx - 1` of them are in the tree, the
+    /// rest are pending: spent, but not in the tree yet. The shard remembers the root after each of the last `IMT_RING`
+    /// folds and the last `IMT_RING` claims. A claim therefore does not need a witness for the newest tree. It needs one
+    /// for a remembered tree, and the shard itself compares the nullifier with everything claimed since that tree. Other
+    /// spends that land in between cannot invalidate it.
+    ///
+    /// No nullifier is ever claimed twice: at each claim, everything claimed before is either in the tree the witness is
+    /// for (which the witness excludes) or in the log after it (which is compared entry by entry).
+    pub struct ImtShardMut<'a> {
+        d: &'a mut [u8],
+    }
+
+    impl<'a> ImtShardMut<'a> {
+        /// `d` must be the bytes of a shard account. The caller has checked owner, magic, epoch and address.
+        pub fn new(d: &'a mut [u8]) -> Result<Self, u32> {
+            if d.len() != IMT_SHARD_SIZE {
+                return Err(IMT_BAD_WITNESS);
+            }
+            Ok(Self { d })
+        }
+
+        /// Writes an empty shard into zeroed account bytes.
+        pub fn init(d: &'a mut [u8], epoch: u32, shard: u8, bump: u8) -> Result<Self, u32> {
+            let mut s = Self::new(d)?;
+            s.d.fill(0);
+            s.d[0..8].copy_from_slice(&MAGIC_IMT);
+            s.d[8..12].copy_from_slice(&epoch.to_le_bytes());
+            s.d[12] = shard;
+            s.d[13] = bump;
+            s.set_u32(16, 1);
+            s.set_32(32, &IMT_INIT_ROOT);
+            s.set_32(IMT_FRONTIER_OFF, &IMT_SENTINEL_LEAF);
+            s.set_32(IMT_ROOTS_OFF, &IMT_INIT_ROOT);
+            Ok(s)
+        }
+
+        #[inline(always)]
+        fn set_u32(&mut self, off: usize, v: u32) {
+            self.d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        #[inline(always)]
+        fn set_32(&mut self, off: usize, v: &[u8; 32]) {
+            self.d[off..off + 32].copy_from_slice(v);
+        }
+
+        /// Leaves of the tree, the sentinel included.
+        #[inline(always)]
+        pub fn next_idx(&self) -> u32 {
+            u32_at(self.d, 16)
+        }
+
+        /// Nullifiers claimed in this shard so far.
+        #[inline(always)]
+        pub fn claimed(&self) -> u32 {
+            u32_at(self.d, 20)
+        }
+
+        /// Root of the current tree.
+        #[inline(always)]
+        pub fn root(&self) -> [u8; 32] {
+            *arr32(self.d, 32)
+        }
+
+        #[inline(always)]
+        fn log_off(claim: u32) -> usize {
+            IMT_LOG_OFF + (claim as usize % IMT_RING) * 32
+        }
+
+        #[inline(always)]
+        fn root_off(folded: u32) -> usize {
+            IMT_ROOTS_OFF + (folded as usize % IMT_RING) * 32
+        }
+
+        /// `(folded, claimed)`, checked: a shard never folds more than was claimed.
+        #[inline(always)]
+        fn counts(&self) -> Result<(u32, u32), u32> {
+            let folded = self.next_idx().checked_sub(1).ok_or(IMT_BAD_WITNESS)?;
+            let claimed = self.claimed();
+            if claimed < folded || (claimed - folded) as usize > IMT_RING {
+                return Err(IMT_BAD_WITNESS);
+            }
+            Ok((folded, claimed))
+        }
+
+        /// Marks `nf` as spent, or fails without changing anything. Returns its claim index.
+        #[inline(never)]
+        pub fn claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32], witness: &[u8]) -> Result<u32, u32> {
+            let (folded, claimed) = self.counts()?;
+            if (claimed - folded) as usize == IMT_RING {
+                return Err(IMT_QUEUE_FULL);
+            }
+            if claimed >= IMT_MAX_LEAVES_PER_SHARD - 1 {
+                return Err(IMT_FULL);
+            }
+            let w = parse_witness(witness)?;
+            if w.base > folded || (folded - w.base) as usize >= IMT_RING || (claimed - w.base) as usize > IMT_RING {
+                return Err(IMT_BAD_WITNESS);
+            }
+            for i in w.base..claimed {
+                if arr32(self.d, Self::log_off(i)) == nf {
+                    return Err(IMT_DOUBLE_SPEND);
+                }
+            }
+            if !w.leaves_room_for(nf) {
+                return Err(IMT_DOUBLE_SPEND);
+            }
+            if w.base == claimed {
+                // The witness is for the newest tree and nothing is pending, so the nullifier goes straight into the tree.
+                self.insert(h, nf, &w)?;
+            } else if &w.root(h) != arr32(self.d, Self::root_off(w.base)) {
+                return Err(IMT_BAD_WITNESS);
+            }
+            self.set_32(Self::log_off(claimed), nf);
+            self.set_u32(20, claimed + 1);
+            Ok(claimed)
+        }
+
+        /// Moves the oldest pending nullifier into the tree. `Ok(false)` when there is none, or when the witness is not for
+        /// the current tree, because somebody else folded in the meantime: that is progress too, not an error.
+        #[inline(never)]
+        pub fn fold<H: Sha256Backend>(&mut self, h: H, witness: &[u8]) -> Result<bool, u32> {
+            let (folded, claimed) = self.counts()?;
+            let w = parse_witness(witness)?;
+            if folded == claimed || w.base != folded {
+                return Ok(false);
+            }
+            let nf = *arr32(self.d, Self::log_off(folded));
+            if !w.leaves_room_for(&nf) {
+                return Err(IMT_BAD_WITNESS);
+            }
+            self.insert(h, &nf, &w)?;
+            Ok(true)
+        }
+
+        /// Inserts `nf` behind the low leaf of `w`, a witness for the CURRENT tree, and appends its own leaf. Fails without
+        /// changing anything when the witness does not lead to the current root.
+        #[inline(never)]
+        fn insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32], w: &Witness) -> Result<(), u32> {
+            let n = self.next_idx();
             let act_d = imt_active_depth(n);
-            let need_len = 72 + act_d * 32;
-            if witness_bytes.len() != need_len {
-                return Err(8513);
-            }
-            let mut low_val = [0u8; 32];
-            let mut low_next_val = [0u8; 32];
-            low_val.copy_from_slice(&witness_bytes[0..32]);
-            low_next_val.copy_from_slice(&witness_bytes[32..64]);
-            let low_next_idx = u32::from_le_bytes([
-                witness_bytes[64], witness_bytes[65], witness_bytes[66], witness_bytes[67],
-            ]);
-            let low_idx = u32::from_le_bytes([
-                witness_bytes[68], witness_bytes[69], witness_bytes[70], witness_bytes[71],
-            ]);
-
-            // Strict ordered non-membership check: `low_val < nf < low_next_val`!
-            if low_idx >= n || !(low_val < *nf && *nf < low_next_val) {
-                return Err(8510);
-            }
-
-            // Phase 1: Verify `low_idx` membership against `self.root` AND stage updated frontier entries!
-            let mut old_h = hash_imt_leaf(h, &low_val, &low_next_val, low_next_idx);
-            let mut new_h = hash_imt_leaf(h, &low_val, nf, n);
-            let mut updated_front_k = [false; IMT_DEPTH];
-            let mut updated_front_v = [[0u8; 32]; IMT_DEPTH];
-
+            // Climb with the low leaf as it is and as it will be. Where a node on this path is also a stored frontier node,
+            // the frontier needs the new value.
+            let mut old_h = hash_imt_leaf(h, w.low_val, w.low_next_val, w.low_next_idx);
+            let mut new_h = hash_imt_leaf(h, w.low_val, nf, n);
+            let mut changed = [false; IMT_DEPTH];
+            let mut value = [[0u8; 32]; IMT_DEPTH];
             for k in 0..IMT_DEPTH {
-                if ((n >> k) & 1) == 1 && (low_idx >> k) == ((n >> k) - 1) {
-                    if old_h != self.frontier[k] {
-                        return Err(8512);
+                if ((n >> k) & 1) == 1 && (w.low_idx >> k) == ((n >> k) - 1) {
+                    if &old_h != arr32(self.d, IMT_FRONTIER_OFF + k * 32) {
+                        return Err(IMT_BAD_WITNESS);
                     }
-                    updated_front_k[k] = true;
-                    updated_front_v[k] = new_h;
+                    changed[k] = true;
+                    value[k] = new_h;
                 }
-                let sib = if k < act_d {
-                    let mut s = [0u8; 32];
-                    let off = 72 + k * 32;
-                    s.copy_from_slice(&witness_bytes[off..off + 32]);
-                    s
+                old_h = w.parent(h, k, &old_h);
+                if k < act_d {
+                    new_h = w.parent(h, k, &new_h);
+                }
+            }
+            if old_h != self.root() {
+                return Err(IMT_BAD_WITNESS);
+            }
+            for k in 0..IMT_DEPTH {
+                if changed[k] {
+                    self.set_32(IMT_FRONTIER_OFF + k * 32, &value[k]);
+                }
+            }
+            // Append the new leaf with the frontier alone.
+            let mut cur = hash_imt_leaf(h, nf, w.low_next_val, w.low_next_idx);
+            let first_left = n.trailing_ones() as usize;
+            for k in 0..IMT_DEPTH {
+                if k == first_left {
+                    self.set_32(IMT_FRONTIER_OFF + k * 32, &cur);
+                }
+                cur = if ((n >> k) & 1) == 1 {
+                    hash_imt_node(h, k as u8, arr32(self.d, IMT_FRONTIER_OFF + k * 32), &cur)
                 } else {
-                    EMPTY_IMT_NODES[k]
+                    hash_imt_node(h, k as u8, &cur, &EMPTY_IMT_NODES[k])
                 };
-                if ((low_idx >> k) & 1) == 0 {
-                    old_h = hash_imt_node(h, k as u8, &old_h, &sib);
-                    if k < act_d {
-                        new_h = hash_imt_node(h, k as u8, &new_h, &sib);
-                    }
-                } else {
-                    old_h = hash_imt_node(h, k as u8, &sib, &old_h);
-                    if k < act_d {
-                        new_h = hash_imt_node(h, k as u8, &sib, &new_h);
-                    }
-                }
             }
-            if old_h != self.root {
-                return Err(8512);
-            }
-
-            // Commit Phase 1 frontier updates (100% atomic after root check passed!)
-            for k in 0..IMT_DEPTH {
-                if updated_front_k[k] {
-                    self.frontier[k] = updated_front_v[k];
-                }
-            }
-
-            // Phase 2: Append new leaf `n = (nf, low_next_val, low_next_idx)` using `self.frontier` ONLY!
-            let mut cur = hash_imt_leaf(h, nf, &low_next_val, low_next_idx);
-            let tz = n.trailing_ones() as usize;
-            for k in 0..IMT_DEPTH {
-                if k == tz {
-                    self.frontier[k] = cur;
-                }
-                if ((n >> k) & 1) == 1 {
-                    cur = hash_imt_node(h, k as u8, &self.frontier[k], &cur);
-                } else {
-                    cur = hash_imt_node(h, k as u8, &cur, &EMPTY_IMT_NODES[k]);
-                }
-            }
-            self.root = cur;
-            self.next_idx = n + 1;
-            Ok(n)
+            self.set_u32(16, n + 1);
+            self.set_32(32, &cur);
+            // `n` nullifiers are in the tree now: the sentinel is leaf 0.
+            self.set_32(Self::root_off(n), &cur);
+            Ok(())
         }
     }
 
@@ -807,10 +983,12 @@ pub mod imt {
         pub next_idx: u32,
     }
 
-    /// Complete `std` client mirror for one IMT shard (supports `O(log n)` witness generation & zero-reprove refresh!).
+    /// Client mirror of one shard: the tree, and the nullifiers that are claimed but not folded into it yet.
     #[cfg(feature = "std")]
     #[derive(Clone)]
     pub struct ImtShardClient {
+        /// Claimed and not in the tree yet, oldest first.
+        pub pending: std::collections::VecDeque<[u8; 32]>,
         pub leaves: std::vec::Vec<ImtLeaf>,
         /// Sorted index `(val -> leaf_idx)` for `O(log n)` predecessor lookup.
         pub sorted: std::collections::BTreeMap<[u8; 32], u32>,
@@ -829,6 +1007,7 @@ pub mod imt {
     impl ImtShardClient {
         pub fn new() -> Self {
             let mut c = Self {
+                pending: std::collections::VecDeque::new(),
                 leaves: std::vec![ImtLeaf {
                     val: [0u8; 32],
                     next_val: [0xFFu8; 32],
@@ -855,8 +1034,53 @@ pub mod imt {
             self.leaves.len() as u32
         }
 
+        /// Mirror of a shard with these claims (in `NullifierPage` order), of which the first `folded` are in the tree.
+        pub fn from_claims<H: Sha256Backend>(h: H, claims: &[[u8; 32]], folded: usize) -> Result<Self, u32> {
+            if folded > claims.len() || claims.len() - folded > IMT_RING {
+                return Err(IMT_BAD_WITNESS);
+            }
+            let mut c = Self::new();
+            for nf in &claims[..folded] {
+                c.insert(h, nf)?;
+            }
+            for nf in &claims[folded..] {
+                if c.contains(nf) {
+                    return Err(IMT_DOUBLE_SPEND);
+                }
+                c.pending.push_back(*nf);
+            }
+            Ok(c)
+        }
+
+        /// Whether `nf` is spent: in the tree or pending.
         pub fn contains(&self, nf: &[u8; 32]) -> bool {
-            self.sorted.contains_key(nf)
+            self.sorted.contains_key(nf) || self.pending.contains(nf)
+        }
+
+        /// Repeats what the program does with a claim whose witness is for the current tree.
+        pub fn claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<(), u32> {
+            if self.contains(nf) {
+                return Err(IMT_DOUBLE_SPEND);
+            }
+            if self.pending.is_empty() {
+                return self.insert(h, nf).map(|_| ());
+            }
+            if self.pending.len() >= IMT_RING {
+                return Err(IMT_QUEUE_FULL);
+            }
+            self.pending.push_back(*nf);
+            Ok(())
+        }
+
+        /// Folds up to `max` pending nullifiers and returns the witnesses that make the program do the same.
+        pub fn fold<H: Sha256Backend>(&mut self, h: H, max: usize) -> Result<std::vec::Vec<std::vec::Vec<u8>>, u32> {
+            let mut out = std::vec::Vec::new();
+            while out.len() < max {
+                let Some(nf) = self.pending.pop_front() else { break };
+                out.push(self.build_witness(&nf)?);
+                self.insert(h, &nf)?;
+            }
+            Ok(out)
         }
 
         fn node_at(&self, level: usize, idx: u32) -> [u8; 32] {
@@ -879,9 +1103,9 @@ pub mod imt {
             }
         }
 
-        /// Generate compact serialized `ImtWitness` (`72 + active_depth * 32` B) proving `nf` is NOT in this shard!
+        /// Witness that `nf` is not in the tree as it is now. Refuses a nullifier that is spent.
         pub fn build_witness(&self, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
-            if self.sorted.contains_key(nf) {
+            if self.contains(nf) {
                 return Err(8510);
             }
             let (&low_val, &low_idx) = self.sorted.range(..*nf).next_back().ok_or(8510u32)?;
@@ -890,11 +1114,12 @@ pub mod imt {
                 return Err(8510);
             }
             let act_d = imt_active_depth(self.next_idx());
-            let mut out = std::vec::Vec::with_capacity(72 + act_d * 32);
+            let mut out = std::vec::Vec::with_capacity(IMT_WITNESS_HDR + act_d * 32);
             out.extend_from_slice(&low_val);
             out.extend_from_slice(&leaf.next_val);
             out.extend_from_slice(&leaf.next_idx.to_le_bytes());
             out.extend_from_slice(&low_idx.to_le_bytes());
+            out.extend_from_slice(&(self.next_idx() - 1).to_le_bytes());
             let mut pos = low_idx;
             for k in 0..act_d {
                 out.extend_from_slice(&self.node_at(k, pos ^ 1));
@@ -903,14 +1128,15 @@ pub mod imt {
             Ok(out)
         }
 
-        /// Generate witness AND apply the insertion locally (matching on-chain `ImtShardState::verify_and_insert` bit-for-bit!).
-        pub fn build_witness_and_insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
+        /// Witness for `nf`, then the claim itself.
+        pub fn build_witness_and_claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
             let wit = self.build_witness(nf)?;
-            self.insert(h, nf)?;
+            self.claim(h, nf)?;
             Ok(wit)
         }
 
-        pub fn insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<u32, u32> {
+        /// Puts `nf` into the tree.
+        fn insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<u32, u32> {
             if self.sorted.contains_key(nf) {
                 return Err(8510);
             }
@@ -945,7 +1171,7 @@ pub mod imt {
         }
     }
 
-    /// Full `256`-shard client IMT directory (`shard = nf_bytes[0]`).
+    /// Client mirror of all shards.
     #[cfg(feature = "std")]
     #[derive(Clone)]
     pub struct ImtClient {
@@ -967,37 +1193,42 @@ pub mod imt {
             }
         }
 
-        #[inline]
-        pub fn shard_id(nf: &[u8; 32]) -> u8 {
-            nf[0]
+        pub fn shard_of(&self, nf: &[u8; 32]) -> &ImtShardClient {
+            &self.shards[imt_shard_of(nf) as usize]
         }
 
+        fn shard_of_mut(&mut self, nf: &[u8; 32]) -> &mut ImtShardClient {
+            &mut self.shards[imt_shard_of(nf) as usize]
+        }
+
+        /// Whether `nf` is spent: in a tree or pending.
         pub fn contains(&self, nf: &[u8; 32]) -> bool {
-            self.shards[nf[0] as usize].contains(nf)
+            self.shard_of(nf).contains(nf)
         }
 
         pub fn build_witness(&self, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
-            self.shards[nf[0] as usize].build_witness(nf)
+            self.shard_of(nf).build_witness(nf)
         }
 
-        pub fn build_witness_and_insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
-            self.shards[nf[0] as usize].build_witness_and_insert(h, nf)
+        pub fn build_witness_and_claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
+            self.shard_of_mut(nf).build_witness_and_claim(h, nf)
         }
 
-        pub fn insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<u32, u32> {
-            self.shards[nf[0] as usize].insert(h, nf)
+        pub fn claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<(), u32> {
+            self.shard_of_mut(nf).claim(h, nf)
         }
     }
 
-    /// Build a cryptographically valid synthetic `ImtShardState` at exact `active_depth ∈ 1..=30`
-    /// (`next_idx = (1 << (depth - 1)) + 1`) + its exact `72 + 32 * depth` witness for leaf `0`
-    /// (sentinel `(0, 0xFF..FF, 0)`), enabling true worst-case Depth-30 (`1,032 B`, 93 SHA-256 calls)
-    /// live LiteSVM benchmarking without looping over 536 million inserts.
+    /// Account bytes of a valid made-up shard whose tree has `active_depth = depth` (`1..=30`), and the witness for its leaf 0
+    /// (the sentinel). For worst-case compute measurements without half a billion inserts.
     #[cfg(feature = "std")]
     pub fn build_synthetic_depth_shard_and_witness<H: Sha256Backend>(
         h: H,
         depth: usize,
-    ) -> (ImtShardState, std::vec::Vec<u8>) {
+        epoch: u32,
+        shard: u8,
+        bump: u8,
+    ) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
         assert!((1..=IMT_DEPTH).contains(&depth));
         let n: u32 = (1u32 << (depth - 1)) + 1;
         assert_eq!(imt_active_depth(n), depth);
@@ -1023,22 +1254,29 @@ pub mod imt {
             frontier[0] = synth_leaf;
             frontier[depth - 1] = left_sub;
         }
-        let state = ImtShardState {
-            next_idx: n,
-            root: cur,
-            frontier,
-        };
+        let mut state = std::vec![0u8; IMT_SHARD_SIZE];
+        {
+            let mut s = ImtShardMut::init(&mut state, epoch, shard, bump).unwrap();
+            s.set_u32(16, n);
+            s.set_u32(20, n - 1);
+            s.set_32(32, &cur);
+            s.set_32(ImtShardMut::root_off(n - 1), &cur);
+            for (k, node) in frontier.iter().enumerate() {
+                s.set_32(IMT_FRONTIER_OFF + k * 32, node);
+            }
+        }
 
-        let mut wit = std::vec::Vec::with_capacity(72 + depth * 32);
+        let mut wit = std::vec::Vec::with_capacity(IMT_WITNESS_HDR + depth * 32);
         wit.extend_from_slice(&[0u8; 32]);
         wit.extend_from_slice(&[0xFFu8; 32]);
         wit.extend_from_slice(&0u32.to_le_bytes());
         wit.extend_from_slice(&0u32.to_le_bytes());
+        wit.extend_from_slice(&(n - 1).to_le_bytes());
         for k in 0..(depth - 1) {
             wit.extend_from_slice(&EMPTY_IMT_NODES[k]);
         }
         wit.extend_from_slice(&right_sub);
-        assert_eq!(wit.len(), imt_witness_len(n));
+        assert_eq!(wit.len(), imt_witness_len(n - 1));
         (state, wit)
     }
 }
@@ -2126,6 +2364,7 @@ pub fn parse_digest_bytes(b: &[u8; 32]) -> Result<Digest, u32> {
 
 pub mod card_pq {
     use crate::sha_backend::Sha256Backend;
+    pub use audren_core::CARD_HINT_LEN;
 
     pub const CARD_TREE_HEIGHT: usize = 10;     // 2^10 = 1,024 taps per Spending Card!
     pub const CARD_MAX_TAPS: u16 = 1u16 << CARD_TREE_HEIGHT;
@@ -2133,64 +2372,74 @@ pub mod card_pq {
     pub const WOTS_CHAINS: usize = 35;          // 32 message nibbles + 3 checksum nibbles
     pub const WOTS_SIG_LEN: usize = WOTS_CHAINS * WOTS_N; // 560 B
     pub const CARD_PROOF_LEN: usize = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 16 + 560 + 320 = 896 B!
-    /// Single-key 100% deterministic emergency cold-seed reclaim (`rand16 || 560B WOTS+ sig = 576 B`)!
-    /// Always signs the immutable pair `(card_pda, card.reclaim_dest)` with deterministic `rand16(recovery_seed, card_id, card_pda)`
-    /// -> even across infinite stateless seed restores, produces the EXACT same signature bit-for-bit (ZERO OTS reuse possible!).
+    /// Cold reclaim: `rand16 || WOTS+ signature`. A Card signs exactly one such message in its life, `(config_hash,
+    /// reclaim_dest)`, so repeating it from the seed gives the same bytes and never reuses the one-time key.
     pub const CARD_RECLAIM_SIG_LEN: usize = 16 + WOTS_SIG_LEN; // 576 B!
     const REC_LEAF_DOMAIN: u16 = 0xFFFF;
 
-    /// Deterministic unique `card_id` bound to `(card_seed, recovery_seed, nonce_32, asset_kind, mint_key, reclaim_dest, inactivity_slots)`
-    /// so distinct card configs or recovery seeds NEVER share a WOTS+ key tree!
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn derive_card_id<H: Sha256Backend>(
-        h: H,
-        card_seed: &[u8; 32],
-        recovery_seed: &[u8; 32],
-        nonce_32: &[u8; 32],
-        asset_kind: u8,
-        mint_key: &[u8; 32],
-        reclaim_dest: &[u8; 32],
-        inactivity_slots: u64,
-    ) -> [u8; 32] {
-        let ak = [asset_kind];
-        let inact = inactivity_slots.to_le_bytes();
-        h.hash_slices(&[
-            b"AUDR-CARD-ID||",
-            card_seed,
-            recovery_seed,
-            nonce_32,
-            &ak,
-            mint_key,
-            reclaim_dest,
-            &inact,
-        ])
+    /// The terms a Card is bound to for life. They go into its key tree (`card_id`), its address and every signature
+    /// (`config_hash`), so a signature is worth nothing on another cluster, for another program or for a Card with other terms.
+    #[derive(Clone, Copy)]
+    pub struct CardTerms<'a> {
+        pub program_id: &'a [u8; 32],
+        /// Genesis hash of the cluster.
+        pub cluster_id: &'a [u8; 32],
+        pub asset_kind: u8,
+        /// Zero for native SOL.
+        pub mint: &'a [u8; 32],
+        pub reclaim_dest: &'a [u8; 32],
+        /// `0` = the seed alone can reclaim.
+        pub inactivity_slots: u64,
     }
 
-    /// Deterministic `config_hash` seed binding ALL immutable CardAccount parameters into `card_pda`.
-    /// Combined with program-derived canonical `card_ata = PDA(["audren_crda", card_pda])`,
-    /// prevents init squatting, `card_ata` front-running, and post-close re-init hijack with ZERO circularity!
-    #[inline(never)]
-    pub fn compute_card_config_hash<H: Sha256Backend>(
-        h: H,
-        asset_kind: u8,
-        mint_key: &[u8; 32],
-        wots_root: &[u8; 32],
-        recovery_root: &[u8; 32],
-        reclaim_dest: &[u8; 32],
-        inactivity_slots: u64,
-    ) -> [u8; 32] {
-        let ak = [asset_kind];
-        let inact = inactivity_slots.to_le_bytes();
-        h.hash_slices(&[
-            b"AUDR-CARD-CFG|",
-            &ak,
-            mint_key,
-            wots_root,
-            recovery_root,
-            reclaim_dest,
-            &inact,
-        ])
+    impl CardTerms<'_> {
+        /// Name of the Card's key tree.
+        #[inline(never)]
+        pub fn card_id<H: Sha256Backend>(
+            &self,
+            h: H,
+            card_seed: &[u8; 32],
+            recovery_seed: &[u8; 32],
+            nonce_32: &[u8; 32],
+        ) -> [u8; 32] {
+            h.hash_slices(&[
+                b"AUDR-CARD-ID2|",
+                self.program_id,
+                self.cluster_id,
+                card_seed,
+                recovery_seed,
+                nonce_32,
+                &[self.asset_kind],
+                self.mint,
+                self.reclaim_dest,
+                &self.inactivity_slots.to_le_bytes(),
+            ])
+        }
+
+        /// Last seed of the `CardAccount` address, and what every signature of the Card is bound to.
+        #[inline(never)]
+        pub fn config_hash<H: Sha256Backend>(
+            &self,
+            h: H,
+            card_id: &[u8; 32],
+            wots_root: &[u8; 32],
+            recovery_root: &[u8; 32],
+            hint: &[u8; CARD_HINT_LEN],
+        ) -> [u8; 32] {
+            h.hash_slices(&[
+                b"AUDR-CARD-CFG2|",
+                self.program_id,
+                self.cluster_id,
+                card_id,
+                &[self.asset_kind],
+                self.mint,
+                wots_root,
+                recovery_root,
+                self.reclaim_dest,
+                &self.inactivity_slots.to_le_bytes(),
+                hint,
+            ])
+        }
     }
 
     #[inline(always)]
@@ -2236,43 +2485,37 @@ pub mod card_pq {
     #[allow(clippy::too_many_arguments)]
     fn wots_msg_digits<H: Sha256Backend>(
         h: H,
-        card_pda: &[u8; 32],
-        leaf_idx: u16,
-        expiry_slot: u64,
+        config_hash: &[u8; 32],
         rand16: &[u8; 16],
-        recipient: &[u8; 32],
-        relayer: &[u8; 32],
-        amount: u64,
-        fee: u64,
-        flags: u8,
+        tap: &CardTap,
     ) -> [u8; WOTS_CHAINS] {
         let mut buf = [0u8; 153];
         buf[0..14].copy_from_slice(b"AUDR-CARD-MSG|");
-        buf[14..46].copy_from_slice(card_pda);
-        buf[46..48].copy_from_slice(&leaf_idx.to_le_bytes());
-        buf[48..56].copy_from_slice(&expiry_slot.to_le_bytes());
+        buf[14..46].copy_from_slice(config_hash);
+        buf[46..48].copy_from_slice(&tap.leaf_idx.to_le_bytes());
+        buf[48..56].copy_from_slice(&tap.expiry_slot.to_le_bytes());
         buf[56..72].copy_from_slice(rand16);
-        buf[72..104].copy_from_slice(recipient);
-        buf[104..136].copy_from_slice(relayer);
-        buf[136..144].copy_from_slice(&amount.to_le_bytes());
-        buf[144..152].copy_from_slice(&fee.to_le_bytes());
-        buf[152] = flags;
+        buf[72..104].copy_from_slice(tap.recipient);
+        buf[104..136].copy_from_slice(tap.relayer);
+        buf[136..144].copy_from_slice(&tap.amount.to_le_bytes());
+        buf[144..152].copy_from_slice(&tap.fee.to_le_bytes());
+        buf[152] = tap.flags;
         let d = h.hash_one(&buf);
         digest_to_wots_digits(&d)
     }
 
-    /// Deterministic single-message reclaim digest binding ONLY immutable `(card_pda, reclaim_dest, rand16)`.
+    /// Deterministic single-message reclaim digest binding ONLY immutable `(config_hash, reclaim_dest, rand16)`.
     /// Eliminates fee/expiry/dest malleability so stateless seed restores NEVER produce a second distinct WOTS+ message!
     #[inline(never)]
     fn wots_reclaim_digits<H: Sha256Backend>(
         h: H,
-        card_pda: &[u8; 32],
+        config_hash: &[u8; 32],
         rand16: &[u8; 16],
         reclaim_dest: &[u8; 32],
     ) -> [u8; WOTS_CHAINS] {
         let mut buf = [0u8; 94];
         buf[0..14].copy_from_slice(b"AUDR-CARD-REC|");
-        buf[14..46].copy_from_slice(card_pda);
+        buf[14..46].copy_from_slice(config_hash);
         buf[46..62].copy_from_slice(rand16);
         buf[62..94].copy_from_slice(reclaim_dest);
         let d = h.hash_one(&buf);
@@ -2307,38 +2550,29 @@ pub mod card_pq {
         ])
     }
 
-    /// WOTS+ digest for `0x12 CardSwap` binding `(card_pda, leaf_idx, expiry_slot, rand16, dst_ata, router_prog, bound_payer, max_in, min_out, flags, router_ix_hash, router_accs_hash)`.
+    /// WOTS+ digest for `0x12 CardSwap` over `(config_hash, leaf_idx, expiry_slot, rand16, dst_ata, router_prog, bound_payer, max_in, min_out, flags, router_ix_hash, router_accs_hash)`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn wots_swap_digits<H: Sha256Backend>(
         h: H,
-        card_pda: &[u8; 32],
-        leaf_idx: u16,
-        expiry_slot: u64,
+        config_hash: &[u8; 32],
         rand16: &[u8; 16],
-        dst_ata: &[u8; 32],
-        router_prog: &[u8; 32],
-        bound_payer: &[u8; 32],
-        max_in: u64,
-        min_out: u64,
-        flags: u8,
-        router_ix_hash: &[u8; 32],
-        router_accs_hash: &[u8; 32],
+        swap: &CardSwap,
     ) -> [u8; WOTS_CHAINS] {
         let mut buf = [0u8; 249];
         buf[0..14].copy_from_slice(b"AUDR-CARD-SWP|");
-        buf[14..46].copy_from_slice(card_pda);
-        buf[46..48].copy_from_slice(&leaf_idx.to_le_bytes());
-        buf[48..56].copy_from_slice(&expiry_slot.to_le_bytes());
+        buf[14..46].copy_from_slice(config_hash);
+        buf[46..48].copy_from_slice(&swap.leaf_idx.to_le_bytes());
+        buf[48..56].copy_from_slice(&swap.expiry_slot.to_le_bytes());
         buf[56..72].copy_from_slice(rand16);
-        buf[72..104].copy_from_slice(dst_ata);
-        buf[104..136].copy_from_slice(router_prog);
-        buf[136..168].copy_from_slice(bound_payer);
-        buf[168..176].copy_from_slice(&max_in.to_le_bytes());
-        buf[176..184].copy_from_slice(&min_out.to_le_bytes());
-        buf[184] = flags;
-        buf[185..217].copy_from_slice(router_ix_hash);
-        buf[217..249].copy_from_slice(router_accs_hash);
+        buf[72..104].copy_from_slice(swap.dst_ata);
+        buf[104..136].copy_from_slice(swap.router_prog);
+        buf[136..168].copy_from_slice(swap.bound_payer);
+        buf[168..176].copy_from_slice(&swap.max_in.to_le_bytes());
+        buf[176..184].copy_from_slice(&swap.min_out.to_le_bytes());
+        buf[184] = swap.flags;
+        buf[185..217].copy_from_slice(swap.router_ix_hash);
+        buf[217..249].copy_from_slice(swap.router_accs_hash);
         let d = h.hash_one(&buf);
         digest_to_wots_digits(&d)
     }
@@ -2378,147 +2612,90 @@ pub mod card_pq {
         h.hash_one(&buf)
     }
 
-    /// Zero-alloc `#![no_std]` Solana verifier for one `0x0F CardPay` WOTS+ + Depth-10 Merkle signature (`1,024` taps, `< 60k CU`!).
-    /// Binds `card_id` (key tree), `card_pda` (immutable config PDA), `leaf_idx`, and `expiry_slot`!
+    /// Whether `proof` is a signature of `digits` with leaf `leaf_idx` of the key tree `expected_root`.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    fn verify_leaf_sig<H: Sha256Backend>(
+        h: H,
+        card_id: &[u8; 32],
+        expected_root: &[u8; 32],
+        leaf_idx: u16,
+        digits: &[u8; WOTS_CHAINS],
+        proof: &[u8],
+    ) -> Result<(), u32> {
+        let mut pk_flat = [0u8; WOTS_SIG_LEN];
+        for ch in 0..WOTS_CHAINS {
+            let mut cur = [0u8; 16];
+            let off = 16 + ch * WOTS_N;
+            cur.copy_from_slice(&proof[off..off + WOTS_N]);
+            for s in digits[ch]..15u8 {
+                cur = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
+            }
+            pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+        }
+        let mut node = hash_wots_pk(h, card_id, leaf_idx, &pk_flat);
+        let mut idx = leaf_idx;
+        for lvl in 0..CARD_TREE_HEIGHT {
+            let mut sib = [0u8; 32];
+            let off = CARD_RECLAIM_SIG_LEN + lvl * 32;
+            sib.copy_from_slice(&proof[off..off + 32]);
+            let par = idx >> 1;
+            node = if (idx & 1) == 0 {
+                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &node, &sib)
+            } else {
+                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &sib, &node)
+            };
+            idx = par;
+        }
+        if &node != expected_root {
+            return Err(8601);
+        }
+        Ok(())
+    }
+
+    fn proof_rand16(leaf_idx: u16, proof: &[u8]) -> Result<[u8; 16], u32> {
+        if leaf_idx >= CARD_MAX_TAPS || proof.len() != CARD_PROOF_LEN {
+            return Err(8600);
+        }
+        Ok(proof[..16].try_into().unwrap())
+    }
+
+    /// Checks the signature of a `0x0F CardPay`.
+    #[inline(never)]
     pub fn verify_card_sig<H: Sha256Backend>(
         h: H,
         card_id: &[u8; 32],
-        card_pda: &[u8; 32],
+        config_hash: &[u8; 32],
         expected_root: &[u8; 32],
-        leaf_idx: u16,
-        expiry_slot: u64,
-        recipient: &[u8; 32],
-        relayer: &[u8; 32],
-        amount: u64,
-        fee: u64,
-        flags: u8,
+        tap: &CardTap,
         proof: &[u8],
     ) -> Result<(), u32> {
-        if leaf_idx >= CARD_MAX_TAPS || proof.len() != CARD_PROOF_LEN {
-            return Err(8600);
-        }
-        let mut rand16 = [0u8; 16];
-        rand16.copy_from_slice(&proof[0..16]);
-        let digits = wots_msg_digits(
-            h, card_pda, leaf_idx, expiry_slot, &rand16, recipient, relayer, amount, fee, flags,
-        );
-
-        let mut pk_flat = [0u8; WOTS_SIG_LEN];
-        for ch in 0..WOTS_CHAINS {
-            let mut cur = [0u8; 16];
-            let off = 16 + ch * WOTS_N;
-            cur.copy_from_slice(&proof[off..off + WOTS_N]);
-            let d = digits[ch];
-            for s in d..15u8 {
-                cur = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
-            }
-            pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
-        }
-
-        let mut node = hash_wots_pk(h, card_id, leaf_idx, &pk_flat);
-        let mut idx = leaf_idx;
-        let path_off = 16 + WOTS_SIG_LEN;
-        for lvl in 0..CARD_TREE_HEIGHT {
-            let mut sib = [0u8; 32];
-            sib.copy_from_slice(&proof[path_off + lvl * 32..path_off + (lvl + 1) * 32]);
-            let par = idx >> 1;
-            node = if (idx & 1) == 0 {
-                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &node, &sib)
-            } else {
-                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &sib, &node)
-            };
-            idx = par;
-        }
-        if &node != expected_root {
-            return Err(8601);
-        }
-        Ok(())
+        let rand16 = proof_rand16(tap.leaf_idx, proof)?;
+        let digits = wots_msg_digits(h, config_hash, &rand16, tap);
+        verify_leaf_sig(h, card_id, expected_root, tap.leaf_idx, &digits, proof)
     }
 
-    /// Zero-alloc `#![no_std]` Solana verifier for one `0x12 CardSwap` WOTS+ + Depth-10 Merkle signature (`1,024` taps, `< 60k CU`!).
+    /// Checks the signature of a `0x12 CardSwap`.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub fn verify_card_swap_sig<H: Sha256Backend>(
         h: H,
         card_id: &[u8; 32],
-        card_pda: &[u8; 32],
+        config_hash: &[u8; 32],
         expected_root: &[u8; 32],
-        leaf_idx: u16,
-        expiry_slot: u64,
-        dst_ata: &[u8; 32],
-        router_prog: &[u8; 32],
-        bound_payer: &[u8; 32],
-        max_in: u64,
-        min_out: u64,
-        flags: u8,
-        router_ix_hash: &[u8; 32],
-        router_accs_hash: &[u8; 32],
+        swap: &CardSwap,
         proof: &[u8],
     ) -> Result<(), u32> {
-        if leaf_idx >= CARD_MAX_TAPS || proof.len() != CARD_PROOF_LEN {
-            return Err(8600);
-        }
-        let mut rand16 = [0u8; 16];
-        rand16.copy_from_slice(&proof[0..16]);
-        let digits = wots_swap_digits(
-            h,
-            card_pda,
-            leaf_idx,
-            expiry_slot,
-            &rand16,
-            dst_ata,
-            router_prog,
-            bound_payer,
-            max_in,
-            min_out,
-            flags,
-            router_ix_hash,
-            router_accs_hash,
-        );
-
-        let mut pk_flat = [0u8; WOTS_SIG_LEN];
-        for ch in 0..WOTS_CHAINS {
-            let mut cur = [0u8; 16];
-            let off = 16 + ch * WOTS_N;
-            cur.copy_from_slice(&proof[off..off + WOTS_N]);
-            let d = digits[ch];
-            for s in d..15u8 {
-                cur = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
-            }
-            pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
-        }
-
-        let mut node = hash_wots_pk(h, card_id, leaf_idx, &pk_flat);
-        let mut idx = leaf_idx;
-        let path_off = 16 + WOTS_SIG_LEN;
-        for lvl in 0..CARD_TREE_HEIGHT {
-            let mut sib = [0u8; 32];
-            sib.copy_from_slice(&proof[path_off + lvl * 32..path_off + (lvl + 1) * 32]);
-            let par = idx >> 1;
-            node = if (idx & 1) == 0 {
-                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &node, &sib)
-            } else {
-                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &sib, &node)
-            };
-            idx = par;
-        }
-        if &node != expected_root {
-            return Err(8601);
-        }
-        Ok(())
+        let rand16 = proof_rand16(swap.leaf_idx, proof)?;
+        let digits = wots_swap_digits(h, config_hash, &rand16, swap);
+        verify_leaf_sig(h, card_id, expected_root, swap.leaf_idx, &digits, proof)
     }
 
     /// Zero-alloc `#![no_std]` Solana verifier for instant Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`!).
-    /// Deterministic single-message WOTS+ signature over immutable `(card_pda, card.reclaim_dest)` at domain `0xFFFF`!
-    /// Even if a user restores from cold seed across 10 devices after withheld/failed TXs, the signature is bit-for-bit identical
-    /// -> mathematically ZERO OTS key reuse possible!
+    /// Deterministic single-message WOTS+ signature over immutable `(config_hash, card.reclaim_dest)` at domain `0xFFFF`!
     #[inline(never)]
     pub fn verify_card_reclaim_sig<H: Sha256Backend>(
         h: H,
         card_id: &[u8; 32],
-        card_pda: &[u8; 32],
+        config_hash: &[u8; 32],
         expected_recovery_root: &[u8; 32],
         reclaim_dest: &[u8; 32],
         sig: &[u8],
@@ -2528,7 +2705,7 @@ pub mod card_pq {
         }
         let mut rand16 = [0u8; 16];
         rand16.copy_from_slice(&sig[0..16]);
-        let digits = wots_reclaim_digits(h, card_pda, &rand16, reclaim_dest);
+        let digits = wots_reclaim_digits(h, config_hash, &rand16, reclaim_dest);
         let mut pk_flat = [0u8; WOTS_SIG_LEN];
         for ch in 0..WOTS_CHAINS {
             let mut cur = [0u8; 16];
@@ -2546,36 +2723,99 @@ pub mod card_pq {
         Ok(())
     }
 
-    /// Stateful Host / WASM Post-Quantum Spending Card keypair (`1,024` taps + 100% deterministic Cold-Seed Recovery!).
-    /// `next_tap` is strictly private (cannot be rewound); production wallets MUST construct via
-    /// `from_persisted_state` and sign taps via `sign_tap_persisted` (persisting `next_tap` to durable storage BEFORE
-    /// releasing any WOTS+ signature bytes; NEVER syncing `next_tap` downward from chain!).
+    /// Secrets of one Card. They follow from the wallet seed and the Card's number alone.
+    #[cfg(feature = "prover")]
+    struct CardSecrets {
+        card_seed: [u8; 32],
+        recovery_seed: [u8; 32],
+        nonce_32: [u8; 32],
+    }
+
+    #[cfg(feature = "prover")]
+    impl CardSecrets {
+        fn derive<H: Sha256Backend>(h: H, master_seed: &[u8; 32], card_number: u64) -> Self {
+            let n = card_number.to_le_bytes();
+            Self {
+                card_seed: h.hash_slices(&[b"AUDR-CARD-SEED|", master_seed, &n]),
+                recovery_seed: h.hash_slices(&[b"AUDR-CARD-RECOVER|", master_seed, &n]),
+                nonce_32: h.hash_slices(&[b"AUDR-CARD-NONCE|", &n]),
+            }
+        }
+    }
+
+    #[cfg(feature = "prover")]
+    impl Drop for CardSecrets {
+        fn drop(&mut self) {
+            volatile_wipe(&mut self.card_seed);
+            volatile_wipe(&mut self.recovery_seed);
+        }
+    }
+
+    #[cfg(feature = "prover")]
+    fn hint_pad<H: Sha256Backend>(h: H, master_seed: &[u8; 32], card_id: &[u8; 32]) -> [u8; 32] {
+        h.hash_slices(&[b"AUDR-CARD-HINT|", master_seed, card_id])
+    }
+
+    /// The encrypted Card number that a `CardAccount` carries, so that the seed alone finds the Card again.
+    #[cfg(feature = "prover")]
+    pub fn seal_card_number<H: Sha256Backend>(
+        h: H,
+        master_seed: &[u8; 32],
+        card_id: &[u8; 32],
+        card_number: u64,
+    ) -> [u8; CARD_HINT_LEN] {
+        let pad = hint_pad(h, master_seed, card_id);
+        let mut hint = [0u8; CARD_HINT_LEN];
+        hint.copy_from_slice(&pad[..CARD_HINT_LEN]);
+        for (b, n) in hint.iter_mut().zip(card_number.to_le_bytes()) {
+            *b ^= n;
+        }
+        hint
+    }
+
+    /// The Card number in `hint`, or `None` when the Card is not of this wallet.
+    #[cfg(feature = "prover")]
+    pub fn open_card_number<H: Sha256Backend>(
+        h: H,
+        master_seed: &[u8; 32],
+        card_id: &[u8; 32],
+        hint: &[u8; CARD_HINT_LEN],
+    ) -> Option<u64> {
+        let pad = hint_pad(h, master_seed, card_id);
+        if hint[8..] != pad[8..CARD_HINT_LEN] {
+            return None;
+        }
+        Some(u64::from_le_bytes(core::array::from_fn(|i| hint[i] ^ pad[i])))
+    }
+
+    /// Signer of one Spending Card (`1,024` signatures).
+    ///
+    /// Each signature uses up one leaf of the key tree, and two different messages under one leaf would give the key
+    /// away. So the next free leaf (`next_tap`) only grows, and every signing function saves it through its `persist`
+    /// argument BEFORE it computes a signature. The signer knows its Card's terms and takes no address or hash from outside.
     #[cfg(feature = "prover")]
     pub struct PqSpendingCard {
-        pub card_seed: [u8; 32],
-        pub recovery_seed: [u8; 32],
-        pub card_id: [u8; 32],
-        pub root: [u8; 32],
-        pub recovery_root: [u8; 32],
+        secrets: CardSecrets,
+        card_number: u64,
+        card_id: [u8; 32],
+        root: [u8; 32],
+        recovery_root: [u8; 32],
+        hint: [u8; CARD_HINT_LEN],
+        config_hash: [u8; 32],
+        reclaim_dest: [u8; 32],
         next_tap: u16,
         tree: std::vec::Vec<[u8; 32]>,
     }
 
+    /// Why nothing was signed.
     #[cfg(feature = "prover")]
-    impl Drop for PqSpendingCard {
-        fn drop(&mut self) {
-            use zeroize::Zeroize;
-            self.card_seed.zeroize();
-            self.recovery_seed.zeroize();
-        }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CardSignError<E> {
+        /// The leaf was used before, or the Card has no such leaf.
+        LeafUsed,
+        /// `persist` failed.
+        NotSaved(E),
     }
-
-    /// Domain separator for the deterministic `rand16` of a `0x0F CardPay` tap signature.
-    #[cfg(feature = "prover")]
-    pub const DOM_CARD_TAP_RAND16: &[u8] = b"AUDR-TAP-R16||";
-    /// Domain separator for the deterministic `rand16` of a `0x12 CardSwap` signature.
-    #[cfg(feature = "prover")]
-    pub const DOM_CARD_SWAP_RAND16: &[u8] = b"AUDR-SWP-R16||";
 
     #[cfg(feature = "prover")]
     #[inline(never)]
@@ -2586,85 +2826,32 @@ pub mod card_pq {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Deterministic `rand16` for a `0x0F CardPay` tap: the first 16 bytes of
-    /// `SHA256("AUDR-TAP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
-    /// recipient || relayer || amount_le || fee_le || flags)`.
-    #[cfg(feature = "prover")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn derive_card_tap_rand16<H: Sha256Backend>(
-        h: H,
-        card_seed: &[u8; 32],
-        card_id: &[u8; 32],
-        card_pda: &[u8; 32],
-        leaf_idx: u16,
-        expiry_slot: u64,
-        recipient: &[u8; 32],
-        relayer: &[u8; 32],
-        amount: u64,
-        fee: u64,
-        flags: u8,
-    ) -> [u8; 16] {
-        let mut d = h.hash_slices(&[
-            DOM_CARD_TAP_RAND16,
-            card_seed,
-            card_id,
-            card_pda,
-            &leaf_idx.to_le_bytes(),
-            &expiry_slot.to_le_bytes(),
-            recipient,
-            relayer,
-            &amount.to_le_bytes(),
-            &fee.to_le_bytes(),
-            &[flags],
-        ]);
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&d[..16]);
-        volatile_wipe(&mut d);
-        out
+    /// What one `0x0F CardPay` signature says.
+    #[derive(Clone, Copy)]
+    pub struct CardTap<'a> {
+        pub leaf_idx: u16,
+        pub expiry_slot: u64,
+        pub recipient: &'a [u8; 32],
+        pub relayer: &'a [u8; 32],
+        pub amount: u64,
+        pub fee: u64,
+        pub flags: u8,
     }
 
-    /// Deterministic `rand16` for a `0x12 CardSwap`: the first 16 bytes of
-    /// `SHA256("AUDR-SWP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
-    /// dst_ata || router_prog || bound_payer || max_in_le || min_out_le || flags || router_ix_hash ||
-    /// router_accs_hash)`.
-    #[cfg(feature = "prover")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn derive_card_swap_rand16<H: Sha256Backend>(
-        h: H,
-        card_seed: &[u8; 32],
-        card_id: &[u8; 32],
-        card_pda: &[u8; 32],
-        leaf_idx: u16,
-        expiry_slot: u64,
-        dst_ata: &[u8; 32],
-        router_prog: &[u8; 32],
-        bound_payer: &[u8; 32],
-        max_in: u64,
-        min_out: u64,
-        flags: u8,
-        router_ix_hash: &[u8; 32],
-        router_accs_hash: &[u8; 32],
-    ) -> [u8; 16] {
-        let mut d = h.hash_slices(&[
-            DOM_CARD_SWAP_RAND16,
-            card_seed,
-            card_id,
-            card_pda,
-            &leaf_idx.to_le_bytes(),
-            &expiry_slot.to_le_bytes(),
-            dst_ata,
-            router_prog,
-            bound_payer,
-            &max_in.to_le_bytes(),
-            &min_out.to_le_bytes(),
-            &[flags],
-            router_ix_hash,
-            router_accs_hash,
-        ]);
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&d[..16]);
-        volatile_wipe(&mut d);
-        out
+    /// What one `0x12 CardSwap` signature says.
+    #[derive(Clone, Copy)]
+    pub struct CardSwap<'a> {
+        pub leaf_idx: u16,
+        pub expiry_slot: u64,
+        pub dst_ata: &'a [u8; 32],
+        pub router_prog: &'a [u8; 32],
+        /// Zero = anyone may send it.
+        pub bound_payer: &'a [u8; 32],
+        pub max_in: u64,
+        pub min_out: u64,
+        pub flags: u8,
+        pub router_ix_hash: &'a [u8; 32],
+        pub router_accs_hash: &'a [u8; 32],
     }
 
     #[cfg(feature = "prover")]
@@ -2684,39 +2871,60 @@ pub mod card_pq {
             out
         }
 
-        /// Construct a fresh card at `next_tap = 0`. For existing cards after restart, ALWAYS use `from_persisted_state`!
-        pub fn new<H: Sha256Backend>(
-            h: H,
-            card_seed: [u8; 32],
-            recovery_seed: [u8; 32],
-            card_id: [u8; 32],
-        ) -> Self {
-            Self::from_persisted_state(h, card_seed, recovery_seed, card_id, 0)
+        /// One-time public key of `leaf_idx` under `seed`.
+        fn leaf_pk<H: Sha256Backend>(h: H, seed: &[u8; 32], card_id: &[u8; 32], leaf_idx: u16) -> [u8; 32] {
+            let mut pk_flat = [0u8; WOTS_SIG_LEN];
+            for ch in 0..WOTS_CHAINS {
+                let mut cur = Self::chain_secret(h, seed, card_id, leaf_idx, ch as u8);
+                for s in 0..15u8 {
+                    let next = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
+                    volatile_wipe(&mut cur);
+                    cur = next;
+                }
+                pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+            }
+            hash_wots_pk(h, card_id, leaf_idx, &pk_flat)
         }
 
-        /// Restore card signer from durable local `persisted_next_tap` counter (NEVER rewind from chain!).
-        pub fn from_persisted_state<H: Sha256Backend>(
+        /// `rand16 || signature` of `digits` with the one-time key of `leaf_idx` under `seed`.
+        fn sign_digits<H: Sha256Backend>(
             h: H,
-            card_seed: [u8; 32],
-            recovery_seed: [u8; 32],
-            card_id: [u8; 32],
-            persisted_next_tap: u16,
+            seed: &[u8; 32],
+            card_id: &[u8; 32],
+            leaf_idx: u16,
+            rand16: &[u8; 16],
+            digits: &[u8; WOTS_CHAINS],
+        ) -> [u8; CARD_RECLAIM_SIG_LEN] {
+            let mut sig = [0u8; CARD_RECLAIM_SIG_LEN];
+            sig[..16].copy_from_slice(rand16);
+            for ch in 0..WOTS_CHAINS {
+                let mut cur = Self::chain_secret(h, seed, card_id, leaf_idx, ch as u8);
+                for s in 0..digits[ch] {
+                    let next = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
+                    volatile_wipe(&mut cur);
+                    cur = next;
+                }
+                let off = 16 + ch * WOTS_N;
+                sig[off..off + WOTS_N].copy_from_slice(&cur);
+            }
+            sig
+        }
+
+        /// The Card with this number of the wallet. `next_tap` is the next free leaf as saved on the device, or on chain when
+        /// that is higher; `0` for a new Card. A new Card needs a random `card_number`.
+        pub fn new<H: Sha256Backend>(
+            h: H,
+            master_seed: &[u8; 32],
+            card_number: u64,
+            terms: &CardTerms,
+            next_tap: u16,
         ) -> Self {
+            let secrets = CardSecrets::derive(h, master_seed, card_number);
+            let card_id = terms.card_id(h, &secrets.card_seed, &secrets.recovery_seed, &secrets.nonce_32);
             let n = CARD_MAX_TAPS as usize;
             let mut tree = std::vec![[0u8; 32]; 2 * n];
-            let mut pk_flat = [0u8; WOTS_SIG_LEN];
             for leaf in 0..n {
-                for ch in 0..WOTS_CHAINS {
-                    let mut cur = Self::chain_secret(h, &card_seed, &card_id, leaf as u16, ch as u8);
-                    for s in 0..15u8 {
-                        let next = wots_step(h, &card_id, leaf as u16, ch as u8, s, &cur);
-                        volatile_wipe(&mut cur);
-                        cur = next;
-                    }
-                    pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
-                    volatile_wipe(&mut cur);
-                }
-                tree[n + leaf] = hash_wots_pk(h, &card_id, leaf as u16, &pk_flat);
+                tree[n + leaf] = Self::leaf_pk(h, &secrets.card_seed, &card_id, leaf as u16);
             }
             for lvl in 0..CARD_TREE_HEIGHT {
                 let nodes = 1usize << (CARD_TREE_HEIGHT - 1 - lvl);
@@ -2727,381 +2935,157 @@ pub mod card_pq {
                     );
                 }
             }
-
-            // Build single deterministic Cold-Recovery WOTS+ public key (`REC_LEAF_DOMAIN = 0xFFFF`)!
-            for ch in 0..WOTS_CHAINS {
-                let mut cur = Self::chain_secret(h, &recovery_seed, &card_id, REC_LEAF_DOMAIN, ch as u8);
-                for s in 0..15u8 {
-                    let next = wots_step(h, &card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
-                    volatile_wipe(&mut cur);
-                    cur = next;
-                }
-                pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
-                volatile_wipe(&mut cur);
-            }
-            let recovery_root = hash_wots_pk(h, &card_id, REC_LEAF_DOMAIN, &pk_flat);
-
             let root = tree[1];
+            let recovery_root = Self::leaf_pk(h, &secrets.recovery_seed, &card_id, REC_LEAF_DOMAIN);
+            let hint = seal_card_number(h, master_seed, &card_id, card_number);
             Self {
-                card_seed,
-                recovery_seed,
+                config_hash: terms.config_hash(h, &card_id, &root, &recovery_root, &hint),
+                reclaim_dest: *terms.reclaim_dest,
+                secrets,
+                card_number,
                 card_id,
                 root,
                 recovery_root,
-                next_tap: persisted_next_tap,
+                hint,
+                next_tap,
                 tree,
             }
         }
 
-        /// Read-only accessor for the monotonic local tap counter (cannot be decreased).
-        #[inline]
+        pub fn card_number(&self) -> u64 {
+            self.card_number
+        }
+
+        pub fn card_id(&self) -> &[u8; 32] {
+            &self.card_id
+        }
+
+        pub fn wots_root(&self) -> &[u8; 32] {
+            &self.root
+        }
+
+        pub fn recovery_root(&self) -> &[u8; 32] {
+            &self.recovery_root
+        }
+
+        pub fn hint(&self) -> &[u8; CARD_HINT_LEN] {
+            &self.hint
+        }
+
+        pub fn config_hash(&self) -> &[u8; 32] {
+            &self.config_hash
+        }
+
+        pub fn reclaim_dest(&self) -> &[u8; 32] {
+            &self.reclaim_dest
+        }
+
+        /// Next free leaf.
         pub fn next_tap(&self) -> u16 {
             self.next_tap
         }
 
-        /// Advance `next_tap` monotonically (e.g., `max(local_persisted, chain_next_tap)` — NEVER decreases!).
-        #[inline]
+        /// Raises the next free leaf, for example to the value on chain. Never lowers it.
         pub fn advance_min_tap(&mut self, min_next_tap: u16) {
-            if min_next_tap > self.next_tap {
-                self.next_tap = min_next_tap;
-            }
+            self.next_tap = self.next_tap.max(min_next_tap);
         }
 
-        /// Production persist-before-release tap signer:
-        /// calls `persist_next_tap(new_next)` BEFORE computing or returning ANY WOTS+ signature bytes!
-        /// If durable persistence fails, no signature bytes are ever generated or released.
-        #[allow(clippy::too_many_arguments)]
-        pub fn sign_tap_persisted<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
-            &mut self,
-            h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            rand16: [u8; 16],
-            persist_next_tap: F,
-        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+        fn use_leaf<E>(&mut self, leaf_idx: u16, persist: impl FnOnce(u16) -> Result<(), E>) -> Result<(), CardSignError<E>> {
             if leaf_idx < self.next_tap || leaf_idx >= CARD_MAX_TAPS {
-                return Err(Ok("card tap index already used or exhausted"));
+                return Err(CardSignError::LeafUsed);
             }
-            let new_next = leaf_idx + 1;
-            // MUST durably persist `new_next` BEFORE releasing any WOTS+ signature!
-            persist_next_tap(new_next).map_err(Err)?;
-            self.next_tap = new_next;
-            Ok(self.compute_tap_proof_unchecked(
-                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
-            ))
-        }
-
-        /// Production persist-before-release `0x12 CardSwap` signer:
-        /// calls `persist_next_tap(new_next)` BEFORE computing or returning ANY WOTS+ signature bytes!
-        #[allow(clippy::too_many_arguments)]
-        pub fn sign_swap_persisted<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
-            &mut self,
-            h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            dst_ata: &[u8; 32],
-            router_prog: &[u8; 32],
-            bound_payer: &[u8; 32],
-            max_in: u64,
-            min_out: u64,
-            flags: u8,
-            expiry_slot: u64,
-            router_ix_hash: &[u8; 32],
-            router_accs_hash: &[u8; 32],
-            rand16: [u8; 16],
-            persist_next_tap: F,
-        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
-            if leaf_idx < self.next_tap || leaf_idx >= CARD_MAX_TAPS {
-                return Err(Ok("card tap index already used or exhausted"));
-            }
-            let new_next = leaf_idx + 1;
-            persist_next_tap(new_next).map_err(Err)?;
-            self.next_tap = new_next;
-            let digits = wots_swap_digits(
-                h,
-                card_pda,
-                leaf_idx,
-                expiry_slot,
-                &rand16,
-                dst_ata,
-                router_prog,
-                bound_payer,
-                max_in,
-                min_out,
-                flags,
-                router_ix_hash,
-                router_accs_hash,
-            );
-            Ok(self.compute_proof_for_digits(h, leaf_idx, rand16, &digits))
-        }
-
-        /// Production persist-before-release tap signer with deterministic `rand16` derived via [`derive_card_tap_rand16`].
-        #[allow(clippy::too_many_arguments)]
-        pub fn sign_tap_persisted_deterministic<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
-            &mut self,
-            h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            persist_next_tap: F,
-        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
-            let rand16 = derive_card_tap_rand16(
-                h,
-                &self.card_seed,
-                &self.card_id,
-                card_pda,
-                leaf_idx,
-                expiry_slot,
-                recipient,
-                relayer,
-                amount,
-                fee,
-                flags,
-            );
-            self.sign_tap_persisted(
-                h,
-                card_pda,
-                leaf_idx,
-                recipient,
-                relayer,
-                amount,
-                fee,
-                flags,
-                expiry_slot,
-                rand16,
-                persist_next_tap,
-            )
-        }
-
-        /// Production persist-before-release `0x12 CardSwap` signer with deterministic `rand16` derived via [`derive_card_swap_rand16`].
-        #[allow(clippy::too_many_arguments)]
-        pub fn sign_swap_persisted_deterministic<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
-            &mut self,
-            h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            dst_ata: &[u8; 32],
-            router_prog: &[u8; 32],
-            bound_payer: &[u8; 32],
-            max_in: u64,
-            min_out: u64,
-            flags: u8,
-            expiry_slot: u64,
-            router_ix_hash: &[u8; 32],
-            router_accs_hash: &[u8; 32],
-            persist_next_tap: F,
-        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
-            let rand16 = derive_card_swap_rand16(
-                h,
-                &self.card_seed,
-                &self.card_id,
-                card_pda,
-                leaf_idx,
-                expiry_slot,
-                dst_ata,
-                router_prog,
-                bound_payer,
-                max_in,
-                min_out,
-                flags,
-                router_ix_hash,
-                router_accs_hash,
-            );
-            self.sign_swap_persisted(
-                h,
-                card_pda,
-                leaf_idx,
-                dst_ata,
-                router_prog,
-                bound_payer,
-                max_in,
-                min_out,
-                flags,
-                expiry_slot,
-                router_ix_hash,
-                router_accs_hash,
-                rand16,
-                persist_next_tap,
-            )
-        }
-
-        /// Unpersisted test/simulation helper — NEVER use in production wallets without persisting `next_tap()` BEFORE broadcasting!
-        #[allow(clippy::too_many_arguments)]
-        pub fn unsafe_unpersisted_sign_tap<H: Sha256Backend>(
-            &mut self,
-            h: H,
-            card_pda: &[u8; 32],
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            rand16: [u8; 16],
-        ) -> Result<(u16, [u8; CARD_PROOF_LEN]), &'static str> {
-            let leaf_idx = self.next_tap;
-            self.unsafe_unpersisted_sign_tap_at(
-                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
-            )
-            .map(|p| (leaf_idx, p))
-        }
-
-        /// Unpersisted monotonic skip-forward test/simulation helper (`leaf_idx >= self.next_tap`).
-        #[allow(clippy::too_many_arguments)]
-        pub fn unsafe_unpersisted_sign_tap_at<H: Sha256Backend>(
-            &mut self,
-            h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            rand16: [u8; 16],
-        ) -> Result<[u8; CARD_PROOF_LEN], &'static str> {
-            if leaf_idx < self.next_tap || leaf_idx >= CARD_MAX_TAPS {
-                return Err("card tap index already used or exhausted");
-            }
+            persist(leaf_idx + 1).map_err(CardSignError::NotSaved)?;
             self.next_tap = leaf_idx + 1;
-            Ok(self.compute_tap_proof_unchecked(
-                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
-            ))
+            Ok(())
         }
 
-        #[cfg(test)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn sign_tap<H: Sha256Backend>(
+        /// Signs a payment (`0x0F CardPay`). `persist` gets the new `next_tap` and must save it durably before it returns.
+        pub fn sign_tap<H: Sha256Backend, E>(
             &mut self,
             h: H,
-            card_pda: &[u8; 32],
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            rand16: [u8; 16],
-        ) -> Result<(u16, [u8; CARD_PROOF_LEN]), &'static str> {
-            self.unsafe_unpersisted_sign_tap(h, card_pda, recipient, relayer, amount, fee, flags, expiry_slot, rand16)
+            tap: &CardTap,
+            persist: impl FnOnce(u16) -> Result<(), E>,
+        ) -> Result<[u8; CARD_PROOF_LEN], CardSignError<E>> {
+            self.use_leaf(tap.leaf_idx, persist)?;
+            let rand16 = first16(h, &[
+                b"AUDR-TAP-R16||",
+                &self.secrets.card_seed,
+                &self.card_id,
+                &self.config_hash,
+                &tap.leaf_idx.to_le_bytes(),
+                &tap.expiry_slot.to_le_bytes(),
+                tap.recipient,
+                tap.relayer,
+                &tap.amount.to_le_bytes(),
+                &tap.fee.to_le_bytes(),
+                &[tap.flags],
+            ]);
+            let digits = wots_msg_digits(h, &self.config_hash, &rand16, tap);
+            Ok(self.prove(h, tap.leaf_idx, &rand16, &digits))
         }
 
-        #[cfg(test)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn sign_tap_at<H: Sha256Backend>(
+        /// Signs a swap (`0x12 CardSwap`). `persist` gets the new `next_tap` and must save it durably before it returns.
+        pub fn sign_swap<H: Sha256Backend, E>(
             &mut self,
             h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            rand16: [u8; 16],
-        ) -> Result<[u8; CARD_PROOF_LEN], &'static str> {
-            self.unsafe_unpersisted_sign_tap_at(
-                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
-            )
+            swap: &CardSwap,
+            persist: impl FnOnce(u16) -> Result<(), E>,
+        ) -> Result<[u8; CARD_PROOF_LEN], CardSignError<E>> {
+            self.use_leaf(swap.leaf_idx, persist)?;
+            let rand16 = first16(h, &[
+                b"AUDR-SWP-R16||",
+                &self.secrets.card_seed,
+                &self.card_id,
+                &self.config_hash,
+                &swap.leaf_idx.to_le_bytes(),
+                &swap.expiry_slot.to_le_bytes(),
+                swap.dst_ata,
+                swap.router_prog,
+                swap.bound_payer,
+                &swap.max_in.to_le_bytes(),
+                &swap.min_out.to_le_bytes(),
+                &[swap.flags],
+                swap.router_ix_hash,
+                swap.router_accs_hash,
+            ]);
+            let digits = wots_swap_digits(h, &self.config_hash, &rand16, swap);
+            Ok(self.prove(h, swap.leaf_idx, &rand16, &digits))
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn compute_tap_proof_unchecked<H: Sha256Backend>(
-            &self,
-            h: H,
-            card_pda: &[u8; 32],
-            leaf_idx: u16,
-            recipient: &[u8; 32],
-            relayer: &[u8; 32],
-            amount: u64,
-            fee: u64,
-            flags: u8,
-            expiry_slot: u64,
-            rand16: [u8; 16],
-        ) -> [u8; CARD_PROOF_LEN] {
-            let digits = wots_msg_digits(
-                h, card_pda, leaf_idx, expiry_slot, &rand16, recipient, relayer, amount, fee, flags,
-            );
-            self.compute_proof_for_digits(h, leaf_idx, rand16, &digits)
+        /// Signs the cold reclaim (`0x11` mode 0): everything on the Card goes to its `reclaim_dest`, and the Card closes.
+        pub fn sign_reclaim<H: Sha256Backend>(&self, h: H) -> [u8; CARD_RECLAIM_SIG_LEN] {
+            let seed = &self.secrets.recovery_seed;
+            let rand16 = first16(h, &[b"AUDR-REC-R16||", seed, &self.card_id, &self.config_hash, &self.reclaim_dest]);
+            let digits = wots_reclaim_digits(h, &self.config_hash, &rand16, &self.reclaim_dest);
+            Self::sign_digits(h, seed, &self.card_id, REC_LEAF_DOMAIN, &rand16, &digits)
         }
 
-        fn compute_proof_for_digits<H: Sha256Backend>(
+        fn prove<H: Sha256Backend>(
             &self,
             h: H,
             leaf_idx: u16,
-            rand16: [u8; 16],
+            rand16: &[u8; 16],
             digits: &[u8; WOTS_CHAINS],
         ) -> [u8; CARD_PROOF_LEN] {
             let mut proof = [0u8; CARD_PROOF_LEN];
-            proof[0..16].copy_from_slice(&rand16);
-            for ch in 0..WOTS_CHAINS {
-                let mut cur = Self::chain_secret(h, &self.card_seed, &self.card_id, leaf_idx, ch as u8);
-                for s in 0..digits[ch] {
-                    let next = wots_step(h, &self.card_id, leaf_idx, ch as u8, s, &cur);
-                    volatile_wipe(&mut cur);
-                    cur = next;
-                }
-                let off = 16 + ch * WOTS_N;
-                proof[off..off + WOTS_N].copy_from_slice(&cur);
-                volatile_wipe(&mut cur);
-            }
+            proof[..CARD_RECLAIM_SIG_LEN]
+                .copy_from_slice(&Self::sign_digits(h, &self.secrets.card_seed, &self.card_id, leaf_idx, rand16, digits));
             let mut idx = (CARD_MAX_TAPS as usize) + (leaf_idx as usize);
-            let path_off = 16 + WOTS_SIG_LEN;
             for lvl in 0..CARD_TREE_HEIGHT {
-                proof[path_off + lvl * 32..path_off + (lvl + 1) * 32].copy_from_slice(&self.tree[idx ^ 1]);
+                let off = CARD_RECLAIM_SIG_LEN + lvl * 32;
+                proof[off..off + 32].copy_from_slice(&self.tree[idx ^ 1]);
                 idx >>= 1;
             }
             proof
         }
+    }
 
-        /// 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`)!
-        /// Derives `rand16` deterministically from `(recovery_seed, card_id, card_pda, reclaim_dest)` and signs ONLY
-        /// immutable `(card_pda, reclaim_dest)`. Rebuilding from seed on any number of devices after failed/withheld TXs
-        /// ALWAYS produces the EXACT SAME 576 B signature -> mathematically ZERO OTS reuse possible!
-        pub fn sign_reclaim<H: Sha256Backend>(
-            &self,
-            h: H,
-            card_pda: &[u8; 32],
-            reclaim_dest: &[u8; 32],
-        ) -> [u8; CARD_RECLAIM_SIG_LEN] {
-            let mut r_hash = h.hash_slices(&[
-                b"AUDR-REC-R16||",
-                &self.recovery_seed,
-                &self.card_id,
-                card_pda,
-                reclaim_dest,
-            ]);
-            let mut rand16 = [0u8; 16];
-            rand16.copy_from_slice(&r_hash[..16]);
-            volatile_wipe(&mut r_hash);
-            let digits = wots_reclaim_digits(h, card_pda, &rand16, reclaim_dest);
-            let mut sig = [0u8; CARD_RECLAIM_SIG_LEN];
-            sig[0..16].copy_from_slice(&rand16);
-            for ch in 0..WOTS_CHAINS {
-                let mut cur = Self::chain_secret(h, &self.recovery_seed, &self.card_id, REC_LEAF_DOMAIN, ch as u8);
-                for s in 0..digits[ch] {
-                    let next = wots_step(h, &self.card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
-                    volatile_wipe(&mut cur);
-                    cur = next;
-                }
-                let off = 16 + ch * WOTS_N;
-                sig[off..off + WOTS_N].copy_from_slice(&cur);
-                volatile_wipe(&mut cur);
-            }
-            sig
-        }
+    #[cfg(feature = "prover")]
+    fn first16<H: Sha256Backend>(h: H, parts: &[&[u8]]) -> [u8; 16] {
+        let mut d = h.hash_slices(parts);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d[..16]);
+        volatile_wipe(&mut d);
+        out
     }
 }

@@ -30,7 +30,7 @@ use crate::SolSha256;
 /// - `[1]` `masp_pool` (writable — always writable to advance `nf_count` and optional outputs)
 /// - `[2]` `root_hist` (writable if `has_chg || has_bob`)
 /// - `[3]` `pool_config` (writable if any memo or CT written)
-/// - `[4]` `imt_shard1` (writable, PDA `["audren_imt", epoch, nf1[0]]`)
+/// - `[4]` `imt_shard1` (writable, PDA `["audren2_imt", epoch, imt_shard_of(nf1)]`)
 /// - `[5]` `system_prog` (readonly)
 /// - Optional `[ckpt_ring]` (readonly) if `(ext_flags & 0x10) != 0` (`use_checkpoint`)
 /// - Optional Asset Payout Block if `pub_total > 0`:
@@ -293,7 +293,7 @@ pub(crate) fn ix_spend_masp(
             }
             let pd = accounts[1].try_borrow()?;
             let ep_b = res.0.to_le_bytes();
-            check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+            check_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
         }
         res
     } else {
@@ -344,7 +344,7 @@ pub(crate) fn ix_spend_masp(
         check_pda(
             program_id,
             &accounts[vai],
-            &[b"audren_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
+            &[b"audren2_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
         )?;
         pub_asset = vm.asset_id;
         vault_idx = Some(vi);
@@ -553,7 +553,7 @@ pub(crate) fn ix_spend_masp(
             let a1_b = vm.asset_id[1].0.to_le_bytes();
             let vab = [vm.va_bump];
             let va_seeds = [
-                Seed::from(b"audren_vauth".as_slice()),
+                Seed::from(b"audren2_vauth".as_slice()),
                 Seed::from(ep_b.as_slice()),
                 Seed::from(a0_b.as_slice()),
                 Seed::from(a1_b.as_slice()),

@@ -5024,7 +5024,7 @@ mod adaptive_negative_tests {
     use crate::field::{pack_kb4, Kb, Kb4};
     use crate::poseidon2::hash_note_u64;
     use crate::sha_backend::HostSha256;
-    use crate::wallet::{asset_id_from_mint, forest::RedundantForestClient, pq_wallet::AudrenIdentity};
+    use crate::wallet::{derive_asset_id, forest::RedundantForestClient, pq_wallet::AudrenIdentity};
 
     /// **Full-Transcript Adaptive Prover Negative Test (LinFold batching):**
     /// Builds a COMPLETE, all-PoWs-solved forged proof for an INVALID statement (`pub_total += 1`, minting 1 unit out of thin air!)
@@ -5034,7 +5034,7 @@ mod adaptive_negative_tests {
     #[test]
     fn test_adaptive_sum_g_lin_forgery_rejected() {
         let alice = AudrenIdentity::from_seed([0x11u8; 32]);
-        let usdc = asset_id_from_mint(HostSha256, &[0xAAu8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0xAAu8; 32], 6, 0);
         let mut forest = RedundantForestClient::new();
         let rho1 = [Kb(101); 8];
         let gp1 = forest.append(hash_note_u64(&alice.owner_pk, &rho1, 50_000_000, usdc));
@@ -5123,7 +5123,7 @@ mod adaptive_negative_tests {
     #[test]
     fn test_adaptive_free_h10_and_claim_nl_forgery_rejected() {
         let alice = AudrenIdentity::from_seed([0x21u8; 32]);
-        let usdc = asset_id_from_mint(HostSha256, &[0xBBu8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0xBBu8; 32], 6, 0);
         let mut forest = RedundantForestClient::new();
         for i in 0u32..5 {
             forest.append([Kb(10 + i); 8]);
@@ -5264,7 +5264,7 @@ mod adaptive_negative_tests {
     #[test]
     fn test_mode3_2in_duplicate_note_rejected() {
         let alice = AudrenIdentity::from_seed([0x31u8; 32]);
-        let usdc = asset_id_from_mint(HostSha256, &[0xCCu8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0xCCu8; 32], 6, 0);
         let mut forest = RedundantForestClient::new();
         let rho1 = [Kb(505); 8];
         let gp1 = forest.append(hash_note_u64(&alice.owner_pk, &rho1, 40_000_000, usdc));
@@ -5305,7 +5305,7 @@ mod adaptive_negative_tests {
     #[test]
     fn test_2in_union_resumable_equivalence_and_nk_split_soundness() {
         let alice = AudrenIdentity::from_seed([0x31u8; 32]);
-        let usdc = asset_id_from_mint(HostSha256, &[0xCCu8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0xCCu8; 32], 6, 0);
         let mut forest = RedundantForestClient::new();
         let rho1 = [Kb(505); 8];
         let rho2 = [Kb(606); 8];
@@ -5607,7 +5607,7 @@ mod adaptive_negative_tests {
     #[test]
     fn test_prover_hedge_reroll_portable_forest_and_mode3_projection() {
         let alice = AudrenIdentity::from_seed([0x41u8; 32]);
-        let usdc = asset_id_from_mint(HostSha256, &[0xDDu8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0xDDu8; 32], 6, 0);
         let mut forest = RedundantForestClient::new();
         let rho1 = [Kb(101), Kb(102), Kb(103), Kb(104), Kb(105), Kb(106), Kb(107), Kb(108)];
         let rho2 = [Kb(201), Kb(202), Kb(203), Kb(204), Kb(205), Kb(206), Kb(207), Kb(208)];

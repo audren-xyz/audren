@@ -57,7 +57,7 @@ fn read_kb4_slice_le(src: &[u8], dst: &mut [Kb4]) -> Result<(), ProgramError> {
 /// - `[2]` `hist_or_ckpt` (ro — `RootHistory` if `ext_flags bit 4 == 0`, `CheckpointRing` if `1`)
 /// - `[3]` `pool_config` (ro)
 /// - `[4]` `proof_buf` (ro — full uploaded proof, `authority == payer`)
-/// - `[5]` `proof_state` (wr — fresh PDA `["audren_pstate", payer, pstate_nonce_u64]`)
+/// - `[5]` `proof_state` (wr — fresh PDA `["audren2_pstate", payer, pstate_nonce_u64]`)
 /// - `[6]` `system_prog` (ro)
 /// - Optional `[7]` `asset_vault` (ro — required ONLY when `pub_total > 0`)
 #[inline(never)]
@@ -295,7 +295,7 @@ pub(crate) fn ix_start_resumable_spend(
 
     let payer_key: [u8; 32] = accounts[0].address().as_ref().try_into().unwrap();
     let nonce_b = pstate_nonce.to_le_bytes();
-    check_canonical_pda(program_id, &accounts[5], &[b"audren_pstate", &payer_key, &nonce_b], pstate_bump)?;
+    check_canonical_pda(program_id, &accounts[5], &[b"audren2_pstate", &payer_key, &nonce_b], pstate_bump)?;
 
     // 1. Load 256-slot forest from `RootHistory` OR `CheckpointRing`!
     let mut arena = AudrenArena::acquire(arena_token);
@@ -408,7 +408,7 @@ pub(crate) fn ix_start_resumable_spend(
     }
     let b = [pstate_bump];
     let ps_seeds = [
-        Seed::from(b"audren_pstate".as_slice()),
+        Seed::from(b"audren2_pstate".as_slice()),
         Seed::from(payer_key.as_slice()),
         Seed::from(nonce_b.as_slice()),
         Seed::from(b.as_slice()),
@@ -495,7 +495,7 @@ fn read_and_verify_proof_state(
         return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
     }
     let nonce_b: [u8; 8] = d[PROOF_STATE_NONCE_OFF..PROOF_STATE_NONCE_OFF + 8].try_into().unwrap();
-    check_pda(program_id, ps_acc, &[b"audren_pstate", &payer_key, &nonce_b, &[bump]])?;
+    check_pda(program_id, ps_acc, &[b"audren2_pstate", &payer_key, &nonce_b, &[bump]])?;
 
     let ckpt = AudrenStage1Checkpoint::read_from(
         &d[PROOF_STATE_CKPT_OFF..PROOF_STATE_CKPT_OFF + AudrenStage1Checkpoint::SERIALIZED_LEN],
@@ -550,7 +550,7 @@ fn read_and_verify_proof_state(
 /// - `[5]` `proof_buf` (wr if `auto_close_proof`)
 /// - `[6]` `imt_shard1` (wr)
 /// - `[7]` `system_prog` (ro)
-/// - Optional `[imt_shard2]` (wr) if `is_2in && nf2[0] != nf1[0]`
+/// - Optional `[imt_shard2]` (wr) if the second nullifier is in another shard than the first (`imt_shard_of`)
 /// - Optional Asset Payout Block if `pub_total > 0`
 /// - Optional `[leaf_page1]`, `[leaf_page2]`, `[memo_page1]`, `[memo_page2]`, `[ct_page]`
 /// - `[nf_page1]` (REQUIRED, wr — sequential `NullifierPage(epoch, nf_count >> 8)`, lazy auto-init!)
@@ -685,8 +685,8 @@ pub(crate) fn ix_finish_resumable_spend(
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
         let ep_b = ps.epoch.to_le_bytes();
-        check_pda(program_id, &accounts[1], &[b"audren_masp", &ep_b, &[pd[12]]])?;
-        check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        check_pda(program_id, &accounts[1], &[b"audren2_masp", &ep_b, &[pd[12]]])?;
+        check_pda(program_id, &accounts[2], &[b"audren2_hist", &ep_b, &[pd[13]]])?;
         (read_u32_le(&pd, 16), read_u32_le(&pd, 32))
     };
     let cfg = read_pool_config(program_id, &accounts[3], ps.epoch)?;
@@ -698,7 +698,7 @@ pub(crate) fn ix_finish_resumable_spend(
     }
 
     // 4. Parse dynamic accounts & verify EVERY address against `ProofState`!
-    let same_shard_2in = is_2in && ps.nf2_bytes[0] == ps.nf1_bytes[0];
+    let same_shard_2in = is_2in && imt_shard_of(&ps.nf2_bytes) == imt_shard_of(&ps.nf1_bytes);
     let mut cur = 8usize;
     let imt2_idx = if is_2in && !same_shard_2in {
         let i = cur;
@@ -732,7 +732,7 @@ pub(crate) fn ix_finish_resumable_spend(
         check_pda(
             program_id,
             &accounts[vai],
-            &[b"audren_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
+            &[b"audren2_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
         )?;
         vault_idx = Some(vi);
         vauth_idx = Some(vai);
@@ -912,7 +912,7 @@ pub(crate) fn ix_finish_resumable_spend(
             let a1_b = vm.asset_id[1].0.to_le_bytes();
             let vab = [vm.va_bump];
             let va_seeds = [
-                Seed::from(b"audren_vauth".as_slice()),
+                Seed::from(b"audren2_vauth".as_slice()),
                 Seed::from(ep_b.as_slice()),
                 Seed::from(a0_b.as_slice()),
                 Seed::from(a1_b.as_slice()),
@@ -1014,7 +1014,7 @@ pub(crate) fn ix_close_proof_state(
         }
         let bump = d[15];
         let nonce_b: [u8; 8] = d[PROOF_STATE_NONCE_OFF..PROOF_STATE_NONCE_OFF + 8].try_into().unwrap();
-        check_pda(program_id, &accounts[1], &[b"audren_pstate", &payer_key, &nonce_b, &[bump]])?;
+        check_pda(program_id, &accounts[1], &[b"audren2_pstate", &payer_key, &nonce_b, &[bump]])?;
     }
     let (a0, a1) = accounts.split_at_mut(1);
     close_program_account(&mut a1[0], &mut a0[0])

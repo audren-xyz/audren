@@ -60,17 +60,16 @@ mod tests {
         smallwood_commit, smallwood_decs_prefix, smallwood_lvcs_open,
     };
     use crate::wallet::{
-        asset_id_from_mint,
         card_pq::{
-            compute_card_config_hash, derive_card_id, verify_card_reclaim_sig, verify_card_sig,
-            PqSpendingCard,
+            open_card_number, seal_card_number, verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, CardSignError,
+            CardSwap, CardTap, CardTerms, PqSpendingCard,
         },
-        digest_from_seed,
+        derive_asset_id, digest_from_seed,
         forest::RedundantForestClient,
         imt::{
-            build_synthetic_depth_shard_and_witness, hash_imt_leaf, hash_imt_node, ImtClient,
-            ImtShardClient, ImtShardState, EMPTY_IMT_NODES, IMT_DEPTH, IMT_INIT_ROOT,
-            IMT_SENTINEL_LEAF,
+            build_synthetic_depth_shard_and_witness, hash_imt_leaf, hash_imt_node, imt_shard_of, imt_witness_len_at,
+            ImtClient, ImtShardClient, ImtShardMut, EMPTY_IMT_NODES, IMT_BAD_WITNESS, IMT_BAD_WITNESS_LEN, IMT_DEPTH,
+            IMT_DOUBLE_SPEND, IMT_INIT_ROOT, IMT_QUEUE_FULL, IMT_RING, IMT_SENTINEL_LEAF, IMT_SHARD_SIZE, IMT_WITNESS_HDR,
         },
         pq_wallet::{
             receive_stealth_xwing, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
@@ -482,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn test_imt_256_shard_zero_inspath_2000_random_insertions() {
+    fn test_imt_2000_claims_match_client() {
         // 1. Verify compile-time const SHA-256 IMT constants match HostSha256 bit-for-bit!
         let e0 = HostSha256.hash_slices(&[b"AUDR-IMTE|"]);
         assert_eq!(EMPTY_IMT_NODES[0], e0);
@@ -499,56 +498,184 @@ mod tests {
         }
         assert_eq!(IMT_INIT_ROOT, cur);
 
-        // 2. Insert 2,000 pseudorandom out-of-order canonical nullifiers into ONE shard (`ImtShardState` vs `ImtShardClient`)!
-        let mut onchain = ImtShardState::empty();
+        // 2. 2,000 claims, each with a fresh witness: straight into the tree, program and client agree at every step.
+        let mut acc = vec![0u8; IMT_SHARD_SIZE];
+        let mut shard = ImtShardMut::init(&mut acc, 0, 7, 255).unwrap();
         let mut client = ImtShardClient::new();
-        assert_eq!(onchain.root, client.root());
-        let mut inserted = Vec::with_capacity(2000);
-
+        let nf_at = |i: u32| digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-TEST|", &i.to_le_bytes()));
         for i in 0u32..2000 {
-            let d = digest_from_seed(HostSha256, b"IMT-TEST|", &i.to_le_bytes());
-            let nf = digest_to_bytes(&d);
-            let wit = client.build_witness(&nf).expect("build witness");
-            let idx_on = onchain.verify_and_insert(HostSha256, &nf, &wit).expect("onchain insert");
-            let idx_cl = client.insert(HostSha256, &nf).expect("client insert");
-            assert_eq!(idx_on, i + 1);
-            assert_eq!(idx_cl, i + 1);
-            assert_eq!(onchain.root, client.root(), "root mismatch at step {}", i + 1);
-            assert_eq!(onchain.next_idx, client.next_idx());
-            inserted.push(nf);
+            let nf = nf_at(i);
+            let wit = client.build_witness(&nf).unwrap();
+            assert_eq!(shard.claim(HostSha256, &nf, &wit), Ok(i));
+            client.claim(HostSha256, &nf).unwrap();
+            assert_eq!((shard.next_idx(), shard.claimed()), (i + 2, i + 1));
+            assert_eq!(shard.root(), client.root(), "root after claim {i}");
         }
 
-        // 3. Double-spend & tampered-witness rejection with ZERO state mutation!
-        let snap = onchain;
-        let dup_nf = inserted[777];
-        assert!(client.build_witness(&dup_nf).is_err());
-        // Try forging a fake witness with a neighboring leaf for dup_nf -> MUST fail Err(8510) or Err(8512)
-        let fresh_nf = digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-TEST|", &99999u32.to_le_bytes()));
-        let mut bad_wit = client.build_witness(&fresh_nf).unwrap();
-        bad_wit[72] ^= 0x01;
-        assert_eq!(onchain.verify_and_insert(HostSha256, &fresh_nf, &bad_wit), Err(8512));
-        assert_eq!(onchain, snap, "failed IMT insertion MUST NOT mutate shard state");
+        // 3. A spent nullifier and a tampered witness are refused, and change nothing.
+        assert!(client.build_witness(&nf_at(777)).is_err());
+        let fresh = nf_at(99_999);
+        let mut bad_wit = client.build_witness(&fresh).unwrap();
+        assert_eq!(imt_witness_len_at(&bad_wit), Some(bad_wit.len()));
+        bad_wit[IMT_WITNESS_HDR] ^= 1;
+        let before = shard.root();
+        assert_eq!(shard.claim(HostSha256, &fresh, &bad_wit), Err(IMT_BAD_WITNESS));
+        assert_eq!(shard.claim(HostSha256, &fresh, &bad_wit[..bad_wit.len() - 1]), Err(IMT_BAD_WITNESS_LEN));
+        assert_eq!((shard.root(), shard.claimed()), (before, 2000));
 
-        // 4. Test 256-shard router `ImtClient` + synthetic Depth-30 worst-case IMT verification!
+        // 4. All shards, and a tree as deep as it can get.
         let mut multi = ImtClient::new();
         for i in 0u32..100 {
             let nf = digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-MULTI|", &i.to_le_bytes()));
-            let _w = multi.build_witness_and_insert(HostSha256, &nf).unwrap();
-            assert!(multi.contains(&nf));
+            multi.build_witness_and_claim(HostSha256, &nf).unwrap();
+            assert!(multi.contains(&nf) && multi.shards[imt_shard_of(&nf) as usize].contains(&nf));
         }
-        let (mut deep_shard, deep_wit) = build_synthetic_depth_shard_and_witness(HostSha256, 30);
-        assert_eq!(deep_wit.len(), 72 + 30 * 32);
+        let (mut deep, deep_wit) = build_synthetic_depth_shard_and_witness(HostSha256, 30, 0, 0, 255);
+        assert_eq!(deep_wit.len(), IMT_WITNESS_HDR + 30 * 32);
         let deep_nf = digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-DEEP30|", &[1, 2, 3, 4]));
-        let idx_deep = deep_shard.verify_and_insert(HostSha256, &deep_nf, &deep_wit).expect("Depth-30 IMT insert");
-        assert_eq!(idx_deep, (1u32 << 29) + 1);
+        let mut deep = ImtShardMut::new(&mut deep).unwrap();
+        assert_eq!(deep.claim(HostSha256, &deep_nf, &deep_wit), Ok(1 << 29));
+        assert_eq!(deep.next_idx(), (1 << 29) + 2);
+    }
+
+    /// Spends that race each other in one shard: old witnesses stay good, nothing is claimed twice, and after folding the
+    /// program's tree is the one a client builds from the claims in order.
+    #[test]
+    fn test_imt_racing_claims_queue_and_fold() {
+        let nf_at = |i: u32| digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-RACE|", &i.to_le_bytes()));
+        for already in [0u32, 1, 5, 40] {
+            let mut acc = vec![0u8; IMT_SHARD_SIZE];
+            let mut shard = ImtShardMut::init(&mut acc, 0, 0, 255).unwrap();
+            let mut client = ImtShardClient::new();
+            for i in 0..already {
+                let wit = client.build_witness_and_claim(HostSha256, &nf_at(i)).unwrap();
+                shard.claim(HostSha256, &nf_at(i), &wit).unwrap();
+            }
+            // Everybody reads the same state. The first claim goes into the tree, the others are remembered.
+            let racers = IMT_RING as u32 + 1;
+            let wits: Vec<_> = (0..racers).map(|i| client.build_witness(&nf_at(already + i)).unwrap()).collect();
+            for i in 0..racers - 1 {
+                assert_eq!(shard.claim(HostSha256, &nf_at(already + i), &wits[i as usize]), Ok(already + i));
+                match i {
+                    0 => client.claim(HostSha256, &nf_at(already)).unwrap(),
+                    _ => client.pending.push_back(nf_at(already + i)),
+                }
+                assert_eq!(shard.next_idx(), already + 2);
+                // Twice is refused, with the old witness (the log knows it) and with any other one.
+                for w in &wits {
+                    assert_eq!(shard.claim(HostSha256, &nf_at(already + i), w), Err(IMT_DOUBLE_SPEND));
+                }
+            }
+            // The log still holds all 32 claims since that witness was made, so one more fits. It fills the queue.
+            let last = nf_at(already + racers - 1);
+            shard.claim(HostSha256, &last, &wits[racers as usize - 1]).unwrap();
+            client.claim(HostSha256, &last).unwrap();
+            let next = nf_at(already + racers);
+            let next_wit = client.build_witness(&next).unwrap();
+            assert_eq!(shard.claim(HostSha256, &next, &next_wit), Err(IMT_QUEUE_FULL));
+            assert_eq!(client.claim(HostSha256, &next), Err(IMT_QUEUE_FULL));
+
+            // A pending nullifier is spent for a client too.
+            assert!(client.contains(&last) && client.build_witness(&last).is_err());
+
+            // Fold in two parts. A second fold with the same witnesses changes nothing.
+            let folds = client.fold(HostSha256, 10).unwrap();
+            for w in &folds {
+                assert_eq!(shard.fold(HostSha256, w), Ok(true));
+            }
+            assert_eq!(shard.root(), client.root());
+            for w in &folds {
+                assert_eq!(shard.fold(HostSha256, w), Ok(false));
+            }
+            // 33 claims later the old witness is refused, spent nullifier or not: the log no longer holds everything since.
+            assert_eq!(shard.claim(HostSha256, &nf_at(already), &wits[0]), Err(IMT_BAD_WITNESS));
+            assert_eq!(shard.claim(HostSha256, &next, &wits[0]), Err(IMT_BAD_WITNESS));
+            // The witness made before the fold still counts: its tree is remembered.
+            shard.claim(HostSha256, &next, &next_wit).unwrap();
+            client.claim(HostSha256, &next).unwrap();
+            let folds = client.fold(HostSha256, usize::MAX).unwrap();
+            assert_eq!(folds.len(), IMT_RING - 10 + 1);
+            let mut bad = folds[0].clone();
+            *bad.last_mut().unwrap() ^= 1;
+            if bad.len() > IMT_WITNESS_HDR {
+                assert_eq!(shard.fold(HostSha256, &bad), Err(IMT_BAD_WITNESS));
+            }
+            for w in &folds {
+                assert_eq!(shard.fold(HostSha256, w), Ok(true));
+            }
+            assert_eq!(shard.root(), client.root());
+            assert_eq!(shard.next_idx() - 1, shard.claimed());
+            assert!(shard.claim(HostSha256, &next, &next_wit).is_err());
+
+            // A mirror built from the claims alone is the same.
+            let claims: Vec<_> = (0..already + racers + 1).map(nf_at).collect();
+            let rebuilt = ImtShardClient::from_claims(HostSha256, &claims, claims.len()).unwrap();
+            assert_eq!(rebuilt.root(), shard.root());
+        }
+    }
+
+    /// Random interleaving of claims with witnesses of random age, double claims and folds, against a plain set.
+    #[test]
+    fn test_imt_random_history_never_claims_twice() {
+        let nf_at = |i: u32| digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-FUZZ|", &i.to_le_bytes()));
+        for seed in 0u8..6 {
+            let mut acc = vec![0u8; IMT_SHARD_SIZE];
+            let mut shard = ImtShardMut::init(&mut acc, 0, 0, 255).unwrap();
+            let mut trees = vec![ImtShardClient::new()]; // trees[f] = the tree with f folds
+            let mut claims: Vec<[u8; 32]> = Vec::new();
+            let mut rnd = [seed; 32];
+            let (mut old_ok, mut folded_n) = (0, 0);
+            for step in 0u32..700 {
+                rnd = HostSha256.hash_one(&rnd);
+                let folded = shard.next_idx() - 1;
+                let nf = if rnd[0] % 5 == 0 && !claims.is_empty() {
+                    claims[claims.len() - 1 - rnd[1] as usize % claims.len().min(60)]
+                } else {
+                    nf_at(step)
+                };
+                let base = folded.saturating_sub(u32::from(rnd[2]) % 36);
+                let spent = claims.contains(&nf);
+                // A witness of an old tree in which `nf` was not spent yet is exactly what a replay would use.
+                if let Ok(wit) = trees[base as usize].build_witness(&nf) {
+                    let res = shard.claim(HostSha256, &nf, &wit);
+                    if spent {
+                        assert!(res.is_err(), "claimed twice at step {step}");
+                    } else if folded - base < 32 && claims.len() as u32 - base <= 32 && claims.len() as u32 - folded < 32 {
+                        assert_eq!(res, Ok(claims.len() as u32), "step {step}");
+                        old_ok += u32::from(base < claims.len() as u32);
+                    } else {
+                        assert!(res.is_err());
+                    }
+                    if res.is_ok() {
+                        claims.push(nf);
+                        let mut newest = trees.last().unwrap().clone();
+                        if shard.next_idx() - 1 > folded {
+                            newest.claim(HostSha256, &nf).unwrap();
+                            trees.push(newest);
+                        }
+                    }
+                }
+                if rnd[3] % 3 == 0 && claims.len() as u32 > shard.next_idx() - 1 {
+                    let mut newest = trees.last().unwrap().clone();
+                    let nf = claims[shard.next_idx() as usize - 1];
+                    let wit = newest.build_witness_and_claim(HostSha256, &nf).unwrap();
+                    assert_eq!(shard.fold(HostSha256, &wit), Ok(true));
+                    trees.push(newest);
+                    folded_n += 1;
+                }
+                assert_eq!(shard.root(), trees.last().unwrap().root(), "step {step}");
+                assert_eq!(shard.claimed() as usize, claims.len());
+            }
+            assert!(old_ok > 100 && folded_n > 100, "the run must cover old witnesses ({old_ok}) and folds ({folded_n})");
+        }
     }
 
     #[test]
     fn test_audren_perfect_zk_all_suites_full_u64_mode3_and_simulator() {
         let alice = AudrenIdentity::from_seed([0x11u8; 32]);
         let bob = AudrenIdentity::from_seed([0x22u8; 32]);
-        let usdc_asset = asset_id_from_mint(HostSha256, &[0xAAu8; 32]);
-        let sol_asset = asset_id_from_mint(HostSha256, &[0x00u8; 32]);
+        let usdc_asset = derive_asset_id(HostSha256, &[0xAAu8; 32], 6, 0);
+        let sol_asset = derive_asset_id(HostSha256, &[0x00u8; 32], 9, 0);
 
         let mut forest = RedundantForestClient::new();
         for j in 0u32..27 {
@@ -973,74 +1100,115 @@ mod tests {
     }
 
     #[test]
-    fn test_pq_spending_card_wots_plus_1024_taps_and_cold_reclaim() {
-        let card_seed = [0x99u8; 32];
-        let rec_seed = [0x77u8; 32];
-        let mint = [0x55u8; 32];
-        let cold_dest = [0x88u8; 32];
-        // Derive config- & recovery-seed-bound unique `card_id`!
-        let card_id = derive_card_id(HostSha256, &card_seed, &rec_seed, &[0x42u8; 32], 1, &mint, &cold_dest, 10_000);
-        let card_id_diff_cfg = derive_card_id(HostSha256, &card_seed, &rec_seed, &[0x42u8; 32], 1, &mint, &cold_dest, 20_000);
-        let card_id_diff_rec = derive_card_id(HostSha256, &card_seed, &[0x78u8; 32], &[0x42u8; 32], 1, &mint, &cold_dest, 10_000);
-        assert_ne!(card_id, card_id_diff_cfg, "distinct configs MUST derive distinct card_id!");
-        assert_ne!(card_id, card_id_diff_rec, "distinct recovery seeds MUST derive distinct card_id!");
-        let mut card = PqSpendingCard::new(HostSha256, card_seed, rec_seed, card_id);
-        let cfg_hash = compute_card_config_hash(
-            HostSha256, 1, &mint, &card.root, &card.recovery_root, &cold_dest, 10_000,
-        );
-        let card_pda = HostSha256.hash_slices(&[b"MOCK-PDA|", &card_id, &cfg_hash]);
-        let rcpt = [0x11u8; 32];
-        let rel = [0x22u8; 32];
-        let expiry = 500_000u64;
+    fn test_pq_spending_card() {
+        let seed = [0x99u8; 32];
+        let (mint, cold_dest) = ([0x55u8; 32], [0x88u8; 32]);
+        let terms = CardTerms {
+            program_id: &[0xA1; 32],
+            cluster_id: &[0xC1; 32],
+            asset_kind: 1,
+            mint: &mint,
+            reclaim_dest: &cold_dest,
+            inactivity_slots: 10_000,
+        };
+        let number = 0x0123_4567_89AB_CDEF;
+        let mut card = PqSpendingCard::new(HostSha256, &seed, number, &terms, 0);
 
-        // 1. `sign_tap_persisted` aborts BEFORE releasing signature if durable persist fails!
-        assert!(card.sign_tap_persisted(
-            HostSha256, &card_pda, 0, &rcpt, &rel, 1_000, 0, 0, expiry, [0u8; 16],
-            |_n| -> Result<(), &'static str> { Err("disk full") },
-        ).is_err());
-        assert_eq!(card.next_tap(), 0, "failed persist must not advance counter");
-        let mut persisted_counter = 0u16;
-        let sig0 = card.sign_tap_persisted(
-            HostSha256, &card_pda, 0, &rcpt, &rel, 3_500_000, 10_000, 0, expiry, [0u8; 16],
-            |new_next| -> Result<(), ()> { persisted_counter = new_next; Ok(()) },
-        ).unwrap();
-        assert_eq!(persisted_counter, 1);
-        verify_card_sig(HostSha256, &card_id, &card_pda, &card.root, 0, expiry, &rcpt, &rel, 3_500_000, 10_000, 0, &sig0).expect("tap 0");
-
-        // Restore signer after simulated app restart using `from_persisted_state` -> CANNOT reuse leaf 0!
-        let mut card = PqSpendingCard::from_persisted_state(HostSha256, card_seed, rec_seed, card_id, persisted_counter);
-        assert!(card.sign_tap_at(HostSha256, &card_pda, 0, &rcpt, &rel, 1, 0, 0, expiry, [0; 16]).is_err());
-
-        // Sequential stateful `sign_tap` (1) + monotonic skip-forward `sign_tap_at` (7, 511, 1023)
-        for (i, target_tap) in [1u16, 7, 511, 1023].iter().enumerate() {
-            let (tap, sig) = if i == 0 {
-                card.sign_tap(HostSha256, &card_pda, &rcpt, &rel, 3_500_000, 10_000, 0, expiry, [*target_tap as u8; 16]).unwrap()
-            } else {
-                let s = card.sign_tap_at(HostSha256, &card_pda, *target_tap, &rcpt, &rel, 3_500_000, 10_000, 0, expiry, [*target_tap as u8; 16]).unwrap();
-                (*target_tap, s)
-            };
-            assert_eq!(tap, *target_tap);
-            verify_card_sig(HostSha256, &card_id, &card_pda, &card.root, tap, expiry, &rcpt, &rel, 3_500_000, 10_000, 0, &sig).expect("card sig");
-            assert!(verify_card_sig(HostSha256, &card_id, &card_pda, &card.root, tap, expiry, &rcpt, &rel, 3_500_001, 10_000, 0, &sig).is_err());
-            assert!(verify_card_sig(HostSha256, &card_id, &card_pda, &card.root, tap, expiry + 1, &rcpt, &rel, 3_500_000, 10_000, 0, &sig).is_err());
-            assert!(verify_card_sig(HostSha256, &card_id, &card_pda, &card.root, tap ^ 1, expiry, &rcpt, &rel, 3_500_000, 10_000, 0, &sig).is_err());
-            assert!(verify_card_sig(HostSha256, &card_id, &card_id, &card.root, tap, expiry, &rcpt, &rel, 3_500_000, 10_000, 0, &sig).is_err());
-            let mut bad_sig = sig;
-            bad_sig[100] ^= 0x01;
-            assert!(verify_card_sig(HostSha256, &card_id, &card_pda, &card.root, tap, expiry, &rcpt, &rel, 3_500_000, 10_000, 0, &bad_sig).is_err());
+        // Another program, cluster, number or term is another Card with other keys.
+        let others = [
+            PqSpendingCard::new(HostSha256, &seed, number, &CardTerms { program_id: &[0xA2; 32], ..terms }, 0),
+            PqSpendingCard::new(HostSha256, &seed, number, &CardTerms { cluster_id: &[0xC2; 32], ..terms }, 0),
+            PqSpendingCard::new(HostSha256, &seed, number, &CardTerms { inactivity_slots: 10_001, ..terms }, 0),
+            PqSpendingCard::new(HostSha256, &seed, number + 1, &terms, 0),
+        ];
+        for o in &others {
+            assert!(o.card_id() != card.card_id() && o.wots_root() != card.wots_root() && o.config_hash() != card.config_hash());
         }
-        assert!(card.sign_tap_at(HostSha256, &card_pda, 7, &rcpt, &rel, 1_000, 0, 0, expiry, [0; 16]).is_err());
-        assert!(card.sign_tap(HostSha256, &card_pda, &rcpt, &rel, 1_000, 0, 0, expiry, [0; 16]).is_err());
 
-        // 2. 100% Deterministic Stateless Cold-Seed Lost-Phone Recovery (`576 B`)!
-        // Rebuilding from seed on a brand-new device produces the BIT-FOR-BIT IDENTICAL signature (ZERO OTS reuse possible!).
-        let rec_sig_1 = card.sign_reclaim(HostSha256, &card_pda, &cold_dest);
-        let cold_rebuilt = PqSpendingCard::new(HostSha256, card_seed, rec_seed, card_id);
-        let rec_sig_2 = cold_rebuilt.sign_reclaim(HostSha256, &card_pda, &cold_dest);
-        assert_eq!(rec_sig_1, rec_sig_2, "stateless seed restore MUST produce identical reclaim sig!");
-        verify_card_reclaim_sig(HostSha256, &card_id, &card_pda, &card.recovery_root, &cold_dest, &rec_sig_1).expect("cold reclaim sig");
-        assert!(verify_card_reclaim_sig(HostSha256, &card_id, &card_pda, &card.recovery_root, &rcpt, &rec_sig_1).is_err());
-        assert!(verify_card_reclaim_sig(HostSha256, &card_id, &card_pda, &card.root, &cold_dest, &rec_sig_1).is_err());
+        // The hint gives the number back to the wallet, and to nobody else.
+        assert_eq!(open_card_number(HostSha256, &seed, card.card_id(), card.hint()), Some(number));
+        assert_eq!(open_card_number(HostSha256, &[0x98u8; 32], card.card_id(), card.hint()), None);
+        assert_eq!(open_card_number(HostSha256, &seed, others[0].card_id(), card.hint()), None);
+        assert_eq!(seal_card_number(HostSha256, &seed, card.card_id(), number), *card.hint());
+
+        let (rcpt, rel) = ([0x11u8; 32], [0x22u8; 32]);
+        let tap = |leaf_idx| CardTap {
+            leaf_idx,
+            expiry_slot: 500_000,
+            recipient: &rcpt,
+            relayer: &rel,
+            amount: 3_500_000,
+            fee: 10_000,
+            flags: 0,
+        };
+        let ok = |_| Ok::<(), ()>(());
+
+        // Nothing is signed when the new counter cannot be saved.
+        assert_eq!(card.sign_tap(HostSha256, &tap(0), |_| Err("disk full")), Err(CardSignError::NotSaved("disk full")));
+        assert_eq!(card.next_tap(), 0);
+        let mut saved = 0;
+        let sig0 = card
+            .sign_tap(HostSha256, &tap(0), |next| {
+                saved = next;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!((saved, card.next_tap()), (1, 1));
+        let verify = |c: &PqSpendingCard, t: &CardTap, sig: &[u8]| {
+            verify_card_sig(HostSha256, c.card_id(), c.config_hash(), c.wots_root(), t, sig)
+        };
+        verify(&card, &tap(0), &sig0).unwrap();
+
+        // Restarted with the saved counter, leaf 0 is gone.
+        let mut card = PqSpendingCard::new(HostSha256, &seed, number, &terms, saved);
+        assert_eq!(card.sign_tap(HostSha256, &tap(0), ok), Err(CardSignError::LeafUsed));
+        for leaf in [1u16, 7, 511, 1023] {
+            let t = tap(leaf);
+            let sig = card.sign_tap(HostSha256, &t, ok).unwrap();
+            verify(&card, &t, &sig).unwrap();
+            assert!(verify(&card, &CardTap { amount: t.amount + 1, ..t }, &sig).is_err());
+            assert!(verify(&card, &CardTap { expiry_slot: t.expiry_slot + 1, ..t }, &sig).is_err());
+            assert!(verify(&card, &CardTap { leaf_idx: leaf ^ 1, ..t }, &sig).is_err());
+            assert!(verify_card_sig(HostSha256, card.card_id(), others[1].config_hash(), card.wots_root(), &t, &sig).is_err());
+            let mut bad = sig;
+            bad[100] ^= 1;
+            assert!(verify(&card, &t, &bad).is_err());
+        }
+        assert_eq!(card.sign_tap(HostSha256, &tap(7), ok), Err(CardSignError::LeafUsed));
+        assert_eq!(card.sign_tap(HostSha256, &tap(1024), ok), Err(CardSignError::LeafUsed));
+
+        // A swap signature is not a payment signature, and uses up a leaf as well.
+        let mut card = PqSpendingCard::new(HostSha256, &seed, number, &terms, 0);
+        let swap = CardSwap {
+            leaf_idx: 0,
+            expiry_slot: 500_000,
+            dst_ata: &rcpt,
+            router_prog: &rel,
+            bound_payer: &[0; 32],
+            max_in: 5,
+            min_out: 4,
+            flags: 0,
+            router_ix_hash: &[1; 32],
+            router_accs_hash: &[2; 32],
+        };
+        let sig = card.sign_swap(HostSha256, &swap, ok).unwrap();
+        let verify_swap =
+            |s: &CardSwap| verify_card_swap_sig(HostSha256, card.card_id(), card.config_hash(), card.wots_root(), s, &sig);
+        verify_swap(&swap).unwrap();
+        assert!(verify_swap(&CardSwap { min_out: 3, ..swap }).is_err());
+        assert!(verify_swap(&CardSwap { router_ix_hash: &[3; 32], ..swap }).is_err());
+        assert_eq!(card.next_tap(), 1);
+
+        // The cold reclaim is the same message and the same bytes from every device that has the seed.
+        let rec = card.sign_reclaim(HostSha256);
+        assert_eq!(rec, PqSpendingCard::new(HostSha256, &seed, number, &terms, 0).sign_reclaim(HostSha256));
+        let verify_rec = |cfg: &[u8; 32], root: &[u8; 32], dest: &[u8; 32]| {
+            verify_card_reclaim_sig(HostSha256, card.card_id(), cfg, root, dest, &rec)
+        };
+        verify_rec(card.config_hash(), card.recovery_root(), &cold_dest).unwrap();
+        assert!(verify_rec(card.config_hash(), card.recovery_root(), &rcpt).is_err());
+        assert!(verify_rec(others[1].config_hash(), card.recovery_root(), &cold_dest).is_err());
+        assert!(verify_rec(card.config_hash(), card.wots_root(), &cold_dest).is_err());
     }
 
     #[test]
@@ -1048,8 +1216,8 @@ mod tests {
         let alice = AudrenIdentity::from_seed([0x31u8; 32]);
         let bob = AudrenIdentity::from_seed([0x41u8; 32]);
         let bob_addr = bob.public_address();
-        let usdc = asset_id_from_mint(HostSha256, &[0xBBu8; 32]);
-        let sol = asset_id_from_mint(HostSha256, &[0x00u8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0xBBu8; 32], 6, 0);
+        let sol = derive_asset_id(HostSha256, &[0x00u8; 32], 9, 0);
         let inv_order: [u8; INV_REF_LEN] = *b"INV-2026-42";
 
         // 0. Strict 3-Tier Key Hierarchy: serialization roundtrip of FVK (`192 B`) & IVK (`128 B`)!
@@ -1205,13 +1373,13 @@ mod tests {
             SW_1IN_UNION,
         };
         use crate::wallet::card_pq::{
-            verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, PqSpendingCard,
+            verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, CardSwap, CardTap, CardTerms, PqSpendingCard,
             CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
         };
-        use crate::wallet::asset_id_from_mint;
+        use crate::wallet::derive_asset_id;
 
         let alice = AudrenIdentity::from_seed([0x21u8; 32]);
-        let usdc = asset_id_from_mint(HostSha256, &[0x55u8; 32]);
+        let usdc = derive_asset_id(HostSha256, &[0x55u8; 32], 6, 0);
         let rho1 = [Kb(11), Kb(12), Kb(13), Kb(14), Kb(15), Kb(16), Kb(17), Kb(18)];
         let cm1 = hash_note(&alice.owner_pk, &rho1, Kb(1_000_000), Kb::ZERO, Kb::ZERO, usdc);
         let mut forest = RedundantForestClient::new();
@@ -1431,64 +1599,59 @@ mod tests {
         tr_pow32.absorb_pow_u32(b"P32|", b"payload", 0, 0).unwrap();
 
         // 8600..8603: Spending Card WOTS+ verifiers (pay, swap, reclaim) + isolated checksum reference fixture!
-        let mut card = PqSpendingCard::from_persisted_state(HostSha256, [0x31u8; 32], [0x32u8; 32], [0x33u8; 32], 0);
-        let card_pda = [0x44u8; 32];
         let dest = [0x55u8; 32];
         let relayer = [0x66u8; 32];
-        let tap_pf = card
-            .sign_tap_persisted_deterministic(HostSha256, &card_pda, 0, &dest, &relayer, 1_000, 10, 0, 500, |_| Ok::<(), ()>(()))
-            .unwrap();
-        verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf).unwrap();
-        assert_eq!(
-            verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, CARD_MAX_TAPS, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf),
-            Err(8600)
-        );
-        assert_eq!(
-            verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf[..CARD_PROOF_LEN - 1]),
-            Err(8600)
-        );
-        // Isolated 8601 checksum-chain tamper (chains 32..35 carry the WOTS+ checksum nibbles) AND root-mismatch tamper!
-        let mut bad_tap_csum = tap_pf;
-        bad_tap_csum[16 + 33 * 16] ^= 0x01; // tamper strictly inside checksum chain 33!
-        assert_eq!(
-            verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &dest, &relayer, 1_000, 10, 0, &bad_tap_csum),
-            Err(8601)
-        );
-        let mut bad_root = card.root;
-        bad_root[0] ^= 0x01;
-        assert_eq!(
-            verify_card_sig(HostSha256, &card.card_id, &card_pda, &bad_root, 0, 500, &dest, &relayer, 1_000, 10, 0, &tap_pf),
-            Err(8601)
-        );
-        let router_prog = [0x77u8; 32];
-        let rix_h = [0x88u8; 32];
-        let raccs_h = [0x99u8; 32];
-        let swap_pf = card
-            .sign_swap_persisted_deterministic(HostSha256, &card_pda, 1, &dest, &router_prog, &relayer, 1_000, 900, 0, 500, &rix_h, &raccs_h, |_| Ok::<(), ()>(()))
-            .unwrap();
-        verify_card_swap_sig(HostSha256, &card.card_id, &card_pda, &card.root, 1, 500, &dest, &router_prog, &relayer, 1_000, 900, 0, &rix_h, &raccs_h, &swap_pf).unwrap();
-        assert_eq!(
-            verify_card_swap_sig(HostSha256, &card.card_id, &card_pda, &card.root, CARD_MAX_TAPS, 500, &dest, &router_prog, &relayer, 1_000, 900, 0, &rix_h, &raccs_h, &swap_pf),
-            Err(8600)
-        );
-        let mut bad_swap_pf = swap_pf;
-        bad_swap_pf[16 + 34 * 16] ^= 0x01; // checksum chain 34
-        assert_eq!(
-            verify_card_swap_sig(HostSha256, &card.card_id, &card_pda, &card.root, 1, 500, &dest, &router_prog, &relayer, 1_000, 900, 0, &rix_h, &raccs_h, &bad_swap_pf),
-            Err(8601)
-        );
-        let rec_sig = card.sign_reclaim(HostSha256, &card_pda, &dest);
-        verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &dest, &rec_sig).unwrap();
-        assert_eq!(
-            verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &dest, &rec_sig[..CARD_RECLAIM_SIG_LEN - 1]),
-            Err(8602)
-        );
-        let mut bad_rec_sig = rec_sig;
-        bad_rec_sig[16 + 34 * 16] ^= 0x01;
-        assert_eq!(
-            verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &dest, &bad_rec_sig),
-            Err(8603)
-        );
+        let terms = CardTerms {
+            program_id: &[0x41; 32],
+            cluster_id: &[0x42; 32],
+            asset_kind: 1,
+            mint: &[0x43; 32],
+            reclaim_dest: &dest,
+            inactivity_slots: 0,
+        };
+        let mut card = PqSpendingCard::new(HostSha256, &[0x31u8; 32], 5, &terms, 0);
+        let tap =
+            CardTap { leaf_idx: 0, expiry_slot: 500, recipient: &dest, relayer: &relayer, amount: 1_000, fee: 10, flags: 0 };
+        let tap_pf = card.sign_tap(HostSha256, &tap, |_| Ok::<(), ()>(())).unwrap();
+        let swap = CardSwap {
+            leaf_idx: 1,
+            expiry_slot: 500,
+            dst_ata: &dest,
+            router_prog: &[0x77; 32],
+            bound_payer: &relayer,
+            max_in: 1_000,
+            min_out: 900,
+            flags: 0,
+            router_ix_hash: &[0x88; 32],
+            router_accs_hash: &[0x99; 32],
+        };
+        let swap_pf = card.sign_swap(HostSha256, &swap, |_| Ok::<(), ()>(())).unwrap();
+        let rec_sig = card.sign_reclaim(HostSha256);
+        let (id, cfg, root) = (card.card_id(), card.config_hash(), card.wots_root());
+        assert_eq!(verify_card_sig(HostSha256, id, cfg, root, &tap, &tap_pf), Ok(()));
+        let no_leaf = CardTap { leaf_idx: CARD_MAX_TAPS, ..tap };
+        assert_eq!(verify_card_sig(HostSha256, id, cfg, root, &no_leaf, &tap_pf), Err(8600));
+        assert_eq!(verify_card_sig(HostSha256, id, cfg, root, &tap, &tap_pf[..CARD_PROOF_LEN - 1]), Err(8600));
+        // The checksum chains (32..35) are checked like the others.
+        let mut bad_tap = tap_pf;
+        bad_tap[16 + 33 * 16] ^= 1;
+        assert_eq!(verify_card_sig(HostSha256, id, cfg, root, &tap, &bad_tap), Err(8601));
+        let mut bad_root = *root;
+        bad_root[0] ^= 1;
+        assert_eq!(verify_card_sig(HostSha256, id, cfg, &bad_root, &tap, &tap_pf), Err(8601));
+        assert_eq!(verify_card_swap_sig(HostSha256, id, cfg, root, &swap, &swap_pf), Ok(()));
+        let no_leaf = CardSwap { leaf_idx: CARD_MAX_TAPS, ..swap };
+        assert_eq!(verify_card_swap_sig(HostSha256, id, cfg, root, &no_leaf, &swap_pf), Err(8600));
+        let mut bad_swap = swap_pf;
+        bad_swap[16 + 34 * 16] ^= 1;
+        assert_eq!(verify_card_swap_sig(HostSha256, id, cfg, root, &swap, &bad_swap), Err(8601));
+        let rec_root = card.recovery_root();
+        assert_eq!(verify_card_reclaim_sig(HostSha256, id, cfg, rec_root, &dest, &rec_sig), Ok(()));
+        let short = &rec_sig[..CARD_RECLAIM_SIG_LEN - 1];
+        assert_eq!(verify_card_reclaim_sig(HostSha256, id, cfg, rec_root, &dest, short), Err(8602));
+        let mut bad_rec = rec_sig;
+        bad_rec[16 + 34 * 16] ^= 1;
+        assert_eq!(verify_card_reclaim_sig(HostSha256, id, cfg, rec_root, &dest, &bad_rec), Err(8603));
 
         // --- CLASS 2: 13 Public Helper-Reachable Codes (paired with gkr::tests for internal 8303 & 8391) ---
         // 8101, 8102 (tail loops), 8103 (tail padding): unpack_kb31 / unpack_kb4
@@ -1598,7 +1761,7 @@ mod tests {
         use crate::poseidon2::{hash_note, poseidon2_trace};
         use crate::sha_backend::FsTranscript;
         use crate::smallwood::{verify_decs_prefix, verify_merkle_multiproof, SwVerifyScratch, SW_1IN_UNION};
-        use crate::wallet::card_pq::{verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig};
+        use crate::wallet::card_pq::{verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, CardSwap, CardTap};
 
         // 1. field.rs ALL unsafe paths: dot_kb_base (n<=508 AND n>508), dot_kb4_base (n<=252 AND n>252 + tail), dot_kb4_kb4
         let a_short: Vec<Kb> = (1..=37u32).map(Kb).collect();
@@ -1656,15 +1819,23 @@ mod tests {
             Err(8203)
         );
 
-        // 6. wallet.rs::card_pq verifiers + zeroize cleanup helpers
-        let card_pda = [0x12u8; 32];
-        let dest = [0x34u8; 32];
-        let relayer = [0x56u8; 32];
-        assert_eq!(verify_card_reclaim_sig(HostSha256, &[0x9au8; 32], &card_pda, &[0xbbu8; 32], &dest, &[0u8; 576]), Err(8603));
-        assert_eq!(verify_card_sig(HostSha256, &[0x9au8; 32], &card_pda, &[0xbbu8; 32], 0, 100, &dest, &relayer, 10, 0, 0, &[0u8; 896]), Err(8601));
-        assert_eq!(
-            verify_card_swap_sig(HostSha256, &[0x9au8; 32], &card_pda, &[0xbbu8; 32], 0, 100, &dest, &[0x11u8; 32], &relayer, 10, 5, 0, &[0x22u8; 32], &[0x33u8; 32], &[0u8; 896]),
-            Err(8601)
-        );
+        // 6. Card verifiers
+        let (a, dest) = ([0x9au8; 32], [0x34u8; 32]);
+        let tap = CardTap { leaf_idx: 0, expiry_slot: 100, recipient: &dest, relayer: &a, amount: 10, fee: 0, flags: 0 };
+        let swap = CardSwap {
+            leaf_idx: 0,
+            expiry_slot: 100,
+            dst_ata: &dest,
+            router_prog: &a,
+            bound_payer: &a,
+            max_in: 10,
+            min_out: 5,
+            flags: 0,
+            router_ix_hash: &a,
+            router_accs_hash: &a,
+        };
+        assert_eq!(verify_card_reclaim_sig(HostSha256, &a, &a, &a, &dest, &[0u8; 576]), Err(8603));
+        assert_eq!(verify_card_sig(HostSha256, &a, &a, &a, &tap, &[0u8; 896]), Err(8601));
+        assert_eq!(verify_card_swap_sig(HostSha256, &a, &a, &a, &swap, &[0u8; 896]), Err(8601));
     }
 }
