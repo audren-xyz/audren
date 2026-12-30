@@ -106,6 +106,23 @@ test("Lost send acknowledgement still tracks the signed payment. A rejected pref
   assert.deepEqual(await sendSignedWalletTransaction(ok, bytes, "known-payment"), { acknowledged: true });
 });
 
+test("A check the wallet extension added is named as what stopped the transaction, and only that one", async () => {
+  const { sendSignedWalletTransaction } = await loadLib("tx-signature");
+  const { explainOperationError } = await loadLib("gateway-url");
+  const landed = (message) => confirmSentTransaction({
+    confirmTransaction: async () => { throw new Error(message); }, getSignatureOutcomes: async () => [{ outcome: "failed" }],
+  }, "sig-1").catch((e) => explainOperationError(e));
+  const refused = (message) => sendSignedWalletTransaction({ sendRawTransaction: async () => { throw new Error(message); } }, new Uint8Array(1), "sig-1")
+    .catch((e) => explainOperationError(e));
+  // As Phantom's check failed on mainnet: 0.0001 USDC arrived between its simulation and the transaction.
+  const guard = /wallet's own safety check stopped.*No funds moved.*Start again/;
+  assert.match(await landed('Transaction sig-1 failed on-chain: {"InstructionError":[2,{"Custom":6402}]}'), guard);
+  assert.match(await refused("Solana RPC sendTransaction error (-32002): Transaction simulation failed: Error processing Instruction 2: custom program error: 0x1902"), guard);
+  for (const other of ['{"InstructionError":[2,{"Custom":64020}]}', '{"InstructionError":[6402,{"Custom":1}]}']) {
+    assert.doesNotMatch(await landed(`Transaction sig-1 failed on-chain: ${other}`), guard);
+  }
+});
+
 test("An approval given after the transaction expired is not sent: the wallet is asked again with a fresh one", async () => {
   const { signInTime, ApprovedTooLateError } = await loadLib("tx-signature");
   const hashes = [1, 2, 3, 4].map((b) => new Uint8Array(32).fill(b));

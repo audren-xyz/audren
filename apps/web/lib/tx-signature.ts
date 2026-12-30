@@ -81,6 +81,19 @@ export async function signInTime<T extends { blockhash: string; lastValidBlockHe
 }
 
 /**
+ * Wallet extensions such as Phantom add checks to a transaction they sign (the Lighthouse program): it goes through only
+ * while the accounts they showed the user are as they were. A payment that arrives in those seconds stops it. 6402
+ * (0x1902) is that program's "assertion failed"; none of the programs in this wallet's own transactions uses the code.
+ */
+function plainWalletCheck(err: unknown): unknown {
+  if (!(err instanceof Error) || !/"Custom":6402\b|custom program error: 0x1902\b/.test(err.message)) return err;
+  return new Error(
+    "Your wallet's own safety check stopped this transaction, because one of your balances changed after the wallet had shown it to you, for example through an incoming payment. No funds moved, and at most the network fee was charged. Start again.",
+    { cause: err },
+  );
+}
+
+/**
  * Waits until Solana confirms a transaction a browser wallet sent, and returns the slot it landed in when
  * Solana names it. When it is not confirmed in time, the transaction is looked up once more, and what is
  * not known is said: a wallet extension may have sent it with a newer blockhash, so its expiry cannot be
@@ -95,7 +108,7 @@ export async function confirmSentTransaction(
   } catch (err) {
     const seen = await rpc.getSignatureOutcomes([signature]).then(([s]) => s, () => null);
     if (seen?.outcome === "landed") return { slot: seen.slot };
-    if (seen?.outcome === "failed") throw err;
+    if (seen?.outcome === "failed") throw plainWalletCheck(err);
     throw new Error(
       `Solana has not confirmed the transaction (signature ${signature}). It may still have gone through, so check your balance or look the signature up on Solscan before trying again.`,
     );
@@ -120,7 +133,7 @@ export async function sendSignedWalletTransaction(
     // refusals come before forwarding the transaction.
     if (error instanceof RangeError || (
       error instanceof Error && /^Solana RPC sendTransaction error \(-32(?:002|602)\):/.test(error.message)
-    )) throw error;
+    )) throw plainWalletCheck(error);
     return { acknowledged: false };
   }
 }
