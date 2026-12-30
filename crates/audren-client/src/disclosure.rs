@@ -1,14 +1,11 @@
-//! Mode 1/2/3 Post-Quantum Selective Disclosure & First-Class Proof Permissions (`audren-permission/v2`).
+//! Showing something about shielded money to somebody else. None of it needs a Solana transaction.
 //!
-//! - **Mode 1:** Single-payment cryptographic disclosure receipt (`PaymentReceipt` — zero Solana txs).
-//! - **Mode 2:** Read-only Viewing Key (`ReadOnlyViewKey` — scans incoming X-Wing, Contact Channels, and
-//!   SelfBackup deposits/changes with ZERO `spend_sk` spend capability).
-//! - **Mode 3:** **Post-Quantum ZK Proof Permissions (`audren-permission/v2`)** — proves live or historical
-//!   unspent shielded holdings `>= threshold` for any SPL/T22/SOL asset WITHOUT revealing exact balance or
-//!   note secrets, using a zero-knowledge `SmallWood+GKR` proof (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`)
-//!   bound to a deterministic `challenge` PLUS Depth-30 `ImtShard` non-membership witnesses — supporting all 10
-//!   permission modes (`one-time`, `expiring`, `scheduled`, `historical`, `recurring`, `limited uses`,
-//!   `recipient-specific`, `purpose-specific`, `revocable`, `ongoing`) in **0 Solana transactions**!
+//! - **Mode 1:** a receipt for one payment ([`PaymentReceipt`]), alone or in a [`SelectiveDisclosureBundle`].
+//! - **Mode 2:** a viewing key ([`crate::ReadOnlyViewKey`]), which shows everything and cannot spend.
+//! - **Mode 3:** a proof of holdings (`audren-permission/v2`): the holder has unspent notes of at least `min_amount` of one
+//!   token, now or at an earlier snapshot. It shows neither the balance nor the notes. A [`ProofPermissionGrant`] says to
+//!   whom, for what purpose, how long, how often and how many times, and can be revoked. The proof is bound to the challenge
+//!   of one request, and comes with witnesses that the nullifiers of the notes are not in their shards.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,14 +15,14 @@ use audren_core::{
 };
 use audren_prover::address::{decode_bech32m, encode_bech32m};
 use audren_prover::{
-    derive_asset_id, digest_from_bytes, digest_to_bytes, hash_note_u64, prove_mode3_permission,
-    sha256_slices, verify_mode3_permission, AudrenInputWitness, AudrenVerifyScratch, Digest,
+    digest_from_bytes, digest_to_bytes, hash_note_u64, imt_shard_of, prove_mode3_permission,
+    sha256_slices, verify_mode3_permission, AssetRef, AudrenInputWitness, AudrenVerifyScratch, Digest,
     FOREST_SUBTREES, ImtClient, Kb,
 };
 
 use solana_address::Address;
 
-use crate::trees::{asset_vaults_hold_mint, compute_forest_snapshot_hash, verify_imt_non_membership_bytes, ParsedAssetVault};
+use crate::trees::{asset_vaults_hold, compute_forest_snapshot_hash, verify_imt_unspent, ImtShardSnapshot, ParsedAssetVault};
 
 pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"AUDR-PERM-CHALLENGE-V2|";
 pub const SELECTIVE_DISCLOSURE_BUNDLE_VERSION: &str = "audren-disclosure-bundle/v1";
@@ -37,7 +34,7 @@ pub const TX_VIEW_FLAG_CLUSTER_MASK: u8 = 0x03;
 pub const TX_VIEW_FLAG_HAS_INV_REF: u8 = 0x04;
 pub const TX_VIEW_FLAG_HAS_TX_SIG: u8 = 0x08;
 pub const TX_VIEW_FLAG_HAS_CUSTOM_PID: u8 = 0x10;
-const TX_VIEW_BASE_LEN: usize = 114;
+const TX_VIEW_BASE_LEN: usize = 116;
 
 // =============================================================================
 // Mode 1: Portable Single-Payment Receipt (`0` Solana TXs)
@@ -60,7 +57,7 @@ pub fn canonical_cluster_name(cluster: &str) -> Option<&'static str> {
 /// paid: the opening is known to the payer and the payee, and a deposit publishes it in its
 /// transaction.
 ///
-/// `commitment = H(owner_pk, rho, amount, asset_id(mint))` binds only those four values.
+/// `commitment = H(owner_pk, rho, amount, asset.id())` binds only those four values, the decimals of the token included.
 /// `epoch` and `global_pos` say where the note is claimed to live and are checked by the on-chain
 /// verification methods. `inv_ref` is a presenter-supplied label: it is **not** part of the
 /// commitment and no method here can authenticate it.
@@ -71,7 +68,7 @@ pub struct PaymentReceipt {
     pub owner_pk: [u8; 32],
     pub rho: [u8; 32],
     pub amount: u64,
-    pub mint: [u8; 32],
+    pub asset: AssetRef,
     pub inv_ref: [u8; INV_REF_LEN],
     pub commitment: [u8; 32],
 }
@@ -105,9 +102,9 @@ impl PaymentReceipt {
         owner_pk: &Digest,
         rho: &Digest,
         amount: u64,
-        mint: [u8; 32],
+        asset: AssetRef,
     ) -> Self {
-        Self::build_with_ref(epoch, global_pos, owner_pk, rho, amount, mint, [0u8; INV_REF_LEN])
+        Self::build_with_ref(epoch, global_pos, owner_pk, rho, amount, asset, [0u8; INV_REF_LEN])
     }
 
     pub fn build_with_ref(
@@ -116,24 +113,23 @@ impl PaymentReceipt {
         owner_pk: &Digest,
         rho: &Digest,
         amount: u64,
-        mint: [u8; 32],
+        asset: AssetRef,
         inv_ref: [u8; INV_REF_LEN],
     ) -> Self {
-        let asset_id = derive_asset_id(&mint);
-        let cm = hash_note_u64(owner_pk, rho, amount, asset_id);
+        let cm = hash_note_u64(owner_pk, rho, amount, asset.id());
         Self {
             epoch,
             global_pos,
             owner_pk: digest_to_bytes(owner_pk),
             rho: digest_to_bytes(rho),
             amount,
-            mint,
+            asset,
             inv_ref,
             commitment: digest_to_bytes(&cm),
         }
     }
 
-    /// `true` when `(owner_pk, rho, amount, mint)` hashes to `commitment`.
+    /// `true` when `(owner_pk, rho, amount, asset)` hashes to `commitment`.
     ///
     /// This is internal consistency only. Anyone can fabricate a preimage-consistent receipt
     /// for a note that was never deposited, so this result must never be shown as "verified";
@@ -141,8 +137,8 @@ impl PaymentReceipt {
     pub fn is_preimage_consistent(&self) -> bool {
         let Ok(pk) = digest_from_bytes(&self.owner_pk) else { return false };
         let Ok(rho) = digest_from_bytes(&self.rho) else { return false };
-        let asset_id = derive_asset_id(&self.mint);
-        digest_to_bytes(&hash_note_u64(&pk, &rho, self.amount, asset_id)) == self.commitment
+        self.asset.is_possible()
+            && digest_to_bytes(&hash_note_u64(&pk, &rho, self.amount, self.asset.id())) == self.commitment
     }
 
     /// Verify the receipt against the authenticated on-chain leaf commitment stored at
@@ -152,11 +148,10 @@ impl PaymentReceipt {
     /// (e.g. `AudrenLedgerState::leaves[global_pos]` of a ledger for `self.epoch`); this method
     /// cannot check where the 32 bytes came from.
     ///
-    /// `asset_vaults` must hold the `AssetVault` of `self.mint`, read from
-    /// [`crate::pda::asset_vault_pda`]`(program, epoch, derive_asset_id(mint))` and owned by the
+    /// `asset_vaults` must hold the `AssetVault` of `self.asset`, read from
+    /// [`crate::pda::asset_vault_pda`]`(program, epoch, asset.id())` and owned by the
     /// program. A commitment holds only a 62-bit id of the token, and the vault stores the full mint,
-    /// so a receipt whose mint has no such vault is refused
-    /// ([`ParsedAssetVault::holds_mint`]).
+    /// so a receipt whose token has no such vault is refused ([`ParsedAssetVault::holds`]).
     ///
     /// A receipt for an amount of zero is never valid: such a note pays nobody.
     ///
@@ -166,11 +161,11 @@ impl PaymentReceipt {
         self.amount > 0
             && self.is_preimage_consistent()
             && on_chain_leaf_cm == &self.commitment
-            && asset_vaults_hold_mint(asset_vaults, self.epoch, &self.mint)
+            && asset_vaults_hold(asset_vaults, self.epoch, &self.asset)
     }
 
     /// Encode this single-transaction receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
-    /// Matches TypeScript `encodeTxViewKey` byte-for-byte. Contains ZERO spending or viewing keys (`nk` / `spend_sk`).
+    /// Matches TypeScript `encodeTxViewKey` byte-for-byte. It holds no spending or viewing key.
     pub fn encode_tx_view_key(
         &self,
         cluster: &str,
@@ -179,6 +174,9 @@ impl PaymentReceipt {
     ) -> Result<String, &'static str> {
         if self.amount == 0 {
             return Err("amount must be > 0");
+        }
+        if !self.asset.is_possible() {
+            return Err("no token has this mint with these decimals and this attempt");
         }
         if digest_from_bytes(&self.owner_pk).is_err() || digest_from_bytes(&self.rho).is_err() {
             return Err("owner_pk and rho must be canonical KoalaBear digests");
@@ -212,7 +210,8 @@ impl PaymentReceipt {
         buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(&self.global_pos.to_le_bytes());
         buf.extend_from_slice(&self.amount.to_le_bytes());
-        buf.extend_from_slice(&self.mint);
+        buf.extend_from_slice(&self.asset.mint);
+        buf.extend_from_slice(&[self.asset.decimals, self.asset.attempt]);
         buf.extend_from_slice(&self.owner_pk);
         buf.extend_from_slice(&self.rho);
         if has_inv {
@@ -264,14 +263,12 @@ impl PaymentReceipt {
         if amount == 0 {
             return None;
         }
-        let mut mint = [0u8; 32];
-        mint.copy_from_slice(&p[18..50]);
-        let mut owner_pk_b = [0u8; 32];
-        owner_pk_b.copy_from_slice(&p[50..82]);
-        let mut rho_b = [0u8; 32];
-        rho_b.copy_from_slice(&p[82..114]);
-        let owner_pk = digest_from_bytes(&owner_pk_b).ok()?;
-        let rho = digest_from_bytes(&rho_b).ok()?;
+        let asset = AssetRef { mint: p[18..50].try_into().ok()?, decimals: p[50], attempt: p[51] };
+        if !asset.is_possible() {
+            return None;
+        }
+        let owner_pk = digest_from_bytes(p[52..84].try_into().ok()?).ok()?;
+        let rho = digest_from_bytes(p[84..116].try_into().ok()?).ok()?;
 
         let mut off = TX_VIEW_BASE_LEN;
         let mut inv_ref = [0u8; INV_REF_LEN];
@@ -300,7 +297,7 @@ impl PaymentReceipt {
         } else {
             DEFAULT_PROGRAM_ID
         };
-        let receipt = PaymentReceipt::build_with_ref(epoch, global_pos, &owner_pk, &rho, amount, mint, inv_ref);
+        let receipt = PaymentReceipt::build_with_ref(epoch, global_pos, &owner_pk, &rho, amount, asset, inv_ref);
         Some(DecodedTxViewKey {
             cluster: cluster.to_string(),
             program_id,
@@ -309,7 +306,7 @@ impl PaymentReceipt {
         })
     }
 
-    /// Verify this receipt against the raw data of the `LeafPage` (`AUDRLFP1`) account covering
+    /// Verify this receipt against the raw data of the `LeafPage` (`AUDRLFP2`) account covering
     /// `global_pos`.
     ///
     /// `leaf_page_data` must be the data of the account at
@@ -357,9 +354,8 @@ pub struct DecodedTxViewKey {
     pub tx_signature: Option<[u8; 64]>,
 }
 
-/// Multi-TX Selective Disclosure Bundle (`audren-disclosure-bundle/v1`, `0` Solana TXs):
-/// a chosen subset of `PaymentReceipt`s (e.g., vendor invoices or tax-year payments) that a
-/// verifier checks against authenticated on-chain leaves, without ever sharing a viewing key.
+/// A bundle of receipts (`audren-disclosure-bundle/v1`), such as all invoices of a vendor or a tax year. The verifier checks
+/// them against leaves it authenticated itself, and learns nothing about any other payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectiveDisclosureBundle {
     pub version: String,
@@ -380,7 +376,7 @@ pub struct SelectiveDisclosureFailure {
 pub struct SelectiveDisclosureVerification {
     pub ok: bool,
     pub verified_count: usize,
-    pub totals_by_mint: HashMap<[u8; 32], u128>,
+    pub totals_by_asset: HashMap<AssetRef, u128>,
     pub reason: Option<String>,
     pub failed_index: Option<usize>,
 }
@@ -420,20 +416,20 @@ impl SelectiveDisclosureBundle {
 
     /// Structural and preimage-consistency check: supported version, label and size bounds,
     /// non-zero amounts, no duplicate `(epoch, global_pos)` or commitment, and every receipt's
-    /// opening hashes to its own commitment. Returns the per-mint sums of the *claimed* amounts.
+    /// opening hashes to its own commitment. Returns the per-token sums of the *claimed* amounts.
     ///
     /// Passing this check does **not** mean any payment exists on-chain; a bundle that has only
     /// passed this check must never be presented as verified.
     pub fn check_preimage_consistency(
         &self,
-    ) -> Result<HashMap<[u8; 32], u128>, SelectiveDisclosureFailure> {
+    ) -> Result<HashMap<AssetRef, u128>, SelectiveDisclosureFailure> {
         self.check(None)
     }
 
     /// Verify every receipt against the authenticated leaf commitments of `ledger_epoch`
     /// (`on_chain_leaves[global_pos]`, e.g. the leaves returned by
     /// [`crate::trees::verify_leaf_pages`]), rejecting duplicates and returning exact verified
-    /// per-mint atomic totals. `asset_vaults` must hold the on-chain `AssetVault` of every mint in
+    /// per-token atomic totals. `asset_vaults` must hold the on-chain `AssetVault` of every token in
     /// the bundle; see [`PaymentReceipt::verify_on_chain`].
     pub fn verify_on_chain(
         &self,
@@ -442,17 +438,17 @@ impl SelectiveDisclosureBundle {
         asset_vaults: &[ParsedAssetVault],
     ) -> SelectiveDisclosureVerification {
         match self.check(Some((ledger_epoch, on_chain_leaves, asset_vaults))) {
-            Ok(totals_by_mint) => SelectiveDisclosureVerification {
+            Ok(totals_by_asset) => SelectiveDisclosureVerification {
                 ok: true,
                 verified_count: self.receipts.len(),
-                totals_by_mint,
+                totals_by_asset,
                 reason: None,
                 failed_index: None,
             },
             Err(f) => SelectiveDisclosureVerification {
                 ok: false,
                 verified_count: 0,
-                totals_by_mint: HashMap::new(),
+                totals_by_asset: HashMap::new(),
                 reason: Some(f.reason),
                 failed_index: f.failed_index,
             },
@@ -462,7 +458,7 @@ impl SelectiveDisclosureBundle {
     fn check(
         &self,
         chain: Option<(u32, &[Digest], &[ParsedAssetVault])>,
-    ) -> Result<HashMap<[u8; 32], u128>, SelectiveDisclosureFailure> {
+    ) -> Result<HashMap<AssetRef, u128>, SelectiveDisclosureFailure> {
         let fail = |reason: &str, failed_index: Option<usize>| SelectiveDisclosureFailure {
             reason: reason.to_string(),
             failed_index,
@@ -478,7 +474,7 @@ impl SelectiveDisclosureBundle {
         }
         let mut seen_pos: HashSet<(u32, u32)> = HashSet::with_capacity(self.receipts.len());
         let mut seen_cm: HashSet<[u8; 32]> = HashSet::with_capacity(self.receipts.len());
-        let mut totals: HashMap<[u8; 32], u128> = HashMap::new();
+        let mut totals: HashMap<AssetRef, u128> = HashMap::new();
         for (i, r) in self.receipts.iter().enumerate() {
             if r.amount == 0 {
                 return Err(fail("Receipt amount must be > 0", Some(i)));
@@ -497,7 +493,7 @@ impl SelectiveDisclosureBundle {
                     let Some(leaf) = leaves.get(r.global_pos as usize) else {
                         return Err(fail("Receipt global_pos out of verified LeafPage bounds", Some(i)));
                     };
-                    if !asset_vaults_hold_mint(asset_vaults, r.epoch, &r.mint) {
+                    if !asset_vaults_hold(asset_vaults, r.epoch, &r.asset) {
                         return Err(fail("No on-chain AssetVault confirms the token of this receipt", Some(i)));
                     }
                     if !r.verify_on_chain(&digest_to_bytes(leaf), asset_vaults) {
@@ -510,9 +506,9 @@ impl SelectiveDisclosureBundle {
                     }
                 }
             }
-            let entry = totals.entry(r.mint).or_insert(0u128);
+            let entry = totals.entry(r.asset).or_insert(0u128);
             let Some(next) = entry.checked_add(r.amount as u128) else {
-                return Err(fail("Bundle mint total overflow", Some(i)));
+                return Err(fail("Bundle token total overflow", Some(i)));
             };
             *entry = next;
         }
@@ -530,15 +526,8 @@ pub enum SnapshotKind {
     Historical = 1,
 }
 
-/// Compact snapshot of one Depth-30 IMT shard `(shard_id, next_idx, shard_root)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ImtShardSnapshot {
-    pub shard_id: u8,
-    pub next_idx: u32,
-    pub root: [u8; 32],
-}
-
-/// Authenticated consensus snapshot binding `MaspPool` forest state + relevant `ImtShard` root(s).
+/// The pool and the nullifier shards of a proof's notes as of ONE moment, `slot`. All of it must come from one read: with a
+/// shard from before a spend and a pool from after it, a spent note and its change both look like current holdings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionSnapshot {
     pub slot: u64,
@@ -549,24 +538,29 @@ pub struct PermissionSnapshot {
 }
 
 impl PermissionSnapshot {
+    /// Binds every listed shard, in the order of their ids:
+    /// `shard_id(1) | next_idx(4) | root(32) | number of pending nullifiers(1) | pending nullifiers(32 each)`.
     pub fn imt_roots_digest(&self) -> [u8; 32] {
-        let mut sorted = self.imt_shards.clone();
+        let mut sorted: Vec<&ImtShardSnapshot> = self.imt_shards.iter().collect();
         sorted.sort_by_key(|s| s.shard_id);
-        let mut buf = Vec::with_capacity(sorted.len() * 37);
+        let mut buf = Vec::with_capacity(sorted.len() * 38);
         for s in sorted {
             buf.push(s.shard_id);
             buf.extend_from_slice(&s.next_idx.to_le_bytes());
             buf.extend_from_slice(&s.root);
+            // A shard has at most 32. A longer list from outside gets a count that no real shard has.
+            buf.push(u8::try_from(s.pending.len()).unwrap_or(u8::MAX));
+            buf.extend_from_slice(s.pending.as_flattened());
         }
         sha256_slices(&[b"AUDR-IMT-SNAP|", &buf])
     }
 
-    pub fn shard(&self, shard_id: u8) -> Option<ImtShardSnapshot> {
-        self.imt_shards.iter().copied().find(|s| s.shard_id == shard_id)
+    pub fn shard(&self, shard_id: u8) -> Option<&ImtShardSnapshot> {
+        self.imt_shards.iter().find(|s| s.shard_id == shard_id)
     }
 
     /// `true` when both describe the same pool state: slot, epoch, forest sequence, forest hash
-    /// and the same set of `ImtShard` roots (compared by [`Self::imt_roots_digest`], so the order
+    /// and the same `ImtShard`s (compared by [`Self::imt_roots_digest`], so the order
     /// in which shards are listed does not matter).
     pub fn same_as(&self, other: &Self) -> bool {
         self.slot == other.slot
@@ -587,7 +581,7 @@ pub struct ProofPermissionGrant {
     pub epoch: u32,
     pub recipient: String,
     pub purpose: String,
-    pub mint: [u8; 32],
+    pub asset: AssetRef,
     pub min_amount: u64,
     pub valid_from_sec: u64,
     /// `None` = ongoing until explicitly revoked.
@@ -649,7 +643,8 @@ pub fn compute_permission_challenge(
         grant.recipient.as_bytes(),
         &pu_len,
         grant.purpose.as_bytes(),
-        &grant.mint,
+        &grant.asset.mint,
+        &[grant.asset.decimals, grant.asset.attempt],
         &min_amt,
         &v_from,
         &v_until,
@@ -701,8 +696,8 @@ pub struct ThresholdBalanceProof {
     pub challenge: [u8; 32],
 }
 
-/// Generate a Mode 3 PQ ZK Threshold Balance Proof (`SUITE_1IN_UNION` for 1 note, `SUITE_2IN_UNION` for 2 notes)
-/// paired with live Depth-30 `ImtShard` non-membership witnesses!
+/// Makes a proof of holdings from one note (`SUITE_1IN_UNION`) or two (`SUITE_2IN_UNION`), with the witnesses that their
+/// nullifiers are unspent. `None` when a note is spent, and when the threshold is zero or more than the notes are worth.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_mode3_threshold_proof(
     program_id: &[u8; 32],
@@ -743,30 +738,23 @@ pub fn generate_mode3_threshold_proof(
     )
     .ok()?;
 
-    let nf1_b = digest_to_bytes(&nf1);
-    let s1 = nf1_b[0];
-    let wit1 = imt.build_witness(&nf1_b).ok()?;
-    let imt_proof_1 = ImtNonMembershipProof {
-        shard_id: s1,
-        next_idx: imt.shards[s1 as usize].next_idx(),
-        witness_bytes: wit1,
+    let unspent = |nf: &[u8; 32]| {
+        let shard_id = imt_shard_of(nf);
+        Some(ImtNonMembershipProof {
+            shard_id,
+            next_idx: imt.shards[usize::from(shard_id)].next_idx(),
+            witness_bytes: imt.build_witness(nf).ok()?,
+        })
     };
+    let nf1_b = digest_to_bytes(&nf1);
+    let imt_proof_1 = unspent(&nf1_b)?;
 
     let (nf2_opt, imt_proof_2) = if has_in2 {
         let nf2_b = digest_to_bytes(&nf2);
         if nf2_b == nf1_b {
             return None;
         }
-        let s2 = nf2_b[0];
-        let wit2 = imt.build_witness(&nf2_b).ok()?;
-        (
-            Some(nf2_b),
-            Some(ImtNonMembershipProof {
-                shard_id: s2,
-                next_idx: imt.shards[s2 as usize].next_idx(),
-                witness_bytes: wit2,
-            }),
-        )
+        (Some(nf2_b), Some(unspent(&nf2_b)?))
     } else {
         (None, None)
     };
@@ -809,8 +797,8 @@ pub fn permission_verifier_id(recipient: &str) -> [u8; 32] {
 pub struct Mode3Expectations {
     pub program_id: [u8; 32],
     pub epoch: u32,
-    /// Mint the holdings must be in (all zero for native SOL).
-    pub mint: [u8; 32],
+    /// Token the holdings must be in. The proof is about exactly this one, decimals included.
+    pub asset: AssetRef,
     /// The proof must prove at least this amount (`proof.threshold >= min_threshold`).
     pub min_threshold: u64,
     /// Identity the proof must have been made for (see [`permission_verifier_id`]).
@@ -829,7 +817,7 @@ pub struct Mode3Expectations {
 pub enum Mode3Reject {
     ProgramMismatch,
     EpochMismatch,
-    /// No `AssetVault` passed by the verifier holds `expected.mint` in the epoch.
+    /// No `AssetVault` passed by the verifier holds `expected.asset` in the epoch.
     MintNotConfirmed,
     AssetMismatch,
     ThresholdBelowMinimum,
@@ -841,7 +829,7 @@ pub enum Mode3Reject {
     SnapshotMismatch,
     MalformedProof,
     CryptoFailed,
-    /// A proved note's nullifier is not shown absent from the trusted `ImtShard` root.
+    /// A proved note's nullifier is not shown absent from the trusted `ImtShard`: from its tree and from its queue.
     NotProvenUnspent,
 }
 
@@ -853,7 +841,7 @@ pub enum Mode3Reject {
 /// rejected before any cryptography runs. `forest_roots` / `forest_base_pos` and `snapshot` must
 /// come from the verifier's own read of the chain.
 ///
-/// `asset_vaults` must hold the on-chain `AssetVault` of `expected.mint`, because the proof names its
+/// `asset_vaults` must hold the on-chain `AssetVault` of `expected.asset`, because the proof names its
 /// token by a 62-bit id alone; see [`PaymentReceipt::verify_on_chain`].
 pub fn verify_mode3_threshold_proof(
     tbp: &ThresholdBalanceProof,
@@ -863,7 +851,7 @@ pub fn verify_mode3_threshold_proof(
     snapshot: &PermissionSnapshot,
     asset_vaults: &[ParsedAssetVault],
 ) -> Result<(), Mode3Reject> {
-    if !asset_vaults_hold_mint(asset_vaults, tbp.epoch, &expected.mint) {
+    if !asset_vaults_hold(asset_vaults, tbp.epoch, &expected.asset) {
         return Err(Mode3Reject::MintNotConfirmed);
     }
     self_check_mode3_threshold_proof(tbp, expected, forest_roots, forest_base_pos, snapshot)
@@ -879,14 +867,14 @@ pub fn self_check_mode3_threshold_proof(
     forest_base_pos: &[u32; FOREST_SUBTREES],
     snapshot: &PermissionSnapshot,
 ) -> Result<(), Mode3Reject> {
-    let asset_id = derive_asset_id(&expected.mint);
+    let asset_id = expected.asset.id();
     if tbp.program_id != expected.program_id {
         return Err(Mode3Reject::ProgramMismatch);
     }
     if tbp.epoch != expected.epoch || snapshot.epoch != expected.epoch {
         return Err(Mode3Reject::EpochMismatch);
     }
-    if tbp.asset_id != asset_id {
+    if !expected.asset.is_possible() || tbp.asset_id != asset_id {
         return Err(Mode3Reject::AssetMismatch);
     }
     if tbp.threshold == 0 || expected.min_threshold == 0 || tbp.threshold < expected.min_threshold {
@@ -945,7 +933,7 @@ pub fn self_check_mode3_threshold_proof(
     )
     .map_err(|_| Mode3Reject::CryptoFailed)?;
 
-    // Depth-30 IMT shard non-membership for every proved note.
+    // Every proved note must be unspent.
     check_unspent(snapshot, &tbp.nf1, &tbp.imt_proof_1)?;
     if let Some(nf2_b) = tbp.nf2 {
         let Some(ref p2) = tbp.imt_proof_2 else {
@@ -961,7 +949,7 @@ fn check_unspent(
     nf: &[u8; 32],
     proof: &ImtNonMembershipProof,
 ) -> Result<(), Mode3Reject> {
-    let shard_id = nf[0];
+    let shard_id = imt_shard_of(nf);
     if proof.shard_id != shard_id {
         return Err(Mode3Reject::MalformedProof);
     }
@@ -969,7 +957,7 @@ fn check_unspent(
         return Err(Mode3Reject::SnapshotMismatch);
     };
     if snap.next_idx != proof.next_idx
-        || !verify_imt_non_membership_bytes(&snap.root, snap.next_idx, nf, &proof.witness_bytes)
+        || !verify_imt_unspent(snap, nf, &proof.witness_bytes)
     {
         return Err(Mode3Reject::NotProvenUnspent);
     }
@@ -984,7 +972,7 @@ pub enum PermissionReject {
     ClusterMismatch,
     /// The grant names another epoch, or a pool address that is not this program's `MaspPool`.
     PoolMismatch,
-    /// The grant is for another token, or no `AssetVault` passed by the verifier holds its mint.
+    /// The grant is for another token, or no `AssetVault` passed by the verifier holds it.
     MintMismatch,
     /// The grant's threshold is below the relying party's minimum (or that minimum is zero).
     MinAmountMismatch,
@@ -1058,8 +1046,8 @@ pub const MAX_PERMISSION_PURPOSE_LEN: usize = 1_024;
 /// each request accepted once, proofs valid for at most one hour.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantExpectations {
-    /// Mint the holdings must be in (all zero for native SOL).
-    pub mint: [u8; 32],
+    /// Token the holdings must be in ([`AssetRef::NATIVE_SOL`] for SOL).
+    pub asset: AssetRef,
     /// Smallest threshold accepted (`>= 1`); the grant's `min_amount` must be at least this.
     pub min_amount: u64,
     /// Identity the proofs must be addressed to: this relying party.
@@ -1081,9 +1069,9 @@ pub struct GrantExpectations {
 }
 
 impl GrantExpectations {
-    pub fn new(mint: [u8; 32], min_amount: u64, recipient: impl Into<String>) -> Self {
+    pub fn new(asset: AssetRef, min_amount: u64, recipient: impl Into<String>) -> Self {
         Self {
-            mint,
+            asset,
             min_amount,
             recipient: recipient.into(),
             purpose: None,
@@ -1108,7 +1096,7 @@ impl GrantExpectations {
         if grant.epoch != self.epoch || grant.pool_pda != *pool.as_array() {
             return Err(PermissionReject::PoolMismatch);
         }
-        if grant.mint != self.mint {
+        if grant.asset != self.asset || !self.asset.is_possible() {
             return Err(PermissionReject::MintMismatch);
         }
         if self.min_amount == 0 || grant.min_amount < self.min_amount {
@@ -1417,7 +1405,7 @@ impl PermissionProofVerifier {
     /// of the pool (for a historical grant: of the pool as archived at the pinned snapshot), and
     /// `req.snapshot.slot` may not lie in the future of `current_slot`. For a live grant the snapshot
     /// may be at most [`Self::max_snapshot_age_slots`] old. `asset_vaults` must hold the on-chain
-    /// `AssetVault` of the grant's mint; see [`PaymentReceipt::verify_on_chain`].
+    /// `AssetVault` of the grant's token; see [`PaymentReceipt::verify_on_chain`].
     ///
     /// Record [`PermissionVerdict::use_keys`] before acting on the result.
     #[allow(clippy::too_many_arguments)]
@@ -1444,7 +1432,7 @@ impl PermissionProofVerifier {
         {
             return Err(PermissionReject::SnapshotTooOld);
         }
-        if !asset_vaults_hold_mint(asset_vaults, grant.epoch, &grant.mint) {
+        if !asset_vaults_hold(asset_vaults, grant.epoch, &grant.asset) {
             return Err(PermissionReject::MintMismatch);
         }
         let grant_hex = hex32(&grant.grant_id);
@@ -1471,7 +1459,7 @@ impl PermissionProofVerifier {
         let expected = Mode3Expectations {
             program_id: grant.program_id,
             epoch: grant.epoch,
-            mint: grant.mint,
+            asset: grant.asset,
             min_threshold: grant.min_amount,
             verifier_id: permission_verifier_id(&grant.recipient),
             scope_id: expected_scope_id.into().unwrap_or(proof.scope_id),
@@ -1505,7 +1493,7 @@ mod tests {
 
     /// The on-chain vault of native SOL in `epoch`.
     fn sol_vault(epoch: u32) -> [ParsedAssetVault; 1] {
-        [test_vault(epoch, 0, &[0; 32], &[0; 32])]
+        [test_vault(epoch, &AssetRef::NATIVE_SOL)]
     }
 
     fn make_snap(
@@ -1521,6 +1509,7 @@ mod tests {
                 shard_id: id,
                 next_idx: imt.shards[id as usize].next_idx(),
                 root: imt.shards[id as usize].root(),
+                pending: imt.shards[id as usize].pending.iter().copied().collect(),
             })
             .collect();
         s.sort_by_key(|x| x.shard_id);
@@ -1538,7 +1527,7 @@ mod tests {
     /// `goldman.example` with a 300 s proof TTL, and one request issued under it.
     struct Fixture {
         wallet: AudrenWallet,
-        mint: [u8; 32],
+        asset: AssetRef,
         rho: Digest,
         cm: Digest,
         gp: u32,
@@ -1555,17 +1544,16 @@ mod tests {
 
     fn fixture() -> Fixture {
         let wallet = AudrenWallet::from_seed([0x42; 32]);
-        let mint = [0u8; 32]; // Native SOL
-        let asset = derive_asset_id(&mint);
-        let (rho, cm, _vt, _sb) = wallet.seal_self_backup(AMOUNT, asset, [1; 12]).unwrap();
+        let asset = AssetRef::NATIVE_SOL;
+        let (rho, cm, _vt, _sb) = wallet.seal_self_backup(AMOUNT, asset.id(), [1; 12]).unwrap();
         let mut forest = RedundantForestClient::new();
         let gp = forest.append(cm);
         let mut imt = ImtClient::new();
         for i in 0u8..16 {
-            imt.insert(HostSha256, &sha256_slices(&[b"spent|", &[i]])).unwrap();
+            imt.claim(HostSha256, &sha256_slices(&[b"spent|", &[i]])).unwrap();
         }
         let nf1 = digest_to_bytes(&audren_prover::hash_nullifier(&wallet.nk(), &rho, gp));
-        let snap = make_snap(SNAP_SLOT, 0, &forest, &imt, &[nf1[0]]);
+        let snap = make_snap(SNAP_SLOT, 0, &forest, &imt, &[imt_shard_of(&nf1)]);
         let t0 = 1_765_800_000u64;
         let grant = ProofPermissionGrant {
             grant_id: [0xaa; 32],
@@ -1575,7 +1563,7 @@ mod tests {
             epoch: 0,
             recipient: "goldman.example".into(),
             purpose: "Trading eligibility".into(),
-            mint,
+            asset,
             min_amount: 10_000_000_000,
             valid_from_sec: t0,
             valid_until_sec: Some(t0 + 30 * 86_400),
@@ -1596,7 +1584,7 @@ mod tests {
             expires_at_sec: t0 + 300,
             snapshot: snap.clone(),
         };
-        Fixture { wallet, mint, rho, cm, gp, forest, imt, snap, grant, req, t0 }
+        Fixture { wallet, asset, rho, cm, gp, forest, imt, snap, grant, req, t0 }
     }
 
     impl Fixture {
@@ -1618,7 +1606,7 @@ mod tests {
                 self.wallet.nk(),
                 self.rho,
                 AMOUNT,
-                derive_asset_id(&self.mint),
+                self.asset.id(),
                 self.gp,
             );
             generate_mode3_threshold_proof(
@@ -1643,7 +1631,7 @@ mod tests {
             Mode3Expectations {
                 program_id: self.grant.program_id,
                 epoch: self.grant.epoch,
-                mint: self.mint,
+                asset: self.asset,
                 min_threshold: self.grant.min_amount,
                 verifier_id: permission_verifier_id(&self.grant.recipient),
                 scope_id: DEFAULT_PERMISSION_SCOPE_ID,
@@ -1657,7 +1645,7 @@ mod tests {
         fn relying_party_terms(&self) -> GrantExpectations {
             GrantExpectations {
                 purpose: Some("Trading eligibility".into()),
-                ..GrantExpectations::new(self.mint, 10_000_000_000, "goldman.example")
+                ..GrantExpectations::new(self.asset, 10_000_000_000, "goldman.example")
             }
         }
 
@@ -1771,10 +1759,17 @@ mod tests {
         let longer = ProofPermissionGrant { proof_ttl_sec: 3_600, max_uses: None, ..fx.grant.clone() };
         assert_eq!(verifier.register_grant(longer, &fx.relying_party_terms()), Err(PermissionReject::TermsMismatch));
         assert_eq!(fx.present(&mut verifier, &req2, &proof, 1, t0 + 86_401, SNAP_SLOT), Err(PermissionReject::Revoked));
-        // Post-spend replay against updated IMT shard rejected!
+        // The note was spent, and the spend still waits in the queue of its shard. The witness and the tree have not changed.
+        let mut queued = fx.snap.clone();
+        queued.imt_shards[0].pending.push(proof.nf1);
+        assert_eq!(
+            verify_mode3_threshold_proof(&proof, &fx.expectations(), &roots0, &bp0, &queued, &sol_vault(0)),
+            Err(Mode3Reject::NotProvenUnspent)
+        );
+        // Then it is in the tree.
         let mut imt_spent = fx.imt.clone();
-        imt_spent.insert(HostSha256, &proof.nf1).unwrap();
-        let s_spent = make_snap(105, 0, &fx.forest, &imt_spent, &[proof.nf1[0]]);
+        imt_spent.claim(HostSha256, &proof.nf1).unwrap();
+        let s_spent = make_snap(105, 0, &fx.forest, &imt_spent, &[imt_shard_of(&proof.nf1)]);
         assert_eq!(
             verify_mode3_threshold_proof(&proof, &fx.expectations(), &roots0, &bp0, &s_spent, &sol_vault(0)),
             Err(Mode3Reject::NotProvenUnspent)
@@ -1823,9 +1818,9 @@ mod tests {
         let fx = fixture();
         let terms = fx.relying_party_terms();
         assert_eq!(
-            GrantExpectations::new(fx.mint, 1, "goldman.example"),
+            GrantExpectations::new(fx.asset, 1, "goldman.example"),
             GrantExpectations {
-                mint: fx.mint,
+                asset: fx.asset,
                 min_amount: 1,
                 recipient: "goldman.example".into(),
                 purpose: None,
@@ -1860,7 +1855,9 @@ mod tests {
             (ProofPermissionGrant { pool_pda: [2u8; 32], ..g.clone() }, PermissionReject::PoolMismatch),
             // The right pool address under another epoch number: proofs would be checked for epoch 1.
             (ProofPermissionGrant { epoch: 1, ..g.clone() }, PermissionReject::PoolMismatch),
-            (ProofPermissionGrant { mint: [9u8; 32], ..g.clone() }, PermissionReject::MintMismatch),
+            (ProofPermissionGrant { asset: AssetRef { mint: [9u8; 32], ..g.asset }, ..g.clone() }, PermissionReject::MintMismatch),
+            (ProofPermissionGrant { asset: AssetRef { decimals: 8, ..g.asset }, ..g.clone() }, PermissionReject::MintMismatch),
+            (ProofPermissionGrant { asset: AssetRef { attempt: 1, ..g.asset }, ..g.clone() }, PermissionReject::MintMismatch),
             (ProofPermissionGrant { min_amount: 9_999_999_999, ..g.clone() }, PermissionReject::MinAmountMismatch),
             (ProofPermissionGrant { min_amount: 0, ..g.clone() }, PermissionReject::MinAmountMismatch),
             (
@@ -1927,11 +1924,15 @@ mod tests {
             PermissionSnapshot { forest_hash: [5u8; 32], ..fx.snap.clone() },
             PermissionSnapshot { imt_shards: vec![], ..fx.snap.clone() },
             PermissionSnapshot {
-                imt_shards: vec![ImtShardSnapshot { root: [6u8; 32], ..fx.snap.imt_shards[0] }],
+                imt_shards: vec![ImtShardSnapshot { root: [6u8; 32], ..fx.snap.imt_shards[0].clone() }],
                 ..fx.snap.clone()
             },
             PermissionSnapshot {
-                imt_shards: vec![ImtShardSnapshot { next_idx: fx.snap.imt_shards[0].next_idx + 1, ..fx.snap.imt_shards[0] }],
+                imt_shards: vec![ImtShardSnapshot { next_idx: fx.snap.imt_shards[0].next_idx + 1, ..fx.snap.imt_shards[0].clone() }],
+                ..fx.snap.clone()
+            },
+            PermissionSnapshot {
+                imt_shards: vec![ImtShardSnapshot { pending: vec![[1; 32]], ..fx.snap.imt_shards[0].clone() }],
                 ..fx.snap.clone()
             },
         ];
@@ -1943,9 +1944,9 @@ mod tests {
             );
         }
         // The same two shards listed in another order are the same snapshot.
-        let a = ImtShardSnapshot { shard_id: 3, next_idx: 4, root: [1u8; 32] };
-        let b = ImtShardSnapshot { shard_id: 9, next_idx: 2, root: [2u8; 32] };
-        let ab = PermissionSnapshot { imt_shards: vec![a, b], ..fx.snap.clone() };
+        let a = ImtShardSnapshot { shard_id: 3, next_idx: 4, root: [1u8; 32], pending: vec![[7; 32]] };
+        let b = ImtShardSnapshot { shard_id: 9, next_idx: 2, root: [2u8; 32], pending: vec![] };
+        let ab = PermissionSnapshot { imt_shards: vec![a.clone(), b.clone()], ..fx.snap.clone() };
         let ba = PermissionSnapshot { imt_shards: vec![b, a], ..fx.snap.clone() };
         assert!(ab.same_as(&ba));
     }
@@ -2129,7 +2130,7 @@ mod tests {
     #[test]
     fn nothing_is_accepted_as_a_token_without_the_vault_of_its_mint() {
         let fx = fixture();
-        let receipt = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.mint);
+        let receipt = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.asset);
         let leaf = digest_to_bytes(&fx.cm);
         let bundle = SelectiveDisclosureBundle::new("Audit", vec![receipt.clone()], 1).unwrap();
         let proof = fx.prove(&permission_verifier_id(&fx.grant.recipient), DEFAULT_PERMISSION_SCOPE_ID, SNAP_SLOT + 600, 9);
@@ -2145,7 +2146,7 @@ mod tests {
             assert!(matches!(proved, Ok(()) | Err(Mode3Reject::MintNotConfirmed)));
             [receipt.verify_on_chain(&leaf, vaults), bundled.ok, permitted.is_ok(), proved.is_ok()]
         };
-        let another = test_vault(0, 1, &[9; 32], &[9; 32]);
+        let another = test_vault(0, &AssetRef::new([9; 32], 6));
         assert_eq!(results(&sol_vault(0)), [true; 4]);
         assert_eq!(results(&[another.clone(), sol_vault(0)[0].clone()]), [true; 4]);
         let refused = [
@@ -2153,8 +2154,9 @@ mod tests {
             vec![another],
             sol_vault(1).to_vec(),
             // The vault of a mint made to have the same id.
-            vec![test_vault(0, 1, &fx.mint, &[9; 32])],
-            vec![test_vault(0, 1, &fx.mint, &fx.mint)],
+            vec![ParsedAssetVault { asset_id: fx.asset.id(), ..test_vault(0, &AssetRef::new([9; 32], 6)) }],
+            vec![ParsedAssetVault { asset_kind: 1, ..sol_vault(0)[0].clone() }],
+            vec![ParsedAssetVault { decimals: 8, ..sol_vault(0)[0].clone() }],
         ];
         for vaults in refused {
             assert_eq!(results(&vaults), [false; 4], "{vaults:?}");
@@ -2166,7 +2168,7 @@ mod tests {
     #[test]
     fn a_spent_second_note_cannot_be_hidden_by_the_shape_of_the_proof() {
         let wallet = AudrenWallet::from_seed([0x42u8; 32]);
-        let asset = derive_asset_id(&[0u8; 32]);
+        let asset = AssetRef::NATIVE_SOL.id();
         let notes = [(5u64, [1u8; 1]), (AMOUNT, [2u8; 1])].map(|(amount, tag)| {
             let rho = audren_prover::digest_from_seed(HostSha256, b"shape|", &tag);
             (amount, rho, hash_note_u64(&wallet.owner_pk(), &rho, amount, asset))
@@ -2179,7 +2181,7 @@ mod tests {
         let exp = Mode3Expectations {
             program_id: DEFAULT_PROGRAM_ID,
             epoch: 0,
-            mint: [0; 32],
+            asset: AssetRef::NATIVE_SOL,
             min_threshold: AMOUNT,
             verifier_id: [7; 32],
             scope_id: 1,
@@ -2195,13 +2197,13 @@ mod tests {
         .unwrap();
         assert_eq!((proof.nf1, proof.nf2), (nf(0), Some(nf(1))));
         let check = |p: &ThresholdBalanceProof, imt: &ImtClient| {
-            let snap = make_snap(SNAP_SLOT, 0, &forest, imt, &[nf(0)[0], nf(1)[0]]);
+            let snap = make_snap(SNAP_SLOT, 0, &forest, imt, &[imt_shard_of(&nf(0)), imt_shard_of(&nf(1))]);
             verify_mode3_threshold_proof(p, &exp, &forest.forest_roots(), &forest.forest_base_pos(), &snap, &sol_vault(0))
         };
         assert_eq!(check(&proof, &unspent), Ok(()));
 
         let mut spent = ImtClient::new();
-        spent.insert(HostSha256, &nf(1)).unwrap();
+        spent.claim(HostSha256, &nf(1)).unwrap();
         assert!(check(&proof, &spent).is_err());
         let hidden = |nf2: Option<[u8; 32]>| ThresholdBalanceProof { nf2, imt_proof_2: None, ..proof.clone() };
         assert_eq!(check(&hidden(None), &spent), Err(Mode3Reject::CryptoFailed));
@@ -2230,7 +2232,7 @@ mod tests {
         // historical grant is checked against.
         let mut later = fx.forest.clone();
         later.append(fx.cm);
-        let live = make_snap(SNAP_SLOT + 50, 0, &later, &fx.imt, &[proof.nf1[0]]);
+        let live = make_snap(SNAP_SLOT + 50, 0, &later, &fx.imt, &[imt_shard_of(&proof.nf1)]);
         assert_eq!(
             verifier.verify_presentation(
                 &fx.req, &proof, &later.forest_roots(), &later.forest_base_pos(), 1, t0 + 5, SNAP_SLOT + 60, &live, &sol_vault(0),
@@ -2243,8 +2245,8 @@ mod tests {
         // grant to the earlier snapshot, in which the note still looks unspent: refused before any
         // proof is looked at.
         let mut imt_spent = fx.imt.clone();
-        imt_spent.insert(HostSha256, &proof.nf1).unwrap();
-        let after_spend = make_snap(SNAP_SLOT, 0, &fx.forest, &imt_spent, &[proof.nf1[0]]);
+        imt_spent.claim(HostSha256, &proof.nf1).unwrap();
+        let after_spend = make_snap(SNAP_SLOT, 0, &fx.forest, &imt_spent, &[imt_shard_of(&proof.nf1)]);
         let terms_after_spend = GrantExpectations { historical_snapshot: Some(after_spend), ..terms };
         assert_eq!(
             PermissionProofVerifier::new().register_grant(grant, &terms_after_spend),
@@ -2260,7 +2262,7 @@ mod tests {
         let roots = fx.forest.forest_roots();
         let bp = fx.forest.forest_base_pos();
         let check = |p: &ThresholdBalanceProof, e: &Mode3Expectations| {
-            verify_mode3_threshold_proof(p, e, &roots, &bp, &fx.snap, &[sol_vault(0)[0].clone(), test_vault(0, 1, &[9; 32], &[9; 32])])
+            verify_mode3_threshold_proof(p, e, &roots, &bp, &fx.snap, &[sol_vault(0)[0].clone(), test_vault(0, &AssetRef::new([9; 32], 6))])
         };
         let exp = fx.expectations();
         assert_eq!(check(&proof, &exp), Ok(()));
@@ -2271,7 +2273,7 @@ mod tests {
         let cases: Vec<(Mode3Expectations, Mode3Reject)> = vec![
             (Mode3Expectations { program_id: [7u8; 32], ..exp.clone() }, Mode3Reject::ProgramMismatch),
             (Mode3Expectations { epoch: 1, ..exp.clone() }, Mode3Reject::EpochMismatch),
-            (Mode3Expectations { mint: [9u8; 32], ..exp.clone() }, Mode3Reject::AssetMismatch),
+            (Mode3Expectations { asset: AssetRef::new([9u8; 32], 6), ..exp.clone() }, Mode3Reject::AssetMismatch),
             (
                 Mode3Expectations { min_threshold: fx.grant.min_amount + 1, ..exp.clone() },
                 Mode3Reject::ThresholdBelowMinimum,
@@ -2365,7 +2367,7 @@ mod tests {
     #[test]
     fn mode1_receipt_preimage_consistency_is_not_on_chain_verification() {
         let fx = fixture();
-        let real = PaymentReceipt::build_with_ref(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.mint, *b"INV-2026-01");
+        let real = PaymentReceipt::build_with_ref(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.asset, *b"INV-2026-01");
         let real_leaf = digest_to_bytes(&fx.cm);
         assert!(real.is_preimage_consistent());
         assert!(real.verify_on_chain(&real_leaf, &sol_vault(0)));
@@ -2373,7 +2375,7 @@ mod tests {
         // A receipt for a note that was never deposited: perfectly self-consistent, and false
         // against every real leaf.
         let fake_rho = audren_prover::digest_from_seed(HostSha256, b"fake|", &[1]);
-        let fabricated = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fake_rho, 1_000_000_000_000, fx.mint);
+        let fabricated = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fake_rho, 1_000_000_000_000, fx.asset);
         assert!(fabricated.is_preimage_consistent());
         assert!(!fabricated.verify_on_chain(&real_leaf, &sol_vault(0)));
 
@@ -2383,7 +2385,7 @@ mod tests {
         assert!(!tampered.verify_on_chain(&real_leaf, &sol_vault(0)));
 
         // A note of zero can exist on chain, but a receipt for it proves no payment.
-        let nothing = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fake_rho, 0, fx.mint);
+        let nothing = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fake_rho, 0, fx.asset);
         assert!(nothing.is_preimage_consistent());
         assert!(!nothing.verify_on_chain(&nothing.commitment, &sol_vault(0)));
 
@@ -2398,6 +2400,14 @@ mod tests {
         assert_eq!(decoded.program_id, DEFAULT_PROGRAM_ID);
         assert_eq!(decoded.receipt, real);
         assert_eq!(decoded.tx_signature, Some(sig64));
+        // Decimals and attempt travel in the key; ones that no token can have are refused.
+        let (_, payload) = decode_bech32m(&tx_key).unwrap();
+        assert_eq!(payload[18..52], [&[0u8; 32][..], &[9, 0]].concat());
+        for (at, value) in [(50, 6), (51, 1)] {
+            let mut p = payload.clone();
+            p[at] = value;
+            assert!(PaymentReceipt::decode_tx_view_key(&encode_bech32m(HRP_TX_VIEW, &p)).is_none());
+        }
         assert_eq!(canonical_cluster_name(" Mainnet "), Some("mainnet-beta"));
         assert_eq!(canonical_cluster_name("localhost"), Some("localnet"));
         assert_eq!(canonical_cluster_name("testnet"), None);
@@ -2417,25 +2427,25 @@ mod tests {
     #[test]
     fn disclosure_bundle_needs_chain_leaves_to_verify_and_checks_the_supplied_version() {
         let fx = fixture();
-        let real = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.mint);
+        let real = PaymentReceipt::build(0, fx.gp, &fx.wallet.owner_pk(), &fx.rho, AMOUNT, fx.asset);
         let fake_rho = audren_prover::digest_from_seed(HostSha256, b"fake|", &[2]);
-        let fabricated = PaymentReceipt::build(0, 0, &fx.wallet.owner_pk(), &fake_rho, 9_000_000_000_000, fx.mint);
+        let fabricated = PaymentReceipt::build(0, 0, &fx.wallet.owner_pk(), &fake_rho, 9_000_000_000_000, fx.asset);
         let leaves = [fx.cm];
 
         let honest = SelectiveDisclosureBundle::new("Audit", vec![real.clone()], 1).unwrap();
         let v = honest.verify_on_chain(0, &leaves, &sol_vault(0));
         assert!(v.ok && v.verified_count == 1);
-        assert_eq!(v.totals_by_mint.get(&fx.mint).copied(), Some(AMOUNT as u128));
+        assert_eq!(v.totals_by_asset.get(&fx.asset).copied(), Some(AMOUNT as u128));
         assert!(!honest.verify_on_chain(1, &leaves, &sol_vault(1)).ok, "ledger of another epoch");
 
         // Self-consistent but never paid: passes the preimage check, fails on-chain verification.
         let forged = SelectiveDisclosureBundle::new("Audit", vec![fabricated], 1).unwrap();
         assert_eq!(
-            forged.check_preimage_consistency().unwrap().get(&fx.mint).copied(),
+            forged.check_preimage_consistency().unwrap().get(&fx.asset).copied(),
             Some(9_000_000_000_000u128)
         );
         let v = forged.verify_on_chain(0, &leaves, &sol_vault(0));
-        assert!(!v.ok && v.verified_count == 0 && v.totals_by_mint.is_empty());
+        assert!(!v.ok && v.verified_count == 0 && v.totals_by_asset.is_empty());
         assert_eq!(v.failed_index, Some(0));
 
         // The presenter's version string is checked, not replaced by ours.

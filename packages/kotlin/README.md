@@ -1,30 +1,29 @@
-# AudrenSDK for Kotlin (`xyz.audren.sdk`, Android / JVM 21)
+# AudrenSDK for Kotlin (`xyz.audren.sdk`, Android and JVM 21)
 
-Optional native Kotlin SDK for **Audren** (`v1.3.0`, `PROTOCOL_VERSION = 1`), generated via UniFFI `0.32.2` over `audren-ffi`: `77` functions, `40` records (the `12` that carry secrets print `<REDACTED>`), and one exception type with `7` subclasses. Provides private Vault wallets, authenticated ledger recovery from caller-supplied Solana account data (note commitments checked against the `MaspPool` roots, spent nullifiers against the `ImtShard` roots, and authenticated memo/mail history prefixes against the `PoolConfig` rolling SHA-256 chain heads), encrypted Contact Channels, Everyday Spending Cards, Mode 1 receipt and Mode 3 Proof Permission verification, and native local spend proofs. The SDK performs no network I/O: the host fetches accounts and passes their raw data.
+Kotlin bindings for [Audren](https://github.com/audren-xyz/audren) `2.0.0`, private payments on Solana: wallets, recovery from the seed, payments to people, spend proofs, Spending Cards, claim links, receipts and proofs of holdings.
+
+The library does no network I/O. You read accounts from your RPC endpoint and pass their raw data; it checks them and does the cryptography. It does not build transactions: the instruction layouts are in the [IDL](https://github.com/audren-xyz/audren/tree/main/idl). Records that hold secrets print `<REDACTED>`.
 
 ```bash
 cargo +1.97.1 build -p audren-ffi --release
-(cd packages/kotlin && gradle test)
+(cd packages/kotlin && gradle test)  # needs JDK 21
 ```
+
+A complete program: [`kotlin`](https://github.com/audren-xyz/examples/tree/main/kotlin).
 
 ## Reading the ledger
 
-`audrenPlanLedgerFetch(poolData, cfgData)` returns how many pages of each kind to fetch (it throws `PageBudgetExceeded` for a ledger above `maxPages`, by default `32,768` pages, before the host derives a single address); `audrenGmaRecoverWallet(masterSeed, ledger, maxChannelRotations)` (and `audrenGmaRecoverWalletForProgram(...)` for custom deployments) checks the leaf pages against the `MaspPool` roots, nullifier pages against the `ImtShard` roots, and the authenticated `CompactMemoPage` / `CiphertextPage` prefixes (`auth_memo_count` / `auth_ct_count`) against the `PoolConfig` rolling SHA-256 chain heads, returning the wallet's notes plus `floors`. Mutable active pages and any uncovered records beyond the authenticated prefix are checked for structure and completeness only (and Gateway-only reads without independent RPC anchors are self-consistency checks only — a dishonest RPC supplying both anchors and pages can still present a stale or forked view). Every read names its `epoch` (default `0`): accounts that report another epoch are refused, so an endpoint cannot answer with a different epoch's ledger. Store `floors` per `(cluster, program, epoch)` and pass it back as `FfiLedgerAccounts.floors` on the next read of that epoch: an endpoint then cannot serve an older snapshot. `audrenVerifySelectiveDisclosureBundle` takes and returns the same `floors` record.
+1. Read the `MaspPool` and `PoolConfig` accounts and pass them to `audrenPlanLedgerFetch`. It says how many pages of each kind to read. A ledger above `maxPages` (default `32,768`) is refused with `PageBudgetExceeded`, before you derive an address for a number the endpoint made up.
+2. Read those pages and call `audrenGmaRecoverWallet` (`audrenGmaRecoverWalletForProgram` for your own deployment). It checks the notes against the roots in `MaspPool`, the spent notes against the `ImtShard` accounts, and the memos and mails against the counts and hashes in `PoolConfig`. It returns the wallet's notes, or an error; never a part of them.
+3. Store the `floors` it returns for each cluster, program and epoch, and pass them in the next time. An endpoint then cannot show you an older state.
 
-Anyone who knows a wallet's address can open Contact Channels to it, so the search for repeat payments has a budget (`maxChannelTrials`). Channels in use are searched first. If the budget runs out, `channelScanComplete` is `false`: show the balance as incomplete, and call again with `maxChannelTrials` of at least `channelTrialsNeeded`. `channelScanComplete` covers the search as asked for: a payment made after more than `maxChannelRotations` unused rotations in a row is found only with a larger `maxChannelRotations`. Rotations above `1,024` are searched only when `maxChannelRotations` is larger; `channelsAtRotationLimit` counts the channels that got that far, whose senders should make a new first contact. Sender and recipient hold the same channel key, so an entry on a channel does not prove who paid.
+An endpoint that makes up the accounts of step 1 as well can still show a ledger that never existed. Use an endpoint you trust, or compare two.
 
-Payment references (`invRef`) are bytes the payer chose. Show them with `audrenInvRefText(invRef)`, which leaves out control and text-direction characters.
-
-A failed read throws an exception whose type names the cause: `MalformedAccount` (an account is not what its address must hold), `InconsistentSnapshot` (the accounts do not describe one chain state, e.g. a deposit or history catch-up landed between two reads) or `StaleSnapshot` (older than `floors`). Read again only when either the `MaspPool` **or** `PoolConfig` bytes changed since they were read, at most `4` attempts in total; when neither changed, the same read cannot succeed:
+When a read fails, the error case says why: `MalformedAccount`, `InconsistentSnapshot` or `StaleSnapshot`. A payment that lands between two reads looks like this too. Read both accounts of step 1 again, and repeat only if one of them changed:
 
 ```kotlin
 fun shouldReadAgain(
-    error: AudrenFfiException,
-    poolAtRead: ByteArray,
-    poolNow: ByteArray,
-    cfgAtRead: ByteArray,
-    cfgNow: ByteArray,
-    attempt: Int,
+    error: AudrenFfiException, poolAtRead: ByteArray, poolNow: ByteArray, cfgAtRead: ByteArray, cfgNow: ByteArray, attempt: Int,
 ): Boolean {
     if (attempt >= 4 || (poolNow.contentEquals(poolAtRead) && cfgNow.contentEquals(cfgAtRead))) return false
     return error is AudrenFfiException.InconsistentSnapshot ||
@@ -33,28 +32,65 @@ fun shouldReadAgain(
 }
 ```
 
-## Reclaiming a Spending Card from the seed
+Anybody who knows a wallet's address can open payment channels to it, so the search for repeat payments has a budget. If `channelScanComplete` is `false`, show the balance as incomplete and call again with `maxChannelTrials` of at least `channelTrialsNeeded`. A payment made after more than `maxChannelRotations` unused rotations in a row is found only with a larger `maxChannelRotations`.
 
-`audrenCardSignColdReclaim(masterSeed, cardAccountData, cardAddress, cluster)` signs only for the wallet's own card: it matches the account to the seed, derives the address itself and refuses any other. The signature names no cluster, so each cluster has its own card numbers and no others are accepted: mainnet below `1,000,000`, devnet `1,000,000` to `1,999,999`, localnet `2,000,000` and up. Pass a `cardNonce` from that range when creating a card. `audrenCardSignColdReclaimFast` signed for any address and now refuses every call.
+Payment references are bytes the payer chose. Show them with `audrenInvRefText`, which leaves out control and text-direction characters. Sender and recipient of a channel hold the same key, so an entry on a channel does not prove who paid.
 
-Keep one tap counter per `cardNonce`, not one per cluster: the same number has the same one-time keys on every cluster, and a key that signs two payments lets others spend from the card.
+## Paying somebody
 
-## Funding a claim link
+```kotlin
+val entry = audrenRecipientDirectoryEntry(recipient, programId)?.let { readAccount(it) }  // null when there is no such account
+val keys = audrenRecipientKeys(recipient, programId, "mainnet-beta", entry)
+val payment = audrenSendFirstContact(seed, programId, "mainnet-beta", 0u, keys, amount, assetId)
+```
 
-After `audrenCreateSenderBearerLink`, call `audrenSealBearerFundingMemo(bearerSeed, amount, assetId)` and pay `ownerPk` with the `rho` it returns, with `viewTag` and `memo55` attached to that output. The `rho` in the link record itself comes without a memo: nobody finds a note funded with it, and the next scan hands out the same link again.
+`recipient` is what the user typed: a Solana address, `aud1…` or `audpq1…`. For a Solana address the keys must carry the signature of that wallet, for `aud1…` they must be the ones the address names. When they are not, or there are none, you get an `AudrenFfiException.Recipient` with a `reason` you can show. Never pay to keys from another source.
+
+Seal the change of the payment with `invRef11` set to `salt11` of the result. That is how the seed alone finds the payment, and the channel to this recipient, again.
+
+To be paid under a Solana address, the wallet registers once: sign `audrenDirectoryText` with the Solana wallet, check the signature with `audrenVerifyDirectorySignature`, and send it in `0x06 RegisterStealthDir`. The keys of an address can never be changed afterwards, only switched off.
+
+## Spending Cards
+
+```kotlin
+val card = audrenCardDerive(seed, terms)  // a new Card
+val proof = audrenCardSignTap(
+    seed, card.cardNumber, terms, storedNextTap,
+    FfiCardTap(leafIdx = storedNextTap, recipient = shop, amount = 5_000_000uL, expirySlot = currentSlot + 150uL),
+)
+```
+
+- **Store the counter before you use a signature.** Each of the 1,024 leaves may sign one payment or swap. Two different ones with the same leaf let others empty the Card. Write `leafIdx + 1` and the signature to durable storage first, then send. To try again, send the stored bytes.
+- A payment landed when `accountNextTap` is exactly `leafIdx + 1`. A higher number means that another one landed. A Card that is gone proves nothing.
+- `audrenFindSpendingCards` finds all Cards of a wallet from the seed. The request to the RPC endpoint is the same for every wallet, so it does not learn which Cards are yours.
+- The terms are part of the Card. The same number with other terms, or on another cluster, is another Card with other keys.
+
+## Swaps
+
+`audrenDeriveDefiEphemeral` makes the one-time keys of a swap. Bind `escrowSalt` and `cancelHash` in `0x0D OpenDefiEscrow`. `audrenMatchDefiTickets` finds the wallet's open swaps; derive the keys again with `defiNonce` of the ticket, and `cancelKey` ends the swap at once and refunds it. Keep `cancelKey` secret until then.
+
+## Claim links
+
+After `audrenCreateSenderBearerLink`, call `audrenSealBearerFundingMemo` and pay `ownerPk` with the `rho` it returns, with `viewTag` and `memo55` attached to that output. A link funded with the `rho` of the link record itself is never found again, and the next scan hands out the same link.
 
 ## Naming a token
 
-Notes, receipts and proofs carry a 62-bit `assetId`, not the mint, and a second mint with the same id can be made on purpose. Call `audrenAssetVaultHoldsMint` with the pool's vault account before showing an amount under a token's name. The calls that verify receipts, view keys, bundles and Proof Permissions require the same account (`assetVaultData` / `assetVaults`) and accept nothing without it.
+A token is its mint, its decimals and its `attempt`, which is `0` unless another mint with the same id came first. Notes, receipts and proofs carry only the 62-bit id, and somebody can make a worthless mint with the id of a well-known one. Call `audrenAssetOfVault` with the pool's vault account for that id, and show a token's name only when the mint is the right one. The functions that verify receipts, view keys, bundles and proofs need the same account and accept nothing without it.
 
-## Verifying a Proof Permission (relying party)
+## Sharing what you did
 
-State your own terms; every term you do not state is the strict default (mainnet-beta, canonical program, epoch `0`, live snapshot, single-use requests, proofs valid for at most one hour). `audrenVerifyMode3Presentation` compares the grant with them before it reads the proof, and takes the current slot and time from you, never from the presenter:
+- `audrenEncodeTxViewKey` shows one payment and nothing else.
+- `audrenExportFvk` gives away the whole history, past and future, and cannot be taken back. It holds a proof that its parts belong together. `audrenDecodeFvk` checks it and refuses a key made to hide spent notes.
+- `audrenProveMode3Threshold` proves "at least this much" without the balance.
+
+## Checking a proof of holdings
+
+State your own terms. What you leave out has the strict default: mainnet-beta, the canonical program, epoch `0`, a live snapshot, single use, and proofs valid for at most one hour.
 
 ```kotlin
-val terms = FfiGrantExpectations(mintBytes = ByteArray(32), minAmount = 1_000_000_000uL, recipient = "desk.example")
+val terms = FfiGrantExpectations(
+    asset = FfiAsset(mintBytes = ByteArray(32), decimals = 9u), minAmount = 1_000_000_000uL, recipient = "desk.example",
+)
 ```
 
-The call keeps no state. When `ok`, insert all `useKeys` of the verdict in one transaction into a table with a unique key **before** granting anything, and refuse when one is already there: the use was spent before, or on another server. Pass the stored keys of the grant back as `usedKeys`, so that `maxUses` counts on. A live snapshot may be at most `3,000` slots old unless you pass `maxSnapshotAgeSlots`.
-
-Runnable versions of both snippets: [`audren-xyz/examples`](https://github.com/audren-xyz/examples) `kotlin/`.
+`audrenVerifyMode3Presentation` compares the grant with them before it reads the proof. The slot and the time come from you, never from the presenter. The call keeps no state: when `ok`, insert all `useKeys` in one transaction into a table with a unique key **before** you grant anything, and refuse when one is already there. Pass the stored keys of the grant back as `usedKeys`, so that `maxUses` counts on. A live snapshot may be at most `3,000` slots old unless you pass `maxSnapshotAgeSlots`.

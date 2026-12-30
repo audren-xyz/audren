@@ -1,12 +1,12 @@
 {
   "assets": {
-    "native_sol_asset_id_hex": "02c78a15a8e6eb2c",
-    "wsol_asset_id_hex": "f4fd115d8df32552",
+    "native_sol_asset_id_hex": "dfcea724ae8be97d",
+    "wsol_asset_id_hex": "51c76e0e6415b574",
     "wsol_mint": "So11111111111111111111111111111111111111112"
   },
   "bearer": {
-    "hint_hex": "f4fd",
-    "link": "audb1qy9juqzne6lc7gjprdj374qzvlcpjdjpqthy00w9u0rzu83xlxlufa8aj2mzzl",
+    "hint_hex": "51c7",
+    "link": "audb1qg9juqzne6lc7gjprdj374qzvlcpjdjpqthy00w9u0rzu83xlxlug5w8fu3aqw",
     "owner_pk_hex": "5f93490a70f3281307fc4e71f880e503422380782e6ea4042c34b4547bcf4217",
     "rho_hex": "13cbb3215a23875d99936529535f14720f9f81608dd2680a615af255290a3d10",
     "seed_hex": "0b2e0053cebf8f22411b651f540267f019364102ee47bdc5e3c62e1e26f9bfc4"
@@ -16,9 +16,9 @@
     "swap": {
       "bound_payer": "Bp3BbhbyBNoTt3LgewDgCf2ckx5pHoUyPxdEMC6KHgyL",
       "bound_payer_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
-      "card_id_hex": "4d69071396306a988c3ff1adc7e882a67168a00abcde396b2ab9443b8eaf0c15",
-      "card_pda_hex": "e731538bf54f936321e4f68711868e81d2f196fe84e596497ae214e67b994a7e",
+      "card_id_hex": "ac677e9f9406537e93d0da33db69eefc2afab3f808e61fbaa52a93ff870c538a",
       "card_seed_hex": "5e2a51d12c92fd8a0a4af87cb258984725b2d80fc807da21e5ef0b0f444daa85",
+      "config_hash_hex": "aa4b15f7393462c161a6faa5051891c13a20c19a0c10ba8a7432f6f5eeb8a594",
       "dst_ata": "7VEGSRoKLHnxxFLCjpLsaddo8ncwBjYVdqyEcsDyUNL6",
       "dst_ata_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
       "expiry_slot": "578437695752307201",
@@ -26,7 +26,7 @@
       "leaf_idx": "770",
       "max_in": "14627333968688430831",
       "min_out": "1095216660481",
-      "rand16_hex": "acfbb55bc04a307463438db09f569539",
+      "rand16_hex": "d54a6a9de235a14b68da0d52d0fa3cff",
       "router_accs_hash_hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
       "router_ix_hash_hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
       "router_prog": "9edj24heFqJDR9LShNnGteLCwsMNjmWjWuJEV2f9P2ei",
@@ -34,14 +34,14 @@
     },
     "tap": {
       "amount": "1234605616436508552",
-      "card_id_hex": "4d69071396306a988c3ff1adc7e882a67168a00abcde396b2ab9443b8eaf0c15",
-      "card_pda_hex": "e731538bf54f936321e4f68711868e81d2f196fe84e596497ae214e67b994a7e",
+      "card_id_hex": "ac677e9f9406537e93d0da33db69eefc2afab3f808e61fbaa52a93ff870c538a",
       "card_seed_hex": "5e2a51d12c92fd8a0a4af87cb258984725b2d80fc807da21e5ef0b0f444daa85",
+      "config_hash_hex": "aa4b15f7393462c161a6faa5051891c13a20c19a0c10ba8a7432f6f5eeb8a594",
       "expiry_slot": "72623859790382856",
       "fee": "4294967298",
       "flags": "5",
       "leaf_idx": "513",
-      "rand16_hex": "7d19a010bcc5c14ab9121f6431f7d0e7",
+      "rand16_hex": "9a502684d6599ed5995f1fc5642378ca",
       "recipient": "25iczLYW2S2qo1KbqvFNJbtmc5nqJectwCejxTe3hiXY",
       "recipient_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
       "relayer": "5KporntzQkHiVMKxnFuUGcwPKhtVdhaFkneEkhnoZi1U",
@@ -50,144 +50,414 @@
   },
   "epoch_capacity": 889192448,
   "forest_imt_and_proof": {
-    "forest_snapshot_hash_hex": "f45c6d8217f75be1ba3ba54ac1f284f5e00f5021df91a4ba6e72156dc4f28f01",
-    "imt_shard": 247,
+    "forest_snapshot_hash_hex": "331d16d97fb2b054be90a58a8bcc38ca1409484064b2a4a1a13f8afa5497eeea",
+    "imt_shard": 55,
     "imt_shard_root_after_nf0_hex": "17b25f0b5a045aedcebec5e4bd5c7150d28d742ddaf57c795732705e14cd747c",
-    "imt_wit_nf0_hex": "0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000",
-    "permission_challenge_v2_hex": "10ecea2ca6cd76069fadafc3236b51a0ee711409026f727625ca78364002d123",
-    "spend_ctx_hex": "0608d1b72b68047277abe5a30d62b163f72196bf02185a269ed6d665e8555feb",
-    "sw_union_cm_chg_hex": "0520f7166ea2ed70df198f327ce06963747f8631a8247c25f3f4eb3d1de32938",
+    "imt_wit_nf0_hex": "0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000",
+    "permission_challenge_hex": "3afb26283f82574cd029ec8673518b802ec4259e8073bbc3e375e5b025de485d",
+    "spend_ctx_hex": "7a5990f5c61371845effeaac566c9f4d32fbea42b8e894295db8eab7c731c4a2",
+    "sw_union_cm_chg_hex": "70bb5e14e4ea2a176f6ec87607289c06edfc1e6d6047fa7a7e276c3d78bbcb75",
     "sw_union_nf1_hex": "e0e157078895862ffc2a9a67f8aaf448ef143d2063f8393a0c3c0d2f00db4a03",
-    "sw_union_proof_len": 15007,
-    "sw_union_proof_sha256_hex": "d6bde791ba38d7d1b58999ef90b84c9895661a53826308832333b3d9cd6c323f"
+    "sw_union_proof_len": 14975,
+    "sw_union_proof_sha256_hex": "81541ab749dc837c691b8cc10dcddfba7a8b491d5b8eb6ccd6e7dd26180de780"
   },
   "imt_depth": 30,
+  "imt_ring": 32,
+  "imt_shards": 64,
+  "interop": {
+    "about": "fill(n) is 32 bytes of n.",
+    "asset_ids": [
+      {
+        "asset_id_hex": "dfcea724ae8be97d",
+        "attempt": 0,
+        "decimals": 9,
+        "mint": "11111111111111111111111111111111"
+      },
+      {
+        "asset_id_hex": "51c76e0e6415b574",
+        "attempt": 0,
+        "decimals": 9,
+        "mint": "So11111111111111111111111111111111111111112"
+      },
+      {
+        "asset_id_hex": "2fbf182041f4dc1e",
+        "attempt": 0,
+        "decimals": 6,
+        "mint": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"
+      },
+      {
+        "asset_id_hex": "91aa807a15c1bf08",
+        "attempt": 1,
+        "decimals": 6,
+        "mint": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"
+      },
+      {
+        "asset_id_hex": "981a926a3d627157",
+        "attempt": 0,
+        "decimals": 9,
+        "mint": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"
+      }
+    ],
+    "card": {
+      "address": "DuFDJxiHMPY9dcmNSKjhFJvvq6RbigyvShsmxvceRCby",
+      "asset_kind": 1,
+      "card_ata": "8YxxLF9nExrM8Gb3o441wv3YGZn4oaduGKBoQxGhaYDV",
+      "card_id_hex": "a31105b87a7357252382ed3959e91bdefcd9323f43afd8c2fb452a8003efa052",
+      "card_number": "0x0102030405060708",
+      "cluster": "devnet",
+      "config_hash_hex": "a662b43a0453306263b4512c397c0d85a62f7def7a088e8e87dc975dae31033d",
+      "hint_hex": "8f229b7124823494336ab86566114ee7",
+      "inactivity_slots": 432000,
+      "mint": "fill(7)",
+      "reclaim_dest": "fill(8)",
+      "reclaim_signature_576_sha256": "e5f1c29c61e6a8de1cdeea2e9c86a65ce1458ddc11c3bc47e8203daa984019ca",
+      "recovery_root_hex": "50de55b1e7c427e00fcc662fe0a5f8358aaca51ecf9fe963fb2565eef42442ce",
+      "swap": {
+        "bound_payer": "fill(0)",
+        "dst_ata": "fill(11)",
+        "expiry_slot": 10000,
+        "flags": 0,
+        "leaf_idx": 1,
+        "max_in": 10000000,
+        "min_out": 9500000,
+        "proof_896_sha256": "5bc641ee8b6d186373531c5528419254aedb5233c01ccbe5ede67d89d95eab10",
+        "rand16_hex": "8b049fe99ff0a167fd251273e9525820",
+        "router_accs_hash": "fill(14)",
+        "router_ix_hash": "fill(13)",
+        "router_prog": "fill(12)"
+      },
+      "tap": {
+        "amount": 5000000,
+        "expiry_slot": 10000,
+        "fee": 5000,
+        "flags": 1,
+        "leaf_idx": 0,
+        "proof_896_sha256": "e40d854455397782970e61dc568e982357655b71656c5d3e17f4c6b39751ac6d",
+        "rand16_hex": "36dc905219bd5aa15a9030a753af78cc",
+        "recipient": "fill(9)",
+        "relayer": "fill(10)"
+      },
+      "wallet_seed": "fill(1)",
+      "wots_root_hex": "a660522d967c66e253586b49b3dfc123e1e29593492a8f21b0b5df4830672115"
+    },
+    "claim_link": {
+      "bearer_seed_hex": "1fbd07f8e79e3e44cf471e5094b1431755d27497f41a3266942fc00006081407",
+      "cluster": "mainnet-beta",
+      "epoch": 0,
+      "link": "audb1qg0m6plcu70ru3x0gu09p993gvt4t5n5jl6p5vnxjshuqqqxpq2q0h7wwj70h5",
+      "link_index": 0,
+      "wallet_seed": "fill(1)"
+    },
+    "cluster_ids": {
+      "devnet_hex": "ce59db5080fc2c6d3bcf7ca90712d3c2e5e6c28f27f0dfbb9953bdb0894c03ab",
+      "mainnet_hex": "45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0"
+    },
+    "first_contact": {
+      "amount": "1000000",
+      "asset": "native SOL",
+      "cluster": "mainnet-beta",
+      "cm_hex": "a09b8d7b181b726e5f581f7ccaa27c358f171764f88454225118ad65327e607c",
+      "coins_hex": "957be0b2f5b059b41a4c5c802beaed85fbe7c914b16d4218d2a3cded342759e7854da9b1112d647a4ff981b8cdcf68dbed71d415259796517987ef073c37e241",
+      "epoch": 0,
+      "inv_ref_hex": "0606060606060606060606",
+      "mail_sha256": "65e35d660596e3641d6c15cdcb0225fa8ca2887ccafe09dcb3ae964b13c6f8d1",
+      "recipient_seed": "fill(2)",
+      "rho_hex": "26c3fb260bb5ca499be46a5b9a93544beba3aa7c25d9e921b01f701dc057557d",
+      "salt_hex": "0404040404040404040404",
+      "sender_seed": "fill(1)"
+    },
+    "nullifier_shard": {
+      "epoch": 0,
+      "nullifiers_hex": [
+        "0511111111111111111111111111111111111111111111111111111111111111",
+        "0522222222222222222222222222222222222222222222222222222222222222",
+        "0533333333333333333333333333333333333333333333333333333333333333",
+        "0544444444444444444444444444444444444444444444444444444444444444"
+      ],
+      "shard_id": 5,
+      "steps": [
+        {
+          "account_sha256": "bdf62b814dc99c339bec2513fbea1f9b6adcda2d20f16c1771fbfa3515d40400",
+          "claimed": 0,
+          "folded": 0,
+          "pending_hex": [],
+          "root_hex": "b3d2a6a8da092d454483e1ad496821824dcce69ea0b631f43def88e61cdca6db",
+          "step": "empty shard"
+        },
+        {
+          "account_sha256": "584b779c8b2119c435484519ea66bba3718202a71f6f6ba3330059db76133ad2",
+          "claimed": 1,
+          "folded": 1,
+          "pending_hex": [],
+          "root_hex": "727f5017fd7a7bc7735e5fa22689d219de610d3b01853fe8080644691d57cd6d",
+          "step": "claim nullifier 0 with a witness of the empty shard: goes into the tree at once",
+          "witness_hex": "0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000"
+        },
+        {
+          "account_sha256": "81011acb7cdf7057b0dad4c58f14e467fb95cfe9d77b12594db0f9853acb5087",
+          "claimed": 2,
+          "folded": 1,
+          "pending_hex": [
+            "0522222222222222222222222222222222222222222222222222222222222222"
+          ],
+          "root_hex": "727f5017fd7a7bc7735e5fa22689d219de610d3b01853fe8080644691d57cd6d",
+          "step": "claim nullifier 1 with a witness of the empty shard, older than claim 0: waits",
+          "witness_hex": "0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000"
+        },
+        {
+          "account_sha256": "6ef7f2c2a338721e24d87603fa20122e825a8c68f8a19316b5cb137a571cf201",
+          "claimed": 3,
+          "folded": 1,
+          "pending_hex": [
+            "0522222222222222222222222222222222222222222222222222222222222222",
+            "0533333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "root_hex": "727f5017fd7a7bc7735e5fa22689d219de610d3b01853fe8080644691d57cd6d",
+          "step": "claim nullifier 2 with a current witness while claim 1 waits: waits too",
+          "witness_hex": "0511111111111111111111111111111111111111111111111111111111111111ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000001000000010000004c29f8f6700a8e91b9ff82b9a17f99775d4f763064292be2fc03ed14f22dd539"
+        },
+        {
+          "account_sha256": "a8c3d2d609c1a2483da624368b59648803a6ed876441c27d10ba6bdd9e3c7f24",
+          "claimed": 3,
+          "folded": 2,
+          "instruction_data_len": 115,
+          "instruction_data_sha256": "0c115151d624674407bda6ebf7794bfcfe2feb605929c6ccf3f8d70bfad271b5",
+          "pending_hex": [
+            "0533333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "root_hex": "8dc6e771b1953e210863c45363039d1e43009016fba5d44d2f722a8f21f11b55",
+          "step": "fold 1",
+          "witnesses_hex": [
+            "0511111111111111111111111111111111111111111111111111111111111111ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000001000000010000004c29f8f6700a8e91b9ff82b9a17f99775d4f763064292be2fc03ed14f22dd539"
+          ]
+        },
+        {
+          "account_sha256": "e4039704db33857ee29ef788ef5a2f6c44a18b7188d573ddd20392a627b66840",
+          "claimed": 4,
+          "folded": 2,
+          "pending_hex": [
+            "0533333333333333333333333333333333333333333333333333333333333333",
+            "0544444444444444444444444444444444444444444444444444444444444444"
+          ],
+          "root_hex": "8dc6e771b1953e210863c45363039d1e43009016fba5d44d2f722a8f21f11b55",
+          "step": "claim nullifier 3 with a current witness: waits behind claim 2",
+          "witness_hex": "0522222222222222222222222222222222222222222222222222222222222222ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000002000000020000008c56751bdce512dc689f63a05332f8ec22cab95b2ca708bda9f79d9b36f93ee9c7728b79bf6b6954a7bc8cdc408353e173d54d0279c4850d2554aded8d66ff99"
+        },
+        {
+          "account_sha256": "59441a1ed6072ba9001543aee9991889bfe5da2c6224b8976848e4a06907b338",
+          "claimed": 4,
+          "folded": 4,
+          "instruction_data_len": 287,
+          "instruction_data_sha256": "b9b68ff86b9ccfe18e57bae77d4beae3d44495a383c1b445c494d7c2d0b219cd",
+          "pending_hex": [],
+          "root_hex": "ad9f9cb1831e2fded3140735f4f127ebaa4bc8f31b02c59edf9794bcd79d44e0",
+          "step": "fold 2",
+          "witnesses_hex": [
+            "0522222222222222222222222222222222222222222222222222222222222222ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000002000000020000008c56751bdce512dc689f63a05332f8ec22cab95b2ca708bda9f79d9b36f93ee9c7728b79bf6b6954a7bc8cdc408353e173d54d0279c4850d2554aded8d66ff99",
+            "0533333333333333333333333333333333333333333333333333333333333333ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000300000003000000c922490d808e0ded1b6769e25e8bb4b5879dd3fe38e62fe2e593396f28397d92c7728b79bf6b6954a7bc8cdc408353e173d54d0279c4850d2554aded8d66ff99"
+          ]
+        }
+      ]
+    },
+    "payment_receipt": {
+      "amount": "1500000000",
+      "attempt": 1,
+      "audtx1": "audtx1qgzqqqqqqqrsqqqqqqhkskgqqqqqqqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqcqmlseutcjnuuma7m2pqhk40dnhmupccqmssfumrvuvt5te8037szaz7v945tqw9f05pkyhf4gj68e6jxwly5swy43ylgm3rejem0lzddy5u43dxgcryd3dxqcsjw0e23",
+      "cluster": "mainnet-beta",
+      "decimals": 6,
+      "epoch": 0,
+      "global_pos": 7,
+      "inv_ref": "INV-2026-01",
+      "mint": "fill(1)",
+      "owner": "wallet fill(1)",
+      "rho_hex": "a2f30b5a2c0e2a5f40d8974d512d1f3a919df2520e25624fa3711e659dbfe26b"
+    },
+    "pdas": {
+      "asset_vault_mint_01": "5qUorj41xhv3akGNhCNAnztE6nLXtCMYESiRKWactFxh",
+      "checkpoint_ring_0": "BEgKqAvPz3TLjLrzmNN1LqGf4a45rzPrWd3MsZUa6GWb",
+      "ct_page_0": "AW6vxergotq2rbpfsyKtdkSikzqMgDuekbEdyPSCrTuv",
+      "imt_shard_0_5": "BckHEjAu17hV18PyYHz4RHJjDuoZUEqW5avywHmzCTbY",
+      "leaf_page_0": "AxqC49Zn4KkTwUgrSzxFYBEQCAW67X2Aovgi8ig2CsW7",
+      "masp_pool_0": "6n9iXNs3rLcHncobrkkVj1FKbSDpaJKQ6mDHz3FGexYP",
+      "memo_page_0": "EHX7oh4E9YCtpk1zCWZKLViKZdangTDe49fEAk1TALuj",
+      "nf_page_0": "9t5JKVJDv6gzBS8C6pxVXLjUHuAYENVcVd7WwuP1iMGL",
+      "pool_config_0": "2a5nuyjE1wUezdU9mJRyn5av7HraQBbPzMaoU2uVdiVh",
+      "proof_buf_42": "EgUWwgYuDPSnUfL6Fv633K8SShVx285LzoiQqfLoU8mk",
+      "proof_state_42": "AbfaCEkyzAz9WvLNiDjjFzvfBQPXGgdLhqLAZVe5rrpW",
+      "root_hist_0": "5RjteC4Ci2KpxzJgVbkxdP1uy8751SawRPEdzPbPDBeY",
+      "stealth_dir": "8JzUEzeJ7GehHzXRtoYLTM2oDGbjo4LmWu8x3eGctJLh",
+      "vault_ata_mint_01": "RXYE2NweW4nQs8FjoE8YSQYRK6JwzFdB8XYFnZynceo",
+      "vault_auth_mint_01": "Ca6wckAWu8y5ZSeocBpamJM2Q5jcdDTePrK5vthyJ7r3"
+    },
+    "permission": {
+      "challenge_hex": "f5433d7f9dde164f03989769889cf5010fc613e58403820d42ff4e9c42052cc9",
+      "challenge_input": "grant_id fill(0xaa), cluster mainnet-beta, pool = masp_pool(0), epoch 0, recipient goldman.example, purpose 'Trading eligibility', mint fill(1) with 6 decimals and attempt 1, min_amount 10000000000, valid_from 1765800000, valid_until +30 days, cadence 86400, max_uses 30, proof_ttl 300, live, single_use; request_nonce fill(0xbb), period 0, issued = not_before = 1765800000, expires 1765800300; snapshot slot 100, forest_seq 5, forest_hash fill(15), the shards above",
+      "imt_snapshot": "shards {5, next_idx 3, root fill(16), pending nullifiers 2 and 3 of nullifier_shard} and {9, next_idx 2, root fill(17), none pending}",
+      "imt_snapshot_digest_hex": "5d0242a3d20079791fd4d57423b7a927cad56ad30cbd77ae55293e65a80af113"
+    },
+    "private_swap": {
+      "cancel_hash_hex": "ba4bba7d39751149ccf1a9ffe98970493079979197cc1ab51cbb9e7d5ef60bf0",
+      "cancel_key_hex": "d41a83b0d25a45bb45d535ae7ef6f45e69369c517042533666017105523903cc",
+      "defi_nonce_hex": "050505050505050505050505",
+      "defi_ticket": "4Wk93PY2Ay4dW3ooZBqP3jbXy24jUkLmRYkvP1ZNuAns",
+      "escrow_auth": "3ipBriJ1yVEkWqEZHpiDr9yf4bcHTDSHtmDvwkLktJvf",
+      "escrow_salt_hex": "ec8757c7137c9bf6434163874783643f08effe3a17049a6c2eb0ea6115eb7b74",
+      "nf1": "fill(9)",
+      "rec_bundle_sha256": "0b479331b6f60f8be7373f7fc6d997e646e5aae71a19e47cf343729372c0a2ab",
+      "wallet_seed": "fill(1)"
+    },
+    "receiving_keys": {
+      "aud1": "aud1qfm6a9kpg20e5vy3g3uw63flmrejhrx7zmdrters8fve6302mynu3m2f9rrz35wzcm4wjqecjpve2cfftynn5hrrlymrds2xzjkgwd73c7e56g",
+      "audpq1_sha256": "90b236b9f26281253fc789142c53f29b3c7810840e0749c55bb115255c034eab",
+      "directory_signature_hex": "2e306beff1c71868f3c17b80b892bc4913ffc08e07d063bba6b5988c91688ced5d7ac15a199f87f06b678e4bbb94fa12f465dd4cfd660825457ef2578266d002",
+      "directory_text_mainnet": "Audren receiving keys\nSolana address: GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse\nProgram: AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt\nNetwork: 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d\nKey ID: 77ae96c1429f9a30914478ed453fd8f32b8cde16da35e4703a599d45ead927c8",
+      "key_id_hex": "77ae96c1429f9a30914478ed453fd8f32b8cde16da35e4703a599d45ead927c8",
+      "key_id_raw_bytes_01_02_hex": "accdce3caa0a3d10de00bff4f09fb6accd854d7e296c3cd0860b3e318c4988a4",
+      "owner_pk_hex": "bfc33c5e253e737df6d4105ed57b677df038c03708279b1b38c5d1793be3e80b",
+      "register_instruction_data_sha256": "6a57d63f339a22cbf3ffe24b8e418f3aa61f333c6e0e3d911351b55560c7c597",
+      "solana_owner": "GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse",
+      "solana_secret_seed": "fill(3)",
+      "wallet_seed": "fill(1)",
+      "xwing_pk_sha256": "0d714ac6986d25d0fec1b2acdc09446324e789d12420edc648963c8789085c7a"
+    },
+    "viewing_keys": {
+      "audfvk1_len": 24487,
+      "audfvk1_sha256": "ccae9c1925301779915a56a9b79ebd0e513d7ddf27f8e78430533368bc557227",
+      "audivk1": "audivk1q2lux0z7y5l8xl0k6sg9a4tmva7lqwxqxuyz0xcm8rzaz7fmu05qkvh7xymqtdsqsstyhxvcj92u0cuzmwp5nk5763a0agwgy4k5e376xn54hmtzrr3yfk7akhvfqxq2ckcksg2zsgyqvywqc900d3l7fzguxmk3tasvnezj2fvnjmvjnagn77l3xwxlm83yfepnjmcvumj3cygem0g09",
+      "wallet_seed": "fill(1)"
+    }
+  },
   "merkle_depth_4ary": 11,
   "pdas": {
     "asset_vault_wsol": {
-      "address": "BaBegCBUsnefkrbeeACKsSKwFCqugkZebGBuuCaU1sZw",
-      "bump": 254
+      "address": "67tQEALaKS2wJmwNgVeKeBhv85KmwevjxCdzseeNYaHY",
+      "bump": 255
     },
     "card_0": {
-      "address": "GZUoZ9jR74dpB9cmMZo2fC4rPDTCZU383ae9S3PAKAr1",
-      "bump": 248
+      "address": "58pxfLfwESoVTTbUScxh4HSqog9HHACxQGVZbwd3nhMr",
+      "bump": 255
     },
     "card_ata_0": {
-      "address": "31vtiLk6HfEvR6B1kU2CzxJoQk8VzdfHWtqJQH18dtBv",
+      "address": "ANMSZCpYbNYfScF1TBvEf27KJjyfENBdD1eStgFm2f43",
       "bump": 255
     },
     "checkpoint_ring_0": {
-      "address": "9canPMF92peZAcJJkd4qHGrwF7P3hMXXEhuRE2yrB3mh",
+      "address": "BEgKqAvPz3TLjLrzmNN1LqGf4a45rzPrWd3MsZUa6GWb",
       "bump": 255
     },
     "ct_page_0": {
-      "address": "DhYuf8hBEERf94DurLLuxcRAney5jKjnci6Ynw6P6fCR",
-      "bump": 252
+      "address": "AW6vxergotq2rbpfsyKtdkSikzqMgDuekbEdyPSCrTuv",
+      "bump": 253
     },
     "defi_ticket_nf0": {
-      "address": "JCSnZfm64uo3L3GeDvk1ZyB6C15jiNjGc6TKiPdfgWuC",
+      "address": "7xRbQAbm268JQcRjFHDu29n4M1Mtg4JPwJi3wnXD1T4R",
       "bump": 254
     },
     "escrow_auth_nf0": {
-      "address": "BZ1Jns6D52QHCAuAAvAfsz7H9mtgs6MmkA2FPuD2eEsx",
-      "bump": 253
+      "address": "2NMUWCvdqjdSp8RevoPuohbcv35zmznnp2SRgqRJsmn1",
+      "bump": 255
     },
     "imt_shard_0": {
-      "address": "BN8ot6HLdG9vFCjw7tonMQoseakjVMicKuHYqhzg8SHt",
+      "address": "CLcMMMDuRqDv9Jp3gQ7rHsruVrukXs1hPRVDDRjmvrgV",
       "bump": 255,
-      "shard": 247
+      "shard": 55
     },
     "leaf_page_0": {
-      "address": "dEccJKDun1fzas2pJ4j5TWHB5BJqmeWpbLWLdHBbjCA",
-      "bump": 254
+      "address": "AxqC49Zn4KkTwUgrSzxFYBEQCAW67X2Aovgi8ig2CsW7",
+      "bump": 255
     },
     "masp_pool_0": {
-      "address": "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",
-      "bump": 252
+      "address": "6n9iXNs3rLcHncobrkkVj1FKbSDpaJKQ6mDHz3FGexYP",
+      "bump": 251
     },
     "memo_page_0": {
-      "address": "3o9sj1Q6qChZ8mSEfYx5zsfKM552Z7eyf4cgYNibVXNQ",
+      "address": "EHX7oh4E9YCtpk1zCWZKLViKZdangTDe49fEAk1TALuj",
       "bump": 255
     },
     "nf_page_0": {
-      "address": "9nkjjXTVoxDZasZESVQ6prV4FJdQqhGyZTEzYHMrgRZa",
-      "bump": 253
+      "address": "9t5JKVJDv6gzBS8C6pxVXLjUHuAYENVcVd7WwuP1iMGL",
+      "bump": 254
     },
     "pool_config_0": {
-      "address": "79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z",
-      "bump": 255
+      "address": "2a5nuyjE1wUezdU9mJRyn5av7HraQBbPzMaoU2uVdiVh",
+      "bump": 254
     },
     "proof_buf_42": {
-      "address": "6zmMhScdZdtqMWEJW6FFicZCiqKFfqpuoK3HzXCgr52m",
-      "bump": 255
+      "address": "YPGgmVecMyLdPwm6qCKVvsCNu1b4ehDNKHtimRUYD6o",
+      "bump": 252
     },
     "proof_state_42": {
-      "address": "9J1pF2G7DkK1AZz3SEbPS3wYWWGHbq5mGnBQo3LbqTdm",
+      "address": "MMoTCwREPz5zrDMkKmtC9g7ih9STA9S5A5Wxz3z4Ver",
       "bump": 255
     },
     "root_hist_0": {
-      "address": "9SqeumXy7MZwGqRehnb9wTXqAwmNDuY7r98WrymLsqGL",
-      "bump": 254
+      "address": "5RjteC4Ci2KpxzJgVbkxdP1uy8751SawRPEdzPbPDBeY",
+      "bump": 255
     },
     "stealth_dir_bob": {
-      "address": "HzyU2qVbsDfVrzs7PVnysTHkszXvaGX6afEcVz4hFSkd",
-      "bump": 255
+      "address": "FmdVJpZycSUDDjoQHT6prhAjDBPvhRybJgFKifdBMKXs",
+      "bump": 254
     },
     "vault_ata_wsol": {
-      "address": "2YNtVZmKUkyivfoqFYBohatRUM69SZogrqW4oxhTm1CT",
-      "bump": 255
+      "address": "9D8hzuqaB1J6G5SJWpCCL2f9zrZ8F5GucVwU7V7HEz7e",
+      "bump": 253
     },
     "vault_auth_wsol": {
-      "address": "GiKNeQZzquZxM691eC7iJgt7uWxK3BUPbgkxC1SWPTf9",
-      "bump": 254
+      "address": "C7vDtvWQVZ8se13hUmtoGZTZ5HPrjUaeqjYGCgCvZBEe",
+      "bump": 253
     }
   },
   "poseidon2_kb": {
     "amount0": 1500000000,
-    "cm0_hex": "59bab85324e16717e37e63684a742d5179f6f1315660003d5782821e10850653",
-    "merkle_4ary_l0_hex": "6e95274c12822471bb1c623edbe7cd05170f0d440537ed5db9f3222dab841c11",
+    "cm0_hex": "861c5942e433e770ab70b82c4c4ed64cb49c225cfb61f060c206d1793b50265c",
+    "merkle_4ary_l0_hex": "dccd521a40d6dd3ce34dc915d351627297f14203666f843bbb855d1cf4c6801a",
     "nf0_pos0_hex": "f72d41226e2c136e765a591e966ecd68be17d724e5684a0cc795311808d6f20e",
     "rho0_hex": "a2f30b5a2c0e2a5f40d8974d512d1f3a919df2520e25624fa3711e659dbfe26b"
   },
   "program_id": "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
-  "protocol_version": 1,
-  "schema": "audren-test-vectors/v1",
+  "protocol_version": 2,
+  "schema": "audren-test-vectors/v2",
   "self_backup_and_defi": {
+    "cancel_hash_hex": "6b28853292d6f35eda3e65ec87ae2714212f83827d4d07b67421add37882b0b1",
+    "cancel_key_hex": "a325123b266d0ee83b14f8859d329b4646a084c5a6a5779423c337f4b76126c5",
     "defi_nonce_hex": "444444444444444444444444",
     "defi_rec_146_hex": "b1ae26620beed34b0f86040564dba1311b66b10e68d08a6e66a0c2499ce5723461723310e0970c79e3fe93343a54ea58677a2e089437af5c8ab9781a35ece6558530c746e1c49a6fd94bc131e25dc86ecce7d2044b1fed508454a66e9d2d0271444444444444444444444444e1a9fbcb3acd049f1af16894e5a287e263359699702416a4da7244aec457d8afeac635b270c3",
     "defi_rec_hash_hex": "f5516b8b20985d15eaa6934324ea09e5639a68d61e833e417783d33323c8f92c",
-    "sb_cm_hex": "050569494d55fc7a58f5ae11a5ae4f7795122b1bbf2d6f009a80717bf82abf10",
+    "escrow_salt_hex": "36610ce906f0dae92329439c98c30fb519fcc67b71631584cf3dceaf1dbf5061",
+    "sb_cm_hex": "cb2e1a7612b433203ce2591dbddf0670159d1a5502a7c5619803dd1e58bb644a",
     "sb_inv_ref_hex": "53454c462d5245462d3031",
-    "sb_memo55_hex": "333333333333333333333333b576d7add85bcbb8385dd9d8a1c8c6f023827acff8de81eefaa4a944584228a011b792b997cfa345c7b215",
+    "sb_memo55_hex": "333333333333333333333333b576d7add85bcbb89d67a68b482e56d623827acff8de81eefaa4a90c35b6332d2b698f7bfadbced2e82a01",
     "sb_nonce_hex": "333333333333333333333333",
     "sb_rho_hex": "05db9d1de2c8284aebca1c283f249b3ffb8fc95f3dc62d6ba3aab3701181dd0c",
     "sb_vt_hex": "edc26e"
   },
   "spending_card": {
     "asset_kind": 1,
-    "card_ata": "31vtiLk6HfEvR6B1kU2CzxJoQk8VzdfHWtqJQH18dtBv",
+    "card_ata": "ANMSZCpYbNYfScF1TBvEf27KJjyfENBdD1eStgFm2f43",
     "card_ata_bump": 255,
-    "card_bump": 248,
-    "card_id_hex": "4d69071396306a988c3ff1adc7e882a67168a00abcde396b2ab9443b8eaf0c15",
-    "card_nonce": 0,
-    "card_pda": "GZUoZ9jR74dpB9cmMZo2fC4rPDTCZU383ae9S3PAKAr1",
-    "config_hash_hex": "ab1b07f504fb02041a1fc61fe652b76a6080cb5cc107254a97da520c42660ab2",
+    "card_bump": 255,
+    "card_id_hex": "ac677e9f9406537e93d0da33db69eefc2afab3f808e61fbaa52a93ff870c538a",
+    "card_number": 0,
+    "card_pda": "58pxfLfwESoVTTbUScxh4HSqog9HHACxQGVZbwd3nhMr",
+    "cluster": "mainnet-beta",
+    "config_hash_hex": "aa4b15f7393462c161a6faa5051891c13a20c19a0c10ba8a7432f6f5eeb8a594",
+    "hint_hex": "fb3b6c9df1b6351492bc3e2c25a3721d",
     "inactivity_slots": 200,
     "merchant_ata": "7tj9biW3KRJ7EEWmVUGigHiouCTXhV2dzcyvwma7Cyu7",
-    "pay_tap0_proof_896_hex": "99999999999999999999999999999999c275b0a83c4179b6de6e84bd57e526b2a90806b7fce99e102f194eb1956e80c86e65ed2f11195ced372bf4991b2323f2311275442a47779985bf8f0686996f8d2295b8e331dad6d6e0e470cd5450d055384f52efe6f1ef8f3689b89b5a2e59fb0dbf52f92824ff2904b3c2d6573eca5fac2dabd31752961abd931d193232ea24fc8e1af04c21eee4511de9fe8c021077e5df3770c7ab94232ff3d5d8966849433ac366b22569fb408f13623a7458b27a573961695952493ff5db7dddf5ee4debfef29d51dda0b51c688a5cf7e50192b6f4f102eb9eaca44e4fefce61cddf6a7f8a8bf0c4903d9cd034826d95d7783aa15d2a19f1684177b6570989fddcf9d8239e215b4e1ce6e0a866069339fde62c9dc6b1340fa06a64ef20f4c7969b4a3eaaaec75b6b837cfcc4613f37711716a0ed29e1b79e24adf79194d048b818cd6a2d6d0a0d34c1c407b738780cb9378a72215a42edc0d1b61f93adb61ece39fcefd30f6c7386bf8ec6d17899d40758c7e5d5c137dba73b9dc8da4546cddd5c6e4372d4c38448a5d2c5a6406f3ab6916e3ca9318f774d58c583445821de8682e430a9ecd8d4d13fd067eade419b569582206e4fbc6d948bf0329137c268b6f89dee7f8202dc739224dbe23d04b6cfc64e9ea9a6a3d0a79d78fe41f13cae6f99e0e64571bf5204d0eb51f0f589f7ecf05a6bd46dbe7cc4bcb32f112da9a41cfce04f1836f08f970b18a361607f9a392b111700f1b3dde477246e55025e54cea8e6600e01e332b169b6f12fba28cd194658f6914752871a1269a19b153ce5c7c0cdcb03686708bc22baad2e310f062b5ef72293023ed3d2ed4137c53196f8ebbfd0a6236e940672c9cfa89f3c3a2740bc568ca351bb0f7805c11b0926f173d245a857052977a529d023c146a50fde54681c8fe55478415aef3c41e2cf4114272f84553d3db07ee127a0ab1aa721359eb9fd30ddff4a9139cae4386b85a70fe851e764d17a3c753b2467008714607588f1c5763e8ac5eed1297ec41a07309bc3e0579ea7ffaad94195c879ae81f9a948d8d346593aca0a76deca69794082ac4dc4e5434242d41ae65a47c22b69895b2bb228bbc9ac0279905372a835dd33979de207cc0732190f509897e2060f0a2b64cd3016868147f366f7ead98e7af5354d1d90096e5083be0eb70145b42cda5ef7e047119ad77fb8512e8677f2569c17940b0e2209e1f51f458ad0a30dd4ea27a1b7c5cdb3",
+    "pay_tap0_proof_896_hex": "7359bcbbb10b6d633b74942fd8cace5a9a613088cc1035f462e84454f48bfbdd15f9d585cc61b3edff51a029c47b61d5146bc8cb84e0d533293ebfb1494a461d5caac9b8eeb01e95ac642b2f31fba2761cb7cc919037259052c88421d895f862331e82be81bc8825f16af3c6c1919591dacc8c90db01f1cd10ac31320cd2920e7e2d519c0c879b7acb9f40ba08b39b977d28923361ea7a4596c10f7a88245b71f1c97dc23de2ffde4555e530e9070a08c3632b9d90f3842111d885f8d58f728be8304de8b36b51b81d700ca59cc36d64062cf13028d06f33a7e4c80d20bead29c8357eb63ccbc14fe79e96b87a726aa3f88a1383bfe6273386d8bc92b843c651cbb85274b294ef5c461601741f4f052ddb4bc3538b3596bdb14f06ef5396507874d72b0aa5cb29d0dcf94dfc0887663a56e1bb90164b90f6c899edf4353261a5abc8d1269bc80a69397aca9ff6d4eeda84bb3a6d372e99ea9a607255c09b1409380a6ecddc5fb0687ff35976cdc76ec5d694c585af00acb45f9df3424c7500cc908e9c65bbf9a2d57359bc901b92cd3de5a58f7275ed261b73e18179e990972ee1948ef3a496e7d9c91287a91d2b663a9f0406fb80412e415b68ca028b689cbd7ed56917613e6760e6394881faa2ef21f1f8fc22167ce4d0761932c29675a49749b2b5a18ee6699e41a8192d9b00af26380765feaa0bef80f8e9349d801d97474ef5b69338ea164aa90ad10823aa0f729aa8b113e94e83bfdf2148eac29dd0f3a896eabe8da2396f618a388d9d862bdf5c3e1b163f96e8eb5ecb298471714399c8e2fedbf5431bc24a38737f91b6929f815b0b09d89589ff3710eabf5ef6dd9808b2d58f5452b26e12ef354d5cb6657befc850da98d99a91145b9f89907d343232ecf731c1c7b537adc44d3de0a9b82afb22e9920f55b09f10d5f05e9d0cc47f2b4529a05838a8fae19dd2d4ee547ff1cf5a132c8ed5580804d7eff78e0a8fd21d357cf6a2e7302355d85a79d5b701ceef63c4b287e5f865b7222d55610af4d13f508ab44a9c639737dc8f7a1a55f5339a912acce9ab4f76c66a1d44a97b1bbf51b96a6029a753ad334402fec2f4c2b47cafca9db74b6c3531de6aceae6a380f9e3ab8c39a86ea9f86273a1c38cebaa02dcd03f0f59829fbae8cbb5d9ebb861a0b8088a2aafaf0decfb803cf0ee6a3b28402ec1886ea51dc5bfced36c71600ede04a4faacd5de22bdb599d008696f4c84c398a56096505ee11fadc96b7413b88",
     "reclaim_dest": "6k78AbasGMFFrhG95Pj6jQbqkVt7FQMhVgemxJovWKR6",
-    "reclaim_sig_576_hex": "2eb222cd978eaaf7a36c2b3b81504860266ebffb5fa3b2873957f0fef0cb09698f1604a7e383921409118291298e2ef9daefaf54bf744bf71e5b735c0ee507e1611750215af6715b02c97130fd29ee7a4f6cbe24ed47ec4e74bd9d4fb2b469e4ca6310f097d9888d2e6ac8b7d9b95760fc31d7b4d74fc8dc75a750df1c6677d2c83e65311c428ca8fcd45ff49c5acd7cc179b3ac35805d7d6c97f8cc99f9633d3d829985f4ab6cd66ee9d19b581aa8ea4f20b70efbab6c1597eccb593a6bf4b4959ff9f9c3aea7449bf9558f7026e866de387d274d777beccb28adfb15fdb0bf3fbff67300670637f80168de64ce7d6fc680b17598118f7586fc7c150cb4bbfdee65ef79ff49889e24b7ce078eaf502565422dbe2c2334f26184e18e2d232bab8ab6787bf6eaaa897e4dae08969452ecdbb71500388162fcaf49989c88a29613f3735a0dd707be7cb35aa1b0a45b91d504e7f9f356ea8536634338c284701f81878646a8c8efcec6c9f1d4714e8df50da336c044ed37e92c97b6615253527ead483414adc0c75af6a9a5137e13a0fd73be6afc3992ac743a2cbc04e03f645b09b144a4af092690b1f175bc36fccec61bb35fb4c060d0eb9588cf8a797c02a1ae86cd969b8f6aa4995b62d8f8ef77dba3f42a4a039e3043f100c4eca8642586259508812c17d9b5280b3eaf78b4d52ca0b8ea470b4f63641121f731ac9f345a443fe6af4423b75716df6b31aff2ee91c01a58fd378dc73b146be111a7e8faf12ae2440612e95b47a3856a05afe4281f25b7b81677ce1ef777eedd307871e4fc50",
-    "recovery_root_hex": "a0b209d3365337df7a0f3c0dad8c97332e0f567f68b6a8bd7b114d280ca36e76",
+    "reclaim_sig_576_hex": "c7904ef915e5afc6be9b5dd987326c687b900ca1f0c0a35d1f8c784483908c735976de51ad8784c051f7487979700d8d2d2bc791a8a1ddd4a986a09b9dd169ff27fc099ad5c4d34a4a1ddedb30e2caacd4087a0a4be6d42b8298065b116983a22e9dd9b403a5bbef5cb8e9065360b7f9ea665d10013a8e04ea53e151e2c23ff060fcd1d5e17f44971d158198d488dc8552de5646cff9789febe9aee961622476150f1b8cb9b9cbcf20f9514fb46cd75364fb09cbb7fba42be12991bbf55f8e29e770aa8cbba05309f6812e52f07ff969d17ecda8f8cb43f8ced7607589df0801000a715adfe9ed65844fd76e9672f617756f1323d88d581d11c6bca414ae11ebb4fa3162da7f62c9773ec9d2d37f17351fe2a21b5eab7b3e6e9d300e4164dfbbe7a51913ebe3f9d35e8403b323791c475d5fb24dbfeb681e717086ca1ae30d0b9342c4d461512ebac5dfede0580a6a465ef7585ceb04af062df5d8a6cd840de5b229c5e440320577bcd3fbc98cbe0328aeb83927d39f66345fbd98a8a2e11b5e8e3c60c354dc7ec313d17d89eb3b6036ab393db51dfe07666d79acc8739f686abbd2809b0fe8992ea05a056e772918aeb9e2ce27ed91ff24f9483ffec90609c6384991a27f2c0bb876a26bc1e811bf00fc63d56fc80bb4cc7ca7182ec38a8910726f9ad059583088e77b4939e011b2c8d9e67ddd444babd980f9c52a535aa90fd7d93168651b8a6fcfb8bfc935969d73dee86603f89de7b84d233330c93811ba4c4d18eb3de7d63fe34775ccae3895399f5fa3f8ba130bbe501f7d5a9e641401",
+    "recovery_root_hex": "181dc31c814a58b848e45792bb3242951d322243aaa32fce2b5202187577ea36",
     "router_prog": "93MB2qRDNVLxbmmPuYpLdAqn3u2x9ZhaVZK5wELHueP8",
-    "swap_tap1_proof_896_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0ea699c131a31a3a226ab41bbce04ece6378ed9ab8052eee8e717488213a81931b073b2c89be3d093e77a458994be4df1f7a23dc761f83a0c5ed743b6ef79923c377fffb65320c7a5ab782b0a1201f6f75dceb1868a57f3f07bea300138739cbe8b160a16c9337ad2a477cf89be06947bc78c8e130f64b0d49fe8a58dc1e9554a5f02b3ba459753f69e67a706c9b6e7c4bae9a1b9abe2206dcb9fb9118743ff5fb400036dd3b06643c2ae3449ac56595a0e65d09a71984f5d3ec517413efda6a0af5806fdb75c30cdae4cd094fd3a3bfe2f25e723baade69f9a817d9ed8d1f25a3528473a684bc0c17591933350d456abca981bd323e144c3da8dbceb4693f1b3dc75a070f11a5d7d463b1895b33c6637c4d2303d3854d5497a97df7d33c5221dab21d03bdf89a4404defb3a9273deb66fa820125b81a917d6e7a9677949bf3c35c03538caa128a34f60eaa2fdf0fcf9c58f8c3f2f3d73a731a55a7bb3e58bf21b27325c8b15bf198b0681257da1ae5b5fffecc0164cea8dd8658c58bd17964caa707892438dcc18c01f4057ac974ebc50416f55248b63388f06d6b5fa81f5b69f1936537cd5130445e8c9b2fb37ce155de22b44eefceceb2a33b52104d565ccd38907dfe24ba977e2f7df7be23a60c2b8ee8c3c8af9193848352e707301dbf97655edec7dfabf77c2a91c1d967116cc35b6ab9847c78be60b74315bddf8212f334d66c483fe0cc282bc29eb029baca014e6c8adf6b717af532c8150aa0cc21d40885a282b8befd9ddbc6a02d1bbc48057e3db58714496eb0b7d7fd2d2dad1cff726c3e0aead6049bd30a3fd5b15f960023ed3d2ed4137c53196f8ebbfd0a6236e940672c9cfa89f3c3a2740bc568ca351bb0f7805c11b0926f173d245a857052977a529d023c146a50fde54681c8fe55478415aef3c41e2cf4114272f84553d3db07ee127a0ab1aa721359eb9fd30ddff4a9139cae4386b85a70fe851e764d17a3c753b2467008714607588f1c5763e8ac5eed1297ec41a07309bc3e0579ea7ffaad94195c879ae81f9a948d8d346593aca0a76deca69794082ac4dc4e5434242d41ae65a47c22b69895b2bb228bbc9ac0279905372a835dd33979de207cc0732190f509897e2060f0a2b64cd3016868147f366f7ead98e7af5354d1d90096e5083be0eb70145b42cda5ef7e047119ad77fb8512e8677f2569c17940b0e2209e1f51f458ad0a30dd4ea27a1b7c5cdb3",
-    "wots_root_hex": "882109cae1fad93ed512f52e11e75da383745d89c2e495edf06e0f1e85a70dd5"
+    "swap_tap1_proof_896_hex": "3356704214e05892d9f784d8f62fac45fcccbc404f8b838250bc2b25c813db6a7ce8d2488d60fef4029a89bd4b8759bda75d1744d4432639bea14801ad73a022b3cca0e5a3ba8af809da44304eb74a4fb9f5f00b4a5021aef8a2461bf420e1871f86f5b4fc0882dd6d257e1612325926c856129b24f5d3761072755ec314cf14dd3a6f1e8a9a84e43854129bbe73e9c521fc45f22697434855e330caba542480cf59ff1ab63d4f634c574c090dd3a9f0b2ce98f9bd9ea8e3f7246a4cf5026c870d7a88ce82818b37ed89be5486a6c6bb1b39f50cefc8bf315eed3c6adc55cf5baf9fb08945169a23f2d740e4accc3a2cb0aa4bfe15d8000c6a4c1d87cc3f5aefe0a52b4b42cff27a90f704835c83d69b52658995ea04e3f22cb7dcac2a79e107d58ce34c667fc07f8b5c83af29fca4ec075bc4958ab8ced06b7fccc908d1128319383c7295d65076dac6e5840d1b8362eb416ef1143578ea68333b2d3f0a704ae9a076f3c4338210ad786fcc2c57f1a215683a35f70edb44a71a1c06a1dc9373066752e05bb51d617f4f04024a0538a56b1c281fc34d201d94f976b38ad82d71a2ec63255d2ba59d7e2811970c37823e6f99b2a158e2de2ad6848984e93d01b2d570353ce5848056fbb6e47d5367d55e05cbc48bfe250ec6e9fdae5c960fbc063eb89405b119a840ae284b47283e5d1292a9a79c2cd31d7641391ca9e3f09b910073e7438c51bfc228a02e228d3cc63ebfe8146e9e63d9b96e030b0993929a60d8eecb77fa3aa55a6b065cd463a5016c6870eb82e29898ab49ee493d1b9cc48d14b3d2c4e7977fbb552369fdcd581808255791e571510ce5c2181f75cfea091a08b2d58f5452b26e12ef354d5cb6657befc850da98d99a91145b9f89907d343232ecf731c1c7b537adc44d3de0a9b82afb22e9920f55b09f10d5f05e9d0cc47f2b4529a05838a8fae19dd2d4ee547ff1cf5a132c8ed5580804d7eff78e0a8fd21d357cf6a2e7302355d85a79d5b701ceef63c4b287e5f865b7222d55610af4d13f508ab44a9c639737dc8f7a1a55f5339a912acce9ab4f76c66a1d44a97b1bbf51b96a6029a753ad334402fec2f4c2b47cafca9db74b6c3531de6aceae6a380f9e3ab8c39a86ea9f86273a1c38cebaa02dcd03f0f59829fbae8cbb5d9ebb861a0b8088a2aafaf0decfb803cf0ee6a3b28402ec1886ea51dc5bfced36c71600ede04a4faacd5de22bdb599d008696f4c84c398a56096505ee11fadc96b7413b88",
+    "wots_root_hex": "61b4e92ddb76c0167da097e0787bf0dad5fd06401e500ec0625a6b1242d5be4a"
   },
   "wallets": {
     "alice": {
-      "full_address": "audpq1q8wp7jgtjg3jzrkun7l8uazqkp36jeuw263shjq0gsk65w4gehr5w4ngnuv9wkr4ad078ufel8jrc4exrqd62mxth2ypc3gmdmmv8u6mjwn3vzjg0jd07zgdqnfq3kcgh3z0jqfyvr9cy4zkkckvrc2z3g0nwgzkjjgcxfq7qr9gcyagje843zvu89ygy8zna34j3qq3n65xzfr6e0zf0yz2aneefmegk059wmj8n3ur9supfluzfan4r2x9z80fr90gnv3ca2gzw8s59aae3f5hhxx59360nz42sx724sytjzv9kx2g38zxhftrtdhgd8xzk76fnzprfwr9qgtkt83cpqk749h0ya5pzjnadvx287tge35g52pj4jp4gdqa93a8jv7fx3epdfnng5qgpg9jea3kuxrzq303yvk3nguervgzecq4ccczxep2gmxn3w3gq2r8kue3duhmjtsuxt6ekc3rt5pungm9g04cnyrzjne2vz30cd6taw7zp4jpjg25248a2wa7mp35rn6vmgujpnjpyhrjd3xg83deadn98t42jj2k333s69ps6aemf9vrhs6r25mg0fzgnyr6dsagxlzkade3t8c5qvf9253r79fanrm6wwujn3nqwc66jkqsn6ee2msm6n0f4cmn4p67wwtt7aam7xzpvphgjezkkv5afg0k95frmrtpdpj65r332zzy3zv2d0qax84squj4359szrg7qvz3tcfrqkqfr4yy5v2ferzpzaf5qeppsqpxrm2nvrwx224txcrwz7sa6eqhphks5almjdk4qezpadj8gpypjgt8ychnrx3h7q280yg9q3sf77v230afsss5v272c29kncf9rvsz2kjtqxmg2zk3q4v3rhdytk9h9peavnfrhx2dd4plk8wp38vv054nchn0hj4tt63hupn68ph2zppgc5t5ty5g54jn0wgcvdksnj5tfxfhgckycsyraz4z07acy2crqswvrpqhf79tumssxhz648w0v3pkmw2nlkyaywup9pdxx0avgt4amjmj95s7gnf3l0hxqm9ew7ajsc4ju7rersk8agtj4rmsca6nxsw7wcuw7qmzmkmx0mxnqwysjs74qqdrycexxvet2ey0s5lpvfee70zvpd7qz476j2qdsxcswdxctd2m8c330vepgvce3rr4ayv3u0rfgmgkh4hspstxnr6xevuqpt2t2l6z3ga6nfxsqnr50g3qc4ec55ykq26g8ed4k8ns54awggdufcnrea44epy3jmng5txm0a63pxqfkgwt0whwgz4zg93g3vruyhnk6vw236src8kafy5hpgcss8emh40sw560z9e2zv0qh2c9srtkvz3jqc55j36q3zlaexwg8svvq7umy6rexts7jyydcve2al5xcwkmvcnm5yg6xvtgyufwzhj8f3pjyguanjmfd93rleum7ka338ef2r9809xk5d2gqu96xv6uftd8qcexe8wvz9s2fpf7vl2pdc6rpp7x2vpnsnpq34awmgwr9wm993sn5dts6cdpx2tchxd3w3t84e0gfrgj932u0c5v6mvmsd38hl2z5a9n248jz3d446suz2lgsw9xefpyhwlacezptvafy2mxf033xvxwuct2t2g3fxzx0khkn7p5ytf9kzmywj2370zmpejr9qak3flpgs7pjwctd7tznk7yfkazs9ztefg869wt86nn6w3p2rwldxuvugtmdu40w69pu8yvcejpvr53lvylwz4442jyjtw9zjexy3v7u6wp5emfmgdjz6wekvhecy9ec9q4ka55fxdgrerqn8cheftwkdvpwjyc8uq88pvtxzgpxyvu9s6xfscq704gja25t66zkeh34xysdsalq5llqt2kjmzxx5a2p4saa7m92awrldemu8sdm207qv2alu7yvw3xf4u2hsgqqj9fplxz07kpc7u2qkmk5qezp50l4xk9qekv8td66aq9uslvd",
-      "fvk_bech32": "audfvk1q8wp7jgtjg3jzrkun7l8uazqkp36jeuw263shjq0gsk65w4gehr509pawdrxwmeky0fnh3s7s9tqx4fp50hyesdq9vetl4ymfm89qwmq4gvwlqgd69rex5jszk3snwkuqz2pvh0jleg875at2rkf3l0z695j6fxufced4n6x0mx6w4vmequha94ruflc7pq2cg33h4qdfakttmw7rzfj3mnkhuuueusmfxrfplgdqt8a8fs0kzczwjg702k7h3kjp740wkyktx8urue059dtvqrev9pmc2duy7cuezvs69gqgrypcn5rcxlj56h",
-      "ivk_bech32": "audivk1q8wp7jgtjg3jzrkun7l8uazqkp36jeuw263shjq0gsk65w4gehr5wtfym38r9kk0gelvmf64n0yrjl5k5038lrcyptpzxx75p48ked0dmcvfx28ww6lnnn8jrdycdy8ap5pvl5axp7ctqf6frea2m67x6g864a6cjevcls0n97s44dsq09s580pfhsnmrnyfjrg4qpqvs8zws0qlg44gp",
-      "kem_id_hex": "2d60401df07dccda06efd6b6e3387a91d4e2af69e0dc1a56e0a2d91e8f5c53d2",
+      "full_address": "audpq1qtwp7jgtjg3jzrkun7l8uazqkp36jeuw263shjq0gsk65w4gehr5w4ngnuv9wkr4ad078ufel8jrc4exrqd62mxth2ypc3gmdmmv8u6mjwn3vzjg0jd07zgdqnfq3kcgh3z0jqfyvr9cy4zkkckvrc2z3g0nwgzkjjgcxfq7qr9gcyagje843zvu89ygy8zna34j3qq3n65xzfr6e0zf0yz2aneefmegk059wmj8n3ur9supfluzfan4r2x9z80fr90gnv3ca2gzw8s59aae3f5hhxx59360nz42sx724sytjzv9kx2g38zxhftrtdhgd8xzk76fnzprfwr9qgtkt83cpqk749h0ya5pzjnadvx287tge35g52pj4jp4gdqa93a8jv7fx3epdfnng5qgpg9jea3kuxrzq303yvk3nguervgzecq4ccczxep2gmxn3w3gq2r8kue3duhmjtsuxt6ekc3rt5pungm9g04cnyrzjne2vz30cd6taw7zp4jpjg25248a2wa7mp35rn6vmgujpnjpyhrjd3xg83deadn98t42jj2k333s69ps6aemf9vrhs6r25mg0fzgnyr6dsagxlzkade3t8c5qvf9253r79fanrm6wwujn3nqwc66jkqsn6ee2msm6n0f4cmn4p67wwtt7aam7xzpvphgjezkkv5afg0k95frmrtpdpj65r332zzy3zv2d0qax84squj4359szrg7qvz3tcfrqkqfr4yy5v2ferzpzaf5qeppsqpxrm2nvrwx224txcrwz7sa6eqhphks5almjdk4qezpadj8gpypjgt8ychnrx3h7q280yg9q3sf77v230afsss5v272c29kncf9rvsz2kjtqxmg2zk3q4v3rhdytk9h9peavnfrhx2dd4plk8wp38vv054nchn0hj4tt63hupn68ph2zppgc5t5ty5g54jn0wgcvdksnj5tfxfhgckycsyraz4z07acy2crqswvrpqhf79tumssxhz648w0v3pkmw2nlkyaywup9pdxx0avgt4amjmj95s7gnf3l0hxqm9ew7ajsc4ju7rersk8agtj4rmsca6nxsw7wcuw7qmzmkmx0mxnqwysjs74qqdrycexxvet2ey0s5lpvfee70zvpd7qz476j2qdsxcswdxctd2m8c330vepgvce3rr4ayv3u0rfgmgkh4hspstxnr6xevuqpt2t2l6z3ga6nfxsqnr50g3qc4ec55ykq26g8ed4k8ns54awggdufcnrea44epy3jmng5txm0a63pxqfkgwt0whwgz4zg93g3vruyhnk6vw236src8kafy5hpgcss8emh40sw560z9e2zv0qh2c9srtkvz3jqc55j36q3zlaexwg8svvq7umy6rexts7jyydcve2al5xcwkmvcnm5yg6xvtgyufwzhj8f3pjyguanjmfd93rleum7ka338ef2r9809xk5d2gqu96xv6uftd8qcexe8wvz9s2fpf7vl2pdc6rpp7x2vpnsnpq34awmgwr9wm993sn5dts6cdpx2tchxd3w3t84e0gfrgj932u0c5v6mvmsd38hl2z5a9n248jz3d446suz2lgsw9xefpyhwlacezptvafy2mxf033xvxwuct2t2g3fxzx0khkn7p5ytf9kzmywj2370zmpejr9qak3flpgs7pjwctd7tznk7yfkazs9ztefg869wt86nn6w3p2rwldxuvugtmdu40w69pu8yvcejpvr53lvylwz4442jyjtw9zjexy3v7u6wp5emfmgdjz6wekvhecy9ec9q4ka55fxdgrerqn8cheftwkdvpwjyc8uq88pvtxzgpxyvu9s6xfscq704gja25t66zkeh34xysdsalq5llqt2kjmzxx5a2p4saa7m92awrldemu8sdm207qv2alu7yvw3xf4u2hsgqqj9fplxz07kpc7u2qkmk5qezp50l4xk9qekv8td66aqn2a3y4",
+      "fvk_bech32": "audfvk1qtwp7jgtjg3jzrkun7l8uazqkp36jeuw263shjq0gsk65w4gehr509pawdrxwmeky0fnh3s7s9tqx4fp50hyesdq9vetl4ymfm89qwmq4gvwlqgd69rex5jszk3snwkuqz2pvh0jleg875at2rkf3l0z695j6fxufced4n6x0mx6w4vmequha94ruflc7pq2cg33h4qdfakttmw7rzfj3mnkhuuueusmfxrfplgdqt8a8fs0kzczwjg702k7h3kjp740wkyktx8urue059dtvqrev9pmc2duy7cuezvs69gqgrypcn5recxjk4zyzz4lqrwk8hnnywcw2k7fwpkkzzufycgnp2j6rj3337r4eam4ethnuansdhwjmvxnpf2ha6mytqwqstfu67kvvmm9sa8uftfakhf30tqksg3fk6lmkx0f3emjx7thhc62yhj358x48zsnsu88qraa4n7zcrrr4t3yhm6f93fu6atv9u4la476qutwja72gv68t343nye9u5hy8l03587fn0an22zrcqjsct7xx2avu8z99pf4kpw8nnslsu6xcuzxvu9a5v5sswlvug9s0fxa9c697ns8qe80lupaxmfqyznevmuufdagpl73xwdw6fdtdhv7ktayswxqs0k0xalcyg7kdac9pyj2upg092pncu6r7uw3ez8j32e3nzxcrcf6eajn2nxsx777slzgzu53aznlxpvjn37qmakay5vntzwuq5gp05u4flfud3xxc3zxg9k0fdfdvk4tera2m45a5pdqk9g9lar2kwwa7m94wyr3xh48fg58y7s735x9adl540gc0vmkvegtxhy25qma0utz4n2wgc5edmdj3sv8actyt2xs0aqxwuj68m6ykku8q7zmguaf33e0zmka6c5tzl96ganzw53ghhrzsepfnj3zdydlazl5r643nfgvk0eerye5fxklmddalxqrpugjh48p0uq2ht0ydhyldsj4h4wqyvp3hwpm72n94alsqyefpkm2w6z5xmgum8hjeszq9vtc0gvyt2cwhsafv76xdu4vw4c4xpwvsvdhl7sf9jdct4r6fstnc5jlv9fuj0pfwzmnwt4uquyn39f7n6gq28vak9p729vqrl398lncgyewt3fz0q2x6qnj3nuykk3as43uvn8kakp04wrlp49vlzcmxsssmdtcj858m8eegr3l6f58xyys6z2n3da3gfa4huz0tm9s0nfemrm9zlctygj3dnzqcqyt527542aqttxj05ell7a3xy98cf78wu5z9spu7lj78e5wu4g7scppw4jgg2gdr94hyrmc6gcnns0c5vlapn6t4dx22v5z7c2uzux92ww0lnsm56xy6clwn5lhue6yvhg5skgu0wgxwys4ft4vgkevc6hjjlrwfqv4weafkuq30e8mwqwzufl3h4tcw3yydfda7kzs86reyvghsyn8gqmvyektv2zysh4p3mltqvrt29du8z2pljzt0j5nnd2qfk2dg69c3c3du59nspdr4xhspgtr0s0jrqpur4e0uzmt3hxxv8udq26e7dqztt572fa58tne64cw75r422kzufwpr856344c482sls9ught077vzk6jaszeaglw4ky34zv5u2ladjwvh6878vntdp5qm2cjq32smdh8pyn9klfe8j0f5dqd0t0z23m9q664ptzppqfhxjgvtcvk2payd6cxzqktyhl4eyej4le5f9snzcfxpx3wp0qy3dh8wy6varxq8hujmvptdk5jfq778uwclxhjucdkcuw92keel8agrecx4dym6up3uvpcxkdmtpy4u9s3v0ds2qnfaz0pd28wahvaq8tfjqmk9xk9q9hz8rwfsup9n2mcvttvv62jyqkfq5w80fyskattkdlt59vej0ckenakaesjd3ysqyakzm9n7h0hp9s9ezq0cvjfupzlrcfgetpv9p6vxxztk0uvpcv6fk7mfp9usyaqpvxdekz8yl38hjkq6frwlqxkp99mvud5xpy4ufylxq5r5mnq8ddfyqarz2z4nkvh59jlhnks0wgmktgenzqcs8papdt4v7qqmwungmwc55fy9g82kmdndx2ywnp9evcyq7dkkflxcz8xh9guhf069t8njlqgn3dykzw76jt4kzv9n5uu9r4l4n7lppds360hlweywyzmv8ve30z7uc5gjp2j0ay4gmqasdtplceg3ze5qpjz2s9kr6pq5ht93p2penrdnzrp6pvwc9zpdg05mcpg09rmf8wmakf6gas0a5cnggh4y0n3hlsqma48zw5dm6dgmrq7w0v37qtq2pqhmmlrczmvpldumc260czvfe8eqa9q52svq4gpuq0nf5y4nu4sl0wxh38r7pkyhta9lwh59jeejkt7228f4s39u5ur0pfuuvk4eqqnw8pz8xt7n8uxufwedp0e2cr8t9663dmqmxyelmh6r3vkcamnxcqema332tvf99ycyx3qq0lxp45ru8nqu66d7g23g9cwv2t4mvx6sz2rrdryk5z6f8jx47f4yqv4rxa0j0h40t0v3v7kw6qgrdg9l4v0uzkfa8zt8ehastvdu5sncwczgutfwvl8p32cjgxpf6gwgmu9mapcy3u4q5vynz4g2m5pur2atxnc8slt05jwxgxveqmes2g4g6fh0q2xt0fz320s5cz3j7n3x5hmcfwwcm7jtx3s660y2pgklgnn38qn9vsxzdqnhvygrl3qdtuc374wavj7293hd58mst85tvue77zjak6cx8ggcpznuaz8zn2daxkh6s9n5288w5gd4y8qmaxtc2apxruswxx7rvh4gj9ugzzk70809n4vtze65m5283hrs0jm94qy5asgyr4v5pzewr9d0fjr9cx6hw3dczlrkrz9wj8vjs94zg4c8lljdk8cz66mtsa76ysjvyqqc8ncr8ytqkrhhlavfgt30wr0tv73l8ng67gr64ap2twtdqag7uqgxk53w2w99gz7fuqxcch7msff2qapj7rxhkf05krlwp7cr9k5he48vaa5d5lpt4f47l376ke8a82mt0t50a2kfdpevhxrw3y0wdmtrv0cxvehrynzlgpwzkgtdu59frrl0yhldsluujjfkyehw9ny6er8u3hzgjxwsfp3q502w3um8q86m5ue8ae7khfpvxh9k96tpwfc6f64l6a27pqh85jdw608f3ay76u5w4n9tq3gmnvlgqvxp8j44sgqelzhk7880c2svuxhxmx0a0mnmrs3ll3jp3xkaur6fpfyy6t7pmrxhnn3m0z6y3zzdm4uq7kujm2p2pt3eepsl6np23f7dx9pt4fnrm36fefdf6cp03x4zpv5yjpunn44safpy2akyuvkf5gufrpc2u6quun9afl6zgp74xukg2crszvcpcvc4pnddhjru6x60rhdlq7mae37yrvqnpwp9erzxwtvtr833hvmvs7pnhddfgy6ahjesszew0hd80t43y7mj8g79szxsxmvjga2q8qjguteg5lkxrq29u75d0t0c6we03u6tka0at3npf7nkf9ggmlm50xxpf2fm23xe4ktpznx398admwjhfr7k7esw0q6wwpqwetmtz7ejdhslvav5pcq6qarfx7grxmmkln7hzhqsgdat84mnkfz6jype3q6zg3tkkefvcmg60470sq3g5l3vz6jz2l6p6y2efag85gfene028unp982ydje3m0yaj9yjq9s2tgtuwqwwu5gkrkw93nu5jv8uxs7hhm5v2qjh0m0rl26kgadv423tsa6dhacsv8ngexu5ypccs099p9qddql8ycpy5cxu3sl3694cl0a7d900ahklnecx8qnq62ehgr23knl3mw9444ddm4yt36ktz2etvhgymf8qvh3hnw2q9n5jxgtqyv55kk05dp5mervmf9xjpatd0unkkslcr9stxcq5ax0wkc4a7rvl6quthecc95qcfdlupewtr2pehs9lmg9lj70mjpg4wuvvu6xx80mahjzdkzjyvyzgsjqkarv0pf09a540962s0u4qdghd34q2tg9886x4v3vvgc3fsyedyq6s3fwha3sujgc7kfje48w35g9vgv4y64cxystpe2wladv95z0cnjae2u6ug9r9yjw7f6zvpp6dw9d03z3kjauxda9a6gwg66p3sypcpkujf5xtmmrgqmaeeqtprzt9t2qnhlwrslgfwgqp24c73zxtrv0sd5vyyrfcr9xjf2cdgu7jsvvyh5mfhmqcac75jzuy0eujelymdcknq5rwxe6qpurssxhxn6ky44ycrcz58aq6er6yxac7aqqugsj65jn2rchkxtpf5n93tdsq4tlwam3vd772m6ddsnd3380v4v40sde0smhxt499xcr8z5s9kmefu47d8fvgt4hg86cyu3952x2kyl4kr66pd7mrg7muf4spc4fu8wjdvxhsmvy0fene2nqelhqv5ygs63q3wdp552guu553gst2mepkzyc96552guxwdwve77y4h4ul87a2yry2yyx36u68vu8vdglkz5kfk5eaklx3juvlxv2scclkrkrdpez8cjm08c3ex45pynku0cmac004ts3txmaws5q07zmd04ea66l8cesthp7vq6h7dsk2wuklz5gxp0s8kx3mwlx70emmep9uj2l3d3s7l5k835pm783zhulj0ytaz8dnsaqzp2uwev7dlftef97jlxx90xxl3rgdzmyhrf3emahdwt7euxfp8tmj3ve9yjaa9t0n97nz7t8rekvnenk8k6m6uqszqshuakj58mnyx55thr9v3j635gffvwf7x3vt7zns2a0zajq7j933t3dkmshar29tg7zg8s0xfqexa488cwgtqdv4szghdnhd3k9g8u8refkcem3nf0s0q6wwt8dkqzc76z4n3gk8243x65epnedeyezpk62r55vskr8k66n0sk2t2clzjn2y3q765c7kyh45hlpn8d6zmcugcqpsm6de9w48nysacj9r44ltgwlrk3wry0kyk7mrpmk270sv0qym2cgq40hc64klfmu0tfsfj0ujc534qkhh0cqktjrtkum8xl3mpn5rp7ss9ecjxyle696s5av0d5fcjtv6rf3tf3g384tp60dugwsm2sejfvmg75mhmacu54s6hdqmlyauuk804kl3gkv4jh93f92k5gyccluy67fmlfz5fe7mkpaazss6m5sjjuumk4qacugxhltvqt79tkqc99me59j0xd06zjp7ga70vsehtjs38j57vhrcegmudtk3pxuwqzx83c389sqqng9y3m45rv380v377yckjshw44my607g0725rfttr96fchnyau0a8f648fzd79t3n2lev53s432us8r23tj6clawpg7rxmw7c3pa4ydrr8t9cf267e6lqjethwp78ukgqn6uugfm89vj4lv8pfrdy20ppwdqpml3rm0m7nale9gkn4dkwykkam7evwknsctmg9epaqz0wzanflt7sf37v7q4uspca3n0fpln9uz5ugp2uzlwxa2hvt2kq8mnsv3m26daq77r8r9yaxcpnrhxuhthqr3tdsnqhl6gf5ls7va4hv05g6yecfve80wdhxphfzz3f8kwrf37u850g7367f38z9g8q4y62nxcszvl0qmusyrcxylyscgjqxwch5zwwntkhjzvu6n3qzj33xk8tt5shylj53x6mtemqcwau5aueg70aqpygnf379mpdckdvdvzpv46g22330pel3dy67nxxppc0x7wvkza73szr797eh35t0eq832zd9ywjd9zm4gw8xlhuf74uw9rxcfk7q2wg44smr0lqcx83xyexjcdftx9e6fgrakx5v7xp59h2v9nqhuq3ah335hxhumutqlwzcs5vuztv9gpsj23y2l680r9drawf6vj4jvn0ww9lzkarzxpg2hu5zr0h6gagexzr6zn0446629qq437p8hdzg0tcehwlkt7p54pe579jxev6v749xwl5uagysmtnyana7dcm5yytevt872hhwykl2dp8tuy4l2mzzurwwhd5f54605k9q42gdf9hs2zjacps2rjcfpu35vx69w4u2nxhzgejg0a98yvjkysggh09lgknxg0hf7uwv6upluzjzh77lchw0h5tvu98fahzvap78a7crxjm8etzqza4cvp2yur2pzjt5vkyyntcghqjnqdjsw3ym0zn28tx7mq9jluachd6u226jjg744gf2fh7km9tw2k8jss5uggnygp30cnm0y4w59x4ttcd5n5sak3nngh7x48hdwe5tppzyuwqq6x3uyge4j9s8gzf4dz0galgcgw0er5xel379gf3e8w4yuep9fqhw9hpnqek23qvq47j8za2v035knc7lr9fze5tv56k6skdx3789h9u2jxpd20x09wxe3f9vvs4djsd53sppumuuweenstmvuqnzhtymm7hx532c5v686n9cxn2m8xvdvargtt0m67e0mm925x2c60ltkg8ammxjupaawgsp5s6rh70hyamln68v2yjal4mg7wc7vjxkap334gkckzhhj3vucwdhtrdjs397fvawrpnd6sfs3c7qpt4lwygmq0wrpuhd9ck4vz92uqhhw4rme53nzhwva53nexl93cw44uc5e6eqxapxdjjwpp832as0657curq28c3wq43n6xzj2d2wwt4pcw7qd26tedd68udgfgchzskt30udz3h07a4m66x95vvycdmxffjlegccet08e7zq9r5fgeyuhn5asjcvx0z5e49362p7h9jwxw0z4tygsemtvlvm7jauwymrx40exxn9550y8u3zmty83nrg0uxcxgghye03h0ultcd6k5ghzt5cpj8w0qc066g4m9rx2vanz6mt070e0maxh68vyk5wphdhsy3x8st6tt9gucf7t75cu2ke4ut4r7xsggnsllv2sxx39fzcrzvpn7fv22m06v00u4h4kkppkh62rumqyujkq3npf7ygjvvvhv467g5fknqnlle66xcw0j6u7vgdjqdea2mx5a7vudrnkw2ces9pvglcy2sgut4rpsvlgk4fd73v83cgqehdplx2nlktnnmxwv7tt3xz2vpxzjz0rprzlj80xxy7j5eqtaqkgyhgdlxnjfxw5uu9mq4luaqderk93d8ajmcsdwr9ramgmznl4mmqehq2t44uystlg2vwm7ush423w7xeq2lxccn088vhjawxz94kftux4hvndhl6tgc24mjms0r8nxm9ww28l7974g74tyaeyrde2my3ptcwwmgfenz0wha7q6q3wsmumk9tkhgqkdjq29xt0krml6h9689ehaszjxrp257zncwa4mus20q2uxjqup7n2pay8fdx962z83lry2kddtyk53fdery5jc4gpm9l0t5ljm5gr78hjk2hcl0ceusxdf3cedf0szn2hjrjpp5msdq7lsnkrj7j5fyqqv05l4424nxsul4kt3g3rxp0jgd6vvxjapsft3u7shjcjw47wn5as8xd6fwz3ljan8scwd4akrmh6arnz27p2484au3pvzkkyhfuxzrdq58lk2vau0rfavnspt3vyq0vjfhpw9fgmupgz3mctj3u0vkhd40r4zqf6c8lt4885z5h2mjgthffa5zsyc0fku4sh99f0yd8smwgm3y9va9k6pxj4zjnhdglwu3h9zalqzc4m3ggvmynka9ytjm0rauhqk20q6wr8vpkkhlrpg6nul4u6njftxtghpm4ddutx8d8glveq7fx6jzu4xpazvxkzf3tnsthahgla7qnc7zk5kdjw5dhqskdhjqr96tm4zxw5n0hcyagerusltcrahpr6u590mqapxsecfyuz24wf6y3rre5s5zlttapcu3p393kazarr936fevz3ef37glgvhgpdnhg6hdzgynhv0p6p9w7k4lpgn6jm4wth2664y67pgzv4kyyeyqztxdqvfzez5s8zklrakw05a5v6wjagedzypg2g3hhrx4jadge8s4fqe4jh80a3na3gfj6n5huy5qx0zz6d6f0vpxdtjsaggrfkf3qwjm3909zru45x3t777mz84q2gn2tyjzdxvhah2j7g92zgpvjtszz7kmjvl8dd8sxqnrw8p9c8zlzq48ppts0amskagjf5dsj08dy0r422ukxuu47l8vcvu4jyfeelhegzzy0hzwnx738cd8luvav5kwn2jus0g5j5quyahdnxzxjjy7cl7psegxf4pl9j8xkd5xxyc50p4r864j08sqkczt408kjqzdmudnx284avykcrrs6ef85fn836t0ydfhg2f8e0x34x75z9mzy6zdchphuuqydam0vdhfjhazfu9xec8nxpaj4luvx8cwreragxaxzkrh20np9safjzf673az9fnjffpmcfpvklnk89jfgxu0clya4mdh3swtv6z3cx4d9cx9fm2sp8fj7mnwfe2p790jzasvppj0dgzxs5fqekywjplsmzpa47yy56smd76mnqrjkc2eqsym50wrz804dcm26rrxxkju3qn03060cec9n9m9rdg34839wzerk8ksw6prl526spq5pt2gw0pk02e6ksru63vzr22qttdfnp0kp4rm53y8r83as28k46qv53j57rgc97vn8v883h0vm8vmyt7nyq35t5nydp3yg6eddh3l5fv8huqknc4k22hdx2ylmkufupak0lusmvv5c8j5l9tex2y63addsntlnazwensp0exxtt6vqytdw6ul5r8pu5u20dhp7cy45mvu4awnsql0vxygckwv0twy58rhd9w2fvlmpru88ngyyuaaswkxdsy3rk7uc88zk0nwzad3p0550mytgdm7dcd92pls46mmu9s5ws7egafguurd0p0j947mt07kflzufk3mq3uzz9utya8hne85f5fcyuj3utpp9zz92reds0q7cgq90j3g8mw7x3s2mthj8pa4mn56s7vjj0aaz8qg3x2uwre2ypa5ngn8x3pjx2ahexp6uze4ghp024c3pztfwt2ut3tu84sdtqy4krxgn7pwzrczq6sj6400fgfj57jzel7g3mmpu9zd3uap3umennghrkjv60eeyn0f2jg3ptwxlk64l0lw8dapxup27nac57ecan6eef82eej7dkmhyt7ym59fjxcrt4vu7hecdt49awcgjjdnyecakewhmpen8xfu7nczt6s2pjplut5v07m2q82med2uuq67y7ppaf9rsgh8n373eugxdl5fzthcuw07tg8pfj3f6snaauna48xa0pal4e34nj0fvj70pg8wuxphvuncn0a7rjscqkys7zgdu7825u63m35y7rk46m3q760zpn3p8g6mgel6vj4efzdajteua8ve7ws5pq3gmy7qhw9023a5s87ysv4rntmsmy0qu4hjtutsjwypadap74pvcz4c9f70wnuu3tkrpt8y46hhq0c8wjjuk54jynvxnjvz3gpq5ry59hhj04pktddq89z6lmc5v8c8hdzar2tjz7vqc437ljaz4y997l82g9a8ypx49hsjf8qme3l9apd9kv4sxk2rya06t6smt3wn9mpt8y66ewukuzd8alr0uwl3md2mx98f29lh3769w0g9e6t2p5m7mclg5akdwwgj8ymav9vcjhvlhl7ml28jxevd6uecsteerpwwkt44qaa3u2qj9ccw92dlxddtduckjyrku4jgx7kd0nyv2glm55e4w9s08c0z692rtgnqzgurl5ye4c0f98m06zqky69vrgvkazuugnnqs67tqf5aqqx5r08u26pju5yce4tv6cddt4hjmhy3mptc2dksfueg9mur7r40htj7ras8thtz45kf88wnnurh3c0jy5n0fzpp5rfu6wn0gx2zd3ukwfynyg8a2uu9lmfzyqvx0rt4xn7pt0pt7wsrtwamt8uhfa22kqvqqryzc7sn0up06rntnl4qkg7hus5s5vqv9e33qqd4yztfs5cpu7p8ryv4maagqkcyejzvmmmfctarjzpwwhngz5efdq2k6vr8rha9s9ufx30cc8w7vr5jrl3ahy982lwd8v9taj3tr86thl483jkc4mmg4945enxn4xdpf9zthreq5vxfzahalfwc32gt9llsnw0547semye67yackrrcjaeja6n6cymkha8gcurswrlgzywsq2x6k8k7f050k228lxvsnu43axn7dxgzh8ehhvgk09fm888xkslm6dcq794z0ucv0t34gwdvd6drq8uua2t5cj94yvurqehwaym3p06rc7cqna3wns5uz8uhk3h5srrqwvfeew7d89wqszjrte2500usqz9t60m7vhw6qhyfg7t24u5xf4y8pa0z60xa4hdjptpgatu860rlnwpz6g9240pq55fx643ghsgtwqrvd4fn9520yzdj2csaqtwtg2a55ylxx9lsc0mnlq8xqqtydu2nwtqhyh0ycl8dx8ehku74k77sleca45lc9x5nxxafutnvqu3dxgs2cl5zcl0hh4k7j5832u4daf03h8yvfd0q3rdhlcchxawywldrds6n7yk70s9hqjqmku40strw0qe2zad0m5mxsz774pt3w0cpjc4sv0rrppmfxhcnz2c93lrepj25qzkdrzdt7h3g6a7qccyy47rd4f568anawmf8wdzz0f6mgmkn5uva9qa6adh3x8vpzzw7c47gxcan4mlt52ddjrkw2vjvl25lregweyx7ldzrdh3fn6tgxam04xjk8jpn2q7n88j7c3p396c7snjh2tmsqpmx0j96acshq5g4drkt76tevlw65mklrslmdd0p9qgzy5dtavhgg5xv89hf5aghn73wutrv30zxd6n8la3w6dwv2etzcshwhcf30dhwlafkcnwulfzxdvjgplczrn6950z3vc8qrp02tprzrdtung2zhxnhj7pf57s0stpey0yukkadwqzypdmvwrg3d49jr4w5hr9vnvuunnwklkgsrgen29jy8ecf7cwsxqjpxxktqntc4aahv9umdfapjtwe7gws40dqhfcrzu5253gjejr3jflg0d6hu0z7f98cgkeeyu0p36jlqp38frpm6zndk0fgrwmhnx84l7ykzndt5rkrpcd6n4gtnk65pxcpft8mfxxyrjl0dj2sex7vxgt7xh80kgfejzk6rksaarv2ekcwg9mn4njdrnmwd3sx72sv09ekd2mpfknzljqn4sp85ygkxq4q7eqxscss58cwzutpraqqngqgqzuwqq2qs0s2kg2mqql5qnwqwvq89cqfyqc6zs8qscs6wcryuqvgpckqzksgw36qqqxzqtsq9zqz3sqxc9quqzm649pmm5r7rf0t6y50qnk89f025qfkr5tdxezfd8ttzkurvxpd8aexyhzv293vgglg6ldajwrl222dzxqfelh54n53ccfkrm9ht9667tcfwm30ctqufpzjk0mcqgyz7xk9w9pjydxhyfqvnp72frzmgu5xc0chgzdapr4n0hmkpznm6946twe3fe03x6eggr7hpw3ker7hjzqpkjpkk375t9r8pqnxfhcd32t4krhqe0xksgfenr2fphf9pntjcnunp6resymjg02x6pnn899la5pzj0yesdsjuf69rkqnka30m6d9mx7f9ume7sqef07f9sn32sg26v6sll2tekzzejaeyr07x4dgxkv5uflsp6dnzy5d49nv9vd8rsnw7hk5ahm0xr4t3xe0qz6frvqn5mf66ej48u4fq27w636sc0q9ma3cx7plpzg4pu58usp77fcqdfvs60px32pg7jwlnf5aan4zds8fahw38nna4kufjm00wfr4uxsevar78pu3wmtwa8u9q7fern7emaa3780vryzell02s9vyac5njq5kumguqqd2dx7cxt8pdtyjxmxmm5dm7k7q5cvjax8fvwjsz8n0xeqaxk53twk3a3uerfzmpfdzwa99mqxadmwhxjkayun6nvm36z44kagc77p20ye9fat9tsaght27y8k99ljve457n5cxwaeml6xknayhgjflqdna4n8as4yqf4mvvzermy9gjwgyc2ddyvmlnfj0g7qr67sftcjnkgjnfkwgzn3adjandhfnnfrlah95mh4pt364md2fjntpp84czp3ha9s77ry0792q0vq894wgngfhzneyqze6v453l80g5w97zysgwv4rgwp26y22rj82a4z5sv3fmh8fhkge6z654xvw0dpgwsuvanpyjp0zmsavc8kaa39g6jwpvcug0enalu0w2q5l3a3npvja04d2jfs0dupfsk6p9e6zwc6pvm9wyjt0xwr5g6ez6sd6ulcfwgmcxfsfegqha7jg37vvwupxs6qwd9maleln5dw7zfwjgflqkye2ryl2k5s4kchenkky0lsjre39g6slkjpgdu0vdajapaq6dvqth86py9jrqxlzh2ct3g3gpzxwsejgxyn39unyzcxtv5y4tv0znzdywqwc0374c959hvzpfh0e6l9wevx4vszdhvpdqveqrj8wzly3550h50urwh9kl59t0ykfjvewpchy7yx0n3radznkfyhvyamm2pmxrhu9d2cf3wzzaupa06pl698tkhs4xqvh4j6gsujvt95meln0v8ymptefn5nz6mrc6urzrupjzazu2fdsq7atqzfn8gh9s5mydtzd7v2qgf962x6dd4x0k0cx8v3k4k4qnm2nzy0g463at3egm84ytplmmpu88m07663karlzklgwf3fuc4sfs30petyjxtklzt5ja8sfnms43vsdn5g42pcc6zvswa5mu892k3akuy3dqllqgy978ndxdryy9ntsrr869d6aucy6ndzld69lvkaa7qsneperzk7nf54pq5m94zd5w4spmx8j6fyuzmla74hylawrkkye9227kj9jdcpm0clhy3wjy47jnwwzzv3n7p6ak6p5z7xqvt7w8lktfuhvltr90n3khqjpy4df9rg68r9gn30j8wppvfws3w68q7s00n6alt7kg6hfezegjyd3fkvzw0e8qy4slz489c8mtgupmphrxfevw8gplkstushq3n7hwa4lykhfwhq9ueecrefw06wxv99vg7prvtv2ekwn0s5rr3w9nw9sfw4yyevy7ayqme7g6m7l6j2fp909fv9r699k7dnhayxuam3e6k5n6zgg3za7l0ve55q86em227t9a67napgl0e0hx6qntygqemch2vl2spwrnw8w9q7h844shnkqgldl6unwsphqu0c7z0l50fs6m46l8lpcfqk627h2nce0w7d3wxlyl9a8ufjmelldvlxdjy5f0830lrdczscjn2nzwtekrm083ve32jdm3xpq70ljhyvg2zcltsgr723qpwxuyczpwmtn5jjukwtc5nceqs8fdqkeyqv3606xwqjj6sq4h9s7dfrwlp2tr0anzc3vl46nnjgtff4u6hn87z6zuddeyzsc5z6g99ug44r9lp5vgx3phvrzt2hntjnxcdax0jdmrj8xz9vp4uuwxjuxurkakd0us7l3s6z3s0wzn7ss6dwrm36mg2epuhkczhdteqxw0dpace87wwzgzqnlal2puvnun6xashyz57cedvrlhd657lp4h0uv2vksqyu2rlvp3nrp93xdhqqgpw9tr85qt9jlces8x8277leelqmams0ur3477425z2hwqwr9x4y3yjhtz7c6v0v94jk5tmqq3nlslv3x48008k72lgxulr8x0uyxuwxz8rfm5dhu8cxw52r8qjj90dwlakctf5g28c3qyj5a4g67c53jsq9syhu4z039e0ew6ueuemy9rvu5d3j35zxtkly0zzys5ufjlatl2wgg0d38f776357vh6y6fydjse9afuhgcncz7xnq0w9f0zg9savpvdpcrdtante6ufmzd4j6p5kzw2wshwu4jxnx72zzwv04je6wfrvq4aqe88tctr0nrkd0ysc4dhy0rf7geqepe8g2khcs4k45ym00ru7zk5ekgy4g7ll6fu260yqgqylpkr4fj7a6j0zes0tugv6vyv4xm7nh5939vyn0480dt9zrmx822smw2vszd9p475q72er2rxlv90yx47une0tkh3f2h64vht9h0zsrhccslgupkehaq4jmm26u9duz3ym0t60at9jcpyjwwxv36ldxrzwrxnd2xjxspdgql7caw63we38vd33jzgch7dtwa6zqeaaezdju97xnatyu9z6vywgu6wdc7p9k28n5j6rqzr7tmfau9yq2drafsgy7e2ztjt757ek5h6x9lafq5cly0l6umaqjq2uqcrjqp6l0vf0jx7j852hd2u72mq8h2t7eqqzcdwffs3y8tv2erpnv9ukw6t58druxutv0025h4rn4xssl7jkdh9um0kylqj6l8a472np3npg7d0yesz403dka6hmhz4aj9tk7a6d54xlnd6dahsahkc5q7r2sz3wyuyu2c36vvq9ygccllqqzhw89gx5usmpp29skae82d0ldfel4w7366qhn0rurv47dkhq0kd6aqhty0c4w27jk7uchy7c0zw4y5u4tpjxlznd2ucsr6epk5duyvqapw4h20fguen45w97jl4nqf3sv4hkfare4n90jm2jsuzfqm8yhgj6uxfu667hlxxetve2m5srhyfh85c7r0uxepmrav8azx9gwkfvt38vewgwh54d08p0e59ka2yhkuvl70gpltgqstf8hcukf9ekctkkeu8akwx46u9rhef9y3nwgnqnm992ykv3aqu22xcx6qrw8gszpatn3ax4szrvgxa7pttmvshqzvqtydewuekqnagep8y3nnnp9gcrptvxr4c5hytdu7rd729wrmfnhczrjw5x9qk7lfaakpt54mq6hdgjhca7gdvv8fwk697nyytr8zjlpygtegrm0jdyq23d648000fthwznm6em5djcew0ya50ygrnew25a4tpsnmv9judelj3jamz5yrufurslfxvgcqdyl6zedjh6aglmev3c4zdvc3hnlhpg6n5qwa4kazemmqgsfhsgu7hlm9zwr5eqvjhuztgrexflqh97k99p3uzr4aerxd6ztuuvyjn9eh4nrmwg28gxcwuyhw3ayah4rkfvggr47k85kddeel5cjv7umn94d4pzn883l2kestxsaq0zv3hhye442wucqkq6plnrgm3vajpcx3udmxtkt46wwctxf953k2x4h8pnluq2qwawa2hr8lj5j6nwnha5483yajrmn9nnqwrrc628cyszzerj36pt6v0revxk427dnndyw000pmv5cyjj4xsquxwpj9rpkvq5l0lnl55yfgs54ruq63764dqcy9zlpv4pxfmuxpueyd58225vrd7lh62dldvqr9ptsdwtf0h92s6xywqp8ewgjxlnpfq506j8883kz7wf2cn9xn8ury2y0qu7nkta0pwdkrgt5xtj3xhpa0xswye4rqt0e4tprke40qfmmhgfu3w2mszf64y84ty4ey69j3hztys33jgcuuhkqq38lu46usut2sm9m5efp89s8c002zewp0nujagjj5q49tnhkq5q2nmqcafquwwnltcpchhdmdsua8w4mk8veuf2epqrede97z5gcnnajn0l4uzxvp2cn8le4vs0uf0gek0adx2xrs5me80usg3w82xuj75n4ekr5nplqan93r2m0p5pt9ka7adlz43gw5n3gpmrfj99wac5eu4hmr5fn4rntwch8dgkdj7laflsd0vf7vchtcczqz60y4gu8f3ew7kex95cx00qlzqksmzf4sup3hhpx629hzwz8z8sxm7utfh4jyngt7fshp9n3dy6hrg7k44yrpddstpl6q9v86ujags6gyfu3xzrp3yn4kyj7xkftlhc2g0364fluwu29jc0uemvvd9ahx2wxlms4k9lmp6k2xjxm8pgh7r3f4nqd6yj95hy0gl9r4zjumqdwc0d2epesp2s8d80sfylrvw8u66j95a6h8zk2xlvch906a0rvrpvgfvv3jdjrqnmjjqla76dpkpv52cns33a0cql6q8agzv2npyqw8aqff2086z8xflf52prc5htsulam2w3qkkyfmarwqxnc9d4d33qkzwqkew8m5f3zr3593s3g4sepu36ghuxjrs0pxvc63qfhd6ps7c90758cne34vs3tcggmdzml3gswd7lzh2zp4zp40s35gvu30thw3ex20xw5tjx5me3m7sfhpcvmsps5fdxxw0jlpd8gjvzqar4xdf53u4x6u70halpy3add2dqnsm0mpry88tgd6rgajv7ey59zsg9fwyve6q9553acz327ewz34nldv8ml807ktjfw3fqsdue4m6xkputvq9sk9ws7wtzzcp4c8q65rqehznexkndgypz47k2gqjc75mn0m5t7dugzukkxfax79hup9azk2sxqj0xsln2n2fqrmjp5runcwky4x8mpav85r6kfyf4nl6t0cv6jrvl5qpzcfn2gq7flyh6jkhex36rsvnqdzrvlfrzv0wwjwmc0us3vma65edelp89s9zk622a389pjml7vjqw5vql3lwdxgcvfn7s37ryhukzer474ly2zm0lg9q29g0c3gr4g672fyx35ve2lsnrnjtd5wja4kvd9f3c92auuplxxz3wh07as5quaant87jxh9lh4x4dxjp8s0e5w3kz9dauvva9mc489ph7t0jmhcnhx6e6udh3kezrtpkhvy5907te8jxrmw49e5454u43xx4ygt3e586ec9c2d6tcqjh6rvx7mwhygv0xyek3z7wldg2eurhajs72av4axnfede8eglxlq8scgzcyya33qaakmkahzy24cj2cn4v7t0ecyalckzqy4p7qrl3hmz4kyea447lge8gzrdantcggws744v79rvkyyrtcydfng5u3s9ccfafschs5yley7ptkx8wt946affgvaksuf0w4gr0p8s60qlcrf2ecwdhwjhy2s4w3dc904xyjkfss8tswahxvhfdu5ascty0ghx3csh0duy8sl8tsjntdycaelrs3a9mnaryyl979rzvqege3tdjrk0pdmngzex2t66k665dmx9l0tznpglncyx8ep84z32xa6aa2g4f93cwxpu0azx67adqauhjz952cdn8m2ghtxcknums2hwlmfsajydjkhcfhwkr2wapzy49jn2tgxet54czyzsd3jwplckf56fj0ylw2wzyd2fe5xcvlpns39mqsaf8xcf8jpv0064rwh5py4uxqw7k72ucvjkg248dxujwj6jv455qumzlr8nzpwg2wlrff0hy6e2d82x2dsl428hf4jm2p5ylr6ysqwyhw3dpmhcchq7grnxyzr8z0xqr2spkak2pd7rh5m6njp3gldj8nfg7g6t4ugvw9mu9jw35vlkulw2q7unj3qgy7rxz4ry0q0w447y25pc06hzyxf9v4cg949kh55zpclgswq0x5kvx9qry42tzjpnu5rr82rq52xcycj9yqguu8803vwkkkgl2v8m4ashwklpnxmshdpv9m7kaumnqs344mm4pdreqxdqvl5v6wrf9j260r5djrllqucja7qa256kvy6wvu3r64r5ka96e0f4nt09hxpqjlwdycv2r4gx2xcf2u6m8uumz6lddk7qnqt9cqkhmmznngmw5hs8k6dz6lkeh307cr8dn4u7q3h9g0y2tfsxmj6g2pspktes5cgzkvqya9keh7qztl94ep0lmu3uhuys3wctjauwzmc8jzss0vjcs0xx4eftdekruh9mg83szmu6ceyuncyl9wv67smjsljv4v3k9xuh3hqqysqmfu63gnedrp77ax9t6j33he5mskfgsyfh76guzgr7kqlamh83390csf0weyukwdua53udfj5x8p6t3sev9zpsfw43km9atug490sjraqltd6w6wgsrex4jdwn86c2tvf9xny7xz235v3g8rwma7z89x86tv9ewprmz0uw8glf463d6gahuq55kzclypfsw70fe2tzazkvpqqapx27urrxuzazrnlkd0kvp3yyyq7xvvuatnzchl46y6tkhkhumwjv6yrcdn3pnl69lgumyufgvquwhkzgqvn4puthu5uaktr7jlgztfzc6ha3306rqy6u2lle8nqpsdz49y4dr7sesvm48v46txp76mhpp35hpq2lyfmrqn0wjtulq9c7jyjj856mul7xchkj996737vwt2pc5k87sh7e33889s3mt8746wp72lmwrlkgzcl56rsvg9w6qpyj2la36t7q9gzgcq3xd97cgv8xm9yjrxtnte93sjr09sw8rcsx04pfw3ze8sy39zm3jphpu40uqcth3349lehdjg67neuh99a8d9t6rk4xfygxdvwy50uxmhxwcs3ugrk94h82qjcl6u0pl4v2jzlfq0apllmp0cv00fcau2s6j7u05t3fhwhmkrc42l0ej6du6ultlmqcv2pqgyp3xpx7jgdhedwge7jewnagg9p0c8exn00u9lc6twrar6xelfwkz5q56ew5vsh7tygr8rxdcx9hwpw929hfj03wmm6umcp2aavaxcxt3xfcg3vwqg6a3hqygt3r8zejtutvesel6jx3r4dk96n9376ugknp3624kak9pjguhwaynxcxwd5lg5hpa9kmqq85glx7nxzaneaas3ytjnkalg0puznjpchf4l53e95q0clca6dw0gvxvf6nlwy4a8ynzah0lzhwcpc87nt9gvxaqqzp70cvzptlxk55207maemnc9kms50k7crx55ccd09tla9lx92zl3sax7gaw7pekhqldka3nzfqf658z8nh3rkcnnjfwtfmxpzwp0v6lfy6hktcneld0d6mqfawmqd338zzpx9zya9a089vkafk0vjs0ej4wwtuuk7stpa500lfmas5vvg5lspelaxkdp4gtejsunngpnyh6j9rrr5dfwwd9lm0v2wxrgyz6zj9dst0yc4j6486m7pmj2kw37n8074jjl52ggd88wq50nsgfpwhplqxv27c03ujlqhtasc8r99w4q8vycqvuj34dww5px85qxwatquw236krxpt96qzdxr7e2sx0ke79qgnwwgjz7kkgu4eaunvw8r3j6r5f8lvkra0ks8n2s76en5ay73twuu4k70v4lga4sxf4dewjh2pgdxc49zp9nmga7u8nzcjw3l2zfaw9080ywhjvvp5s8lzuwy9s83nrdnzjtk0e6qa2vjvu53034s8jqa2wv5qyeye8078l0n2zxcxza3rl3ydfc7xrdekr7egwm374dxuw2fr5xlqqvqufrum972x2xugdjxlml066f8vvyq60qkpg2swmkfyzn2wejzkxpz2j2yd3szffuec6y68ux93qvju2e7cp6062qu8lm3gw3r7pr4xcfuma5fu7ndtyu86lu9kv4fs60w6p5m5arnqztagutxq8gy93tadxpkee80dnfd898fczl6x9mt8mcf20vk8f9cdasyex5yy56jnm8cal55shws4vrz26m4t4m3mkfqdlezc3lf94n5slmke3gpkkwxukhecdwfqzza3nmdryy5sy0zwpfpwqwhcqacejxn0dztzdylepxlq3a0840dvns63tfl7rpdrjjfmcq2ursdv4crad2y7chtdv0pc5jph8wsc4krm43v302dgeaajgu8v306mtnrwsaj9gsa6e7rm8xzu97puevpknlvx2kwauqtlf0r3rla5uzcz69qru2yhs0y495jzv339hrt6rc8e7pqas0ecgkp2cnkuxskxdzkt6w60uqycpyx69t2mjcjmw5cfz2w66e0g50zw6jycgulk3uqawh5k9swr79k5yagt78y627wwj8uxl4ll5xfmlnenpzpfp9276jk8eqljqmce2jnk9ek9hnvjxccrt84d3nlu7h8lslwma0dq4lfhsjqslmwdlx4ac26xe0y8rav9dup49uyr8z733u9x83jvvaukd7mjlzea6x258gxlzqawqdnsktyxf7y2f9phxqduh72mpdsxj6xejp0kcyvgktdv4dfc675daz0r8kw2e82w5dg4hsrcj79uf2sftskun3a4vwtmf0pgrauq3p045wafyaf9cq529c8yt9ngsx5tszhzk2sh2rsc3q6dhmwxy2g2e2s4xq72jqapsz7tr57swg4632rhmc7m5pp58emrzpy5ajjhdp0dxxkdw6c3v84wmuqlkws9fr4hdkscwggq7kfafgf3a6dfakhkhnepz5dgfp2h4xdyx7gs87vjmqdvtsgzzjve8wlex6el46jhztxa0uvj95ah4nh6awttukaeyrnupmy2g6yz8cuje8nuqwzp5pl3c9sa3gyaq4lj3g3vwku0ck8mcu92t49ynemy9x020m3gpsqqdyyrdwx8x7skdn6jl7eqwy6w2mmmetk026wnjhsqmy42yammy6n62javdmeqnrrqpqacynnyn8pwzm938fcs65vc6d05c8yz8py6jwzw05twrasdgw78yyyd2pee4q2sux53jrry3gvmjjqvcmxa0kh7mmcwpv86ksy92ycr7et5d2m0skau4h3wlmld0lr94ejq5vv56m26kncles69k0y5nmt3y2sm74gky4xugy5wqf2stjgpmtzndtelfng2frzsgctlnzq60akjl8rpamqjzkv232gulq8fzqxsclwx3a87ejak8k73f0vtes0gzznt86jfkqjek6k8nrrma4ajk7ncqca9uuzwdnau4mhkktj4hhluaz28l9azalhf2hnmwjmvpl409g94zf35auzfzfpd20khzs8kudqsf0haed7rfusc6hpgw5klcteqs0tz83yx0djmj36esh8rkcpkw27px93p0np4cttahpu2wv4xteruzeaqtra30xpd7ysk6d0f78p8urht76d8pl8mh6x327qjr4m5amyp0hvwuynmv2066sfckyqcc6z8lzgyn26jamkn2vw52afzysmlcv6z5gdm5qqtl64c632e9ch5sg4c7jjk66ru2fqhtlfhnk5s0s7240zeh56p3y485785z9kgf4dktylm4tgpqy84xe2xquxx30vs5mkaa4cggpzju48knugwlapk764xwrwsl3a8alk48txaf2hrxtgdnlr4ddj765d9msdxyq6enhsqydt5hmmt4786mg7j6864kqat6zkjc3nu38nunj80u6xtawxklh5gw9l4qhmy36fa4epfhhtj9smdwg8jzhy3wdxv6c4kwjhmygqsf0axlrpln8ck6nexf8e4j0dfq3deqxgddv2vynh8rqpmzmgqsl8cpnfp4zjlwqxw6f93p67hd6jluj480de6njl04ppe9xsxue6g746uxg2jmwzz2x6wq6h08a9jwy0se5pmaz2lp4mq6tyjl7mfnxdwx594c3d66uhnje3nwynjf7t86tllprwfx84el5xhrv3wnh4dgjx68agj7s6zgyzatc5e345ekcht6dpxlv88x2gy62n54vujd9q67xkr3f3g4tjgk7gykua847dj6ep3wpgd958g4qk2rcsefc00aw4ggma4m5vn50dtrmar9av9f3dceq2r7mjyur2a03cy337wq65eeds83xam5ac45fehckj0zwvkvf6chv7kw3qeh25g3g375vkhtuhkee7umyn0dlv5y3he8ga9pjqgrxs83s5shwjjs59nexhaju3y4g7tlutlp56xdmt9ct56qg5k9x6auaw8jygh35fetl3crs255h7v5q2ppnzrhllum4ejdrka74q0l48uca9aj67pm6yx4z462k8jf40m5z86gkce5fwugp4svmz46mnt2gukxr9zcfs0spyrhe4zjcuwzq3pv29tfqjmc2n7yr8xfqryae4ukd0vdst0mr8mg27d906wj57293nr92dv6txr2vh59zgtqudd9j0zpec6hmav6kwq3vtsn7eda069dfxge8vg36r9vlrr9nkr5g9c2l8qdtx9ffut0ugt324unqh5tfxumyj5nk8wxyzmg4dyt2z0e4nunplhmrzd8hpmdtlury4gw9svk3tjfr2xfqxkqf6j3dy9r22p9mqd4hc8f8kcemf6upanx9mf64hllzuswe4l52gu8ry49fd5gnh4sy84x60w6esl0ru3vpvzmcwcsks0tgngwua30p0gps0l7erfeema3xl8uh8q8429n2p7t8q08stmml6fdjedmf063znm550653uqh4qg9v9ht6zwrcwarwwtman50gumn2p7g43feg7tzpnpte8mrjfcjrxae8ales2nyq668tgykr90uusyc6hyqz8djftn0seundundsyxppjm2f3298evm5era2ash8qyg7tcxvpapna9hdxlg5sjcvhwg8jmjzvkvya6ll2fxxkgwxp6fl6qzj3z9kvmus4r6ceequaskzuxjzwkacqv0fyyeytnenwf7v9ys9pza35749aepajf0r9wvy2dvn2rck83m9ezyffww8zrg4j27fmxe75wphcjumy2qh5yug2cffp0qz2uvgfxv5ryljadjvpng03zuwjphhcm99x608cr52kp5sk3cctdt3zndzgqzc5z53kjt5qwl9tatr2an9vj82v2gwd6p7km0amfz3hr450hhhtu9d55dm0rdu35pc7srge08wx85ydpael8hanhe5m36pm27sjk9hj3ckmn0rmfsskd7r2mcdp0ypg0zm7w4pvd6xderjcmzl2cj7cl0jymd6h5h67mv4qk6xqqds38wekvtqz6k4qgzhj59ty6l3talydq0fhuh77xym5j9ar88yhuh4q2yt6wgg3cnc37m7v42z5cqwg5ru6x6x7um6ut088laf2tp7z69sxprjh0jzfyng92gk2zjlehejq4q0a829ga3eplccfph5pxe8gx9pduh5nljy659pwul7jf5ry2jwya6aem695ydaf8226g73qrl5czf6k084vsez2vy3u6xhjak6mmcxg7xztcwafvnnengps3uxs7qjfsdrdqgun2cr28hrznff2qcyrh3gs3jc7a9486d6e09mleqqgr27y046h09cdzzj58fwgv8l67295s9n5hxgag9ep92ejdr5jw2fk0equlw8qzmhw93wgelqed776y5swzumtyvuk6sc26zpslmfsczk6dmp4ujj8vwhcljt9ltj0r6mnajtstg4wyhhrfgfpqw05npypw5xwsu4fkntxp2q064j2rhw0u73vnu3l9l3f6dkduvmaxgze5twqandyumf6cdyxtsxm7vuxsva9x409tgylmny5j9rv5h5cccl72x0dejca9zrldlxdurne7lv6g0jmkshqe3qqe5v5eky8nuv540qwp0qnmjynfw26s92wf5em9f7q0qcyrcuecaqfgf3509n5vya6yxnax724tmcdhrvaamnxkznp83awwg3mhej2f50wwj8lucsq29pe4769m9dvuaekcq3rx76x69kvnveusdyth7p4w25lam5v2ymxpy0vglrz62f3hy5de75d3977y9k46edmrvtl7h3sjg06f0spq7pmk02wg5xa5khrcdsegzece69gazhkncl8pc9yrs5cqpmm08sfzfnne48zg3fs8jprp4j5eek9y5fytx7r699yz3xwdj0kmsyrx9vgldfu2l7deevfmg9m82mg8t8h3r7nymdnpvezyxs34980fjkucj8srjqxhd8djg8lvf9rsyq5heu80984yzmadprflaps57ne9yse2vk43ja5ss95gjsdem7zemq7fnsu2s9x4tjk8vatlyzcuge6r8r52p7yl4j8veptwdzugd9pltlje00aaelt78jfz2cuptxu6acgcg636f5tahhxumflu8d6stqqs48ruq5",
+      "ivk_bech32": "audivk1qtwp7jgtjg3jzrkun7l8uazqkp36jeuw263shjq0gsk65w4gehr5wtfym38r9kk0gelvmf64n0yrjl5k5038lrcyptpzxx75p48ked0dmcvfx28ww6lnnn8jrdycdy8ap5pvl5axp7ctqf6frea2m67x6g864a6cjevcls0n97s44dsq09s580pfhsnmrnyfjrg4qpqvs8zws0qn3958n",
+      "key_id_hex": "0a3e3ed97cb376427bcac53638b18ce32f344e9c1eb9abd35a16a4adc7948f7d",
       "master_seed_hex": "1afaad75d3c450f0f760e09718ba589f8b4039601d8aa79cca3ad4352c0516ab",
       "nk_hex": "943d7346676f3623d33bc61e8156035521a3ee4cc1a02b32bfd49b4ece503b60",
       "owner_pk_hex": "dc1f490b9223210edc9fbe7e7440b063a9678e56a30bc80f442daa3aa8cdc747",
@@ -196,12 +466,11 @@
       "xwing_pk_hex": "56689f18575875eb5fe3f139f9e43c5726181ba56ccbba881c451b6ef6c3f35b93a7160a487c9aff090d04d208db08bc44f9012460cb825456b62cc1e1428a1f372056949183241e00ca8c13a8964f58899c3948821c53ec6b2880119ea861247acbc497904aecf394ef28b3e8576e479c7832c3814ff824f6751a8c511de9195e89b238ea90271e142f7b98a697b98d42c74f98aaa81bcaac08b90985b194889c46ba5635b6e869cc2b7b49988234b8650217659e38082dea96ef2768114a7d6b0ca3f968cc688a2832ac8354341d2c7a7933c9347216a673450080a0b2cf636e1862045f1232d19a3991b102ce015c63023642a46cd38ba2802867b73316f2fb92e1c32f59b62235d03c9a36543eb89906294f2a60a2fc374bebbc20d64192154554fd53bbed86341cf4cda3920ce4125c726c4c83c5b9eb6653aeaa949568c630d1430d773b49583bc343553687a4489907a6c3a837c56eb73159f140312555223f153d98f7a73b929c6607635a958109eb3956e1bd4de9ae373a875e7396bf77bbf1841606e896456b329d4a1f62d123d8d616865aa0e31508448898a6bc1d31eb0072558d0b010d1e030515e123058091d484a3149c8c411753406421800261ed5360dc652aab3606e17a1dd64170ded0a77fb936d506441eb6474048192167262f319a37f01477910504609f798a8bfa98421462bcac28b69e1251b20255a4b01b6850ad1055911dda45d8b72873d64d23b994d6d43fb1dc189d8c7d2b3c5e6fbcaab5ea37e067a386ea10428c517459288a56537b918636d09ca8b49937462c4c4083e8aa27fbb822b03041cc184174f8abe6e1035c5aa9dcf64436db953fd89d23b81285a633fac42ebddcb722d21e44d31fbee606cb977bb2862b2e78791c2c7ea172a8f70c7753341de7638ef0362ddb667ecd303890943d5001a3263263332b5648f853e162739f3c4c0b7c0157da9280d81b10734d85b55b3e2317b3214331988c75e9191e3c6946d16bd6f00c16698f46cb3800ad4b57f428a3ba9a4d004c747a220c5738a509602b483e5b5b1e70a57ae421bc4e263cf6b5c849196e68a2cdb7f75109809b21cb7baee40aa2416288b07c25e76d31ca8ea03c1edd492970a31081f3bbd5f07534f1172a131e0bab0580d7660a32062949474088bfdc99c83c18c07b9b2687932e1e9108dc332aefe86c3adb6627ba111a331682712e15e474c4322239d9cb6969623fe79bf5bb189f2950ca7794d6a3548070ba3335c4ada706326c9dcc1160a4853e67d416e343087c65303384c208d7aeda1c32bb652c613a3570d61a132978b99b174567ae5e848d122c55c7e28cd6d9b83627bfd42a74b3554f2145b5aea1c12be8838a6ca424bbbfdc64415b3a922b664be31330cee616a5a911498467daf69f83422d25b0b6474951f3c5b0e643283b68a7e1443c193b0b6f9629dbc44dba28144bca507d15cb3ea73d3a2150ddf69b8ce217b6f2af768a1e1c8cc664160e91fb09f70ab5aaa4492dc514b262459ee69c1a6769da1b2169d9b32f9c10b9c1415b7694499a81e46099f17ca56eb3581748983f0073858b309013119c2c3464c300f3ea8975545eb42b66f1a98906c3bf053ff02d5696c46353aa0d61defb65575c3fb73be1e0dda9fe0315dff3c463a264d78abc100048a90fcc27fac1c7b8a05b76a03220d1ffa9ac5066cc3adbad74"
     },
     "bob": {
-      "compact_address": "aud1qycsp030njkcc3c2np7rd35hlugr4cx682660geze45nvaw43nl4xsjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjz4re2xn",
+      "compact_address": "aud1qth5ha4wflu5ful79cy9y2hzd5r775c6nce49z7dekmx43j0s9682sjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjza66yhv",
       "dir_owner": "5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf",
-      "full_address": "audpq1qycsp030njkcc3c2np7rd35hlugr4cx682660geze45nvaw43nl4840nglad58zlezg4rsnrz4wp48gc3ewn8q5smv64hvpz9gfjs55kkv5342cawxw4wd2zel9xkf6hh75rkh4rhfzn6kj9p9r3pwpxqgkjzpl6xz6fp2m64gt3m88tj4sfhy7zspazesm6qqv86a5rxvmuc3fp4gk9w7kt2u34l9d88g7h48rf42v3ftyqnjnr7986xtax0x6dv549ruzarep8lhm8qcrf30xehg7qy568p2uz3jan94wespp3q3mgx5jkqf4uhxx6xx4n5uatxxv597jncwyju8zg5ka65sgycy6lfpehmz33q8j5896rfs3xcxlfqcpvp0xzzr7j5d24hjje3f7pdxnx3qpcpqhsgh5wwgglq5s7m9scknytstctdmld097cfygy46y8n6j4t8zt2qcfvul9yzjwsvcrh93f7guxcjc5xsyldxlr96ffkvyerznt5wywezzed97kywjv2lvx4vq23mr8casxwj5epangksv6utm8g0ld542xkqhmsyd9lxw2yd3e355n2mwcx7fjs94dflk8wj4khgye98wf5u0z5s3nzgy3fn7xc7kx39h789j5qugjx42yaml8plt4smqn6vqxncmh4ujk7qwsgapl589a24h6fs42hzjr2e9xgfk8kp2y4d43upumk9jggsnfg0uzp9x4kmrvjyteepne94dg9n5wc9nqkug7k6p24wvvtcx4ypatqlw5gc8rp4d4f4cvmpfxk5n0jl9ffzc87eqapc7gdd3qrqefsddlavmmt53zdt580su4zkpmgwzahzp9uw9j7gs656d88nesnqzx64zafvyjy02jchunt6t2z4mccfsx3spmgxnzy00symnwtnkssjsp95xtll248ef8r2s38jee6v24sjemypa8xw09gkk0zkapwdehjegmg7fr6npud88r29rq6jvqt7u4avs58zdvdy6khrugcx578ggr8ywvasu44kyy9zz75aug2kgtmtyskcvqcj4fvfh8mwqeh5dt9hng7ku4ks2an2rcx4gcz763kykqwygfkw7hwf4dkg0laem4wq2fcpfff5xhxluc66lxmgqpypf80m02rvs6sgsk5kxkwqg7lcaml6pj3dy5y0zhn9pcqzz28n4qpwqvjrxzdxzpa9x86z5hxgvurjlsnvj2c9arqsjur6u8urqgclu2d4wssfkl72r7f49cyz6m5vh40n4ze8l5efan0fkzny9qs9h8f7qck4akajfey33qynkyl4kn097709x5xmyafgv53jmxtq7vwtekvnr8hvp8d8yp94znmvkuykp7vpcmaffxdccpdkvvqu5nn74dyvlvqxvd6hras03ttnj9n3vhz59j5vjc2wmvgza52a7ypjuxjaxk6nz02xzgt3d3p9uhr6ul0gd0mfg3669jruv4mvlqthv9ppvq9f9ce6d7hqnrvecgxm2jkdjxxgqqpvmcqnf90mskw9yc5vn627l7v4ag362pgk92razyvdfkvpk5429xfvth0anqg4l2x6qcudjhh74vnma9vg9htegz2eja9glqu5ec5ug3wv384dn5fpjqa2jjrwsspp52h75fd6la2v0u9jf2g3eh8nc4n0z63agk0pc7kkhz86tw92akqh03nv2hgluxwg8d97kyju35n05k9afnv3zl2hy5a7z06xpx0g28d25h8jgskumwjs3dd0f3k65ujrk9vfk5q5cc539m3yt603vc2fdwjdvr5ty5zq6jq5vv70d8hqxhv30h2gp5peaaltrk6r4ssq3jzh94u6f42gu6d0npcxgvfnfk98dqqrynhqsn8rng7vtzlewj6l5hl65xwvrdkr0fegsdq0l3d5gshajd0zlj08w6ftlug8dcpfjgew4f5f8waqw0dzxht7hcg7xl90rxghlelqt75dgs2e0qh",
-      "fvk_bech32": "audfvk1qycsp030njkcc3c2np7rd35hlugr4cx682660geze45nvaw43nl48wulxf3m7wzktdnqq6tupg6kjh8axrq8xjf9t5ue4vq4da3cuemw03p0vna7fpzcs5j5gqcnygm8qzdysylewpx0yyudlr6qnf8l0f5u6l9fj33rsglcfdpzjyj3gxtgfly4c9vcv7sv0jefv9jgs2eg4z54m7hchgpjenpttp7j33afevf4q2sd23k3pgulykp50y57rs6xc464lv7j0euad885xsree7x8gj5uexx3fz0gkpf5wx53g8m66a4tst39c2h",
-      "ivk_bech32": "audivk1qycsp030njkcc3c2np7rd35hlugr4cx682660geze45nvaw43nl48ntu4x2xywprlp95y2gj29qedp8ujhq4npn6p37t99skfzpt9z52jh06lzaqxtxv9dv862x84893x5p2p42x6y9rnujcx3ujncwrgmzh2han6fl8n45u7s6q088ccaz2nnyc69yfazc9x3c6j9ql0ttk4wqdcx47w",
-      "kem_id_hex": "868fd5663672df5b363f97438109fa7c6a8ffcaa0a38206b544cd04ad427af95",
+      "full_address": "audpq1qgcsp030njkcc3c2np7rd35hlugr4cx682660geze45nvaw43nl4840nglad58zlezg4rsnrz4wp48gc3ewn8q5smv64hvpz9gfjs55kkv5342cawxw4wd2zel9xkf6hh75rkh4rhfzn6kj9p9r3pwpxqgkjzpl6xz6fp2m64gt3m88tj4sfhy7zspazesm6qqv86a5rxvmuc3fp4gk9w7kt2u34l9d88g7h48rf42v3ftyqnjnr7986xtax0x6dv549ruzarep8lhm8qcrf30xehg7qy568p2uz3jan94wespp3q3mgx5jkqf4uhxx6xx4n5uatxxv597jncwyju8zg5ka65sgycy6lfpehmz33q8j5896rfs3xcxlfqcpvp0xzzr7j5d24hjje3f7pdxnx3qpcpqhsgh5wwgglq5s7m9scknytstctdmld097cfygy46y8n6j4t8zt2qcfvul9yzjwsvcrh93f7guxcjc5xsyldxlr96ffkvyerznt5wywezzed97kywjv2lvx4vq23mr8casxwj5epangksv6utm8g0ld542xkqhmsyd9lxw2yd3e355n2mwcx7fjs94dflk8wj4khgye98wf5u0z5s3nzgy3fn7xc7kx39h789j5qugjx42yaml8plt4smqn6vqxncmh4ujk7qwsgapl589a24h6fs42hzjr2e9xgfk8kp2y4d43upumk9jggsnfg0uzp9x4kmrvjyteepne94dg9n5wc9nqkug7k6p24wvvtcx4ypatqlw5gc8rp4d4f4cvmpfxk5n0jl9ffzc87eqapc7gdd3qrqefsddlavmmt53zdt580su4zkpmgwzahzp9uw9j7gs656d88nesnqzx64zafvyjy02jchunt6t2z4mccfsx3spmgxnzy00symnwtnkssjsp95xtll248ef8r2s38jee6v24sjemypa8xw09gkk0zkapwdehjegmg7fr6npud88r29rq6jvqt7u4avs58zdvdy6khrugcx578ggr8ywvasu44kyy9zz75aug2kgtmtyskcvqcj4fvfh8mwqeh5dt9hng7ku4ks2an2rcx4gcz763kykqwygfkw7hwf4dkg0laem4wq2fcpfff5xhxluc66lxmgqpypf80m02rvs6sgsk5kxkwqg7lcaml6pj3dy5y0zhn9pcqzz28n4qpwqvjrxzdxzpa9x86z5hxgvurjlsnvj2c9arqsjur6u8urqgclu2d4wssfkl72r7f49cyz6m5vh40n4ze8l5efan0fkzny9qs9h8f7qck4akajfey33qynkyl4kn097709x5xmyafgv53jmxtq7vwtekvnr8hvp8d8yp94znmvkuykp7vpcmaffxdccpdkvvqu5nn74dyvlvqxvd6hras03ttnj9n3vhz59j5vjc2wmvgza52a7ypjuxjaxk6nz02xzgt3d3p9uhr6ul0gd0mfg3669jruv4mvlqthv9ppvq9f9ce6d7hqnrvecgxm2jkdjxxgqqpvmcqnf90mskw9yc5vn627l7v4ag362pgk92razyvdfkvpk5429xfvth0anqg4l2x6qcudjhh74vnma9vg9htegz2eja9glqu5ec5ug3wv384dn5fpjqa2jjrwsspp52h75fd6la2v0u9jf2g3eh8nc4n0z63agk0pc7kkhz86tw92akqh03nv2hgluxwg8d97kyju35n05k9afnv3zl2hy5a7z06xpx0g28d25h8jgskumwjs3dd0f3k65ujrk9vfk5q5cc539m3yt603vc2fdwjdvr5ty5zq6jq5vv70d8hqxhv30h2gp5peaaltrk6r4ssq3jzh94u6f42gu6d0npcxgvfnfk98dqqrynhqsn8rng7vtzlewj6l5hl65xwvrdkr0fegsdq0l3d5gshajd0zlj08w6ftlug8dcpfjgew4f5f8waqw0dzxht7hcg7xl90rxghlelqt75dgxu5pg0",
+      "ivk_bech32": "audivk1qgcsp030njkcc3c2np7rd35hlugr4cx682660geze45nvaw43nl48ntu4x2xywprlp95y2gj29qedp8ujhq4npn6p37t99skfzpt9z52jh06lzaqxtxv9dv862x84893x5p2p42x6y9rnujcx3ujncwrgmzh2han6fl8n45u7s6q088ccaz2nnyc69yfazc9x3c6j9ql0ttk4wqppk53u",
+      "key_id_hex": "ef4bf6ae4ff944f3fe2e08522ae26d07ef531a9e33528bcdcdb66ac64f817475",
       "master_seed_hex": "d2df8014addaa6e14edbbb58955e9bbb59145cdc0da6248e8e68212cf02b30c3",
       "nk_hex": "bb9f3263bf38565b6600697c0a35695cfd30c07349255d399ab0156f638e676e",
       "owner_pk_hex": "3100be2f9cad8c470a987c36c697ff103ae0da3ab5a7a322cd693675d58cff53",
@@ -213,16 +482,16 @@
   "xwing_and_channels": {
     "amount": 750000000,
     "channel_rot2_amount": 250000000,
-    "channel_rot2_cm_hex": "62618b46a8901e528b0f67272a03034174c686602a9fa52c1958b87e6db61357",
+    "channel_rot2_cm_hex": "a11a5074cbbe1116a7ce4e0016d1985fbfefe02b1e045b124976d62689c9ff03",
     "channel_rot2_inv_ref_hex": "494e562d323032362d3032",
-    "channel_rot2_memo55_hex": "212121212121212121212121a296bc14dd663601031e96c55a88200cdcc72900f7875c198ad6c974770320c38186c5a133a1d8a0aa99e4",
+    "channel_rot2_memo55_hex": "212121212121212121212121a296bc14dd663601a624e996b36eb02adcc72900f7875c198ad6c997c53dfdb6427aacd593c0765fae4f8d",
     "channel_rot2_nonce_hex": "212121212121212121212121",
     "channel_rot2_rho_hex": "c2fa0759aa949257850c3b6d25002528d8142b1cac71d50b55c7e12581a02172",
     "channel_rot2_vt_hex": "541403",
-    "cm_hex": "6be5e03c63deed52156796302517fc170a9b9a48e6eb0f54ef57f6579c3cf069",
+    "cm_hex": "22089673b65551078604fa0600e710752c198a18ae15dc3b3920887635194b5f",
     "coins_hex": "0b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4",
     "inv_ref_hex": "494e562d323032362d3031",
-    "mail_1166_hex": "1b775658d275e25a95f62ddf55b38188680695f6130ccbf06416c7a8f7cc89f98b2b1954f369643ca98563dfea5f7b497e052e736aeff9aa9b0d47020e7e8a6e1eacb851b63a3611b69870510ae5e0ffe21323016a9a280e465b5bab8b3c81cb467fc9d8a9b959037677d742c843e70a895ff518b2f98f56305a3103dd17fdbcb807fdb7475c3a2c0891215791698ba40050289ecfd7713c1809f9279cc5eefa670b613c3949e845337223ca236122515a63443e906550469c86b6e9b1026f6aac6f5c643b819841fd981bc78e2ecd0fec8fb7522aad9e583316044baf5602ca45e210b39be1b7bb50fe32404be4d3d85485db4449ae3ac199b75f57022d09600c22a10ed33e84fbca7141fbb02981742b742daceb980b77bfa1eedb198d7ae48d05d7d1ff64bf6f32668ffc650c2ae7ea618d5fa908c50bc0bb2070be84a0342423b6f5d3e7e2a76b89ebdd7ce3b1c0425582ff7df1430374a1568a69e9c78049e3abe7955bdbcbf8dcec076250ae1c9a09c208202a9686894d62a45cc8ed61433496eb78ebed07b3c10a3779cb10b4c565ca99fcd79d1a1e0294a98db9c49ee26a9e2537d4de3a5a3587f42478cb70a9a51d23136e0a6703b5d8514e475be8cf6886e3305f23de16053266297fe14a27eaeef5f4191feb7c0e6df766fb48748c67ea9983bc85cfceae71ba7456049511d8ec0d9bc100e4b8181cd553d577f88ea142f2b118e1a7372693d1be88eb28ecb8b4a5afed3cc9bad8e35903be62f5dc528139e1341d547867ce041108d88ca93c63bc7265a9df20f509997779e22e4099129e0b15dfd82e85e73bc9f383e502df7bbbe072f89f6adc18f97e64a599ecb616a8fe066ec4ba3b49672821bdd67eab2ba14511a22b11af4c8f4b5feefd6cc15ae794246c15faab7795f0e552a47ce03c2a6171891485e81c22c418e6fa2d3dad24ff28b983b332c60d7dfa77bfc170f8ea356a224227a5248430abec508f8914dac91dbd9a4f2c8ed1ce8c65c088ff8516dc50b0d688463449be7cceecba716bc5eb5b9845d4f4d038d639cff0b684066b50b9aa05e044cfdabf48274abf6e3a48d40eada5e0e63b22631b4ece10db2d4062234ed3a747591dbb5f6fed7a447b6da6e2b7c9cf7d129cb0a90093b238ca3de84a05779b841add75b2834bf7315ceddfddcefdeaf72af379b659a5ce4c164e668ba2deb5087301673b276b656803545bdb742452c49975c15905c74cc24c7a9648b3dcc9048e3b6b6d1eb218249195dbb19a9747ddafdf3fe29dd3f8d7c6835f096a3b2d786e4ab7d34bebb92f063b628ffcb18c34435d24b8973fb12dab970478ba82dafaf175afc3c0a6394db4f6ebf0e9a7cd1182eaa58b4edb44a25f1a8782fc087421c78ab2ced02a3644d6d50f909f1f7270e3a4ddc92ebe3078d6da4ca8f7796636972542a63992806ca2c8f53ccbb6e354ad09d4d09b5bb089813948fc6f7032702b3a21e6295c029c22b4db6616917a6e0fafec78dfe79d3bff1cc9ac9c6405e1f029616d60fd2eee213e7933a20911988d11de5bd2f3b8f9cea187ab4b1292ef92045b52e30030a12d55b650dc7a4b433cf50d407eeeb966ea2995059bbfad4cf33f0bec5b0d6db7df797f7cb4132592f23e2c60",
+    "mail_1166_hex": "1b775658d275e25a95f62ddf55b38188680695f6130ccbf06416c7a8f7cc89f98b2b1954f369643ca98563dfea5f7b497e052e736aeff9aa9b0d47020e7e8a6e1eacb851b63a3611b69870510ae5e0ffe21323016a9a280e465b5bab8b3c81cb467fc9d8a9b959037677d742c843e70a895ff518b2f98f56305a3103dd17fdbcb807fdb7475c3a2c0891215791698ba40050289ecfd7713c1809f9279cc5eefa670b613c3949e845337223ca236122515a63443e906550469c86b6e9b1026f6aac6f5c643b819841fd981bc78e2ecd0fec8fb7522aad9e583316044baf5602ca45e210b39be1b7bb50fe32404be4d3d85485db4449ae3ac199b75f57022d09600c22a10ed33e84fbca7141fbb02981742b742daceb980b77bfa1eedb198d7ae48d05d7d1ff64bf6f32668ffc650c2ae7ea618d5fa908c50bc0bb2070be84a0342423b6f5d3e7e2a76b89ebdd7ce3b1c0425582ff7df1430374a1568a69e9c78049e3abe7955bdbcbf8dcec076250ae1c9a09c208202a9686894d62a45cc8ed61433496eb78ebed07b3c10a3779cb10b4c565ca99fcd79d1a1e0294a98db9c49ee26a9e2537d4de3a5a3587f42478cb70a9a51d23136e0a6703b5d8514e475be8cf6886e3305f23de16053266297fe14a27eaeef5f4191feb7c0e6df766fb48748c67ea9983bc85cfceae71ba7456049511d8ec0d9bc100e4b8181cd553d577f88ea142f2b118e1a7372693d1be88eb28ecb8b4a5afed3cc9bad8e35903be62f5dc528139e1341d547867ce041108d88ca93c63bc7265a9df20f509997779e22e4099129e0b15dfd82e85e73bc9f383e502df7bbbe072f89f6adc18f97e64a599ecb616a8fe066ec4ba3b49672821bdd67eab2ba14511a22b11af4c8f4b5feefd6cc15ae794246c15faab7795f0e552a47ce03c2a6171891485e81c22c418e6fa2d3dad24ff28b983b332c60d7dfa77bfc170f8ea356a224227a5248430abec508f8914dac91dbd9a4f2c8ed1ce8c65c088ff8516dc50b0d688463449be7cceecba716bc5eb5b9845d4f4d038d639cff0b684066b50b9aa05e044cfdabf48274abf6e3a48d40eada5e0e63b22631b4ece10db2d4062234ed3a747591dbb5f6fed7a447b6da6e2b7c9cf7d129cb0a90093b238ca3de84a05779b841add75b2834bf7315ceddfddcefdeaf72af379b659a5ce4c164e668ba2deb5087301673b276b656803545bdb742452c49975c15905c74cc24c7a9648b3dcc9048e3b6b6d1eb218249195dbb19a9747ddafdf3fe29dd3f8d7c6835f096a3b2d786e4ab7d34bebb92f063b628ffcb18c34435d24b8973fb12dab970478ba82dafaf175afc3c0a6394db4f6ebf0e9a7cd1182eaa58b4edb44a25f1a8782fc087421c78ab2ced02a3644d6d50f909f1f7270e3a4ddc92ebe3078d6da4ca8f7796636972542a63992806ca2c8f53ccbb6e354ad09d4d09b5bb089813948fc6f7032702b3a21e6295c029c22b4db6616917a6e0fafec78dfe79d3bff1cc9ac9c6405e1f029616d60fd2eee213e7933a20911988d11de5bd2f3b8f9cea187ab4b1292ef92045b52e30030a12d55b650dc7a4b433c50373f2d075ff6cc2995059bbfad4cf33f0bec7078508aecb2a22e24294d04d45f83cd",
     "rho_hex": "df754571ff1c63798e29ca3c3fde9053dc845542bacd0820aa590b19dd054c6e"
   }
 }

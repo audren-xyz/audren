@@ -1,4 +1,4 @@
-//! Canonical Solana Instruction Builders (`0x01..=0x16`), Fiat–Shamir `domain_ctx` Helpers,
+//! Canonical Solana Instruction Builders (`0x01..=0x17`), Fiat–Shamir `domain_ctx` Helpers,
 //! and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
 
 use audren_core::{
@@ -9,7 +9,7 @@ use audren_core::{
     EXEC_FLAG_AUTO_CLOSE_PROOF, EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG, EXEC_FLAG_HAS_SB55,
     EXEC_FLAG_MEMO_PAGE2, EXEC_FLAG_PRIVATE_OUT, EXEC_FLAG_PROOF_IN_ACC,
     EXEC_FLAG_REFUND_LEFTOVER, FINISH_FLAG_AUTO_CLOSE_PROOF, FINISH_FLAG_HAS_MEMO_PAGE2,
-    HISTORY_CATCH_UP_MODE, KB_P, KEM_MODE_XWING, MAX_ROUTER_ACCOUNTS, MLKEM768_EK_LEN,
+    DIR_REVOKED, KB_P, KEM_MODE_XWING, MAX_ROUTER_ACCOUNTS, MLKEM768_EK_LEN,
     SELF_BACKUP_LEN,
     SPEND_EXT_HAS_MEMO_PAGE2, SPEND_EXT_HAS_PUB_AMOUNT, SPEND_EXT_HAS_RELAYER_FEE,
     SPEND_EXT_HAS_TARGET_SEQ, SPEND_EXT_HAS_VALID_UNTIL, SPEND_EXT_USE_CHECKPOINT,
@@ -18,15 +18,52 @@ use audren_core::{
     SPEND_FLAG_PROOF_IN_ACC, STEALTH_XWING_MAIL_LEN, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
     TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG, TKT_FLAG_HAS_SB55,
     TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT, TOKEN_2022_PROGRAM_ID, VIEW_TAG_LEN,
-    XWING_PK_LEN,
 };
 use audren_prover::{
-    digest_to_bytes, sha256_slices, Digest, EphemeralDefiBundle, Kb,
+    digest_to_bytes, imt_shard_of, imt_witness_len_at, sha256_slices, AssetRef, AudrenPublicAddress, CardTerms, Digest,
+    EphemeralDefiBundle, HostSha256, Kb, CARD_HINT_LEN, IMT_SHARDS,
 };
 use solana_address::Address;
 pub use solana_instruction::{AccountMeta, Instruction};
 
+use crate::directory::{key_id, verify_directory_signature};
 use crate::pda;
+
+/// What a builder says when it was not given all the accounts that the other arguments call for, or when a length does not
+/// fit the field that holds it.
+type Built<T> = Result<T, &'static str>;
+
+fn len_u8(len: usize) -> Built<u8> {
+    u8::try_from(len).map_err(|_| "more items than the instruction can count")
+}
+
+fn len_u16(len: usize) -> Built<u16> {
+    u16::try_from(len).map_err(|_| "a variable-length field is longer than 65,535 bytes")
+}
+
+fn checked_asset_id(asset_kind: u8, asset: &AssetRef) -> Built<[Kb; 2]> {
+    if !asset.is_possible() || (asset_kind == ASSET_NATIVE_SOL) != asset.is_native_sol() {
+        return Err("no vault can hold this mint with these decimals, attempt and asset kind");
+    }
+    Ok(asset.id())
+}
+
+/// How many accounts a route may have.
+fn router_len(router_accs: &[AccountMeta]) -> Built<u8> {
+    if router_accs.is_empty() || router_accs.len() > MAX_ROUTER_ACCOUNTS {
+        return Err("a route has 1 to 64 accounts");
+    }
+    len_u8(router_accs.len())
+}
+
+const NO_MINT: &str = "a token instruction needs the mint";
+const NO_TOKEN_PROG: &str = "a token instruction needs the token program";
+const NO_CARD_ATA: &str = "a token Card instruction needs the Card's token account";
+const NO_USER_ATA: &str = "a token deposit needs the depositor's token account";
+const NO_RECIPIENT: &str = "a public amount needs a recipient";
+const NO_FEE_DEST: &str = "a fee needs a destination";
+const NO_MEMO_PAGE: &str = "a memo needs a memo page";
+const NO_CT_PAGE: &str = "a first-contact mail needs a ciphertext page";
 
 /// Compute exact `0x10 AdminControl` timelock action hash: `SHA256("AUDR-TL|" || epoch_le || sub_payload)`.
 pub fn compute_timelock_hash(epoch: u32, sub_payload: &[u8]) -> [u8; 32] {
@@ -237,7 +274,8 @@ pub fn hash_router_spec(router_ix_data: &[u8], router_accs: &[AccountMeta]) -> (
 }
 
 /// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`,
-/// including optional user-set `valid_until_slot` (`EXEC_EXT_HAS_VALID_UNTIL = 0x02`).
+/// including optional user-set `valid_until_slot` (`EXEC_EXT_HAS_VALID_UNTIL = 0x02`) and the `escrow_salt` behind the
+/// escrow address.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_defi_ctx(
     program_id: &Address,
@@ -260,8 +298,11 @@ pub fn compute_defi_ctx(
     sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
     bound_relayer: Option<&Address>,
     valid_until_slot: Option<u64>,
+    escrow_salt: &[u8; 32],
 ) -> [u8; 32] {
     let zero32 = [0u8; 32];
+    // The builder refuses a route with more than 64 accounts, so a count that does not fit here is never sent.
+    let n_router = u8::try_from(router_accs.len()).unwrap_or(u8::MAX);
     let fee_k: &[u8] = if relayer_fee > 0 { fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
     let sb_hash = match sb44 {
         Some((vt, s)) => sha256_slices(&[vt, s]),
@@ -277,7 +318,7 @@ pub fn compute_defi_ctx(
         b"AUDR-DEFI-CTX|",
         program_id.as_ref(),
         &epoch.to_le_bytes(),
-        &[suite_id, semantic_flags, router_accs.len() as u8],
+        &[suite_id, semantic_flags, n_router],
         &target_seq.to_le_bytes(),
         &swap_in_amount.to_le_bytes(),
         &relayer_fee.to_le_bytes(),
@@ -295,6 +336,7 @@ pub fn compute_defi_ctx(
         &sb_hash,
         bound_k,
         &expiry_suffix(valid_until_slot),
+        escrow_salt,
     ])
 }
 
@@ -322,6 +364,8 @@ pub fn compute_ticket_open_ctx(
     router_accs_hash: &[u8; 32],
     sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
     bound_relayer: Option<&Address>,
+    escrow_salt: &[u8; 32],
+    cancel_hash: &[u8; 32],
 ) -> [u8; 32] {
     let zero32 = [0u8; 32];
     let fee_k: &[u8] = if relayer_fee > 0 { fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32) } else { &zero32 };
@@ -354,6 +398,8 @@ pub fn compute_ticket_open_ctx(
         router_accs_hash,
         &sb_hash,
         bound_k,
+        escrow_salt,
+        cancel_hash,
     ])
 }
 
@@ -400,10 +446,11 @@ pub fn plan_proof_chunks(
 }
 
 // =============================================================================
-// Instruction Builders (`0x01 ..= 0x16`)
+// Instruction Builders (`0x01 ..= 0x17`)
 // =============================================================================
 
-/// `0x01 InitMaspEpoch` (`57 B`) — initializes `MaspPool`, Dual-Ring `RootHistory`, `CheckpointRing`, & `PoolConfig`.
+/// `0x01 InitMaspEpoch` (`89 B`) — initializes `MaspPool`, Dual-Ring `RootHistory`, `CheckpointRing`, & `PoolConfig`.
+/// `cluster_id` is the genesis hash of the cluster; every later epoch must carry the same one.
 pub fn ix_init_masp_epoch(
     pid: &Address,
     authority_payer: &Address,
@@ -411,6 +458,7 @@ pub fn ix_init_masp_epoch(
     timelock_delay_slots: u64,
     min_ckpt_interval_slots: u64,
     guardian: &Address,
+    cluster_id: &[u8; 32],
 ) -> Instruction {
     let (pool, pool_bump) = pda::masp_pool_pda(pid, epoch);
     let (hist, hist_bump) = pda::root_hist_pda(pid, epoch);
@@ -421,7 +469,7 @@ pub fn ix_init_masp_epoch(
     } else {
         pda::pool_config_pda(pid, epoch - 1).0
     };
-    let mut data = Vec::with_capacity(57);
+    let mut data = Vec::with_capacity(89);
     data.push(0x01);
     data.extend_from_slice(&epoch.to_le_bytes());
     data.push(pool_bump);
@@ -431,6 +479,7 @@ pub fn ix_init_masp_epoch(
     data.extend_from_slice(&timelock_delay_slots.to_le_bytes());
     data.extend_from_slice(&min_ckpt_interval_slots.to_le_bytes());
     data.extend_from_slice(guardian.as_ref());
+    data.extend_from_slice(cluster_id);
     Instruction::new_with_bytes(
         *pid,
         &data,
@@ -446,15 +495,20 @@ pub fn ix_init_masp_epoch(
     )
 }
 
-/// `0x02 RegisterAssetVault` (`83 B`) — permissionless safe-default (`guard_enabled=false, allow_freezable=true, min_deposit=1, vault_tvl_cap=0, deposit_attester=None`)
-/// OR governance custom guard / TVL cap / deposit attester! Atomically initializes canonical `vault_ata = PDA(["audren_vata", ep, a0, a1])` for SPL/T22.
+/// `0x02 RegisterAssetVault` (`84 B`): opens the pool for a token and creates its token account
+/// (`PDA(["audren2_vata", ep, a0, a1])`). Anybody may do it with the default settings (`guard_enabled=false,
+/// allow_freezable=true, min_deposit=1, vault_tvl_cap=0, deposit_attester=None`). Other settings need the pool authority.
+///
+/// `asset.attempt` is 0 for every normal token. Only when the vault of attempt 0 belongs to another mint with the same 62-bit
+/// asset id is the token registered with attempt 1, and so on up to 3; the builder then adds the earlier vaults, which the
+/// program checks. Native SOL is [`AssetRef::NATIVE_SOL`] and has no `token_prog`.
 #[allow(clippy::too_many_arguments)]
 pub fn ix_register_asset_vault(
     pid: &Address,
     payer_or_auth: &Address,
     epoch: u32,
     asset_kind: u8,
-    mint: Option<&Address>,
+    asset: AssetRef,
     token_prog: Option<&Address>,
     guard_enabled: bool,
     allow_freezable: bool,
@@ -464,9 +518,8 @@ pub fn ix_register_asset_vault(
     guard_window_slots: u64,
     vault_tvl_cap: u64,
     deposit_attester: Option<&Address>,
-) -> Instruction {
-    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
-    let asset_id = audren_prover::derive_asset_id(&mint_bytes);
+) -> Built<Instruction> {
+    let asset_id = checked_asset_id(asset_kind, &asset)?;
     let (pool, _) = pda::masp_pool_pda(pid, epoch);
     let (cfg, _) = pda::pool_config_pda(pid, epoch);
     let (vault, vault_bump) = pda::asset_vault_pda(pid, epoch, asset_id);
@@ -474,7 +527,7 @@ pub fn ix_register_asset_vault(
     let (vata, vata_bump) = pda::vault_ata_pda(pid, epoch, asset_id);
     let att_bytes: [u8; 32] = deposit_attester.map(|a| *a.as_array()).unwrap_or([0u8; 32]);
 
-    let mut data = Vec::with_capacity(83);
+    let mut data = Vec::with_capacity(84);
     data.push(0x02);
     data.extend_from_slice(&epoch.to_le_bytes());
     data.push(asset_kind);
@@ -489,6 +542,7 @@ pub fn ix_register_asset_vault(
     data.extend_from_slice(&guard_window_slots.to_le_bytes());
     data.extend_from_slice(&vault_tvl_cap.to_le_bytes());
     data.extend_from_slice(&att_bytes);
+    data.push(asset.attempt);
 
     let mut accounts = vec![
         AccountMeta::new(*payer_or_auth, true),
@@ -499,21 +553,26 @@ pub fn ix_register_asset_vault(
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
     ];
     if asset_kind != ASSET_NATIVE_SOL {
-        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
-        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new_readonly(Address::new_from_array(asset.mint), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.ok_or(NO_TOKEN_PROG)?, false));
         accounts.push(AccountMeta::new(vata, false));
+        for attempt in 0..asset.attempt {
+            let earlier = AssetRef { attempt, ..asset }.id();
+            accounts.push(AccountMeta::new_readonly(pda::asset_vault_pda(pid, epoch, earlier).0, false));
+        }
     }
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
-/// `0x03 DepositMasp` (Native SOL or SPL/Token-2022, 1-TX today!)
+/// `0x03 DepositMasp` (native SOL or SPL/Token-2022, one transaction). Take `asset` from the vault
+/// ([`crate::trees::ParsedAssetVault::asset`]).
 #[allow(clippy::too_many_arguments)]
 pub fn ix_deposit_masp(
     pid: &Address,
     depositor: &Address,
     epoch: u32,
     asset_kind: u8,
-    mint: Option<&Address>,
+    asset: AssetRef,
     token_prog: Option<&Address>,
     user_ata: Option<&Address>,
     gross_amount: u64,
@@ -523,9 +582,8 @@ pub fn ix_deposit_masp(
     sb55: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN], u32)>,
     xwing_mail: Option<([u8; STEALTH_XWING_MAIL_LEN], u32)>,
     deposit_attester: Option<&Address>,
-) -> Instruction {
-    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
-    let asset_id = audren_prover::derive_asset_id(&mint_bytes);
+) -> Built<Instruction> {
+    let asset_id = checked_asset_id(asset_kind, &asset)?;
     let (pool, _) = pda::masp_pool_pda(pid, epoch);
     let (hist, _) = pda::root_hist_pda(pid, epoch);
     let (cfg, _) = pda::pool_config_pda(pid, epoch);
@@ -571,10 +629,10 @@ pub fn ix_deposit_masp(
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
     ];
     if asset_kind != ASSET_NATIVE_SOL {
-        accounts.push(AccountMeta::new(*user_ata.expect("user_ata"), false));
+        accounts.push(AccountMeta::new(*user_ata.ok_or(NO_USER_ATA)?, false));
         accounts.push(AccountMeta::new(vata, false));
-        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
-        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new_readonly(Address::new_from_array(asset.mint), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.ok_or(NO_TOKEN_PROG)?, false));
     }
     accounts.push(AccountMeta::new(leaf_page, false));
     if let Some((_, _, mp_id)) = sb55 {
@@ -586,18 +644,18 @@ pub fn ix_deposit_masp(
     if let Some(att) = deposit_attester {
         accounts.push(AccountMeta::new_readonly(*att, true));
     }
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
-/// `0x03 DepositMasp` with `DEP_FLAG_HAS_DEFI_DST = 0x04` (1-TX SOL or SPL/Token-2022 -> MASP note +
-/// on-chain `MEMO_FLAG_DEFI_DST = 2` computed over exact post-transfer-fee `net_credit`!).
+/// `0x03 DepositMasp` with `DEP_FLAG_HAS_DEFI_DST = 0x04`: a deposit whose amount the depositor does not know in advance, such
+/// as what another program just paid out. The program writes the memo for the amount that really arrived, after transfer fees.
 #[allow(clippy::too_many_arguments)]
 pub fn ix_deposit_masp_defi_dst(
     pid: &Address,
     depositor: &Address,
     epoch: u32,
     asset_kind: u8,
-    mint: Option<&Address>,
+    asset: AssetRef,
     token_prog: Option<&Address>,
     user_ata: Option<&Address>,
     gross_amount: u64,
@@ -610,9 +668,8 @@ pub fn ix_deposit_masp_defi_dst(
     memo_page_id: u32,
     xwing_mail: Option<([u8; STEALTH_XWING_MAIL_LEN], u32)>,
     deposit_attester: Option<&Address>,
-) -> Instruction {
-    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
-    let asset_id = audren_prover::derive_asset_id(&mint_bytes);
+) -> Built<Instruction> {
+    let asset_id = checked_asset_id(asset_kind, &asset)?;
     let (pool, _) = pda::masp_pool_pda(pid, epoch);
     let (hist, _) = pda::root_hist_pda(pid, epoch);
     let (cfg, _) = pda::pool_config_pda(pid, epoch);
@@ -654,10 +711,10 @@ pub fn ix_deposit_masp_defi_dst(
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
     ];
     if asset_kind != ASSET_NATIVE_SOL {
-        accounts.push(AccountMeta::new(*user_ata.expect("user_ata"), false));
+        accounts.push(AccountMeta::new(*user_ata.ok_or(NO_USER_ATA)?, false));
         accounts.push(AccountMeta::new(vata, false));
-        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
-        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new_readonly(Address::new_from_array(asset.mint), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.ok_or(NO_TOKEN_PROG)?, false));
     }
     accounts.push(AccountMeta::new(leaf_page, false));
     accounts.push(AccountMeta::new(memo_page, false));
@@ -667,7 +724,7 @@ pub fn ix_deposit_masp_defi_dst(
     if let Some(att) = deposit_attester {
         accounts.push(AccountMeta::new_readonly(*att, true));
     }
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
 /// Parameters for `0x04 SpendMasp` (single-TX zero-conjecture `SUITE_1IN_UNION`).
@@ -705,7 +762,7 @@ pub struct SpendMaspParams<'a> {
 }
 
 /// `0x04 SpendMasp` builder (`SUITE_1IN_UNION`, optional `CheckpointRing` fallback & `valid_until_slot` expiry).
-pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
+pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Built<Instruction> {
     let has_chg = p.cm_chg.is_some();
     let has_bob = p.cm_bob.is_some();
     let has_sb55 = p.sb55.is_some();
@@ -738,9 +795,9 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
     data.push(p.suite_id);
     data.push(flags);
     data.push(ext_flags);
-    data.extend_from_slice(&(p.proof_inline.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.proof_inline.len())?.to_le_bytes());
     data.extend_from_slice(&p.nf1);
-    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.imt_wit1.len())?.to_le_bytes());
     if let Some(ts) = p.target_seq {
         data.extend_from_slice(&ts.to_le_bytes());
     }
@@ -779,7 +836,7 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
     let (pool, _) = pda::masp_pool_pda(p.pid, p.epoch);
     let (hist, _) = pda::root_hist_pda(p.pid, p.epoch);
     let (cfg, _) = pda::pool_config_pda(p.pid, p.epoch);
-    let (imt1, _) = pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]);
+    let (imt1, _) = pda::imt_shard_pda(p.pid, p.epoch, imt_shard_of(&p.nf1));
     let pool_w = has_chg || has_bob;
     let cfg_w = has_sb55 || has_bob_ch55 || has_bob_xwing;
 
@@ -805,14 +862,14 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
         });
         if p.asset_kind != ASSET_NATIVE_SOL {
             accounts.push(AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.asset_id).0, false));
-            accounts.push(AccountMeta::new_readonly(*p.mint.expect("mint"), false));
-            accounts.push(AccountMeta::new_readonly(*p.token_prog.expect("token_prog"), false));
+            accounts.push(AccountMeta::new_readonly(*p.mint.ok_or(NO_MINT)?, false));
+            accounts.push(AccountMeta::new_readonly(*p.token_prog.ok_or(NO_TOKEN_PROG)?, false));
         }
         if p.pub_amount > 0 {
-            accounts.push(AccountMeta::new(*p.recipient.expect("recipient"), false));
+            accounts.push(AccountMeta::new(*p.recipient.ok_or(NO_RECIPIENT)?, false));
         }
         if p.relayer_fee > 0 {
-            accounts.push(AccountMeta::new(*p.fee_dest.expect("fee_dest"), false));
+            accounts.push(AccountMeta::new(*p.fee_dest.ok_or(NO_FEE_DEST)?, false));
         }
     }
     if has_chg || has_bob {
@@ -823,14 +880,14 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
         }
     }
     if has_sb55 || has_bob_ch55 {
-        let mp1 = p.memo_page1.expect("memo_page1");
+        let mp1 = p.memo_page1.ok_or(NO_MEMO_PAGE)?;
         accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp1).0, false));
         if let Some(mp2) = p.memo_page2 {
             accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp2).0, false));
         }
     }
     if has_bob_xwing {
-        let cp = p.ct_page.expect("ct_page");
+        let cp = p.ct_page.ok_or(NO_CT_PAGE)?;
         accounts.push(AccountMeta::new(pda::ct_page_pda(p.pid, p.epoch, cp).0, false));
     }
     let nfp1 = p.live_nf_count >> 8;
@@ -838,7 +895,7 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
     if let Some((pbuf, ac)) = p.proof_buf {
         accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
     }
-    Instruction::new_with_bytes(*p.pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*p.pid, &data, accounts))
 }
 
 /// Parameters for `0x05 ExecViaEscrowMasp` (`SUITE_1IN_UNION`).
@@ -858,6 +915,7 @@ pub struct ExecViaEscrowParams<'a> {
     pub live_next_seq: u32,
     pub live_nf_count: u32,
     pub nf1: [u8; 32],
+    pub escrow_salt: [u8; 32],
     pub imt_wit1: &'a [u8],
     pub cm_chg: Option<Digest>,
     pub sb55: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])>,
@@ -889,8 +947,8 @@ pub struct ExecViaEscrowParams<'a> {
 }
 
 /// `0x05 ExecViaEscrowMasp` builder (`SUITE_1IN_UNION`, optional `CheckpointRing` fallback & `valid_until_slot` expiry).
-pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
-    let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1);
+pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Built<Instruction> {
+    let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1, &p.escrow_salt);
     let mut flags = EXEC_FLAG_PRIVATE_OUT;
     if p.proof_buf.is_some() { flags |= EXEC_FLAG_PROOF_IN_ACC; }
     if p.cm_chg.is_some() { flags |= EXEC_FLAG_HAS_CHG; }
@@ -904,21 +962,22 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
     if p.use_checkpoint { exec_ext_flags |= EXEC_EXT_USE_CHECKPOINT; }
     if p.valid_until_slot.is_some() { exec_ext_flags |= EXEC_EXT_HAS_VALID_UNTIL; }
 
-    let mut data = Vec::with_capacity(520 + p.router_ix_data.len() + p.proof_inline.len());
+    let mut data = Vec::with_capacity(552 + p.router_ix_data.len() + p.proof_inline.len());
     data.push(0x05);
     data.push(p.suite_id);
     data.push(flags);
     data.push(exec_ext_flags);
     data.push(esc_bump);
-    data.push(p.router_accs.len() as u8);
+    data.push(router_len(p.router_accs)?);
     data.extend_from_slice(&p.swap_in_amount.to_le_bytes());
     data.extend_from_slice(&p.relayer_fee.to_le_bytes());
     data.extend_from_slice(&p.min_out.to_le_bytes());
-    data.extend_from_slice(&(p.router_ix_data.len() as u16).to_le_bytes());
-    data.extend_from_slice(&(p.proof_inline.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.router_ix_data.len())?.to_le_bytes());
+    data.extend_from_slice(&len_u16(p.proof_inline.len())?.to_le_bytes());
     data.extend_from_slice(&p.target_seq.to_le_bytes());
     data.extend_from_slice(&p.nf1);
-    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.imt_wit1.len())?.to_le_bytes());
+    data.extend_from_slice(&p.escrow_salt);
     if let Some(c) = p.cm_chg {
         data.extend_from_slice(&digest_to_bytes(&c));
     }
@@ -942,7 +1001,7 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
         AccountMeta::new(pda::masp_pool_pda(p.pid, p.epoch).0, false),
         AccountMeta::new(pda::root_hist_pda(p.pid, p.epoch).0, false),
         AccountMeta::new(pda::pool_config_pda(p.pid, p.epoch).0, false),
-        AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]).0, false),
+        AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, imt_shard_of(&p.nf1)).0, false),
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
         AccountMeta::new(pda::asset_vault_pda(p.pid, p.epoch, p.src_asset_id).0, false),
         AccountMeta::new_readonly(pda::vault_auth_pda(p.pid, p.epoch, p.src_asset_id).0, false),
@@ -970,7 +1029,7 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
         accounts.push(AccountMeta::new_readonly(pda::checkpoint_ring_pda(p.pid, p.epoch).0, false));
     }
     if p.relayer_fee > 0 {
-        accounts.push(AccountMeta::new(*p.fee_ata.expect("fee_ata"), false));
+        accounts.push(AccountMeta::new(*p.fee_ata.ok_or(NO_FEE_DEST)?, false));
     }
     accounts.push(AccountMeta::new(pda::asset_vault_pda(p.pid, p.epoch, p.dst_asset_id).0, false));
     accounts.push(AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.dst_asset_id).0, false));
@@ -990,19 +1049,19 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
         accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
     }
     normalize_router_metas_in_place(&mut accounts, router_at, p.router_accs.len(), &esc_auth);
-    Instruction::new_with_bytes(*p.pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*p.pid, &data, accounts))
 }
 
 /// Adds the co-signature that an attested destination vault asks for (`AssetVault.deposit_attester != 0`) to
 /// `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`, or `0x0E SettleDefiEscrow` in execute mode. Without it the program
-/// answers `7148`. The timeout refund (`0x0E` mode 1) never needs it.
+/// answers `7148`. The refunds (`0x0E` modes 1 and 2) never need it.
 ///
 /// Pass `deposit_attester` as read from the destination `AssetVault`: the all-zero key means the vault has none, and then
 /// the instruction is returned as it is. Call it last, because the attester comes after all other accounts; only
 /// `with_src_deposit_attester` may follow.
 pub fn with_dst_deposit_attester(mut ix: Instruction, dst_deposit_attester: &Address) -> Instruction {
-    let is_timeout_refund = ix.data.first() == Some(&0x0E) && ix.data.get(1) == Some(&1);
-    if *dst_deposit_attester.as_array() != SYSTEM_PROGRAM_ID && !is_timeout_refund {
+    let is_refund = matches!(ix.data[..], [0x0E, 1 | 2, ..]);
+    if *dst_deposit_attester.as_array() != SYSTEM_PROGRAM_ID && !is_refund {
         ix.accounts.push(AccountMeta::new_readonly(*dst_deposit_attester, true));
     }
     ix
@@ -1010,7 +1069,7 @@ pub fn with_dst_deposit_attester(mut ix: Instruction, dst_deposit_attester: &Add
 
 /// Adds the co-signature that an attested source vault asks for when `0x05 ExecViaEscrowMasp` or `0x0E SettleDefiEscrow`
 /// in execute mode leaves input over, which becomes a new note. Without it such a swap answers `7148`; one that uses its
-/// whole input does not need it, and neither do `0x0D` and the timeout refund.
+/// whole input does not need it, and neither do `0x0D` and the refunds.
 ///
 /// Pass `deposit_attester` as read from the source `AssetVault`, and call it after `with_dst_deposit_attester`. Nothing is
 /// added when the vault has none, or when the same key already signs for the destination vault.
@@ -1023,40 +1082,19 @@ pub fn with_src_deposit_attester(mut ix: Instruction, src_deposit_attester: &Add
     ix
 }
 
-/// `0x06 RegisterStealthDir` (`1,251 B`)
+/// `0x06 RegisterStealthDir` (`1,315 B`): publishes a wallet's receiving keys under its Solana address, for good. Sending the
+/// same keys again replaces the signature; other keys are refused (`7150`).
+///
+/// `signature` is the Solana wallet's signature of [`crate::directory::directory_text`]. The program stores it without
+/// checking it, and no payer accepts an entry with a wrong one, so a wrong one is refused here.
 pub fn ix_register_stealth_dir(
     pid: &Address,
+    cluster_id: &[u8; 32],
     owner: &Address,
-    owner_pk: &Digest,
-    xwing_pk: &[u8; XWING_PK_LEN],
-) -> Instruction {
-    let (sdir, bump) = pda::stealth_dir_pda(pid, owner);
-    let mut data = Vec::with_capacity(35 + XWING_PK_LEN);
-    data.push(0x06);
-    data.push(KEM_MODE_XWING);
-    data.push(bump);
-    data.extend_from_slice(&digest_to_bytes(owner_pk));
-    data.extend_from_slice(xwing_pk);
-    Instruction::new_with_bytes(
-        *pid,
-        &data,
-        vec![
-            AccountMeta::new(*owner, true),
-            AccountMeta::new(sdir, false),
-            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
-        ],
-    )
-}
-
-/// Checked `0x06 RegisterStealthDir` (`1,251 B`) enforcing canonical nonzero `owner_pk`,
-/// whole-`1,216 B` nonzero `xwing_pk`, and FIPS 203 §7.2 `EncapsulationKeyCheck` before submitting.
-/// Recommended transaction compute budget: `audren_core::CU_LIMIT_REGISTER_STEALTH_DIR` (`40_000 CU`).
-pub fn try_ix_register_stealth_dir(
-    pid: &Address,
-    owner: &Address,
-    owner_pk: &Digest,
-    xwing_pk: &[u8; XWING_PK_LEN],
-) -> Result<Instruction, &'static str> {
+    keys: &AudrenPublicAddress,
+    signature: &[u8; 64],
+) -> Built<Instruction> {
+    let AudrenPublicAddress { owner_pk, xwing_pk } = keys;
     if owner_pk.iter().all(|x| x.0 == 0) {
         return Err("owner_pk must be non-zero");
     }
@@ -1069,7 +1107,30 @@ pub fn try_ix_register_stealth_dir(
     if !is_valid_mlkem768_pk(&xwing_pk[..MLKEM768_EK_LEN]) {
         return Err("invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 coefficient >= 3329)");
     }
-    Ok(ix_register_stealth_dir(pid, owner, owner_pk, xwing_pk))
+    if !verify_directory_signature(owner, pid, cluster_id, &key_id(keys), signature) {
+        return Err("the signature is not the Solana wallet's over these receiving keys, program and network");
+    }
+    let entry = [&digest_to_bytes(owner_pk)[..], xwing_pk, signature].concat();
+    Ok(stealth_dir_ix(pid, owner, KEM_MODE_XWING, &entry))
+}
+
+/// `0x06` revoke (`3 B`): clears the keys of the owner's entry for good. The address can never register keys again.
+pub fn ix_revoke_stealth_dir(pid: &Address, owner: &Address) -> Instruction {
+    stealth_dir_ix(pid, owner, DIR_REVOKED, &[])
+}
+
+fn stealth_dir_ix(pid: &Address, owner: &Address, state: u8, keys: &[u8]) -> Instruction {
+    let (sdir, bump) = pda::stealth_dir_pda(pid, owner);
+    let data = [&[0x06, state, bump], keys].concat();
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*owner, true),
+            AccountMeta::new(sdir, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
 }
 
 /// `0x07 InitCiphertextPage` (`10 B`, idempotent)
@@ -1093,29 +1154,6 @@ pub fn ix_init_ciphertext_page(pid: &Address, payer: &Address, epoch: u32, page_
     )
 }
 
-/// `0x07` maintenance catch-up (`11 B`, permissionless, idempotent): advances `PoolConfig`
-/// rolling SHA-256 `ct_chain_head` over `CiphertextPage(epoch, page_id)`.
-/// Recommended compute budget: `audren_core::CU_LIMIT_HISTORY_CATCH_UP` (`60_000 CU`).
-pub fn ix_catch_up_ciphertext_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
-    let (cfg, _) = pda::pool_config_pda(pid, epoch);
-    let (page, bump) = pda::ct_page_pda(pid, epoch, page_id);
-    let mut data = [0u8; 11];
-    data[0] = 0x07;
-    data[1..5].copy_from_slice(&epoch.to_le_bytes());
-    data[5..9].copy_from_slice(&page_id.to_le_bytes());
-    data[9] = bump;
-    data[10] = HISTORY_CATCH_UP_MODE;
-    Instruction::new_with_bytes(
-        *pid,
-        &data,
-        vec![
-            AccountMeta::new(*payer, true),
-            AccountMeta::new(cfg, false),
-            AccountMeta::new_readonly(page, false),
-        ],
-    )
-}
-
 /// `0x08 InitCompactMemoPage` (`10 B`, idempotent)
 pub fn ix_init_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
     let (cfg, _) = pda::pool_config_pda(pid, epoch);
@@ -1133,29 +1171,6 @@ pub fn ix_init_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, pag
             AccountMeta::new_readonly(cfg, false),
             AccountMeta::new(page, false),
             AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
-        ],
-    )
-}
-
-/// `0x08` maintenance catch-up (`11 B`, permissionless, idempotent): advances `PoolConfig`
-/// rolling SHA-256 `memo_chain_head` over `CompactMemoPage(epoch, page_id)`.
-/// Recommended compute budget: `audren_core::CU_LIMIT_HISTORY_CATCH_UP` (`60_000 CU`).
-pub fn ix_catch_up_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
-    let (cfg, _) = pda::pool_config_pda(pid, epoch);
-    let (page, bump) = pda::memo_page_pda(pid, epoch, page_id);
-    let mut data = [0u8; 11];
-    data[0] = 0x08;
-    data[1..5].copy_from_slice(&epoch.to_le_bytes());
-    data[5..9].copy_from_slice(&page_id.to_le_bytes());
-    data[9] = bump;
-    data[10] = HISTORY_CATCH_UP_MODE;
-    Instruction::new_with_bytes(
-        *pid,
-        &data,
-        vec![
-            AccountMeta::new(*payer, true),
-            AccountMeta::new(cfg, false),
-            AccountMeta::new_readonly(page, false),
         ],
     )
 }
@@ -1217,63 +1232,70 @@ pub fn ix_init_leaf_page(pid: &Address, payer: &Address, epoch: u32, page_id: u3
     )
 }
 
-/// `0x0C InitSpendingCard` (`141 B`) — atomically creates canonical `card_ata = PDA(["audren_crda", card_pda])`!
-#[allow(clippy::too_many_arguments)]
-pub fn ix_init_spending_card(
-    pid: &Address,
-    payer: &Address,
-    asset_kind: u8,
-    allow_freezable: bool,
-    mint: Option<&Address>,
-    token_prog: Option<&Address>,
-    card_id: &[u8; 32],
-    wots_root: &[u8; 32],
-    recovery_root: &[u8; 32],
-    reclaim_dest: &Address,
-    inactivity_slots: u64,
-) -> (Instruction, Address, Address) {
-    let mint_bytes = if asset_kind == ASSET_NATIVE_SOL {
-        [0u8; 32]
-    } else {
-        mint.map(|m| *m.as_array()).unwrap_or([0u8; 32])
-    };
-    let config_hash = audren_prover::compute_card_config_hash(
-        audren_prover::HostSha256,
-        asset_kind,
-        &mint_bytes,
-        wots_root,
-        recovery_root,
-        reclaim_dest.as_array(),
-        inactivity_slots,
-    );
-    let (card_pda, card_bump) = pda::card_pda(pid, card_id, &config_hash);
-    let (card_ata, card_ata_bump) = pda::card_ata_pda(pid, &card_pda);
+/// The public values that a Card's address commits to. [`crate::SpendingCard::public`] gives those of an own Card; the
+/// account of a Card holds them too ([`crate::trees::ParsedCardAccount`]).
+#[derive(Clone, Copy)]
+pub struct CardPublic<'a> {
+    pub terms: CardTerms<'a>,
+    pub card_id: &'a [u8; 32],
+    pub wots_root: &'a [u8; 32],
+    pub recovery_root: &'a [u8; 32],
+    pub hint: &'a [u8; CARD_HINT_LEN],
+}
 
-    let mut data = Vec::with_capacity(141);
+impl CardPublic<'_> {
+    pub fn config_hash(&self) -> [u8; 32] {
+        self.terms.config_hash(HostSha256, self.card_id, self.wots_root, self.recovery_root, self.hint)
+    }
+
+    pub fn pda(&self) -> (Address, u8) {
+        pda::card_pda(&Address::new_from_array(*self.terms.program_id), self.card_id, &self.config_hash())
+    }
+}
+
+/// `0x0C InitSpendingCard` (`157 B`): creates the Card and, for a token, its token account
+/// `PDA(["audren2_crda", card_pda])`. `epoch` names any live `PoolConfig`; the program takes the cluster id from it.
+///
+/// Returns the instruction, the Card's address, and the account to load (the Card itself for SOL, else its token account).
+pub fn ix_init_spending_card(
+    payer: &Address,
+    epoch: u32,
+    card: &CardPublic<'_>,
+    allow_freezable: bool,
+    token_prog: Option<&Address>,
+) -> Built<(Instruction, Address, Address)> {
+    let pid = Address::new_from_array(*card.terms.program_id);
+    let is_sol = card.terms.asset_kind == ASSET_NATIVE_SOL;
+    let (card_pda, card_bump) = card.pda();
+    let (card_ata, card_ata_bump) = pda::card_ata_pda(&pid, &card_pda);
+
+    let mut data = Vec::with_capacity(157);
     data.push(0x0C);
-    data.push(asset_kind);
+    data.push(card.terms.asset_kind);
     data.push(card_bump);
     data.push(u8::from(allow_freezable));
-    data.push(if asset_kind == ASSET_NATIVE_SOL { 0 } else { card_ata_bump });
-    data.extend_from_slice(card_id);
-    data.extend_from_slice(wots_root);
-    data.extend_from_slice(recovery_root);
-    data.extend_from_slice(reclaim_dest.as_ref());
-    data.extend_from_slice(&inactivity_slots.to_le_bytes());
+    data.push(if is_sol { 0 } else { card_ata_bump });
+    data.extend_from_slice(card.card_id);
+    data.extend_from_slice(card.wots_root);
+    data.extend_from_slice(card.recovery_root);
+    data.extend_from_slice(card.terms.reclaim_dest);
+    data.extend_from_slice(&card.terms.inactivity_slots.to_le_bytes());
+    data.extend_from_slice(card.hint);
 
     let mut accounts = vec![
         AccountMeta::new(*payer, true),
         AccountMeta::new(card_pda, false),
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
     ];
-    if asset_kind != ASSET_NATIVE_SOL {
-        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
-        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+    if !is_sol {
+        accounts.push(AccountMeta::new_readonly(Address::new_from_array(*card.terms.mint), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.ok_or(NO_TOKEN_PROG)?, false));
         accounts.push(AccountMeta::new(card_ata, false));
-        accounts.push(AccountMeta::new_readonly(*reclaim_dest, false));
+        accounts.push(AccountMeta::new_readonly(Address::new_from_array(*card.terms.reclaim_dest), false));
     }
-    let funding_addr = if asset_kind == ASSET_NATIVE_SOL { card_pda } else { card_ata };
-    (Instruction::new_with_bytes(*pid, &data, accounts), card_pda, funding_addr)
+    accounts.push(AccountMeta::new_readonly(pda::pool_config_pda(&pid, epoch).0, false));
+    let funding_addr = if is_sol { card_pda } else { card_ata };
+    Ok((Instruction::new_with_bytes(pid, &data, accounts), card_pda, funding_addr))
 }
 
 /// Parameters for `0x0D OpenDefiEscrow` (`SUITE_1IN_UNION`).
@@ -1293,6 +1315,9 @@ pub struct OpenDefiEscrowParams<'a> {
     pub live_next_seq: u32,
     pub live_nf_count: u32,
     pub nf1: [u8; 32],
+    pub escrow_salt: [u8; 32],
+    /// Whoever knows its preimage may cancel the ticket ([`SettleAction::Cancel`]).
+    pub cancel_hash: [u8; 32],
     pub imt_wit1: &'a [u8],
     pub cm_chg: Option<Digest>,
     pub sb55: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])>,
@@ -1320,9 +1345,9 @@ pub struct OpenDefiEscrowParams<'a> {
 }
 
 /// `0x0D OpenDefiEscrow` (TX 1 of 2-TX Heavy-DeFi Ticket, `SUITE_1IN_UNION`, optional `CheckpointRing`)
-pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
+pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Built<Instruction> {
     let (ticket_pda, ticket_bump) = pda::defi_ticket_pda(p.pid, p.epoch, &p.nf1);
-    let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1);
+    let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1, &p.escrow_salt);
     let has_chg = p.cm_chg.is_some();
     let has_sb55 = p.sb55.is_some();
 
@@ -1335,7 +1360,7 @@ pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
     if p.bound_relayer.is_some() { flags |= TKT_FLAG_BOUND_RELAYER; }
     if p.use_checkpoint { flags |= TKT_FLAG_USE_CHECKPOINT; }
 
-    let mut data = Vec::with_capacity(512 + p.proof_inline.len());
+    let mut data = Vec::with_capacity(576 + p.proof_inline.len());
     data.push(0x0D);
     data.push(p.suite_id);
     data.push(flags);
@@ -1347,13 +1372,15 @@ pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
     data.extend_from_slice(&p.relayer_fee.to_le_bytes());
     data.extend_from_slice(&p.min_out.to_le_bytes());
     data.extend_from_slice(&p.expiry_slot.to_le_bytes());
-    data.extend_from_slice(&(p.proof_inline.len() as u16).to_le_bytes());
-    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.proof_inline.len())?.to_le_bytes());
+    data.extend_from_slice(&len_u16(p.imt_wit1.len())?.to_le_bytes());
     data.extend_from_slice(&p.nf1);
     data.extend_from_slice(p.router_prog.as_ref());
     data.extend_from_slice(&p.router_ix_hash);
     data.extend_from_slice(&p.router_accs_hash);
     data.extend_from_slice(&p.rec_bundle);
+    data.extend_from_slice(&p.escrow_salt);
+    data.extend_from_slice(&p.cancel_hash);
     if let Some(c) = p.cm_chg {
         data.extend_from_slice(&digest_to_bytes(&c));
     }
@@ -1375,7 +1402,7 @@ pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
         AccountMeta::new(pool, false),
         if has_chg { AccountMeta::new(hist, false) } else { AccountMeta::new_readonly(hist, false) },
         if has_sb55 { AccountMeta::new(cfg, false) } else { AccountMeta::new_readonly(cfg, false) },
-        AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]).0, false),
+        AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, imt_shard_of(&p.nf1)).0, false),
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
         AccountMeta::new(ticket_pda, false),
         AccountMeta::new(pda::asset_vault_pda(p.pid, p.epoch, p.src_asset_id).0, false),
@@ -1392,25 +1419,36 @@ pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
         accounts.push(AccountMeta::new_readonly(pda::checkpoint_ring_pda(p.pid, p.epoch).0, false));
     }
     if p.relayer_fee > 0 {
-        accounts.push(AccountMeta::new(*p.fee_ata.expect("fee_ata"), false));
+        accounts.push(AccountMeta::new(*p.fee_ata.ok_or(NO_FEE_DEST)?, false));
     }
     if has_chg {
         accounts.push(AccountMeta::new(pda::leaf_page_pda(p.pid, p.epoch, p.live_next_seq >> 8).0, false));
     }
     if has_sb55 {
-        accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, p.memo_page.expect("memo_page")).0, false));
+        accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, p.memo_page.ok_or(NO_MEMO_PAGE)?).0, false));
     }
     let nfp1 = p.live_nf_count >> 8;
     accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1).0, false));
     if let Some((pbuf, ac)) = p.proof_buf {
         accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
     }
-    Instruction::new_with_bytes(*p.pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*p.pid, &data, accounts))
 }
 
-/// `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket — `mode=0` execute OR `mode=1` timeout refund!)
+/// What `0x0E SettleDefiEscrow` does with an open ticket.
+#[derive(Clone, Copy, Debug)]
+pub enum SettleAction<'a> {
+    /// Run the route the ticket was opened with (mode 0).
+    Execute { router_prog: &'a Address, router_accs: &'a [AccountMeta], router_ix_data: &'a [u8] },
+    /// Give the input back after the ticket expired (mode 1). Anybody may send it.
+    RefundExpired,
+    /// Give the input back at any time (mode 2). Only the owner knows the key ([`crate::EphemeralDefi::cancel_key`]).
+    Cancel { cancel_key: &'a [u8; 32] },
+}
+
+/// `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket): runs the swap or refunds it.
 ///
-/// `execute_router` is `(router_prog, router_accs, router_ix_data)`. The program hashes the router
+/// For [`SettleAction::Execute`] the program hashes the router
 /// accounts with the writable flags it sees and compares the result with the `router_accs_hash`
 /// stored when the ticket was opened; a difference is refused with `7125`. The builder therefore
 /// emits the router metas in normalised form ([`normalize_router_accounts_for_hash`] with this
@@ -1422,6 +1460,7 @@ pub fn ix_settle_defi_escrow(
     payer: &Address,
     epoch: u32,
     nf1: &[u8; 32],
+    escrow_salt: &[u8; 32],
     src_asset_id: [Kb; 2],
     src_mint: &Address,
     src_mint_writable: bool,
@@ -1436,10 +1475,10 @@ pub fn ix_settle_defi_escrow(
     refund_leftover: bool,
     memo_page1: u32,
     memo_page2: Option<u32>,
-    execute_router: Option<(&Address, &[AccountMeta], &[u8])>,
-) -> Instruction {
+    action: SettleAction<'_>,
+) -> Built<Instruction> {
     let (ticket_pda, _) = pda::defi_ticket_pda(pid, epoch, nf1);
-    let (esc_auth, _) = pda::escrow_auth_pda(pid, epoch, nf1);
+    let (esc_auth, _) = pda::escrow_auth_pda(pid, epoch, nf1, escrow_salt);
     let lp1 = live_next_seq >> 8;
 
     let mut accounts = vec![
@@ -1463,29 +1502,34 @@ pub fn ix_settle_defi_escrow(
         AccountMeta::new(pda::memo_page_pda(pid, epoch, memo_page1).0, false),
     ];
 
-    let mut data = Vec::new();
-    data.push(0x0E);
-    if let Some((router_prog, router_accs, router_ix)) = execute_router {
-        data.push(0); // mode = execute
-        data.push(u8::from(memo_page2.is_some()));
-        data.extend_from_slice(router_ix);
-        if refund_leftover && (live_next_seq & 255) == 255 {
-            accounts.push(AccountMeta::new(pda::leaf_page_pda(pid, epoch, lp1 + 1).0, false));
+    let mut data = vec![0x0E];
+    match action {
+        SettleAction::Execute { router_prog, router_accs, router_ix_data } => {
+            router_len(router_accs)?;
+            data.push(0);
+            data.push(u8::from(memo_page2.is_some()));
+            data.extend_from_slice(router_ix_data);
+            if refund_leftover && (live_next_seq & 255) == 255 {
+                accounts.push(AccountMeta::new(pda::leaf_page_pda(pid, epoch, lp1 + 1).0, false));
+            }
+            if let Some(mp2) = memo_page2 {
+                accounts.push(AccountMeta::new(pda::memo_page_pda(pid, epoch, mp2).0, false));
+            }
+            accounts.push(AccountMeta::new_readonly(*router_prog, false));
+            let router_at = accounts.len();
+            accounts.extend_from_slice(router_accs);
+            normalize_router_metas_in_place(&mut accounts, router_at, router_accs.len(), &esc_auth);
         }
-        if let Some(mp2) = memo_page2 {
-            accounts.push(AccountMeta::new(pda::memo_page_pda(pid, epoch, mp2).0, false));
+        SettleAction::RefundExpired => data.push(1),
+        SettleAction::Cancel { cancel_key } => {
+            data.push(2);
+            data.extend_from_slice(cancel_key);
         }
-        accounts.push(AccountMeta::new_readonly(*router_prog, false));
-        let router_at = accounts.len();
-        accounts.extend_from_slice(router_accs);
-        normalize_router_metas_in_place(&mut accounts, router_at, router_accs.len(), &esc_auth);
-    } else {
-        data.push(1); // mode = timeout refund
     }
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
-/// `0x0F CardPay` (`924 B` exact!) — `1-TX` today, `~48k CU`, `$0` per-tap nullifier rent!
+/// `0x0F CardPay` (`924 B`): one transaction, no per-tap rent. `proof` comes from `SpendingCard::sign_tap`.
 #[allow(clippy::too_many_arguments)]
 pub fn ix_card_pay(
     pid: &Address,
@@ -1504,7 +1548,7 @@ pub fn ix_card_pay(
     fee: u64,
     expiry_slot: u64,
     proof: &[u8; CARD_PROOF_LEN],
-) -> Instruction {
+) -> Built<Instruction> {
     let mut data = Vec::with_capacity(28 + CARD_PROOF_LEN);
     data.push(0x0F);
     data.push(flags);
@@ -1516,21 +1560,21 @@ pub fn ix_card_pay(
 
     let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(*card_pda, false)];
     if asset_kind != ASSET_NATIVE_SOL {
-        accounts.push(AccountMeta::new(*card_ata.expect("card_ata"), false));
+        accounts.push(AccountMeta::new(*card_ata.ok_or(NO_CARD_ATA)?, false));
         // Closing a Token-2022 Card may harvest a withheld fee to the mint, which a stranger can cause at any time.
         let harvests = flags & CARD_FLAG_CLOSE_CARD != 0 && token_prog.is_some_and(|p| p.as_array() == &TOKEN_2022_PROGRAM_ID);
         accounts.push(if mint_writable || harvests {
-            AccountMeta::new(*mint.expect("mint"), false)
+            AccountMeta::new(*mint.ok_or(NO_MINT)?, false)
         } else {
-            AccountMeta::new_readonly(*mint.expect("mint"), false)
+            AccountMeta::new_readonly(*mint.ok_or(NO_MINT)?, false)
         });
-        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.ok_or(NO_TOKEN_PROG)?, false));
     }
     accounts.push(AccountMeta::new(*recipient, false));
     if fee > 0 {
-        accounts.push(AccountMeta::new(*fee_dest.expect("fee_dest"), false));
+        accounts.push(AccountMeta::new(*fee_dest.ok_or(NO_FEE_DEST)?, false));
     }
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
 /// `0x10 AdminControl` (action `0..=4`)
@@ -1568,7 +1612,7 @@ pub fn ix_card_reclaim(
     token_prog: Option<&Address>,
     reclaim_dest: &Address,
     cold_sig: Option<&[u8; CARD_RECLAIM_SIG_LEN]>,
-) -> Instruction {
+) -> Built<Instruction> {
     let mut data = Vec::with_capacity(2 + CARD_RECLAIM_SIG_LEN);
     data.push(0x11);
     if let Some(sig) = cold_sig {
@@ -1579,60 +1623,44 @@ pub fn ix_card_reclaim(
     }
     let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(*card_pda, false)];
     if asset_kind != ASSET_NATIVE_SOL {
-        accounts.push(AccountMeta::new(*card_ata.expect("card_ata"), false));
+        accounts.push(AccountMeta::new(*card_ata.ok_or(NO_CARD_ATA)?, false));
         // Closing a Token-2022 Card may harvest a withheld fee to the mint, which a stranger can cause at any time.
         let harvests = token_prog.is_some_and(|p| p.as_array() == &TOKEN_2022_PROGRAM_ID);
         accounts.push(if mint_writable || harvests {
-            AccountMeta::new(*mint.expect("mint"), false)
+            AccountMeta::new(*mint.ok_or(NO_MINT)?, false)
         } else {
-            AccountMeta::new_readonly(*mint.expect("mint"), false)
+            AccountMeta::new_readonly(*mint.ok_or(NO_MINT)?, false)
         });
-        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.ok_or(NO_TOKEN_PROG)?, false));
     }
     accounts.push(AccountMeta::new(*reclaim_dest, false));
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
-/// `0x11 CardReclaim` `mode=2` (`140 B`): sends SOL that reached a Card after it was closed to the Card's `reclaim_dest`.
+/// `0x11 CardReclaim` `mode=2` (`188 B`): sends SOL that reached a Card after it was closed to the Card's `reclaim_dest`.
 ///
-/// Anyone may submit it. The Card's address commits to every parameter below, so the program accepts only the Card's own
-/// `reclaim_dest`. `mint` is `None` for a native SOL Card. Programs up to `v1.2.0` answer `7101`.
-#[allow(clippy::too_many_arguments)]
-pub fn ix_card_sweep_closed(
-    pid: &Address,
-    payer: &Address,
-    asset_kind: u8,
-    mint: Option<&Address>,
-    card_id: &[u8; 32],
-    wots_root: &[u8; 32],
-    recovery_root: &[u8; 32],
-    reclaim_dest: &Address,
-    inactivity_slots: u64,
-) -> Instruction {
-    let mint_key = match mint {
-        Some(m) if asset_kind != ASSET_NATIVE_SOL => *m.as_array(),
-        _ => [0u8; 32],
-    };
-    let config_hash = audren_prover::compute_card_config_hash(
-        audren_prover::HostSha256, asset_kind, &mint_key, wots_root, recovery_root, reclaim_dest.as_array(), inactivity_slots,
-    );
-    let (card_pda, card_bump) = pda::card_pda(pid, card_id, &config_hash);
+/// Anyone may submit it. The Card's address commits to every value in `card`, so the program accepts only the Card's own
+/// `reclaim_dest`.
+pub fn ix_card_sweep_closed(payer: &Address, card: &CardPublic<'_>) -> Instruction {
+    let (card_pda, card_bump) = card.pda();
     let mut data = Vec::with_capacity(CARD_SWEEP_CLOSED_LEN);
-    data.extend_from_slice(&[0x11, 2, card_bump, asset_kind]);
-    data.extend_from_slice(card_id);
-    data.extend_from_slice(&mint_key);
-    data.extend_from_slice(wots_root);
-    data.extend_from_slice(recovery_root);
-    data.extend_from_slice(&inactivity_slots.to_le_bytes());
+    data.extend_from_slice(&[0x11, 2, card_bump, card.terms.asset_kind]);
+    data.extend_from_slice(card.card_id);
+    data.extend_from_slice(card.terms.mint);
+    data.extend_from_slice(card.wots_root);
+    data.extend_from_slice(card.recovery_root);
+    data.extend_from_slice(&card.terms.inactivity_slots.to_le_bytes());
+    data.extend_from_slice(card.terms.cluster_id);
+    data.extend_from_slice(card.hint);
     let accounts = vec![
         AccountMeta::new(*payer, true),
         AccountMeta::new(card_pda, false),
-        AccountMeta::new(*reclaim_dest, false),
+        AccountMeta::new(Address::new_from_array(*card.terms.reclaim_dest), false),
     ];
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Instruction::new_with_bytes(Address::new_from_array(*card.terms.program_id), &data, accounts)
 }
 
-/// `0x12 CardSwap` (`926 + router_ix.len()` B) — 1-TX WOTS+ Spending Card -> DEX swap (`<= 64` router accounts)!
+/// `0x12 CardSwap` (`926 + router_ix.len()` B): swaps the money of a Card through another program (`<= 64` router accounts).
 ///
 /// The card signature binds `router_accs_hash`. Take it with [`hash_router_spec`] over
 /// [`normalize_router_accounts_for_hash`]`(router_accs, outer_writable, Some(card_pda))`: the
@@ -1659,7 +1687,8 @@ pub fn ix_card_swap(
     expiry_slot: u64,
     proof: &[u8; CARD_PROOF_LEN],
     router_ix_data: &[u8],
-) -> Instruction {
+) -> Built<Instruction> {
+    router_len(router_accs)?;
     let mut data = Vec::with_capacity(30 + CARD_PROOF_LEN + router_ix_data.len());
     data.push(0x12);
     data.push(flags);
@@ -1667,7 +1696,7 @@ pub fn ix_card_swap(
     data.extend_from_slice(&max_in.to_le_bytes());
     data.extend_from_slice(&min_out.to_le_bytes());
     data.extend_from_slice(&expiry_slot.to_le_bytes());
-    data.extend_from_slice(&(router_ix_data.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(router_ix_data.len())?.to_le_bytes());
     data.extend_from_slice(proof);
     data.extend_from_slice(router_ix_data);
 
@@ -1689,10 +1718,10 @@ pub fn ix_card_swap(
     let router_at = accounts.len();
     accounts.extend_from_slice(router_accs);
     normalize_router_metas_in_place(&mut accounts, router_at, router_accs.len(), card_pda);
-    Instruction::new_with_bytes(*pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*pid, &data, accounts))
 }
 
-/// Parameters for `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (1-TX WOTS+ swap directly into MASP!).
+/// Parameters of [`ix_card_swap_reshield`].
 pub struct CardSwapReshieldParams<'a> {
     pub pid: &'a Address,
     pub payer: &'a Address,
@@ -1701,7 +1730,7 @@ pub struct CardSwapReshieldParams<'a> {
     pub src_mint: &'a Address,
     pub src_mint_writable: bool,
     pub src_tok_prog: &'a Address,
-    pub dst_mint: &'a Address,
+    pub dst_asset: AssetRef,
     pub dst_tok_prog: &'a Address,
     pub router_prog: &'a Address,
     pub router_accs: &'a [AccountMeta],
@@ -1723,23 +1752,17 @@ pub struct CardSwapReshieldParams<'a> {
     pub deposit_attester: Option<&'a Address>,
 }
 
-/// `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (`926 + router_ix.len() + 100` B):
-/// delivers router proceeds directly into Audren's canonical `dst_vault_ata` and atomically mints a
-/// shielded MASP note + canonical `MEMO_FLAG_DEFI_DST = 2` dynamic recovery memo in 1 TX!
-pub fn ix_card_swap_reshield(p: &CardSwapReshieldParams<'_>) -> Instruction {
-    assert!(
-        (p.flags & CARD_FLAG_RE_SHIELD) != 0 && (p.flags & !0x07) == 0,
-        "ix_card_swap_reshield requires CARD_FLAG_RE_SHIELD (0x04) in signed flags (0x04..=0x07)"
-    );
-    assert!(
-        !p.router_accs.is_empty() && p.router_accs.len() <= MAX_ROUTER_ACCOUNTS,
-        "ix_card_swap_reshield requires 1..=64 router accounts"
-    );
-    assert!(
-        p.router_ix_data.len() <= u16::MAX as usize,
-        "ix_card_swap_reshield router_ix_data exceeds u16::MAX"
-    );
-    let dst_asset_id = audren_prover::derive_asset_id(p.dst_mint.as_array());
+/// `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (`926 + router_ix.len() + 100` B): the output of the swap goes into the
+/// pool, as a note for the amount that arrived, with a memo from which the wallet finds it again.
+pub fn ix_card_swap_reshield(p: &CardSwapReshieldParams<'_>) -> Built<Instruction> {
+    if (p.flags & CARD_FLAG_RE_SHIELD) == 0 || (p.flags & !0x07) != 0 {
+        return Err("a swap into the pool needs CARD_FLAG_RE_SHIELD (0x04) in its signed flags (0x04..=0x07)");
+    }
+    let n_router = router_len(p.router_accs)?;
+    if p.dst_asset.is_native_sol() || !p.dst_asset.is_possible() {
+        return Err("a Card swap pays out a token");
+    }
+    let dst_asset_id = p.dst_asset.id();
     let (masp_pool, _) = pda::masp_pool_pda(p.pid, p.epoch);
     let (root_hist, _) = pda::root_hist_pda(p.pid, p.epoch);
     let (pool_cfg, _) = pda::pool_config_pda(p.pid, p.epoch);
@@ -1756,10 +1779,10 @@ pub fn ix_card_swap_reshield(p: &CardSwapReshieldParams<'_>) -> Instruction {
     data.extend_from_slice(&p.max_in.to_le_bytes());
     data.extend_from_slice(&p.min_out.to_le_bytes());
     data.extend_from_slice(&p.expiry_slot.to_le_bytes());
-    data.extend_from_slice(&(p.router_ix_data.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.router_ix_data.len())?.to_le_bytes());
     data.extend_from_slice(p.proof);
     data.extend_from_slice(p.router_ix_data);
-    data.push(p.router_accs.len() as u8);
+    data.push(n_router);
     data.extend_from_slice(&p.epoch.to_le_bytes());
     data.extend_from_slice(&digest_to_bytes(p.owner_pk));
     data.extend_from_slice(&digest_to_bytes(p.rho));
@@ -1778,7 +1801,7 @@ pub fn ix_card_swap_reshield(p: &CardSwapReshieldParams<'_>) -> Instruction {
             AccountMeta::new_readonly(*p.src_mint, false)
         },
         AccountMeta::new_readonly(*p.src_tok_prog, false),
-        AccountMeta::new_readonly(*p.dst_mint, false),
+        AccountMeta::new_readonly(Address::new_from_array(p.dst_asset.mint), false),
         AccountMeta::new_readonly(*p.dst_tok_prog, false),
         AccountMeta::new_readonly(*p.router_prog, false),
     ];
@@ -1794,7 +1817,7 @@ pub fn ix_card_swap_reshield(p: &CardSwapReshieldParams<'_>) -> Instruction {
     if let Some(att) = p.deposit_attester {
         accounts.push(AccountMeta::new_readonly(*att, true));
     }
-    Instruction::new_with_bytes(*p.pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*p.pid, &data, accounts))
 }
 
 /// Parameters for `0x13 StartResumableSpend` (TX A of Zero-Conjecture 2-Stage Resumable Verification).
@@ -1825,7 +1848,7 @@ pub struct StartResumableSpendParams<'a> {
 }
 
 /// `0x13 StartResumableSpend` builder (TX A — runs `verify_audren_stage1` and creates authenticated `ProofState` PDA).
-pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> (Instruction, Address) {
+pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> Built<(Instruction, Address)> {
     let is_2in = p.suite_id == SUITE_2IN_UNION;
     let has_chg = p.cm_chg.is_some();
     let has_bob = p.cm_bob.is_some();
@@ -1871,7 +1894,7 @@ pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> (Instructi
         data.extend_from_slice(&p.relayer_fee.to_le_bytes());
     }
     if is_2in {
-        data.extend_from_slice(&p.nf2.expect("nf2 required for SUITE_2IN_UNION"));
+        data.extend_from_slice(&p.nf2.ok_or("a two-input spend needs both nullifiers")?);
     }
     if let Some(c) = p.cm_chg {
         data.extend_from_slice(&digest_to_bytes(&c));
@@ -1880,10 +1903,10 @@ pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> (Instructi
         data.extend_from_slice(&digest_to_bytes(&c));
     }
     if p.pub_amount > 0 {
-        data.extend_from_slice(p.recipient.expect("recipient").as_ref());
+        data.extend_from_slice(p.recipient.ok_or(NO_RECIPIENT)?.as_ref());
     }
     if p.relayer_fee > 0 {
-        data.extend_from_slice(p.fee_dest.expect("fee_dest").as_ref());
+        data.extend_from_slice(p.fee_dest.ok_or(NO_FEE_DEST)?.as_ref());
     }
     if let Some((vt, sb)) = p.sb55 {
         data.extend_from_slice(&sha256_slices(&[vt, sb]));
@@ -1914,7 +1937,7 @@ pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> (Instructi
     if p.pub_amount.saturating_add(p.relayer_fee) > 0 {
         accounts.push(AccountMeta::new_readonly(pda::asset_vault_pda(p.pid, p.epoch, p.asset_id).0, false));
     }
-    (Instruction::new_with_bytes(*p.pid, &data, accounts), pstate)
+    Ok((Instruction::new_with_bytes(*p.pid, &data, accounts), pstate))
 }
 
 /// Parameters for `0x14 FinishResumableSpend` (TX B of Zero-Conjecture 2-Stage Resumable Verification).
@@ -1950,7 +1973,7 @@ pub struct FinishResumableSpendParams<'a> {
 }
 
 /// `0x14 FinishResumableSpend` builder (TX B — runs `verify_audren_stage2`, inserts fresh IMT witnesses & `NullifierPage`s, settles outputs, & closes `ProofState`).
-pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruction {
+pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Built<Instruction> {
     let is_2in = p.suite_id == SUITE_2IN_UNION;
     let has_sb55 = p.sb55.is_some();
     let has_bob_ch55 = p.bob_ch55.is_some();
@@ -1959,15 +1982,18 @@ pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruct
     if p.auto_close_proof { fin_flags |= FINISH_FLAG_AUTO_CLOSE_PROOF; }
     if p.memo_page2.is_some() { fin_flags |= FINISH_FLAG_HAS_MEMO_PAGE2; }
 
+    if p.nf2.is_some() != is_2in {
+        return Err("a two-input spend needs both nullifiers, a one-input spend exactly one");
+    }
     let (nf2_opt, wit2): (Option<[u8; 32]>, &[u8]) = match p.nf2 {
-        Some((n, w)) if is_2in => (Some(n), w),
-        _ => (None, &[]),
+        Some((n, w)) => (Some(n), w),
+        None => (None, &[]),
     };
     let mut data = Vec::with_capacity(6 + p.imt_wit1.len() + wit2.len() + 128);
     data.push(0x14);
     data.push(fin_flags);
-    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
-    data.extend_from_slice(&(wit2.len() as u16).to_le_bytes());
+    data.extend_from_slice(&len_u16(p.imt_wit1.len())?.to_le_bytes());
+    data.extend_from_slice(&len_u16(wit2.len())?.to_le_bytes());
     data.extend_from_slice(p.imt_wit1);
     data.extend_from_slice(wit2);
     if let Some((vt, sb)) = p.sb55 {
@@ -1987,7 +2013,7 @@ pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruct
     let (pool, _) = pda::masp_pool_pda(p.pid, p.epoch);
     let (hist, _) = pda::root_hist_pda(p.pid, p.epoch);
     let (cfg, _) = pda::pool_config_pda(p.pid, p.epoch);
-    let (imt1, _) = pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]);
+    let (imt1, _) = pda::imt_shard_pda(p.pid, p.epoch, imt_shard_of(&p.nf1));
 
     let mut accounts = vec![
         AccountMeta::new(*p.payer, true),
@@ -2000,8 +2026,9 @@ pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruct
         AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
     ];
     if let Some(nf2) = nf2_opt {
-        if nf2[0] != p.nf1[0] {
-            accounts.push(AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, nf2[0]).0, false));
+        let shard2 = imt_shard_of(&nf2);
+        if shard2 != imt_shard_of(&p.nf1) {
+            accounts.push(AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, shard2).0, false));
         }
     }
     if p.pub_amount.saturating_add(p.relayer_fee) > 0 {
@@ -2015,14 +2042,14 @@ pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruct
         });
         if p.asset_kind != ASSET_NATIVE_SOL {
             accounts.push(AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.asset_id).0, false));
-            accounts.push(AccountMeta::new_readonly(*p.mint.expect("mint"), false));
-            accounts.push(AccountMeta::new_readonly(*p.token_prog.expect("token_prog"), false));
+            accounts.push(AccountMeta::new_readonly(*p.mint.ok_or(NO_MINT)?, false));
+            accounts.push(AccountMeta::new_readonly(*p.token_prog.ok_or(NO_TOKEN_PROG)?, false));
         }
         if p.pub_amount > 0 {
-            accounts.push(AccountMeta::new(*p.recipient.expect("recipient"), false));
+            accounts.push(AccountMeta::new(*p.recipient.ok_or(NO_RECIPIENT)?, false));
         }
         if p.relayer_fee > 0 {
-            accounts.push(AccountMeta::new(*p.fee_dest.expect("fee_dest"), false));
+            accounts.push(AccountMeta::new(*p.fee_dest.ok_or(NO_FEE_DEST)?, false));
         }
     }
     if p.has_chg || p.has_bob {
@@ -2033,14 +2060,14 @@ pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruct
         }
     }
     if has_sb55 || has_bob_ch55 {
-        let mp1 = p.memo_page1.expect("memo_page1");
+        let mp1 = p.memo_page1.ok_or(NO_MEMO_PAGE)?;
         accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp1).0, false));
         if let Some(mp2) = p.memo_page2 {
             accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp2).0, false));
         }
     }
     if has_bob_xwing {
-        let cp = p.ct_page.expect("ct_page");
+        let cp = p.ct_page.ok_or(NO_CT_PAGE)?;
         accounts.push(AccountMeta::new(pda::ct_page_pda(p.pid, p.epoch, cp).0, false));
     }
     let nfp1 = p.live_nf_count >> 8;
@@ -2048,7 +2075,7 @@ pub fn ix_finish_resumable_spend(p: &FinishResumableSpendParams<'_>) -> Instruct
     if is_2in && (p.live_nf_count & 255) == 255 {
         accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1 + 1).0, false));
     }
-    Instruction::new_with_bytes(*p.pid, &data, accounts)
+    Ok(Instruction::new_with_bytes(*p.pid, &data, accounts))
 }
 
 /// `0x15 CloseProofState` (`1 B`) — refunds 100% `ProofState` rent if TX B was aborted or expired.
@@ -2073,9 +2100,37 @@ pub fn ix_pin_checkpoint(pid: &Address, epoch: u32) -> Instruction {
     )
 }
 
+/// `0x17 FoldNullifiers`: moves the oldest pending nullifiers of a shard into its tree. Anybody may send it; it needs no
+/// signer besides the fee payer, and a witness that is no longer the next one is skipped.
+///
+/// `witnesses` comes from [`crate::trees::fold_witnesses`]. Set a compute budget of
+/// `audren_core::CU_LIMIT_FOLD_NULLIFIERS` for each witness.
+pub fn ix_fold_nullifiers(pid: &Address, epoch: u32, shard: u8, witnesses: &[Vec<u8>]) -> Built<Instruction> {
+    if usize::from(shard) >= IMT_SHARDS {
+        return Err("a nullifier shard is 0 to 63");
+    }
+    if witnesses.is_empty() {
+        return Err("there is nothing to fold");
+    }
+    if witnesses.iter().any(|w| imt_witness_len_at(w) != Some(w.len())) {
+        return Err("a nullifier witness has the wrong length");
+    }
+    let mut data = Vec::with_capacity(7 + witnesses.iter().map(Vec::len).sum::<usize>());
+    data.push(0x17);
+    data.extend_from_slice(&epoch.to_le_bytes());
+    data.push(shard);
+    data.push(len_u8(witnesses.len())?);
+    for w in witnesses {
+        data.extend_from_slice(w);
+    }
+    Ok(Instruction::new_with_bytes(*pid, &data, vec![AccountMeta::new(pda::imt_shard_pda(pid, epoch, shard).0, false)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audren_core::XWING_PK_LEN;
+    use audren_prover::AudrenIdentity;
 
     fn key(b: u8) -> Address {
         Address::new_from_array([b; 32])
@@ -2145,7 +2200,7 @@ mod tests {
         let ctx = |accs: &[AccountMeta]| {
             compute_defi_ctx(
                 &key(10), 0, 0, 0, u32::MAX, 1, 0, 1, &key(11), &key(12), &key(13), &key(14),
-                &[0u8; DEFI_REC_LEN], None, &key(15), b"route", accs, None, None, None,
+                &[0u8; DEFI_REC_LEN], None, &key(15), b"route", accs, None, None, None, &[3; 32],
             )
         };
         assert_eq!(ctx(&listed), ctx(&normalized));
@@ -2157,8 +2212,8 @@ mod tests {
 
     #[test]
     fn cpi_builders_emit_router_metas_in_normalised_form() {
-        let (pid, payer, nf1) = (key(20), key(21), [7u8; 32]);
-        let esc_auth = pda::escrow_auth_pda(&pid, 0, &nf1).0;
+        let (pid, payer, nf1, escrow_salt) = (key(20), key(21), [7u8; 32], [3u8; 32]);
+        let esc_auth = pda::escrow_auth_pda(&pid, 0, &nf1, &escrow_salt).0;
         let (esc_src, esc_dst, src_mint, dst_mint, tok) = (key(30), key(31), key(32), key(33), key(34));
         let (pool, router) = (key(40), key(41));
         // The route marks the authority as a writable signer, repeats `pool` with mixed flags and
@@ -2174,9 +2229,11 @@ mod tests {
         let asset = [Kb::ZERO; 2];
         let settle = |accs: &[AccountMeta]| {
             ix_settle_defi_escrow(
-                &pid, &payer, 0, &nf1, asset, &src_mint, false, &tok, &esc_src, &esc_dst,
-                asset, &dst_mint, true, &tok, 5, true, 0, None, Some((&router, accs, b"route")),
+                &pid, &payer, 0, &nf1, &escrow_salt, asset, &src_mint, false, &tok, &esc_src, &esc_dst,
+                asset, &dst_mint, true, &tok, 5, true, 0, None,
+                SettleAction::Execute { router_prog: &router, router_accs: accs, router_ix_data: b"route" },
             )
+            .unwrap()
         };
         let ix = settle(&listed);
         let emitted = &ix.accounts[ix.accounts.len() - listed.len()..];
@@ -2196,7 +2253,7 @@ mod tests {
         let exec = |accs: &[AccountMeta]| {
             ix_exec_via_escrow_masp(&ExecViaEscrowParams {
                 pid: &pid, payer: &payer, epoch: 0, suite_id: 0, target_seq: u32::MAX, use_checkpoint: false,
-                live_next_seq: 5, live_nf_count: 1, nf1, imt_wit1: &[], cm_chg: None, sb55: None,
+                live_next_seq: 5, live_nf_count: 1, nf1, escrow_salt, imt_wit1: &[], cm_chg: None, sb55: None,
                 swap_in_amount: 1, relayer_fee: 0, min_out: 1, refund_leftover: false,
                 src_asset_id: asset, src_mint: &src_mint, src_mint_writable: false, src_tok_prog: &tok,
                 escrow_src_ata: &esc_src, escrow_dst_ata: &esc_dst,
@@ -2205,6 +2262,7 @@ mod tests {
                 rec_bundle: [0u8; DEFI_REC_LEN], fee_ata: None, memo_page1: 0, memo_page2: None,
                 proof_buf: None, proof_inline: &[], bound_relayer: None, valid_until_slot: None,
             })
+            .unwrap()
         };
         let ix = exec(&listed);
         let at = ix.accounts.iter().position(|a| a.pubkey == router).unwrap() + 1;
@@ -2223,6 +2281,7 @@ mod tests {
                 &pid, &payer, &card_pda, &key(51), &key(52), &src_mint, false, &tok, &dst_mint, &tok, &router, accs,
                 0, 0, 1, 1, 9, &[0u8; CARD_PROOF_LEN], b"route",
             )
+            .unwrap()
         };
         let ix = swap(&card_route);
         let emitted = &ix.accounts[ix.accounts.len() - 3..];
@@ -2264,14 +2323,94 @@ mod tests {
 
     #[test]
     fn sweep_of_a_closed_card_matches_the_typescript_builder() {
-        let pid = Address::new_from_array(audren_core::DEFAULT_PROGRAM_ID);
-        let build = |kind, mint: Option<&Address>| {
-            ix_card_sweep_closed(&pid, &key(1), kind, mint, &[2; 32], &[3; 32], &[4; 32], &key(5), 77)
+        let build = |asset_kind, mint: &[u8; 32]| {
+            ix_card_sweep_closed(&key(1), &CardPublic {
+                terms: CardTerms {
+                    program_id: &audren_core::DEFAULT_PROGRAM_ID,
+                    cluster_id: &audren_core::CLUSTER_ID_DEVNET,
+                    asset_kind,
+                    mint,
+                    reclaim_dest: &[5; 32],
+                    inactivity_slots: 77,
+                },
+                card_id: &[2; 32],
+                wots_root: &[3; 32],
+                recovery_root: &[4; 32],
+                hint: &[6; CARD_HINT_LEN],
+            })
         };
-        // A native SOL Card has no mint, as in `ix_init_spending_card`.
-        assert_eq!(build(ASSET_NATIVE_SOL, Some(&key(6))), build(ASSET_NATIVE_SOL, None));
-        assert_eq!(digest(&build(ASSET_NATIVE_SOL, None)), "34d4ce20467cad6afbe7f320e1af904ec7af688bc752d4e0adabd5edbdbf03c1");
-        assert_eq!(digest(&build(audren_core::ASSET_SPL_TOKEN, Some(&key(6)))), "c6d4be9833ec44263211bf96afab65a3398909ec41e8a3b553b782cad856d84d");
+        assert_eq!(digest(&build(ASSET_NATIVE_SOL, &[0; 32])), "1cb947be56d077a5b475e2b393aaaa5d106897ccfbdfc8d9ebfba5f8483d01d8");
+        assert_eq!(digest(&build(audren_core::ASSET_SPL_TOKEN, &[6; 32])), "a907e030c10507edd43c2a7e927b32f31dbdfb3a09bfaaf57e5980caec9ac4d5");
+    }
+
+    #[test]
+    fn builders_refuse_what_the_program_would_refuse_instead_of_panicking() {
+        let (pid, payer, tok) = (key(9), key(1), key(7));
+        let register = |kind, asset: AssetRef, tok: Option<&Address>| {
+            ix_register_asset_vault(&pid, &payer, 0, kind, asset, tok, false, true, 1, 0, 0, 0, 0, None)
+        };
+        let (sol, token) = (AssetRef::NATIVE_SOL, AssetRef::new([6; 32], 6));
+        assert!(register(ASSET_NATIVE_SOL, sol, None).is_ok());
+        assert!(register(ASSET_NATIVE_SOL, AssetRef { decimals: 6, ..sol }, None).is_err());
+        assert!(register(ASSET_NATIVE_SOL, AssetRef { attempt: 1, ..sol }, None).is_err());
+        assert!(register(ASSET_NATIVE_SOL, token, None).is_err());
+        assert!(register(1, sol, Some(&tok)).is_err());
+        assert!(register(1, token, None).is_err());
+        assert!(register(1, AssetRef { attempt: 4, ..token }, Some(&tok)).is_err());
+        // Attempt 2 brings the vaults of attempts 0 and 1, in this order.
+        let ix = register(1, AssetRef { attempt: 2, ..token }, Some(&tok)).unwrap();
+        assert_eq!((ix.data.len(), ix.data[83], ix.accounts.len()), (84, 2, 11));
+        for (attempt, meta) in (0u8..).zip(&ix.accounts[9..]) {
+            let id = AssetRef { attempt, ..token }.id();
+            assert_eq!(*meta, AccountMeta::new_readonly(pda::asset_vault_pda(&pid, 0, id).0, false));
+        }
+
+        assert!(ix_fold_nullifiers(&pid, 0, 64, &[vec![0; 76 + 32]]).is_err());
+        assert!(ix_fold_nullifiers(&pid, 0, 63, &[]).is_err());
+        assert!(ix_fold_nullifiers(&pid, 0, 63, &[vec![0; 75]]).is_err());
+
+        // Every refusal below is for its own reason: the wallet did sign each of these keys.
+        let wallet = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let owner = Address::new_from_array(wallet.verifying_key().to_bytes());
+        let register = |signed_for: &[u8; 32], keys: &AudrenPublicAddress| {
+            let text = crate::directory::directory_text(&owner, &pid, signed_for, &key_id(keys));
+            let signature = ed25519_dalek::Signer::sign(&wallet, text.as_bytes()).to_bytes();
+            ix_register_stealth_dir(&pid, &[1; 32], &owner, keys, &signature)
+        };
+        let keys = AudrenIdentity::from_seed([9; 32]).fvk.public_address();
+        assert_eq!(register(&[1; 32], &keys).unwrap().data.len(), 1_315);
+        assert!(register(&[2; 32], &keys).unwrap_err().contains("signature"), "signed for another cluster");
+        for (owner_pk, xwing_pk, why) in [
+            ([Kb::ZERO; 8], keys.xwing_pk, "owner_pk must"),
+            ([Kb(KB_P); 8], keys.xwing_pk, "non-canonical"),
+            (keys.owner_pk, [0; XWING_PK_LEN], "xwing_pk must"),
+            (keys.owner_pk, [0xff; XWING_PK_LEN], "ML-KEM"),
+        ] {
+            assert!(register(&[1; 32], &AudrenPublicAddress { owner_pk, xwing_pk }).unwrap_err().contains(why));
+        }
+        assert_eq!(ix_revoke_stealth_dir(&pid, &payer).data.len(), 3);
+    }
+
+    /// The program refuses a key with a coefficient of 3329 or more (FIPS 203, 7.2), so this check must see every one of them.
+    #[test]
+    fn every_ml_kem_coefficient_is_checked() {
+        let key_with = |at: usize, value: u16| {
+            // 12 bits per coefficient, two in three bytes. All others have the largest valid value.
+            let mut coefficients = [3_328u16; 768];
+            coefficients[at] = value;
+            let mut key = [0u8; MLKEM768_EK_LEN];
+            for (bytes, pair) in key.chunks_exact_mut(3).zip(coefficients.chunks_exact(2)) {
+                let packed = u32::from(pair[0]) | u32::from(pair[1]) << 12;
+                bytes.copy_from_slice(&packed.to_le_bytes()[..3]);
+            }
+            key
+        };
+        assert!(is_valid_mlkem768_pk(&key_with(0, 3_328)));
+        for at in 0..768 {
+            assert!(!is_valid_mlkem768_pk(&key_with(at, 3_329)), "coefficient {at}");
+            assert!(!is_valid_mlkem768_pk(&key_with(at, 4_095)), "coefficient {at}");
+        }
+        assert!(!is_valid_mlkem768_pk(&key_with(0, 0)[1..]), "one byte short");
     }
 
     #[test]
@@ -2285,7 +2424,9 @@ mod tests {
             assert_eq!(signed.accounts[..2], ix(data).accounts[..]);
             assert_eq!(with_dst_deposit_attester(ix(data), &Address::default()), ix(data), "a vault without an attester");
         }
-        assert_eq!(with_dst_deposit_attester(ix(&[0x0E, 1]), &key(7)), ix(&[0x0E, 1]), "the timeout refund");
+        for refund in [&[0x0E, 1][..], &[0x0E, 2, 5]] {
+            assert_eq!(with_dst_deposit_attester(ix(refund), &key(7)), ix(refund));
+        }
     }
 
     #[test]
@@ -2298,7 +2439,7 @@ mod tests {
             assert_eq!(with_src_deposit_attester(dst.clone(), &key(7)), dst, "one signature serves both vaults");
             assert_eq!(with_src_deposit_attester(dst.clone(), &Address::default()), dst, "a vault without an attester");
         }
-        for data in [&[0x0Du8, 3][..], &[0x0E, 1]] {
+        for data in [&[0x0Du8, 3][..], &[0x0E, 1], &[0x0E, 2, 5]] {
             assert_eq!(with_src_deposit_attester(ix(data), &key(8)), ix(data));
         }
     }

@@ -1,4 +1,4 @@
-//! Standalone `wasm32-unknown-unknown` `extern "C"` Prover, Verifier, Mode-3 Permissions & Sandbox ABI (`0 B` proving key!).
+//! The `extern "C"` interface of the WebAssembly build: prover, verifier, proofs of holdings and the website's sandbox.
 //!
 //! Exposes:
 //! 1. Shared linear-memory buffers: `seed_ptr()`, `witness_ptr()`, `proof_ptr()`, `pub_out_ptr()`, `wasm_clear_secrets()`.
@@ -20,8 +20,8 @@ use audren_stark_core::gkr::{
 use audren_stark_core::poseidon2::hash_note_u64;
 use audren_stark_core::sha_backend::HostSha256;
 use audren_stark_core::wallet::{
-    asset_id_from_mint,
-    card_pq::{derive_card_id, verify_card_reclaim_sig, verify_card_sig, PqSpendingCard},
+    card_pq::{verify_card_reclaim_sig, verify_card_sig, CardTap, CardTerms, PqSpendingCard},
+    derive_asset_id,
     forest::RedundantForestClient,
     pq_wallet::{
         receive_stealth_xwing, send_stealth_xwing_deterministic, zeroize_bytes, AudrenIdentity,
@@ -523,7 +523,7 @@ pub extern "C" fn verify_mode3_wasm(suite_id: u32, req_len: u32, proof_len: u32)
 }
 
 // =============================================================================
-// SELF-CONTAINED SANDBOX & BENCHMARK ENTRYPOINTS (ISOLATED DEMO KEYS ONLY!)
+// Sandbox and benchmark entry points. They use demo keys only.
 // =============================================================================
 
 struct SandboxState {
@@ -547,6 +547,15 @@ struct SandboxState {
     scratch: Box<AudrenVerifyScratch>,
 }
 
+const SANDBOX_CARD_TERMS: CardTerms<'static> = CardTerms {
+    program_id: &audren_core::DEFAULT_PROGRAM_ID,
+    cluster_id: &audren_core::CLUSTER_ID_DEVNET,
+    asset_kind: 1,
+    mint: &[0xAA; 32],
+    reclaim_dest: &[0x99; 32],
+    inactivity_slots: 10_000,
+};
+
 thread_local! {
     static SANDBOX: RefCell<Option<SandboxState>> = const { RefCell::new(None) };
 }
@@ -555,7 +564,7 @@ thread_local! {
 pub extern "C" fn wasm_init() -> u32 {
     let alice = AudrenIdentity::from_seed([0x11u8; 32]);
     let bob = AudrenIdentity::from_seed([0x22u8; 32]);
-    let usdc_asset = asset_id_from_mint(HostSha256, &[0xAAu8; 32]);
+    let usdc_asset = derive_asset_id(HostSha256, &[0xAAu8; 32], 6, 0);
     let mut forest = RedundantForestClient::new();
 
     for d in 0..7u32 {
@@ -576,10 +585,7 @@ pub extern "C" fn wasm_init() -> u32 {
     let cm2 = hash_note_u64(&alice.owner_pk, &rho2, 18_500_000, usdc_asset);
     let gp2 = forest.append(cm2);
 
-    let card_id = derive_card_id(
-        HostSha256, &[0x5Au8; 32], &[0x6Bu8; 32], &[0xC4u8; 32], 1, &[0xAAu8; 32], &[0x99u8; 32], 10_000,
-    );
-    let card = PqSpendingCard::from_persisted_state(HostSha256, [0x5Au8; 32], [0x6Bu8; 32], card_id, 0);
+    let card = PqSpendingCard::new(HostSha256, &[0x5Au8; 32], 0, &SANDBOX_CARD_TERMS, 0);
     let bob_addr = bob.public_address();
     let (_, cm_init, mail_init, alice_ch) = send_stealth_xwing_deterministic(
         &bob_addr.owner_pk, &bob_addr.xwing_pk, 1_000_000, usdc_asset, [0u8; INV_REF_LEN], [0x33u8; 64],
@@ -858,43 +864,55 @@ pub extern "C" fn wasm_wallet_op(
                 ))
             }
             5 => {
-                let mut rand16 = [0u8; 16];
-                rand16.copy_from_slice(&seed[0..16]);
-                let card_pda = [0xD4u8; 32];
-                let recip = [0xABu8; 32];
-                let rel = [0xCDu8; 32];
-                let expiry = 999_999u64;
                 let leaf_idx = st.card.next_tap();
-                let mut persisted = leaf_idx;
-                let Ok(pf) = st.card.sign_tap_persisted(
-                    HostSha256, &card_pda, leaf_idx, &recip, &rel, 4_990_000, 10_000, 0, expiry, rand16,
-                    |new_next| -> Result<(), ()> { persisted = new_next; Ok(()) },
-                ) else { return 0; };
-                zeroize_bytes(&mut seed);
+                let tap = CardTap {
+                    leaf_idx,
+                    expiry_slot: 999_999,
+                    recipient: &seed,
+                    relayer: &[0xCDu8; 32],
+                    amount: 4_990_000,
+                    fee: 10_000,
+                    flags: 0,
+                };
+                let mut saved = leaf_idx;
+                let Ok(pf) = st.card.sign_tap(HostSha256, &tap, |next| -> Result<(), ()> {
+                    saved = next;
+                    Ok(())
+                }) else { return 0; };
+                let card = &st.card;
                 u32::from(
-                    persisted == leaf_idx + 1
-                        && verify_card_sig(
-                            HostSha256, &st.card.card_id, &card_pda, &st.card.root, leaf_idx, expiry,
-                            &recip, &rel, 4_990_000, 10_000, 0, &pf,
-                        ).is_ok(),
+                    saved == leaf_idx + 1
+                        && verify_card_sig(HostSha256, card.card_id(), card.config_hash(), card.wots_root(), &tap, &pf)
+                            .is_ok(),
                 )
             }
             6 => {
-                let cid = derive_card_id(
-                    HostSha256, &seed, &[0x77u8; 32], &[0xC5u8; 32], 1, &[0xAAu8; 32], &[0x99u8; 32], 500,
-                );
-                let c = PqSpendingCard::from_persisted_state(HostSha256, seed, [0x77u8; 32], cid, 0);
-                let card_pda = [0xD5u8; 32];
-                let dest = [0x99u8; 32];
-                let sig = c.sign_reclaim(HostSha256, &card_pda, &dest);
+                let card = PqSpendingCard::new(HostSha256, &seed, 1, &SANDBOX_CARD_TERMS, 0);
+                let sig = card.sign_reclaim(HostSha256);
                 zeroize_bytes(&mut seed);
                 u32::from(
                     verify_card_reclaim_sig(
-                        HostSha256, &c.card_id, &card_pda, &c.recovery_root, &dest, &sig,
+                        HostSha256, card.card_id(), card.config_hash(), card.recovery_root(), card.reclaim_dest(), &sig,
                     ).is_ok(),
                 )
             }
             _ => 0,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sandbox_wallet_operation_works() {
+        assert_eq!(wasm_init(), 1);
+        for op in 1..=6 {
+            assert_eq!(wasm_wallet_op(op, 1, 2, 3, 4, 5, 6, 7, 8), 1, "operation {op}");
+        }
+        // A Card signs again with its next leaf.
+        assert_eq!(wasm_wallet_op(5, 1, 2, 3, 4, 5, 6, 7, 8), 1);
+        assert_eq!(wasm_wallet_op(7, 1, 2, 3, 4, 5, 6, 7, 8), 0, "no such operation");
+    }
 }

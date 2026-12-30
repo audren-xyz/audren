@@ -1,21 +1,27 @@
-//! `audren-cpi` — Zero-Allocation `#![no_std]` Solana Program CPI Crate for **Audren** (`PROTOCOL_VERSION = 1`).
+//! Call **Audren** (protocol version 2) from your own Solana program, without an allocator.
 //!
-//! Works both:
-//! - With default `pinocchio` feature: direct zero-alloc CPI helpers (`cpi_deposit_sol`, `cpi_deposit_token`, their `_attested` forms, `cpi_deposit_sol_defi_dst`, `cpi_deposit_token_defi_dst`, `cpi_init_leaf_page`, `cpi_init_memo_or_ct_page`, `cpi_register_stealth_dir`, `cpi_pin_checkpoint`) alongside stack encoders (`encode_register_asset_vault`, `encode_deposit_bare`, `encode_deposit_with_sb55`, `encode_deposit_with_defi_dst`, `encode_deposit_defi_dst_into`, etc.)
-//! - With `--no-default-features`: pure `#![no_std]` zero-dependency stack wire encoders for Anchor / native Solana programs.
+//! - With the default feature `pinocchio`: CPI helpers for deposits (`cpi_deposit_sol`, `cpi_deposit_token`, their `_attested` and
+//!   `_defi_dst` forms), for new pages (`cpi_init_leaf_page`, `cpi_init_memo_or_ct_page`) and for `cpi_pin_checkpoint`.
+//! - With `--no-default-features`: only the encoders of the instruction data, without any dependency, for programs written with
+//!   Anchor or `solana-program`.
+//!
+//! There is no helper for `0x06 RegisterStealthDir`. An entry of the address book holds a signature of its Solana wallet, which a
+//! program can neither make nor check, and the keys of an entry are final. The wallet registers itself with `audren-client`.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub use audren_core::{self, is_valid_mlkem768_pk};
+pub use audren_core;
 
 use audren_core::{
-    IxTag, DEP_DEFI_DST_MEMO_LEN, DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING,
-    KB_P, KEM_MODE_XWING, MLKEM768_EK_LEN, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
-    XWING_PK_LEN,
+    IxTag, DEP_DEFI_DST_MEMO_LEN, DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DEP_FLAG_HAS_XWING, SELF_BACKUP_LEN,
+    STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
 };
 
-/// Stack-encoded `0x02 RegisterAssetVault` payload (`83 B`).
+/// Stack-encoded `0x02 RegisterAssetVault` payload (`84 B`).
+///
+/// `attempt` is 0, unless another mint already has the vault of the asset id that this mint gets with attempt 0. The
+/// instruction then lists the vaults of all earlier attempts after its other accounts.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn encode_register_asset_vault(
@@ -32,8 +38,9 @@ pub fn encode_register_asset_vault(
     guard_window_slots: u64,
     vault_tvl_cap: u64,
     deposit_attester: &[u8; 32],
-) -> [u8; 83] {
-    let mut out = [0u8; 83];
+    attempt: u8,
+) -> [u8; 84] {
+    let mut out = [0u8; 84];
     out[0] = IxTag::RegisterAssetVault as u8;
     out[1..5].copy_from_slice(&epoch.to_le_bytes());
     out[5] = asset_kind;
@@ -48,6 +55,7 @@ pub fn encode_register_asset_vault(
     out[35..43].copy_from_slice(&guard_window_slots.to_le_bytes());
     out[43..51].copy_from_slice(&vault_tvl_cap.to_le_bytes());
     out[51..83].copy_from_slice(deposit_attester);
+    out[83] = attempt;
     out
 }
 
@@ -84,7 +92,7 @@ pub fn encode_deposit_with_sb55(
 }
 
 /// Stack-encoded `0x03 DepositMasp` with `31 B` dynamic DeFi destination memo (`DEP_FLAG_HAS_DEFI_DST = 0x04`, `105 B`).
-/// Audren computes `MEMO_FLAG_DEFI_DST = 2` on-chain over exact post-transfer-fee `net_credit`!
+/// Audren writes the recovery memo itself, for the amount that arrived after transfer fees.
 #[inline]
 pub fn encode_deposit_with_defi_dst(
     gross_amount: u64,
@@ -188,50 +196,6 @@ pub fn encode_deposit_into(
     Some(p)
 }
 
-/// Stack-encoded `0x06 RegisterStealthDir` (`1,251 B`).
-#[inline]
-pub fn encode_register_stealth_dir(
-    bump: u8,
-    owner_pk: &[u8; 32],
-    xwing_pk: &[u8; XWING_PK_LEN],
-) -> [u8; 35 + XWING_PK_LEN] {
-    let mut out = [0u8; 35 + XWING_PK_LEN];
-    out[0] = IxTag::RegisterStealthDir as u8;
-    out[1] = KEM_MODE_XWING;
-    out[2] = bump;
-    out[3..35].copy_from_slice(owner_pk);
-    out[35..35 + XWING_PK_LEN].copy_from_slice(xwing_pk);
-    out
-}
-
-/// Checked stack-encoded `0x06 RegisterStealthDir` (`1,251 B`) enforcing canonical nonzero
-/// `owner_pk` (8 LE KoalaBear limbs `< KB_P`), whole-`1,216 B` nonzero `xwing_pk`, and
-/// FIPS 203 §7.2 `EncapsulationKeyCheck` over `xwing_pk[0..1184]`.
-pub fn try_encode_register_stealth_dir(
-    bump: u8,
-    owner_pk: &[u8; 32],
-    xwing_pk: &[u8; XWING_PK_LEN],
-) -> Result<[u8; 35 + XWING_PK_LEN], &'static str> {
-    if owner_pk.iter().all(|&b| b == 0) {
-        return Err("owner_pk must be non-zero");
-    }
-    let mut off = 0usize;
-    while off < 32 {
-        let limb = u32::from_le_bytes([owner_pk[off], owner_pk[off + 1], owner_pk[off + 2], owner_pk[off + 3]]);
-        if limb >= KB_P {
-            return Err("non-canonical owner_pk digest limb");
-        }
-        off += 4;
-    }
-    if xwing_pk.iter().all(|&b| b == 0) {
-        return Err("xwing_pk must be non-zero");
-    }
-    if !is_valid_mlkem768_pk(&xwing_pk[..MLKEM768_EK_LEN]) {
-        return Err("invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 coefficient >= 3329)");
-    }
-    Ok(encode_register_stealth_dir(bump, owner_pk, xwing_pk))
-}
-
 /// Stack-encoded page initializer (`10 B`): works for `0x07 InitCiphertextPage`, `0x08 InitCompactMemoPage`, or `0x0B InitLeafPage`.
 #[inline]
 pub fn encode_init_page(tag: IxTag, epoch: u32, page_id: u32, bump: u8) -> [u8; 10] {
@@ -266,10 +230,9 @@ pub mod cpi {
 
     use crate::{
         encode_deposit_bare, encode_deposit_with_defi_dst, encode_deposit_with_sb55,
-        encode_init_page, encode_pin_checkpoint, encode_register_stealth_dir,
-        validate_optional_memo_pair,
+        encode_init_page, encode_pin_checkpoint, validate_optional_memo_pair,
     };
-    use audren_core::{IxTag, DEFAULT_PROGRAM_ID, SELF_BACKUP_LEN, VIEW_TAG_LEN, XWING_PK_LEN};
+    use audren_core::{IxTag, DEFAULT_PROGRAM_ID, SELF_BACKUP_LEN, VIEW_TAG_LEN};
 
     /// Most accounts one helper passes: a token deposit with a memo page and an attester.
     const MAX_ACCOUNTS: usize = 14;
@@ -599,24 +562,6 @@ pub mod cpi {
         )
     }
 
-    /// Zero-alloc CPI into Audren `0x06 RegisterStealthDir`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn cpi_register_stealth_dir(
-        audren_program: &Address,
-        owner: &AccountView,
-        stealth_dir: &AccountView,
-        sys_prog: &AccountView,
-        bump: u8,
-        owner_pk: &[u8; 32],
-        xwing_pk: &[u8; XWING_PK_LEN],
-        signers: &[Signer],
-    ) -> ProgramResult {
-        let mut accounts = Accounts::new((owner, true, true));
-        accounts.push(w(stealth_dir));
-        accounts.push(r(sys_prog));
-        accounts.invoke(audren_program, &encode_register_stealth_dir(bump, owner_pk, xwing_pk), signers)
-    }
-
     /// Zero-alloc CPI into Audren `0x16 PinCheckpoint` (permissionless time-spaced active-peaks pin).
     pub fn cpi_pin_checkpoint(
         audren_program: &Address,
@@ -654,10 +599,11 @@ mod tests {
 
     #[test]
     fn golden_wire_conformance() {
-        let reg_v = encode_register_asset_vault(0, 1, 254, 253, 252, 0, 1, 1, 0, 0, 0, 0, &[0u8; 32]);
-        assert_eq!(reg_v.len(), 83);
+        let reg_v = encode_register_asset_vault(0, 1, 254, 253, 252, 0, 1, 1, 0, 0, 0, 0, &[9u8; 32], 3);
+        assert_eq!(reg_v.len(), 84);
         assert_eq!(reg_v[0], 0x02);
         assert_eq!(reg_v[8], 252);
+        assert_eq!((&reg_v[51..83], reg_v[83]), (&[9u8; 32][..], 3));
 
         let lp = encode_init_page(IxTag::InitLeafPage, 0, 7, 255);
         assert_eq!(lp, [0x0B, 0, 0, 0, 0, 7, 0, 0, 0, 255]);
@@ -700,56 +646,10 @@ mod tests {
         assert_eq!(n, 74 + 3 + SELF_BACKUP_LEN + STEALTH_XWING_MAIL_LEN);
         assert_eq!(big[1], DEP_FLAG_HAS_SB55 | DEP_FLAG_HAS_XWING);
 
-        let dir = encode_register_stealth_dir(251, &pk, &[0x55u8; XWING_PK_LEN]);
-        assert_eq!(dir.len(), 35 + XWING_PK_LEN);
-        assert_eq!(dir[0], 0x06);
-        assert_eq!(dir[1], KEM_MODE_XWING);
-
         // Half-specified optional memo pairs MUST fail closed (matching cpi_deposit_sol / cpi_deposit_token)
         assert_eq!(validate_optional_memo_pair(Some(1u8), Some(2u8)), Ok(Some((1, 2))));
         assert_eq!(validate_optional_memo_pair::<u8, u8>(None, None), Ok(None));
         assert_eq!(validate_optional_memo_pair::<u8, u8>(Some(1), None), Err(IncompleteMemoPairError));
         assert_eq!(validate_optional_memo_pair::<u8, u8>(None, Some(2)), Err(IncompleteMemoPairError));
-    }
-
-    #[test]
-    fn fips203_encapsulation_key_check_all_768_positions() {
-        let mut pk_owner = [0u8; 32];
-        pk_owner[0] = 1;
-        // All 768 coefficients == 3328 (max valid) must pass
-        let mut xw_max = [0u8; XWING_PK_LEN];
-        for g in 0..384 {
-            let a: u16 = 3328;
-            let b: u16 = 3328;
-            xw_max[g * 3] = (a & 0xff) as u8;
-            xw_max[g * 3 + 1] = (((a >> 8) & 0x0f) | ((b & 0x0f) << 4)) as u8;
-            xw_max[g * 3 + 2] = (b >> 4) as u8;
-        }
-        assert!(is_valid_mlkem768_pk(&xw_max[..MLKEM768_EK_LEN]));
-        assert!(try_encode_register_stealth_dir(255, &pk_owner, &xw_max).is_ok());
-
-        // Every single one of the 768 positions (including index 767) set to 3329 must fail
-        for pos in 0..768 {
-            let mut xw = xw_max;
-            let g = pos / 2;
-            let (a, b) = if pos % 2 == 0 { (3329u16, 3328u16) } else { (3328u16, 3329u16) };
-            xw[g * 3] = (a & 0xff) as u8;
-            xw[g * 3 + 1] = (((a >> 8) & 0x0f) | ((b & 0x0f) << 4)) as u8;
-            xw[g * 3 + 2] = (b >> 4) as u8;
-            assert!(!is_valid_mlkem768_pk(&xw[..MLKEM768_EK_LEN]), "pos {pos} == 3329 must fail");
-            assert!(try_encode_register_stealth_dir(255, &pk_owner, &xw).is_err());
-        }
-
-        // All-zero xwing_pk and all-zero / non-canonical owner_pk must fail
-        assert!(try_encode_register_stealth_dir(255, &[0u8; 32], &xw_max).is_err());
-        assert!(try_encode_register_stealth_dir(255, &pk_owner, &[0u8; XWING_PK_LEN]).is_err());
-        let mut bad_owner = pk_owner;
-        bad_owner[0..4].copy_from_slice(&KB_P.to_le_bytes());
-        assert!(try_encode_register_stealth_dir(255, &bad_owner, &xw_max).is_err());
-
-        // Zero ML-KEM coefficients + nonzero rho/x25519 is valid under FIPS 203 + Audren nonzero policy
-        let mut xw_tail = [0u8; XWING_PK_LEN];
-        xw_tail[MLKEM768_EK_LEN] = 1;
-        assert!(try_encode_register_stealth_dir(255, &pk_owner, &xw_tail).is_ok());
     }
 }

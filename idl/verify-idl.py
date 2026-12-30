@@ -452,10 +452,10 @@ def check_wasm_mirrors_and_versions() -> list[str]:
 
     vec_path = ROOT / "spec" / "test-vectors.json"
     if not vec_path.exists():
-        errs.append("Missing spec/test-vectors.json (audren-test-vectors/v1)")
+        errs.append("Missing spec/test-vectors.json (audren-test-vectors/v2)")
     else:
         vj = json.loads(vec_path.read_text(encoding="utf-8"))
-        if vj.get("schema") != "audren-test-vectors/v1" or vj.get("protocol_version") != 2:
+        if vj.get("schema") != "audren-test-vectors/v2" or vj.get("protocol_version") != 2:
             errs.append(f"Unexpected test-vectors schema: {vj.get('schema')} v{vj.get('protocol_version')}")
 
     return errs

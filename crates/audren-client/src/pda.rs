@@ -1,13 +1,29 @@
-//! Canonical `audren_*` PDA derivations matching `program/` byte-for-byte.
+//! Canonical `audren2_*` PDA derivations matching `program/` byte-for-byte.
 
 use audren_core::{
-    ASSOCIATED_TOKEN_PROGRAM_ID, BPF_LOADER_UPGRADEABLE_ID, SEED_CARD, SEED_CARD_ATA, SEED_CFG,
+    ASSOCIATED_TOKEN_PROGRAM_ID, BPF_LOADER_UPGRADEABLE_ID, CLUSTER_ID_DEVNET, CLUSTER_ID_MAINNET, SEED_CARD, SEED_CARD_ATA, SEED_CFG,
     SEED_CKPT, SEED_CT_PAGE, SEED_DEFI_TICKET, SEED_ESCROW_AUTH, SEED_HIST, SEED_IMT,
     SEED_LEAF_PAGE, SEED_MEMO_PAGE, SEED_NF_PAGE, SEED_POOL, SEED_PROOF_BUF, SEED_PROOF_STATE,
     SEED_STEALTH_DIR, SEED_VAULT, SEED_VAULT_ATA, SEED_VAULT_AUTH,
 };
 use audren_prover::Kb;
 use solana_address::Address;
+
+/// The 32-byte id of a cluster, its genesis hash, by name (`"mainnet-beta"`, `"devnet"`) or as the text that
+/// `getGenesisHash` returns. A local validator makes a new genesis on every start, so its id has no name here.
+pub fn cluster_id(cluster: &str) -> Result<[u8; 32], &'static str> {
+    let cluster = cluster.trim();
+    match cluster.to_ascii_lowercase().as_str() {
+        "mainnet-beta" | "mainnet" => Ok(CLUSTER_ID_MAINNET),
+        "devnet" => Ok(CLUSTER_ID_DEVNET),
+        _ => cluster
+            .parse::<Address>()
+            .ok()
+            .map(|id| id.to_bytes())
+            .filter(|id| *id != [0; 32])
+            .ok_or("name the cluster \"mainnet-beta\" or \"devnet\", or pass its genesis hash as getGenesisHash returns it"),
+    }
+}
 
 pub fn pool_config_pda(pid: &Address, epoch: u32) -> (Address, u8) {
     Address::find_program_address(&[SEED_CFG, &epoch.to_le_bytes()], pid)
@@ -93,8 +109,10 @@ pub fn proof_state_pda(pid: &Address, payer: &Address, nonce: u64) -> (Address, 
     Address::find_program_address(&[SEED_PROOF_STATE, payer.as_ref(), &nonce.to_le_bytes()], pid)
 }
 
-pub fn escrow_auth_pda(pid: &Address, epoch: u32, nf1: &[u8; 32]) -> (Address, u8) {
-    Address::find_program_address(&[SEED_ESCROW_AUTH, &epoch.to_le_bytes(), nf1], pid)
+/// `escrow_salt` is secret until the swap is sent ([`crate::EphemeralDefi::escrow_salt`]), so an address that was only
+/// quoted to an aggregator says nothing about the note later.
+pub fn escrow_auth_pda(pid: &Address, epoch: u32, nf1: &[u8; 32], escrow_salt: &[u8; 32]) -> (Address, u8) {
+    Address::find_program_address(&[SEED_ESCROW_AUTH, &epoch.to_le_bytes(), nf1, escrow_salt], pid)
 }
 
 pub fn defi_ticket_pda(pid: &Address, epoch: u32, nf1: &[u8; 32]) -> (Address, u8) {

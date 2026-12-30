@@ -131,7 +131,10 @@ jobs:
           CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
             cargo build -p audren-prover --target wasm32-unknown-unknown --release --no-default-features --features wasm
           python3 idl/verify-idl.py
-      - run: cargo build -p audren-ffi --release
+      - name: Regenerate the Swift & Kotlin bindings & verify that they are the committed ones
+        run: |
+          bash scripts/build-mobile-sdks.sh
+          git diff --exit-code -- packages/swift packages/kotlin
       - run: cd packages/swift && swift test
 
   typescript-and-web:

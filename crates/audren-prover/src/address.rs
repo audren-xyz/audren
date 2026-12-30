@@ -1,16 +1,20 @@
-//! BIP-350 Bech32m Address, Viewing Key & Bearer Cash Link Encoding for Audren (`ver = 0x01`).
+//! BIP-350 Bech32m Address, Viewing Key & Bearer Cash Link Encoding for Audren (payload version byte `0x02`).
 //!
-//! - Compact address (`aud1...`): `[0x01 | owner_pk(32) | dir_owner(32)]` (`65 B` payload)
-//! - Full offline address (`audpq1...`): `[0x01 | owner_pk(32) | xwing_pk(1,216)]` (`1,249 B` payload)
-//! - Watch-only Full Viewing Key (`audfvk1...`): `[0x01 | fvk_bytes(192)]` (`193 B` payload)
-//! - Merchant Incoming Viewing Key (`audivk1...`): `[0x01 | ivk_bytes(128)]` (`129 B` payload)
-//! - Portable bearer link (`audb1...`): `[0x01 | bearer_seed(32) | asset_hint(2)]` (`35 B` payload)
+//! - Short address (`aud1...`): `[0x02 | key_id(32) | solana_owner(32)]` (`65 B` payload). `key_id` commits to both
+//!   receiving keys; the payer reads them from the directory entry of `solana_owner` and compares.
+//! - Full offline address (`audpq1...`): `[0x02 | owner_pk(32) | xwing_pk(1,216)]` (`1,249 B` payload)
+//! - Watch-only Full Viewing Key (`audfvk1...`): `[0x02 | fvk_bytes(192) | rem_cm(32) | proof]`; the proof shows that the
+//!   nullifier key in it belongs to the wallet
+//! - Merchant Incoming Viewing Key (`audivk1...`): `[0x02 | ivk_bytes(128)]` (`129 B` payload)
+//! - Portable bearer link (`audb1...`): `[0x02 | bearer_seed(32) | asset_hint(2)]` (`35 B` payload)
 
 use audren_core::{
     ADDRESS_PAYLOAD_VERSION, HRP_ADDRESS_COMPACT, HRP_ADDRESS_FULL, HRP_BEARER, HRP_FVK, HRP_IVK,
-    XWING_PK_LEN,
+    PROOF_ASM_CAP, XWING_PK_LEN,
 };
 use audren_stark_core::wallet::pq_wallet::{FVK_BYTES_LEN, IVK_BYTES_LEN};
+
+use crate::FvkProof;
 
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
@@ -110,14 +114,16 @@ pub fn decode_bech32m(s: &str) -> Option<(String, Vec<u8>)> {
     Some((hrp.to_string(), payload))
 }
 
-pub fn encode_compact_address(spend_pk: &[u8; 32], kem_id: &[u8; 32]) -> String {
+/// `key_id` is [`crate::derive_key_id`] of the wallet's keys, `solana_owner` the address they are registered under.
+pub fn encode_compact_address(key_id: &[u8; 32], solana_owner: &[u8; 32]) -> String {
     let mut buf = [0u8; 65];
     buf[0] = ADDRESS_PAYLOAD_VERSION;
-    buf[1..33].copy_from_slice(spend_pk);
-    buf[33..65].copy_from_slice(kem_id);
+    buf[1..33].copy_from_slice(key_id);
+    buf[33..65].copy_from_slice(solana_owner);
     encode_bech32m(HRP_ADDRESS_COMPACT, &buf)
 }
 
+/// `(key_id, solana_owner)`
 pub fn decode_compact_address(addr: &str) -> Option<([u8; 32], [u8; 32])> {
     let (hrp, p) = decode_bech32m(addr)?;
     if hrp != HRP_ADDRESS_COMPACT || p.len() != 65 || p[0] != ADDRESS_PAYLOAD_VERSION {
@@ -158,19 +164,32 @@ pub fn decode_bearer_link(link: &str) -> Option<([u8; 32], [u8; 2])> {
     Some((p[1..33].try_into().ok()?, [p[33], p[34]]))
 }
 
-pub fn encode_fvk(fvk_bytes: &[u8; FVK_BYTES_LEN]) -> String {
-    let mut buf = [0u8; 1 + FVK_BYTES_LEN];
-    buf[0] = ADDRESS_PAYLOAD_VERSION;
-    buf[1..].copy_from_slice(fvk_bytes);
+const FVK_PROOF_OFF: usize = 1 + FVK_BYTES_LEN + 32;
+
+/// `proof` is what [`crate::prove_fvk`] made for this key.
+pub fn encode_fvk(fvk_bytes: &[u8; FVK_BYTES_LEN], proof: &FvkProof) -> String {
+    let mut buf = Vec::with_capacity(FVK_PROOF_OFF + proof.proof.len());
+    buf.push(ADDRESS_PAYLOAD_VERSION);
+    buf.extend_from_slice(fvk_bytes);
+    buf.extend_from_slice(&proof.rem_cm);
+    buf.extend_from_slice(&proof.proof);
     encode_bech32m(HRP_FVK, &buf)
 }
 
-pub fn decode_fvk(encoded: &str) -> Option<[u8; FVK_BYTES_LEN]> {
+/// Split an `audfvk1…` string into the key and its proof. This does not check the proof: read a key that somebody
+/// presented with [`crate::verify_fvk`].
+pub fn decode_fvk(encoded: &str) -> Option<([u8; FVK_BYTES_LEN], FvkProof)> {
     let (hrp, p) = decode_bech32m(encoded)?;
-    if hrp != HRP_FVK || p.len() != 1 + FVK_BYTES_LEN || p[0] != ADDRESS_PAYLOAD_VERSION {
+    if hrp != HRP_FVK
+        || p.len() <= FVK_PROOF_OFF
+        || p.len() > FVK_PROOF_OFF + PROOF_ASM_CAP
+        || p[0] != ADDRESS_PAYLOAD_VERSION
+    {
         return None;
     }
-    p[1..].try_into().ok()
+    let fvk_bytes = p[1..1 + FVK_BYTES_LEN].try_into().ok()?;
+    let rem_cm = p[1 + FVK_BYTES_LEN..FVK_PROOF_OFF].try_into().ok()?;
+    Some((fvk_bytes, FvkProof { rem_cm, proof: p[FVK_PROOF_OFF..].to_vec() }))
 }
 
 pub fn encode_ivk(ivk_bytes: &[u8; IVK_BYTES_LEN]) -> String {
@@ -194,11 +213,11 @@ mod tests {
 
     #[test]
     fn bech32m_addresses_and_bearer_roundtrip() {
-        let spk = [0x12u8; 32];
-        let kid = [0x34u8; 32];
-        let a = encode_compact_address(&spk, &kid);
+        let key_id = [0x12u8; 32];
+        let owner = [0x34u8; 32];
+        let a = encode_compact_address(&key_id, &owner);
         assert!(a.starts_with("aud1"));
-        assert_eq!(decode_compact_address(&a), Some((spk, kid)));
+        assert_eq!(decode_compact_address(&a), Some((key_id, owner)));
         let mut tampered = a.clone();
         tampered.pop();
         tampered.push('q');
@@ -206,18 +225,19 @@ mod tests {
         assert!(decode_compact_address(&tampered).is_none());
 
         let xpk = [0x56u8; XWING_PK_LEN];
-        let full = encode_full_address(&spk, &xpk);
+        let full = encode_full_address(&owner, &xpk);
         assert!(full.starts_with("audpq1"));
-        assert_eq!(decode_full_address(&full), Some((spk, xpk)));
+        assert_eq!(decode_full_address(&full), Some((owner, xpk)));
 
         let b = encode_bearer_link(&[0x78u8; 32], [0xAB, 0xCD]);
         assert!(b.starts_with("audb1"));
         assert_eq!(decode_bearer_link(&b), Some(([0x78u8; 32], [0xAB, 0xCD])));
 
         let fvk_raw = [0x91u8; FVK_BYTES_LEN];
-        let fvk_str = encode_fvk(&fvk_raw);
+        let proof = FvkProof { rem_cm: [0x55; 32], proof: vec![7; 1_000] };
+        let fvk_str = encode_fvk(&fvk_raw, &proof);
         assert!(fvk_str.starts_with("audfvk1"));
-        assert_eq!(decode_fvk(&fvk_str), Some(fvk_raw));
+        assert_eq!(decode_fvk(&fvk_str), Some((fvk_raw, proof)));
         assert!(decode_ivk(&fvk_str).is_none());
 
         let ivk_raw = [0x92u8; IVK_BYTES_LEN];
@@ -225,5 +245,28 @@ mod tests {
         assert!(ivk_str.starts_with("audivk1"));
         assert_eq!(decode_ivk(&ivk_str), Some(ivk_raw));
         assert!(decode_fvk(&ivk_str).is_none());
+    }
+
+    #[test]
+    fn a_payload_of_another_version_or_length_is_refused() {
+        let payload = |ver: u8, len: usize| {
+            let mut p = vec![0x11u8; len];
+            p[0] = ver;
+            p
+        };
+        for ver in [0u8, 1, 3] {
+            assert!(decode_compact_address(&encode_bech32m(HRP_ADDRESS_COMPACT, &payload(ver, 65))).is_none());
+            assert!(decode_full_address(&encode_bech32m(HRP_ADDRESS_FULL, &payload(ver, 33 + XWING_PK_LEN))).is_none());
+            assert!(decode_bearer_link(&encode_bech32m(HRP_BEARER, &payload(ver, 35))).is_none());
+            assert!(decode_fvk(&encode_bech32m(HRP_FVK, &payload(ver, FVK_PROOF_OFF + 100))).is_none());
+            assert!(decode_ivk(&encode_bech32m(HRP_IVK, &payload(ver, 1 + IVK_BYTES_LEN))).is_none());
+        }
+        let v = ADDRESS_PAYLOAD_VERSION;
+        assert!(decode_compact_address(&encode_bech32m(HRP_ADDRESS_COMPACT, &payload(v, 65))).is_some());
+        // A key without its proof is not a key.
+        for len in [1, 1 + FVK_BYTES_LEN, FVK_PROOF_OFF, FVK_PROOF_OFF + PROOF_ASM_CAP + 1] {
+            assert!(decode_fvk(&encode_bech32m(HRP_FVK, &payload(v, len))).is_none(), "{len}");
+        }
+        assert!(decode_fvk(&encode_bech32m(HRP_FVK, &payload(v, FVK_PROOF_OFF + 1))).is_some());
     }
 }

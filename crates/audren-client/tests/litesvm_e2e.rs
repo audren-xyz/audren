@@ -5,9 +5,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use audren_client::directory::{directory_text, key_id};
 use audren_client::disclosure::{
     compute_permission_challenge, generate_mode3_threshold_proof, permission_verifier_id,
-    verify_mode3_threshold_proof, GrantExpectations, ImtShardSnapshot, Mode3Expectations,
+    verify_mode3_threshold_proof, GrantExpectations, Mode3Expectations,
     Mode3Reject, PaymentReceipt, PermissionProofVerifier, PermissionReject, PermissionSnapshot,
     ProofPermissionGrant, ProofPermissionRequest, SelectiveDisclosureBundle, SnapshotKind,
     DEFAULT_PERMISSION_SCOPE_ID,
@@ -15,45 +16,44 @@ use audren_client::disclosure::{
 use audren_client::ix::{
     compute_defi_ctx, compute_spend_ctx, compute_ticket_open_ctx, compute_timelock_hash,
     encode_defi_rec_bundle, hash_router_spec, ix_admin_control, ix_card_pay, ix_card_reclaim,
-    ix_card_swap, ix_card_swap_reshield, ix_card_sweep_closed, ix_catch_up_ciphertext_page,
-    ix_catch_up_compact_memo_page, ix_close_proof_buf, ix_close_proof_state, ix_deposit_masp,
-    ix_deposit_masp_defi_dst, ix_exec_via_escrow_masp, ix_finish_resumable_spend,
+    ix_card_swap, ix_card_swap_reshield, ix_card_sweep_closed, ix_close_proof_buf, ix_close_proof_state,
+    ix_deposit_masp, ix_deposit_masp_defi_dst, ix_exec_via_escrow_masp, ix_finish_resumable_spend, ix_fold_nullifiers,
     ix_init_ciphertext_page, ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch,
     ix_init_spending_card, ix_open_defi_escrow, ix_pin_checkpoint, ix_register_asset_vault,
-    ix_register_stealth_dir, ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend,
+    ix_register_stealth_dir, ix_revoke_stealth_dir, ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend,
     ix_write_proof_chunk, normalize_router_accounts_for_hash, plan_proof_chunks,
-    try_ix_register_stealth_dir, with_dst_deposit_attester, with_src_deposit_attester, CardSwapReshieldParams, ExecViaEscrowParams,
-    FinishResumableSpendParams, OpenDefiEscrowParams, SpendMaspParams, StartResumableSpendParams,
+    with_dst_deposit_attester, with_src_deposit_attester, CardSwapReshieldParams, ExecViaEscrowParams,
+    FinishResumableSpendParams, OpenDefiEscrowParams, SettleAction, SpendMaspParams, StartResumableSpendParams,
 };
 use audren_client::pda;
 use audren_client::trees::{
-    compute_history_chain_step, verify_leaf_pages, AudrenLedgerState, LedgerError, ParsedCardState,
-    ParsedCheckpointRing, ParsedImtShard, ParsedMaspPool, ParsedPoolConfig,
-    ParsedPoolConfigHistory, SnapshotFloors,
+    fold_witnesses, imt_snapshot_for, verify_leaf_pages, AudrenLedgerState, LedgerError, ParsedCardState,
+    ParsedCheckpointRing, ParsedImtShard, ParsedMaspPool, ParsedPoolConfig, SnapshotFloors,
 };
 use audren_client::{
-    compute_card_swap_reshield_dst, scan_incoming_with_ivk, AudrenWallet, NoteRecoverySource,
+    compute_card_swap_reshield_dst, scan_incoming_with_ivk, AudrenWallet, CardSwap, CardTap, CardTerms, EphemeralDefi,
+    KeyScope, NoteRecoverySource, SpendingCard,
 };
 use audren_core::{
-    ADMIN_ACCEPT_AUTHORITY, ADMIN_CANCEL_TIMELOCK, ADMIN_EXECUTE_TIMELOCK,
+    imt_shard_of, ADMIN_ACCEPT_AUTHORITY, ADMIN_CANCEL_TIMELOCK, ADMIN_EXECUTE_TIMELOCK,
     ADMIN_INSTANT_PAUSE_TIGHTEN, ADMIN_SCHEDULE_TIMELOCK, ASSET_NATIVE_SOL, ASSET_SPL_TOKEN,
-    ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, CARD_FLAG_CLOSE_CARD, CARD_FLAG_RE_SHIELD,
-    COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY, COMPACT_MEMO_HDR, CT_PAGE_HDR, CT_REC_TOTAL,
-    DEFAULT_PROGRAM_ID, DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, DOM_MAIL_CHAIN, DOM_MEMO_CHAIN,
-    IMT_DEPTH, IMT_SHARD_SIZE, INV_REF_LEN, KB_P, MAGIC_CARD_CLOSED, MAGIC_IMT, PAUSE_HARD,
-    PAUSE_LIVE, PAUSE_SOFT, POOL_CFG_AUTH_VERSION_V1, SPEND_FLAG_AUTO_CLOSE_PROOF,
+    ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, CARD_FLAG_CLOSE_CARD, CARD_FLAG_RE_SHIELD, CLUSTER_ID_DEVNET,
+    CLUSTER_ID_MAINNET, COMPACT_MEMO_HDR, CT_PAGE_HDR, CARD_ACCOUNT_SIZE, CU_LIMIT_FINISH_RESUMABLE, CU_LIMIT_FOLD_NULLIFIERS,
+    CU_LIMIT_SPEND_UNION, CU_LIMIT_START_RESUMABLE,
+    DEFAULT_PROGRAM_ID, DEP_FLAG_HAS_DEFI_DST, DEP_FLAG_HAS_SB55, IMT_RING, IMT_SHARDS,
+    INV_REF_LEN, MAGIC_CARD_CLOSED, PAUSE_HARD,
+    PAUSE_LIVE, PAUSE_SOFT, SPEND_FLAG_AUTO_CLOSE_PROOF,
     SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55,
     SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC,
     SPL_TOKEN_PROGRAM_ID, SUITE_1IN_UNION, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
     TIMELOCK_GRACE_SLOTS, TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_PROOF_IN_ACC,
     TKT_FLAG_REFUND_LEFTOVER, TL_SUB_SET_MIN_CKPT_INTERVAL, TL_SUB_SET_PAUSED,
-    TL_SUB_SET_PENDING_AUTHORITY, TOKEN_2022_PROGRAM_ID, XWING_PK_LEN,
+    TL_SUB_SET_PENDING_AUTHORITY, TOKEN_2022_PROGRAM_ID,
 };
 use audren_prover::{
-    derive_asset_id, digest_to_bytes, hash_imt_leaf, hash_imt_node, hash_note_u64, hash_nullifier,
-    imt_active_depth, prove_audren_proof, send_stealth_xwing_deterministic, sha256_slices,
-    AudrenSpendWitness, CH_DIR_INIT_TO_RESP, EMPTY_IMT_NODES, HostSha256, ImtClient, Kb,
-    RedundantForestClient,
+    digest_to_bytes, hash_note_u64, hash_nullifier, native_sol_asset_id,
+    prove_audren_proof, send_stealth_xwing_deterministic, sha256_slices, AssetRef, AudrenPublicAddress,
+    AudrenSpendWitness, HostSha256, ImtClient, Kb, RedundantForestClient, CH_DIR_INIT_TO_RESP,
 };
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -66,9 +66,52 @@ use solana_signer::Signer;
 use solana_transaction::Transaction;
 use spl_token_2022_interface::state::{Account as SplTokenAccount, Mint as SplMint};
 
-/// The vault of a token as a verifier reads it from the chain (the zero address for native SOL).
-fn on_chain_vault(svm: &LiteSVM, pid: &Address, epoch: u32, mint: &Address) -> audren_client::trees::ParsedAssetVault {
-    let address = pda::asset_vault_pda(pid, epoch, derive_asset_id(mint.as_array())).0;
+#[path = "litesvm/assets.rs"]
+mod assets;
+#[path = "litesvm/cards.rs"]
+mod cards;
+#[path = "litesvm/directory.rs"]
+mod directory;
+#[path = "litesvm/shards.rs"]
+mod shards;
+#[path = "litesvm/swaps.rs"]
+mod swaps;
+
+/// The cluster every test pool says it is on.
+const CLUSTER: [u8; 32] = CLUSTER_ID_DEVNET;
+/// The key scope of a wallet on that cluster.
+const SCOPE: KeyScope<'static> = KeyScope { program_id: &DEFAULT_PROGRAM_ID, cluster: "devnet", epoch: 0 };
+
+fn token(mint: &Address, decimals: u8) -> AssetRef {
+    AssetRef::new(mint.to_bytes(), decimals)
+}
+
+/// The Card of `wallet` with this number and these terms.
+fn test_card(
+    wallet: &AudrenWallet,
+    card_number: u64,
+    asset_kind: u8,
+    mint: &[u8; 32],
+    reclaim_dest: &[u8; 32],
+    inactivity_slots: u64,
+    next_tap: u16,
+) -> SpendingCard {
+    let terms = CardTerms {
+        program_id: &DEFAULT_PROGRAM_ID, cluster_id: &CLUSTER, asset_kind, mint, reclaim_dest, inactivity_slots,
+    };
+    wallet.spending_card(card_number, &terms, next_tap).unwrap()
+}
+
+/// `0x06` register, signed by the Solana wallet `owner` as its owner would.
+fn register_dir_ix(pid: &Address, owner: &Keypair, keys: &AudrenPublicAddress) -> Instruction {
+    let text = directory_text(&owner.pubkey(), pid, &CLUSTER, &key_id(keys));
+    let signature: [u8; 64] = owner.sign_message(text.as_bytes()).into();
+    ix_register_stealth_dir(pid, &CLUSTER, &owner.pubkey(), keys, &signature).unwrap()
+}
+
+/// The vault of an asset as a verifier reads it from the chain.
+fn on_chain_vault(svm: &LiteSVM, pid: &Address, epoch: u32, asset: &AssetRef) -> audren_client::trees::ParsedAssetVault {
+    let address = pda::asset_vault_pda(pid, epoch, asset.id()).0;
     let account = svm.get_account(&address).expect("the token is registered");
     assert_eq!(account.owner, *pid);
     audren_client::trees::ParsedAssetVault::parse(&account.data).unwrap()
@@ -410,7 +453,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &mut svm,
             &impostor,
             &[],
-            vec![ix_init_masp_epoch(&pid, &impostor.pubkey(), epoch, 100, 10, &guardian.pubkey())],
+            vec![ix_init_masp_epoch(&pid, &impostor.pubkey(), epoch, 100, 10, &guardian.pubkey(), &CLUSTER)],
         ),
         7137,
         "non-upgrade-authority epoch-0 init rejected",
@@ -421,7 +464,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey(), &CLUSTER),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 1),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 2),
@@ -433,7 +476,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     .expect("InitMaspEpoch + initial pages");
     println!("[T1] InitMaspEpoch + CheckpointRing + initial pages: {init_cu} CU");
 
-    // Register Native SOL (governed guard), USDC (SPL), T22 (2.5% TransferFee), and an attested+TVL-capped mint!
+    // Register Native SOL (governed guard), USDC (SPL), T22 (2.5% TransferFee), and an attested+TVL-capped mint
     let usdc_mint = Address::new_from_array([0xA1u8; 32]);
     let t22_mint = Address::new_from_array([0xB2u8; 32]);
     let dyn_mint = Address::new_from_array([0xC3u8; 32]);
@@ -443,7 +486,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     create_spl_mint(&mut svm, usdc_mint, 6, None);
     create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% fee
     create_spl_mint(&mut svm, dyn_mint, 9, None);
-    create_t22_mint(&mut svm, bad_t22_mint, 6, None, true); // PermanentDelegate forbidden!
+    create_t22_mint(&mut svm, bad_t22_mint, 6, None, true); // PermanentDelegate forbidden
     create_spl_mint(&mut svm, freeze_mint, 6, Some(impostor.pubkey()));
     create_spl_mint(&mut svm, attested_mint, 6, Some(attester.pubkey()));
 
@@ -453,9 +496,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &authority,
             &[],
             vec![ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&bad_t22_mint), Some(&t22_id),
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&bad_t22_mint, 6), Some(&t22_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            )],
+            ).unwrap()],
         ),
         7120,
         "T22 PermanentDelegate rejected",
@@ -466,23 +509,23 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &authority,
             &[],
             vec![ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&freeze_mint), Some(&spl_id),
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&freeze_mint, 6), Some(&spl_id),
                 false, false, 1, 0, 0, 0, 0, None,
-            )],
+            ).unwrap()],
         ),
         7132,
         "Freezable mint rejected when allow_freezable=0",
     );
-    // Non-authority custom guard / TVL cap / attester rejected; neutral default permissionless registration SUCCEEDS + is idempotent!
+    // Non-authority custom guard / TVL cap / attester rejected; neutral default permissionless registration SUCCEEDS + is idempotent
     assert_custom_err(
         send_ixs(
             &mut svm,
             &impostor,
             &[],
             vec![ix_register_asset_vault(
-                &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&dyn_mint), Some(&spl_id),
+                &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, token(&dyn_mint, 9), Some(&spl_id),
                 true, true, 1, 10_000, 5_000, 100, 0, None,
-            )],
+            ).unwrap()],
         ),
         7137,
         "Non-authority custom guard rejected",
@@ -493,14 +536,14 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![
             ix_register_asset_vault(
-                &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&dyn_mint), Some(&spl_id),
+                &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, token(&dyn_mint, 9), Some(&spl_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            ),
-            // Idempotent repeat in the same TX!
+            ).unwrap(),
+            // Idempotent repeat in the same TX
             ix_register_asset_vault(
-                &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&dyn_mint), Some(&spl_id),
+                &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, token(&dyn_mint, 9), Some(&spl_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            ),
+            ).unwrap(),
         ],
     )
     .expect("Permissionless idempotent dynamic SPL asset vault onboarding");
@@ -512,33 +555,33 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![
             ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None,
                 true, true, 1_000, 8_000_000_000, 5_000_000_000, 100, 0, None,
-            ),
+            ).unwrap(),
             ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id),
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&usdc_mint, 6), Some(&spl_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            ),
+            ).unwrap(),
             ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id),
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&t22_mint, 6), Some(&t22_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            ),
+            ).unwrap(),
             ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id),
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id),
                 false, true, 1, 0, 0, 0, 50_000, Some(&attester.pubkey()),
-            ),
+            ).unwrap(),
         ],
     )
     .expect("Register SOL, USDC, T22, and Attested vaults");
 
-    let sol_asset = derive_asset_id(&[0u8; 32]);
-    let usdc_asset = derive_asset_id(usdc_mint.as_array());
-    let t22_asset = derive_asset_id(t22_mint.as_array());
-    let dyn_asset = derive_asset_id(dyn_mint.as_array());
-    let att_asset = derive_asset_id(attested_mint.as_array());
+    let sol_asset = native_sol_asset_id();
+    let usdc_asset = token(&usdc_mint, 6).id();
+    let t22_asset = token(&t22_mint, 6).id();
+    let dyn_asset = token(&dyn_mint, 9).id();
+    let att_asset = token(&attested_mint, 6).id();
 
     // -------------------------------------------------------------------------
-    // T2: O(1) Deposits (SOL, SPL, T22 TransferFee, Permissionless DYN, Full u64, Attester/TVL Cap & audren-cpi!)
+    // T2: O(1) Deposits (SOL, SPL, T22 TransferFee, Permissionless DYN, Full u64, Attester/TVL Cap & audren-cpi)
     // -------------------------------------------------------------------------
     let alice = AudrenWallet::from_seed([0x11u8; 32]);
     let bob = AudrenWallet::from_seed([0x22u8; 32]);
@@ -550,13 +593,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let alice_t22_ata = Address::new_from_array([0x32u8; 32]);
     let alice_dyn_ata = Address::new_from_array([0x33u8; 32]);
     let alice_att_ata = Address::new_from_array([0x34u8; 32]);
-    let huge_u64_amt: u64 = (1u64 << 54) + 123_456_789; // > 2^53 full 64-bit u64 amount!
+    let huge_u64_amt: u64 = (1u64 << 54) + 123_456_789; // > 2^53 full 64-bit u64 amount
     create_token_account(&mut svm, alice_usdc_ata, spl_id, usdc_mint, authority.pubkey(), huge_u64_amt + 1_000_000_000, false);
     create_token_account(&mut svm, alice_t22_ata, t22_id, t22_mint, authority.pubkey(), 100_000_000, true);
     create_token_account(&mut svm, alice_dyn_ata, spl_id, dyn_mint, authority.pubkey(), 50_000_000, false);
     create_token_account(&mut svm, alice_att_ata, spl_id, attested_mint, authority.pubkey(), 100_000, false);
 
-    // Verify `deposit_attester` (`7148`) and `vault_tvl_cap` (`7145`) enforcement!
+    // Verify `deposit_attester` (`7148`) and `vault_tvl_cap` (`7145`) enforcement
     let (rho_att, cm_att, _, _) = alice.seal_self_backup(40_000, att_asset, [99; 12]).unwrap();
     assert_custom_err(
         send_ixs(
@@ -564,9 +607,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &authority,
             &[],
             vec![ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), Some(&alice_att_ata),
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id), Some(&alice_att_ata),
                 40_000, &alice.owner_pk(), &rho_att, 0, None, None, None,
-            )],
+            ).unwrap()],
         ),
         7148,
         "Missing deposit_attester rejected",
@@ -577,9 +620,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &authority,
             &[&attester],
             vec![ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), Some(&alice_att_ata),
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id), Some(&alice_att_ata),
                 60_000, &alice.owner_pk(), &rho_att, 0, None, None, Some(&attester.pubkey()),
-            )],
+            ).unwrap()],
         ),
         7145,
         "Deposit exceeding vault_tvl_cap rejected",
@@ -589,9 +632,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[&attester],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), Some(&alice_att_ata),
+            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id), Some(&alice_att_ata),
             40_000, &alice.owner_pk(), &rho_att, 0, None, None, Some(&attester.pubkey()),
-        )],
+        ).unwrap()],
     )
     .expect("Attested deposit within TVL cap succeeds");
     let _gp_att = forest.append(cm_att);
@@ -603,9 +646,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
             3_000_000_000, &alice.owner_pk(), &rho0, 0, Some((vt0, sb0, 0)), None, None,
-        )],
+        ).unwrap()],
     )
     .expect("Deposit SOL (0-hash)");
     let gp0 = forest.append(cm0);
@@ -617,42 +660,42 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), Some(&alice_usdc_ata),
+            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&usdc_mint, 6), Some(&spl_id), Some(&alice_usdc_ata),
             100_000_000, &alice.owner_pk(), &rho1, 0, Some((vt1, sb1, 0)), None, None,
-        )],
+        ).unwrap()],
     )
     .expect("Deposit USDC");
     let gp1 = forest.append(cm1);
 
-    // Note 3: T22 deposit (10_000_000 gross -> 9_750_000 net after 2.5% fee!)
+    // Note 3: T22 deposit (10_000_000 gross -> 9_750_000 net after 2.5% fee)
     let (rho2, cm2, vt2, sb2) = alice.seal_self_backup(9_750_000, t22_asset, [3; 12]).unwrap();
     send_ixs(
         &mut svm,
         &authority,
         &[],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), Some(&alice_t22_ata),
+            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&t22_mint, 6), Some(&t22_id), Some(&alice_t22_ata),
             10_000_000, &alice.owner_pk(), &rho2, 0, Some((vt2, sb2, 0)), None, None,
-        )],
+        ).unwrap()],
     )
     .expect("Deposit T22 net credit");
     let gp2 = forest.append(cm2);
 
-    // Note 4 (triggers 1-hash O(1) merge!): Full 64-bit u64 (> 2^53) USDC deposit!
+    // Note 4 (triggers 1-hash O(1) merge): Full 64-bit u64 (> 2^53) USDC deposit
     let (rho3, cm3, vt3, sb3) = alice.seal_self_backup(huge_u64_amt, usdc_asset, [4; 12]).unwrap();
     send_ixs(
         &mut svm,
         &authority,
         &[],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), Some(&alice_usdc_ata),
+            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&usdc_mint, 6), Some(&spl_id), Some(&alice_usdc_ata),
             huge_u64_amt, &alice.owner_pk(), &rho3, 0, Some((vt3, sb3, 0)), None, None,
-        )],
+        ).unwrap()],
     )
     .expect("Deposit full 64-bit u64");
     let gp3 = forest.append(cm3);
 
-    // Note 5: Permissionless DYN deposit via `audren-cpi` (`mock-cpi-caller`, 55 B SelfBackup)!
+    // Note 5: Permissionless DYN deposit via `audren-cpi` (`mock-cpi-caller`, 55 B SelfBackup)
     let (rho4, cm4, vt4, sb4) = alice.seal_self_backup(25_000_000, dyn_asset, [5; 12]).unwrap();
     let mut cpi_data = Vec::with_capacity(131);
     cpi_data.push(1); // SPL/T22 mode
@@ -688,16 +731,16 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     assert_eq!((gp0, gp1, gp2, gp3, gp4), (1, 2, 3, 4, 5));
 
     // Note 6: Bearer Claim Link (`audb1...`) SOL deposit (0.5 SOL)
-    let (bearer_link, bearer_pk, bearer_rho) = AudrenWallet::create_bearer_link([0x55u8; 32], &[0u8; 32]);
+    let (bearer_link, bearer_pk, bearer_rho) = AudrenWallet::create_bearer_link([0x55u8; 32], &AssetRef::NATIVE_SOL);
     let bearer_cm = hash_note_u64(&bearer_pk, &bearer_rho, 500_000_000, sol_asset);
     send_ixs(
         &mut svm,
         &authority,
         &[],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
             500_000_000, &bearer_pk, &bearer_rho, 0, None, None, None,
-        )],
+        ).unwrap()],
     )
     .expect("Deposit Bearer Claim Link");
     let gp_bearer = forest.append(bearer_cm);
@@ -744,7 +787,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let nf0_b = digest_to_bytes(&pub_u.nf1);
     assert_eq!(pub_u.cm_chg, chg_cm);
 
-    // Unsupported suite (e.g. suite_id = 2) MUST fail closed with `7115`!
+    // Unsupported suite (e.g. suite_id = 2) MUST fail closed with `7115`
     let imt_w0 = imt.build_witness(&nf0_b).unwrap();
     assert_custom_err(
         send_ixs(
@@ -762,15 +805,15 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
                 memo_page1: Some(0), memo_page2: None, ct_page: None,
                 proof_buf: None, proof_inline: &[1u8; 64], bound_relayer: Some(&authority.pubkey()),
                 valid_until_slot: None,
-            })],
+            }).unwrap()],
         ),
         7115,
         "Unsupported suite_id=2 rejected fail-closed",
     );
 
-    // Upload SUITE_1IN_UNION proof in 4 kB chunks & execute with auto_close_proof!
+    // Upload SUITE_1IN_UNION proof in 4 kB chunks & execute with auto_close_proof
     let (pbuf_u, tail_u) = upload_proof_chunks(&mut svm, &pid, &authority, 1001, &pf_u, 3_600, 3_200);
-    // Test bound_relayer mismatch (7131) before honest execution!
+    // Test bound_relayer mismatch (7131) before honest execution
     assert_custom_err(
         send_ixs(
             &mut svm,
@@ -788,7 +831,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
                 proof_buf: Some((pbuf_u.as_ref().unwrap(), false)), proof_inline: &tail_u,
                 bound_relayer: Some(&authority.pubkey()),
                 valid_until_slot: None,
-            })],
+            }).unwrap()],
         ),
         7131,
         "bound_relayer mismatch rejected",
@@ -810,20 +853,19 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             proof_buf: Some((pbuf_u.as_ref().unwrap(), true)), proof_inline: &tail_u,
             bound_relayer: Some(&authority.pubkey()),
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     )
     .expect("SUITE_1IN_UNION spend + auto_close_proof");
     let _gp_chg0 = forest.append(chg_cm);
-    imt.insert(HostSha256, &nf0_b).unwrap();
+    imt.claim(HostSha256, &nf0_b).unwrap();
     spent_nfs.insert(nf0_b);
     assert_eq!(svm.get_account(&merchant_sol).unwrap().lamports, 1_000_000_000);
     assert!(svm.get_account(pbuf_u.as_ref().unwrap()).map(|a| a.lamports).unwrap_or(0) == 0);
     println!("[T3] SUITE_1IN_UNION (0-conjecture, {} B proof) SpendMasp: {spend_u_cu} CU", pf_u.len());
 
-    // Double-spend MUST fail with 7109 (replaying exact valid proof against historical `snap_t3` with current IMT witness len)!
-    let imt_w0_after = imt.shards[nf0_b[0] as usize]
-        .build_witness(&[0xFEu8; 32])
-        .unwrap();
+    // Double-spend MUST fail with 7109 (replaying the exact valid proof against historical `snap_t3`), also with a witness
+    // that is for the current tree.
+    let imt_w0_after = imt.shard_of(&nf0_b).build_witness(&[0xFEu8; 32]).unwrap();
     let (pbuf_dup, tail_dup) = upload_proof_chunks(&mut svm, &pid, &authority, 1002, &pf_u, 3_600, 3_200);
     assert_custom_err(
         send_ixs(
@@ -842,37 +884,37 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
                 proof_buf: Some((pbuf_dup.as_ref().unwrap(), false)), proof_inline: &tail_dup,
                 bound_relayer: Some(&authority.pubkey()),
                 valid_until_slot: None,
-            })],
+            }).unwrap()],
         ),
         7109,
         "Double-spend rejected",
     );
-    // Manual `0x0A CloseProofBuf` rent recovery works!
+    // Manual `0x0A CloseProofBuf` rent recovery works
     send_ixs(&mut svm, &authority, &[], vec![ix_close_proof_buf(&pid, &authority.pubkey(), 1002)])
         .expect("CloseProofBuf refunds rent");
 
     // -------------------------------------------------------------------------
     // T4: Governance (`0x10`), Guardian PAUSE_SOFT vs PAUSE_HARD, Soft-Pause Full Exit, & Timelock
     // -------------------------------------------------------------------------
-    // Guardian CANNOT set PAUSE_HARD (`7137`)!
+    // Guardian CANNOT set PAUSE_HARD (`7137`)
     assert_custom_err(
         send_ixs(&mut svm, &guardian, &[], vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_HARD], None)]),
         7137,
         "Guardian PAUSE_HARD rejected",
     );
-    // Guardian CAN set PAUSE_SOFT!
+    // Guardian CAN set PAUSE_SOFT
     send_ixs(&mut svm, &guardian, &[], vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_SOFT], None)])
         .expect("Guardian PAUSE_SOFT");
-    // Deposits rejected during PAUSE_SOFT (`7138`)!
+    // Deposits rejected during PAUSE_SOFT (`7138`)
     assert_custom_err(
         send_ixs(
             &mut svm, &authority, &[],
-            vec![ix_deposit_masp(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None, 10_000, &alice.owner_pk(), &rho0, 0, None, None, None)],
+            vec![ix_deposit_masp(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None, 10_000, &alice.owner_pk(), &rho0, 0, None, None, None).unwrap()],
         ),
         7138,
         "Deposit blocked during PAUSE_SOFT",
     );
-    // FULL PUBLIC EXIT of Bearer Claim Link (`audb1...`) SUCCEEDS even during PAUSE_SOFT!
+    // FULL PUBLIC EXIT of Bearer Claim Link (`audb1...`) SUCCEEDS even during PAUSE_SOFT
     let (bearer_id, dec_bearer_rho, _) = AudrenWallet::open_bearer_link(&bearer_link).unwrap();
     let bearer_dest = Keypair::new().pubkey();
     let ctx_ex = compute_spend_ctx(
@@ -923,14 +965,14 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             proof_buf: Some((pbuf_b.as_ref().unwrap(), true)), proof_inline: &tail_b,
             bound_relayer: None,
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     )
     .expect("Bearer Claim Link full public exit succeeds under PAUSE_SOFT");
-    imt.insert(HostSha256, &nf_b).unwrap();
+    imt.claim(HostSha256, &nf_b).unwrap();
     spent_nfs.insert(nf_b);
     assert_eq!(svm.get_account(&bearer_dest).unwrap().lamports, 500_000_000);
 
-    // Timelock: unpause + update `min_ckpt_interval_slots` + test early (7139), guardian-cancel blocked (7137), & expired (7144)!
+    // Timelock: unpause + update `min_ckpt_interval_slots` + test early (7139), guardian-cancel blocked (7137), & expired (7144)
     let sub_unpause = [TL_SUB_SET_PAUSED, PAUSE_LIVE];
     let h_unpause = compute_timelock_hash(epoch, &sub_unpause);
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_SCHEDULE_TIMELOCK, &h_unpause, None)])
@@ -958,7 +1000,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_ckpt_iv, None)])
         .expect("Execute min_ckpt_interval_slots=20");
 
-    // Verify Timelock expiry (`7144`) + 2-step Authority Transfer + Epoch 1 chained init!
+    // Verify Timelock expiry (`7144`) + 2-step Authority Transfer + Epoch 1 chained init
     let new_auth = Keypair::new();
     svm.airdrop(&new_auth.pubkey(), 10_000_000_000).unwrap();
     let mut sub_auth = vec![TL_SUB_SET_PENDING_AUTHORITY];
@@ -978,13 +1020,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_auth, None)]).unwrap();
     send_ixs(&mut svm, &new_auth, &[], vec![ix_admin_control(&pid, &new_auth.pubkey(), epoch, ADMIN_ACCEPT_AUTHORITY, &[], None)])
         .expect("AcceptAuthority");
-    // New authority can init Epoch 1 (chained from Epoch 0 PoolConfig)!
-    send_ixs(&mut svm, &new_auth, &[], vec![ix_init_masp_epoch(&pid, &new_auth.pubkey(), 1, 100, 10, &guardian.pubkey())])
+    // New authority can init Epoch 1 (chained from Epoch 0 PoolConfig)
+    send_ixs(&mut svm, &new_auth, &[], vec![ix_init_masp_epoch(&pid, &new_auth.pubkey(), 1, 100, 10, &guardian.pubkey(), &CLUSTER)])
         .expect("Chained Epoch 1 init by accepted authority");
     println!("[T4] Governance, Guardian PAUSE_SOFT, Bearer Exit, Timelock Grace & 2-Step Authority Transfer PASS");
 
     // -------------------------------------------------------------------------
-    // T5: Hybrid X-Wing (`1,166 B` + `inv_ref`) + Rotatable `55 B` Contact Channels (`SUITE_1IN_UNION`)
+    // T5: Hybrid X-Wing (`1,166 B` + `inv_ref`) + `55 B` Contact Channels (`SUITE_1IN_UNION`)
     // -------------------------------------------------------------------------
     let bob_signer = Keypair::new();
     svm.airdrop(&bob_signer.pubkey(), 5_000_000_000).unwrap();
@@ -993,7 +1035,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &mut svm,
         &bob_signer,
         &[],
-        vec![ix_register_stealth_dir(&pid, &bob_signer.pubkey(), &bob_pub.owner_pk, &bob_pub.xwing_pk)],
+        vec![register_dir_ix(&pid, &bob_signer, &bob_pub)],
     )
     .expect("0x06 RegisterStealthDir");
 
@@ -1052,15 +1094,15 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             proof_buf: Some((pbuf_xw.as_ref().unwrap(), true)), proof_inline: &tail_xw,
             bound_relayer: None,
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     )
     .expect("X-Wing private transfer");
     let gp_chg1 = forest.append(chg1_cm);
     let gp_bob1 = forest.append(bob_cm1);
-    imt.insert(HostSha256, &nf_xw).unwrap();
+    imt.claim(HostSha256, &nf_xw).unwrap();
     spent_nfs.insert(nf_xw);
 
-    // Repeat payment to Bob over rotated `55 B` Contact Channel (rotate 3× -> rot_epoch = 3!)
+    // Repeat payment to Bob over rotated `55 B` Contact Channel (rotate 3× -> rot_epoch = 3)
     ch_a2b.rotate();
     ch_a2b.rotate();
     ch_a2b.rotate();
@@ -1116,22 +1158,22 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             proof_buf: Some((pbuf_ch.as_ref().unwrap(), true)), proof_inline: &tail_ch,
             bound_relayer: None,
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     )
     .expect("55 B ContactChannel repeat transfer");
     let _gp_chg2 = forest.append(chg2_cm);
     let gp_bob2 = forest.append(bob_cm2);
-    imt.insert(HostSha256, &nf_ch).unwrap();
+    imt.claim(HostSha256, &nf_ch).unwrap();
     spent_nfs.insert(nf_ch);
     println!("[T5] SUITE_1IN_UNION X-Wing ({} B): {xw_cu} CU | 55 B ContactChannel ({} B): {ch_cu} CU", pf_xw.len(), pf_ch.len());
 
     // -------------------------------------------------------------------------
     // T6: Zero-Conjecture 2-Stage Resumable `SUITE_2IN_UNION` (`0x13`/`0x14`/`0x15`) +
-    //     `0x16 PinCheckpoint` Surviving 270-Deposit 1-Slot RootHistory Eviction DoS!
+    //     `0x16 PinCheckpoint` Surviving 270-Deposit 1-Slot RootHistory Eviction DoS
     // -------------------------------------------------------------------------
     let pin_cu = send_ixs(&mut svm, &authority, &[], vec![ix_pin_checkpoint(&pid, epoch)])
         .expect("0x16 PinCheckpoint");
-    // Immediate second pin MUST fail with `7146` (`min_ckpt_interval_slots = 20`)!
+    // Immediate second pin MUST fail with `7146` (`min_ckpt_interval_slots = 20`)
     svm.expire_blockhash();
     assert_custom_err(
         send_ixs(&mut svm, &authority, &[], vec![ix_pin_checkpoint(&pid, epoch)]),
@@ -1176,7 +1218,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     )
     .expect("prove zero-conjecture SUITE_2IN_UNION merge");
 
-    // Flood 270 concurrent SOL deposits in the SAME slot -> completely evicts `snap_seq` from `RootHistory`!
+    // Flood 270 concurrent SOL deposits in the SAME slot -> completely evicts `snap_seq` from `RootHistory`
     for i in 0u32..270 {
         let lp_id = forest.state.next_seq >> 8;
         let r = [Kb(1000 + i), Kb(2), Kb(3), Kb(4), Kb(5), Kb(6), Kb(7), Kb(8)];
@@ -1186,9 +1228,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &authority,
             &[],
             vec![ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
                 1_000, &alice.owner_pk(), &r, lp_id, None, None, None,
-            )],
+            ).unwrap()],
         )
         .expect("burst deposit");
         forest.append(c);
@@ -1196,12 +1238,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
 
     let nf_2a = digest_to_bytes(&pub_2in.nf1);
     let nf_2b = digest_to_bytes(&pub_2in.nf2);
-    // Upload full proof to ProofBuf (`max_inline = 0`) for 2-stage resumable verification!
+    // Upload full proof to ProofBuf (`max_inline = 0`) for 2-stage resumable verification
     let (pbuf_2in_opt, tail_2in) = upload_proof_chunks(&mut svm, &pid, &authority, 1006, &pf_2in, 3_600, 0);
     assert!(tail_2in.is_empty());
     let pbuf_2in = pbuf_2in_opt.unwrap();
 
-    // Against evicted `RootHistory` (`use_checkpoint: false`), TX A MUST fail with `7106`!
+    // Against evicted `RootHistory` (`use_checkpoint: false`), TX A MUST fail with `7106`
     let (start_evicted_ix, _) = ix_start_resumable_spend(&StartResumableSpendParams {
         pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
         pstate_nonce: 9001, ttl_slots: 600, target_seq: Some(snap_seq), use_checkpoint: false,
@@ -1209,10 +1251,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         pub_amount: 0, relayer_fee: 0, asset_id: usdc_asset, recipient: None, fee_dest: None,
         sb55: Some((&bob_m_vt, &bob_m_sb)), bob_ch55: None, bob_xwing: None,
         proof_buf: &pbuf_2in, bound_relayer: None, valid_until_slot: None,
-    });
+    }).unwrap();
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![start_evicted_ix]), 7106, "Evicted RootHistory rejected");
 
-    // EXACT SAME proof via `CheckpointRing` (`use_checkpoint: true`) SUCCEEDS in TX A with ZERO re-proving!
+    // EXACT SAME proof via `CheckpointRing` (`use_checkpoint: true`) SUCCEEDS in TX A with ZERO re-proving
     let (start_abort_ix, pstate_abort) = ix_start_resumable_spend(&StartResumableSpendParams {
         pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
         pstate_nonce: 9001, ttl_slots: 600, target_seq: Some(snap_seq), use_checkpoint: true,
@@ -1220,15 +1262,15 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         pub_amount: 0, relayer_fee: 0, asset_id: usdc_asset, recipient: None, fee_dest: None,
         sb55: Some((&bob_m_vt, &bob_m_sb)), bob_ch55: None, bob_xwing: None,
         proof_buf: &pbuf_2in, bound_relayer: None, valid_until_slot: None,
-    });
+    }).unwrap();
     let start_cu = send_ixs(&mut svm, &authority, &[], vec![start_abort_ix])
         .expect("0x13 StartResumableSpend via CheckpointRing after 270-deposit flood");
-    // Prove `0x15 CloseProofState` refunds 100% rent on abort!
+    // Prove `0x15 CloseProofState` refunds 100% rent on abort
     send_ixs(&mut svm, &authority, &[], vec![ix_close_proof_state(&pid, &authority.pubkey(), &pstate_abort)])
         .expect("0x15 CloseProofState refunds rent");
     assert_eq!(svm.get_account(&pstate_abort).map(|a| a.lamports).unwrap_or(0), 0);
 
-    // Now run full TX A -> intervening concurrent deposit -> TX B (`0x14 FinishResumableSpend`)!
+    // Now run full TX A -> intervening concurrent deposit -> TX B (`0x14 FinishResumableSpend`)
     let (start_ix, pstate_pda) = ix_start_resumable_spend(&StartResumableSpendParams {
         pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
         pstate_nonce: 9002, ttl_slots: 600, target_seq: Some(snap_seq), use_checkpoint: true,
@@ -1236,23 +1278,21 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         pub_amount: 0, relayer_fee: 0, asset_id: usdc_asset, recipient: None, fee_dest: None,
         sb55: Some((&bob_m_vt, &bob_m_sb)), bob_ch55: None, bob_xwing: None,
         proof_buf: &pbuf_2in, bound_relayer: None, valid_until_slot: None,
-    });
+    }).unwrap();
     send_ixs(&mut svm, &authority, &[], vec![start_ix]).expect("TX A StartResumableSpend");
-    // Intervening concurrent deposit between TX A & TX B -> TX B still succeeds with zero re-proving!
+    // Intervening concurrent deposit between TX A & TX B -> TX B still succeeds with zero re-proving
     let r_mid = [Kb(9999), Kb(2), Kb(3), Kb(4), Kb(5), Kb(6), Kb(7), Kb(8)];
     let c_mid = hash_note_u64(&alice.owner_pk(), &r_mid, 1_000, sol_asset);
     send_ixs(
         &mut svm, &authority, &[],
         vec![ix_deposit_masp(
-            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
             1_000, &alice.owner_pk(), &r_mid, forest.state.next_seq >> 8, None, None, None,
-        )],
+        ).unwrap()],
     ).unwrap();
     forest.append(c_mid);
 
-    let mut sim_imt = imt.clone();
-    let wit_2a = sim_imt.build_witness_and_insert(HostSha256, &nf_2a).unwrap();
-    let wit_2b = sim_imt.build_witness_and_insert(HostSha256, &nf_2b).unwrap();
+    let [wit_2a, wit_2b] = [nf_2a, nf_2b].map(|nf| imt.build_witness(&nf).unwrap());
     let finish_cu = send_ixs(
         &mut svm,
         &authority,
@@ -1267,13 +1307,14 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             recipient: None, fee_dest: None,
             sb55: Some((bob_m_vt, bob_m_sb)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
-        })],
+        }).unwrap()],
     )
-    .expect("TX B 0x14 FinishResumableSpend settles & auto-closes ProofState + ProofBuf!");
+    .expect("TX B 0x14 FinishResumableSpend settles & auto-closes ProofState + ProofBuf");
     assert_eq!(svm.get_account(&pstate_pda).map(|a| a.lamports).unwrap_or(0), 0);
     assert_eq!(svm.get_account(&pbuf_2in).map(|a| a.lamports).unwrap_or(0), 0);
     let gp_bob_merged = forest.append(bob_m_cm);
-    imt = sim_imt;
+    imt.claim(HostSha256, &nf_2a).unwrap();
+    imt.claim(HostSha256, &nf_2b).unwrap();
     spent_nfs.insert(nf_2a);
     spent_nfs.insert(nf_2b);
     println!(
@@ -1307,12 +1348,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     create_token_account(&mut svm, dex_usdc_vault, spl_id, usdc_mint, dex_pool, 500_000_000, false);
     create_token_account(&mut svm, dex_t22_vault, t22_id, t22_mint, dex_pool, 500_000_000, true);
 
-    // T7: Bob swaps 30 USDC (partial fill: router consumes 20 USDC, returns 18 T22 gross; 10 USDC auto-refunded!)
-    // via `0x05 ExecViaEscrowMasp` using EphemeralDeFiBundle on zero-conjecture `SUITE_1IN_UNION`!
+    // T7: Bob swaps 30 USDC (partial fill: router consumes 20 USDC, returns 18 T22 gross; 10 USDC auto-refunded)
+    // via `0x05 ExecViaEscrowMasp` using EphemeralDeFiBundle on zero-conjecture `SUITE_1IN_UNION`
     let defi_b = bob.derive_defi_ephemeral([0x71; 12]).unwrap();
     let rec_b = encode_defi_rec_bundle(&defi_b);
     let nf_defi1 = digest_to_bytes(&hash_nullifier(&bob.nk(), &bob_m_rho, gp_bob_merged));
-    let (esc_auth1, _) = pda::escrow_auth_pda(&pid, epoch, &nf_defi1);
+    let (esc_auth1, _) = pda::escrow_auth_pda(&pid, epoch, &nf_defi1, &defi_b.escrow_salt);
     let esc_src_ata1 = Address::new_from_array([0x93u8; 32]);
     let esc_dst_ata1 = Address::new_from_array([0x94u8; 32]);
     create_token_account(&mut svm, esc_src_ata1, spl_id, usdc_mint, esc_auth1, 0, false);
@@ -1331,7 +1372,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         AccountMeta::new_readonly(t22_id, false),
     ];
     let mut router_ix1 = vec![1u8]; // TAG_SWAP
-    router_ix1.extend_from_slice(&20_000_000u64.to_le_bytes()); // consumes 20 of 30 USDC -> 10 USDC leftover refund!
+    router_ix1.extend_from_slice(&20_000_000u64.to_le_bytes()); // consumes 20 of 30 USDC -> 10 USDC leftover refund
     router_ix1.extend_from_slice(&18_000_000u64.to_le_bytes()); // outputs 18 T22 gross
     router_ix1.push(6);
     router_ix1.push(6);
@@ -1348,7 +1389,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let ctx_d1 = compute_defi_ctx(
         &pid, epoch, SUITE_1IN_UNION, d_flags, u32::MAX, 30_000_000, 0, 15_000_000,
         &usdc_vault, &t22_vault, &esc_src_ata1, &esc_dst_ata1, &rec_b, None,
-        &MOCK_ROUTER_ID, &router_ix1, &router_accs1, Some((&dchg_vt, &dchg_sb)), None, None,
+        &MOCK_ROUTER_ID, &router_ix1, &router_accs1, Some((&dchg_vt, &dchg_sb)), None, None, &defi_b.escrow_salt,
     );
     let in_d1 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_m_rho, 55_000_000, usdc_asset, gp_bob_merged);
     let (pf_d1, pub_d1) = prove_audren_proof(
@@ -1385,7 +1426,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         vec![ix_exec_via_escrow_masp(&ExecViaEscrowParams {
             pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
             target_seq: u32::MAX, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_defi1, imt_wit1: &wit_d1,
+            nf1: nf_defi1, escrow_salt: defi_b.escrow_salt, imt_wit1: &wit_d1,
             cm_chg: Some(dchg_cm), sb55: Some((dchg_vt, dchg_sb)),
             swap_in_amount: 30_000_000, relayer_fee: 0, min_out: 15_000_000, refund_leftover: true,
             src_asset_id: usdc_asset, src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
@@ -1396,24 +1437,24 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             proof_buf: Some((pbuf_d1.as_ref().unwrap(), true)), proof_inline: &tail_d1,
             bound_relayer: None,
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     )
     .expect("0x05 ExecViaEscrowMasp USDC->T22 with partial-fill refund");
-    // Sync client forest from on-chain LeafPage for the 3 newly minted notes (chg + dst + refund)!
+    // Sync client forest from on-chain LeafPage for the 3 newly minted notes (chg + dst + refund)
     let t22_net_to_esc = 18_000_000 - (18_000_000 * 250 / 10_000); // 17_550_000
     let t22_net_to_vault = t22_net_to_esc - (t22_net_to_esc * 250 / 10_000); // 17_111_250
     let _gp_defi_dst = forest.append(hash_note_u64(&defi_b.ephem_pk, &defi_b.dst_rho, t22_net_to_vault, t22_asset));
     let gp_defi_chg = forest.append(dchg_cm);
     let _gp_defi_ref = forest.append(hash_note_u64(&defi_b.ephem_pk, &defi_b.refund_rho, 10_000_000, usdc_asset));
-    imt.insert(HostSha256, &nf_defi1).unwrap();
+    imt.claim(HostSha256, &nf_defi1).unwrap();
     spent_nfs.insert(nf_defi1);
     println!("[T7] 0x05 ExecViaEscrowMasp (SUITE_1IN_UNION USDC->T22 2.5% fee + 10 USDC partial-fill refund): {defi_cu} CU");
 
-    // T8: 2-TX Heavy-DeFi Ticket (`0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow`) on `SUITE_1IN_UNION`!
+    // T8: 2-TX Heavy-DeFi Ticket (`0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow`) on `SUITE_1IN_UNION`
     let defi_b2 = bob.derive_defi_ephemeral([0x72; 12]).unwrap();
     let rec_b2 = encode_defi_rec_bundle(&defi_b2);
     let nf_tkt = digest_to_bytes(&hash_nullifier(&bob.nk(), &dchg_rho, gp_defi_chg));
-    let (esc_auth2, _) = pda::escrow_auth_pda(&pid, epoch, &nf_tkt);
+    let (esc_auth2, _) = pda::escrow_auth_pda(&pid, epoch, &nf_tkt, &defi_b2.escrow_salt);
     let esc_src_ata2 = Address::new_from_array([0x95u8; 32]);
     let esc_dst_ata2 = Address::new_from_array([0x96u8; 32]);
     create_token_account(&mut svm, esc_src_ata2, spl_id, usdc_mint, esc_auth2, 0, false);
@@ -1442,7 +1483,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &pid, epoch, SUITE_1IN_UNION, tkt_flags, router_accs2.len() as u8, u32::MAX,
         25_000_000, 0, 18_000_000, expiry_tkt,
         &usdc_vault, &t22_vault, &esc_src_ata2, &esc_dst_ata2, &rec_b2, None,
-        &MOCK_ROUTER_ID, &r_ix_h2, &r_acc_h2, None, None,
+        &MOCK_ROUTER_ID, &r_ix_h2, &r_acc_h2, None, None, &defi_b2.escrow_salt, &defi_b2.cancel_hash(),
     );
     let in_tkt = forest.witness_for(bob.spend_sk(), bob.nk(), dchg_rho, 25_000_000, usdc_asset, gp_defi_chg);
     let (pf_tkt, pub_tkt) = prove_audren_proof(
@@ -1479,7 +1520,8 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         vec![ix_open_defi_escrow(&OpenDefiEscrowParams {
             pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
             target_seq: u32::MAX, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_tkt, imt_wit1: &wit_tkt, cm_chg: None, sb55: None,
+            nf1: nf_tkt, escrow_salt: defi_b2.escrow_salt, cancel_hash: defi_b2.cancel_hash(), imt_wit1: &wit_tkt,
+            cm_chg: None, sb55: None,
             swap_in_amount: 25_000_000, relayer_fee: 0, min_out: 18_000_000, expiry_slot: expiry_tkt,
             refund_leftover: true, n_router: router_accs2.len() as u8,
             src_asset_id: usdc_asset, src_mint: &usdc_mint, src_tok_prog: &spl_id,
@@ -1488,10 +1530,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             rec_bundle: rec_b2, fee_ata: None, memo_page: None,
             proof_buf: Some((pbuf_tkt.as_ref().unwrap(), true)), proof_inline: &tail_tkt,
             bound_relayer: None,
-        })],
+        }).unwrap()],
     )
     .expect("0x0D OpenDefiEscrow");
-    imt.insert(HostSha256, &nf_tkt).unwrap();
+    imt.claim(HostSha256, &nf_tkt).unwrap();
     spent_nfs.insert(nf_tkt);
 
     let settle_cu = send_ixs(
@@ -1499,12 +1541,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_settle_defi_escrow(
-            &pid, &authority.pubkey(), epoch, &nf_tkt,
+            &pid, &authority.pubkey(), epoch, &nf_tkt, &defi_b2.escrow_salt,
             usdc_asset, &usdc_mint, false, &spl_id, &esc_src_ata2, &esc_dst_ata2,
             t22_asset, &t22_mint, true, &t22_id,
             forest.state.next_seq, true, 0, None,
-            Some((&MOCK_ROUTER_ID, &router_accs2, &router_ix2)),
-        )],
+            SettleAction::Execute { router_prog: &MOCK_ROUTER_ID, router_accs: &router_accs2, router_ix_data: &router_ix2 },
+        ).unwrap()],
     )
     .expect("0x0E SettleDefiEscrow execute");
     let t22_2_esc = 22_000_000 - (22_000_000 * 250 / 10_000); // 21_450_000
@@ -1522,33 +1564,22 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     create_token_account(&mut svm, merchant_usdc_ata, spl_id, usdc_mint, authority.pubkey(), 0, false);
     create_token_account(&mut svm, card_swap_out_ata, t22_id, t22_mint, authority.pubkey(), 0, true);
 
-    let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc_ata.as_array(), 200, 0);
+    let mut card = test_card(&alice, 0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc_ata.as_array(), 200, 0);
     let (init_card_ix, card_pda, card_ata) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
-        &card.card_id, &card.root, &card.recovery_root, &reclaim_usdc_ata, 200,
-    );
+        &authority.pubkey(), 0, &card.public(), true, Some(&spl_id),
+    ).unwrap();
     let init_card_cu = send_ixs(&mut svm, &authority, &[], vec![init_card_ix]).expect("0x0C InitSpendingCard");
 
     // Fund card_ata with 50 USDC directly (simulating private 0x04 funding)
     create_token_account(&mut svm, card_ata, spl_id, usdc_mint, card_pda, 50_000_000, false);
 
-    // Tap 0 -> 5 USDC coffee pay!
+    // Tap 0 -> 5 USDC coffee pay
     let slot_now = cur_slot;
     let mut persisted_tap = 0u16;
     let tap0 = 0u16;
     let pf_tap0 = card
-        .sign_tap_persisted(
-            HostSha256,
-            card_pda.as_array(),
-            tap0,
-            merchant_usdc_ata.as_array(),
-            &[0u8; 32],
-            5_000_000,
-            0,
-            0,
-            slot_now + 100,
-            [0x11; 16],
-            |n| {
+        .sign_tap(
+            &CardTap { leaf_idx: tap0, expiry_slot: slot_now + 100, recipient: merchant_usdc_ata.as_array(), relayer: &[0u8; 32], amount: 5_000_000, fee: 0, flags: 0 }, |n| {
                 persisted_tap = n;
                 Ok::<_, ()>(())
             },
@@ -1561,11 +1592,11 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &pid, &authority.pubkey(), &card_pda, ASSET_SPL_TOKEN, Some(&card_ata),
             Some(&usdc_mint), false, Some(&spl_id), &merchant_usdc_ata, None,
             0, tap0, 5_000_000, 0, slot_now + 100, &pf_tap0,
-        )],
+        ).unwrap()],
     )
     .expect("0x0F CardPay tap 0");
     assert_eq!(read_token_amount(&svm, &merchant_usdc_ata), 5_000_000);
-    // Replaying tap 0 MUST fail with 7135!
+    // Replaying tap 0 MUST fail with 7135
     svm.expire_blockhash();
     assert_custom_err(
         send_ixs(
@@ -1574,13 +1605,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
                 &pid, &authority.pubkey(), &card_pda, ASSET_SPL_TOKEN, Some(&card_ata),
                 Some(&usdc_mint), false, Some(&spl_id), &merchant_usdc_ata, None,
                 0, tap0, 5_000_000, 0, slot_now + 100, &pf_tap0,
-            )],
+            ).unwrap()],
         ),
         7135,
         "CardPay replay rejected",
     );
 
-    // Tap 1 -> `0x12 CardSwap`: 1-TX WOTS+ Spending Card -> Mock Router USDC->T22 swap!
+    // Tap 1 -> `0x12 CardSwap`: 1-TX WOTS+ Spending Card -> Mock Router USDC->T22 swap
     let cswap_router_accs = vec![
         AccountMeta::new_readonly(card_pda, false),
         AccountMeta::new(card_ata, false),
@@ -1599,23 +1630,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     cswap_router_ix.push(6);
     cswap_router_ix.push(6);
     let (cs_ix_h, cs_acc_h) = hash_router_spec(&cswap_router_ix, &cswap_router_accs);
-    let tap1 = 5u16; // Test monotonic skip-forward (`next_tap = 1 <= 5 < 1024`)!
+    let tap1 = 5u16; // Test monotonic skip-forward (`next_tap = 1 <= 5 < 1024`)
     let pf_swap = card
-        .sign_swap_persisted(
-            HostSha256,
-            card_pda.as_array(),
-            tap1,
-            card_swap_out_ata.as_array(),
-            MOCK_ROUTER_ID.as_array(),
-            &[0u8; 32],
-            15_000_000,
-            12_000_000,
-            0,
-            slot_now + 100,
-            &cs_ix_h,
-            &cs_acc_h,
-            [0x22; 16],
-            |n| {
+        .sign_swap(
+            &CardSwap {
+                leaf_idx: tap1, expiry_slot: slot_now + 100, dst_ata: card_swap_out_ata.as_array(), router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0u8; 32],
+                max_in: 15_000_000, min_out: 12_000_000, flags: 0, router_ix_hash: &cs_ix_h, router_accs_hash: &cs_acc_h,
+            }, |n| {
                 persisted_tap = n;
                 Ok::<_, ()>(())
             },
@@ -1629,33 +1650,33 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &usdc_mint, false, &spl_id, &t22_mint, &t22_id,
             &MOCK_ROUTER_ID, &cswap_router_accs, 0, tap1, 15_000_000, 12_000_000,
             slot_now + 100, &pf_swap, &cswap_router_ix,
-        )],
+        ).unwrap()],
     )
     .expect("0x12 CardSwap 1-TX WOTS+ swap");
     assert_eq!(read_token_amount(&svm, &card_ata), 30_000_000);
     assert!(read_token_amount(&svm, &card_swap_out_ata) >= 12_000_000);
 
-    // Early timeout reclaim (`mode=1`) rejected with `7143`, while instant stateless `576 B` cold reclaim (`mode=0`) SUCCEEDS + tombstones!
+    // Early timeout reclaim (`mode=1`) rejected with `7143`, while instant stateless `576 B` cold reclaim (`mode=0`) SUCCEEDS + tombstones
     assert_custom_err(
         send_ixs(
             &mut svm, &authority, &[],
             vec![ix_card_reclaim(
                 &pid, &authority.pubkey(), &card_pda, ASSET_SPL_TOKEN, Some(&card_ata),
                 Some(&usdc_mint), false, Some(&spl_id), &reclaim_usdc_ata, None,
-            )],
+            ).unwrap()],
         ),
         7143,
         "Early timeout reclaim rejected",
     );
-    // Re-derive card from cold seed ONLY (simulating lost phone!) -> deterministic bit-identical 576 B reclaim sig!
-    let cold_card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc_ata.as_array(), 200, 0);
-    let cold_sig = cold_card.sign_reclaim(HostSha256, card_pda.as_array(), reclaim_usdc_ata.as_array()).unwrap();
+    // Re-derive card from cold seed ONLY (simulating lost phone) -> deterministic bit-identical 576 B reclaim sig
+    let cold_card = test_card(&alice, 0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc_ata.as_array(), 200, 0);
+    let cold_sig = cold_card.sign_reclaim();
     let reclaim_cu = send_ixs(
         &mut svm, &authority, &[],
         vec![ix_card_reclaim(
             &pid, &authority.pubkey(), &card_pda, ASSET_SPL_TOKEN, Some(&card_ata),
             Some(&usdc_mint), false, Some(&spl_id), &reclaim_usdc_ata, Some(&cold_sig),
-        )],
+        ).unwrap()],
     )
     .expect("0x11 CardReclaim mode=0 stateless cold reclaim");
     assert_eq!(read_token_amount(&svm, &reclaim_usdc_ata), 30_000_000);
@@ -1663,11 +1684,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         ParsedCardState::parse(&svm.get_account(&card_pda).unwrap().data).unwrap(),
         ParsedCardState::Tombstone
     );
-    // Post-close tombstone re-init MUST fail (`7102`)!
+    // Post-close tombstone re-init MUST fail (`7102`)
     let (reinit_ix, _, _) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
-        &card.card_id, &card.root, &card.recovery_root, &reclaim_usdc_ata, 200,
-    );
+        &authority.pubkey(), 0, &card.public(), true, Some(&spl_id),
+    ).unwrap();
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![reinit_ix]), 7102, "Post-close card re-init blocked by tombstone");
     println!("[T9] WOTS+ Spending Card: Init={init_card_cu} CU | CardPay={card_pay_cu} CU | CardSwap={card_swap_cu} CU | ColdReclaim={reclaim_cu} CU");
 
@@ -1697,16 +1717,16 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let mut ledger = AudrenLedgerState::from_gma_verified(
         epoch, &pool_raw, &cfg_raw, &leaf_slices, &memo_slices, &ct_slices, SnapshotFloors::default(),
     )
-    .expect("100% bit-exact zero-indexer RedundantForest gMA sync!");
+    .expect("100% bit-exact zero-indexer RedundantForest gMA sync");
 
-    // Verify 100% pure-`gMA` NullifierPage reconstruction of ALL 256 `ImtShard` trees against on-chain roots!
+    // Verify 100% pure-`gMA` NullifierPage reconstruction of all 64 `ImtShard` trees against on-chain roots
     let mut nf_raws = Vec::new();
     for np in 0..parsed_pool.nf_page_count() {
         nf_raws.push(svm.get_account(&pda::nf_page_pda(&pid, epoch, np).0).unwrap().data);
     }
     let nf_slices: Vec<&[u8]> = nf_raws.iter().map(|v| v.as_slice()).collect();
     let mut shard_raws = Vec::new();
-    for s in 0u8..=255 {
+    for s in 0..IMT_SHARDS as u8 {
         if let Some(acc) = svm.get_account(&pda::imt_shard_pda(&pid, epoch, s).0) {
             shard_raws.push((s, acc.data));
         }
@@ -1714,11 +1734,11 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let shard_slices: Vec<(u8, &[u8])> = shard_raws.iter().map(|(s, d)| (*s, d.as_slice())).collect();
     let (rebuilt_imt, rebuilt_nf_vec) = ledger
         .reconstruct_imt_from_nf_pages(&nf_slices, &shard_slices)
-        .expect("100% pure-gMA NullifierPage IMT reconstruction matches ALL on-chain ImtShard roots bit-for-bit!");
+        .expect("100% pure-gMA NullifierPage IMT reconstruction matches ALL on-chain ImtShard roots bit-for-bit");
     let rebuilt_spent: HashSet<[u8; 32]> = rebuilt_nf_vec.into_iter().collect();
-    assert_eq!(rebuilt_spent, spent_nfs, "Pure-gMA NullifierPage spent set matches ground truth!");
-    for s in 0..256 {
-        assert_eq!(rebuilt_imt.shards[s].root(), imt.shards[s].root());
+    assert_eq!(rebuilt_spent, spent_nfs, "Pure-gMA NullifierPage spent set matches ground truth");
+    for (rebuilt, local) in rebuilt_imt.shards.iter().zip(&imt.shards) {
+        assert_eq!((rebuilt.root(), &rebuilt.pending), (local.root(), &local.pending));
     }
 
     // T10b: the same real accounts, as a hostile or lagging RPC endpoint would present them, fail closed.
@@ -1771,15 +1791,23 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             sync(&cfg_raw, &memo_slices, &ct_slices[..ct_slices.len() - 1], SnapshotFloors::default()).err(),
             Some(LedgerError::Malformed(_))
         ));
-        // A doctored PoolConfig that claims one more active page turns today's partially filled
-        // last page into a "historical" one, which must then be full.
+        // A doctored PoolConfig that claims one more active page contradicts its own count of records.
         let mut cfg_ahead = cfg_raw.clone();
         cfg_ahead[160..164].copy_from_slice(&(parsed_cfg.active_memo_page + 1).to_le_bytes());
         let mut memos_ahead = memo_slices.clone();
         memos_ahead.push(None);
-        if memo_slices.last().is_some_and(|p| p.is_some()) {
+        assert!(matches!(
+            sync(&cfg_ahead, &memos_ahead, &ct_slices, SnapshotFloors::default()).err(),
+            Some(LedgerError::Malformed(_))
+        ));
+        // One changed bit in a memo, or in a first-contact mail, no longer matches the hash chain in the PoolConfig.
+        for (pages, header, is_memo) in [(&memo_raws, COMPACT_MEMO_HDR, true), (&ct_raws, CT_PAGE_HDR, false)] {
+            let mut tampered = pages[0].clone().expect("the page holds records");
+            tampered[header + 20] ^= 1;
+            let (memos, mails) = (&mut memo_slices.clone(), &mut ct_slices.clone());
+            if is_memo { memos[0] = Some(&tampered) } else { mails[0] = Some(&tampered) }
             assert!(matches!(
-                sync(&cfg_ahead, &memos_ahead, &ct_slices, SnapshotFloors::default()).err(),
+                sync(&cfg_raw, memos, mails, SnapshotFloors::default()).err(),
                 Some(LedgerError::InconsistentSnapshot(_))
             ));
         }
@@ -1801,7 +1829,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         // Nullifiers: hiding the ImtShard account of a shard that holds a spend is an error, with or
         // without a substituted nullifier in the page.
         let victim = *spent_nfs.iter().next().expect("at least one spend");
-        let without_victim_shard: Vec<(u8, &[u8])> = shard_slices.iter().copied().filter(|(s, _)| *s != victim[0]).collect();
+        let without_victim_shard: Vec<(u8, &[u8])> = shard_slices.iter().copied().filter(|(s, _)| *s != imt_shard_of(&victim)).collect();
         assert!(without_victim_shard.len() < shard_slices.len(), "the victim's shard account exists on-chain");
         assert_eq!(
             ledger.clone().reconstruct_imt_from_nf_pages(&nf_slices, &without_victim_shard).err(),
@@ -1818,7 +1846,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         let forged_slices: Vec<&[u8]> = forged_nf_pages.iter().map(|v| v.as_slice()).collect();
         assert!(ledger.clone().reconstruct_imt_from_nf_pages(&forged_slices, &shard_slices).is_err());
         let hidden: Vec<(u8, &[u8])> =
-            shard_slices.iter().copied().filter(|(s, _)| *s != victim[0] && *s != forged[0]).collect();
+            shard_slices.iter().copied().filter(|(s, _)| ![imt_shard_of(&victim), imt_shard_of(&forged)].contains(s)).collect();
         assert!(ledger.clone().reconstruct_imt_from_nf_pages(&forged_slices, &hidden).is_err());
     }
 
@@ -1833,8 +1861,8 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     assert_eq!(*alice_bals.get(&t22_asset).unwrap(), 9_750_000);
     assert_eq!(*alice_bals.get(&dyn_asset).unwrap(), 25_000_000);
 
-    // Verify Watch-Only FullViewingKey (`audfvk1...`, ZERO `spend_sk`!) recovers EXACT unspent balance INCLUDING DeFi outputs/refunds!
-    let bob_fvk_str = bob.fvk_bech32();
+    // Verify Watch-Only FullViewingKey (`audfvk1...`, ZERO `spend_sk`) recovers EXACT unspent balance INCLUDING DeFi outputs/refunds
+    let bob_fvk_str = bob.fvk_bech32().unwrap();
     let bob_view = audren_client::ReadOnlyViewKey::from_bech32(&bob_fvk_str).unwrap();
     let bob_view_scan = bob_view.scan_unspent_from_gma(&ledger, &rebuilt_spent, 16);
     // The watch-only balance is exactly the cold wallet's commitment-authenticated non-DeFi notes.
@@ -1863,29 +1891,25 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     assert_eq!(view_defi, cold_defi);
     assert!(bob_view_scan.unauthenticated_defi_notes.iter().all(|n| !n.commitment_authenticated));
     assert!(AudrenWallet::balances_by_asset(&bob_view_scan.unauthenticated_defi_notes).is_empty());
-    // Verify Merchant IncomingViewingKey (`audivk1...`, ZERO `nk`!) recovers incoming X-Wing + ContactChannel WITH 88-bit `inv_ref`!
+    // Verify Merchant IncomingViewingKey (`audivk1...`, ZERO `nk`) recovers incoming X-Wing + ContactChannel WITH 88-bit `inv_ref`
     let bob_ivk = audren_client::decode_ivk_bech32(&bob.ivk_bech32()).unwrap();
     let (bob_ivk_in, _) = scan_incoming_with_ivk(&bob_ivk, &ledger, 16);
     assert!(bob_ivk_in.iter().any(|n| n.source == NoteRecoverySource::XWingStealth && n.amount == 40_000_000 && n.inv_ref == inv_ref_xw));
     assert!(bob_ivk_in.iter().any(|n| n.source == NoteRecoverySource::ContactChannel { rot_epoch: 3 } && n.amount == 15_000_000 && n.inv_ref == inv_ref_ch));
 
-    // Verify Mode 1 PaymentReceipt & Mode 3 2-in Zero-Conjecture (`SUITE_2IN_UNION`) Proof Permission against live synced ledger!
-    let rcpt = PaymentReceipt::build_with_ref(epoch, gp_bob1, &bob.owner_pk(), &bob_rho1, 40_000_000, *usdc_mint.as_array(), inv_ref_xw);
-    assert!(rcpt.verify_on_chain(&digest_to_bytes(&ledger.leaves[gp_bob1 as usize]), &[on_chain_vault(&svm, &pid, epoch, &usdc_mint)]));
-    let t22_on_chain = [on_chain_vault(&svm, &pid, epoch, &t22_mint)];
+    // Verify Mode 1 PaymentReceipt & Mode 3 2-in Zero-Conjecture (`SUITE_2IN_UNION`) Proof Permission against live synced ledger
+    let rcpt = PaymentReceipt::build_with_ref(epoch, gp_bob1, &bob.owner_pk(), &bob_rho1, 40_000_000, token(&usdc_mint, 6), inv_ref_xw);
+    assert!(rcpt.verify_on_chain(&digest_to_bytes(&ledger.leaves[gp_bob1 as usize]), &[on_chain_vault(&svm, &pid, epoch, &token(&usdc_mint, 6))]));
+    let t22_ref = token(&t22_mint, 6);
+    let t22_on_chain = [on_chain_vault(&svm, &pid, epoch, &t22_ref)];
     assert!(!rcpt.verify_on_chain(&digest_to_bytes(&ledger.leaves[gp_bob1 as usize]), &t22_on_chain), "the vault of another token");
     let bob_defi_notes: Vec<_> = bob_notes.iter().filter(|n| n.source == NoteRecoverySource::DefiOutput).collect();
-    assert_eq!(bob_defi_notes.len(), 2, "Bob recovered BOTH 0x05 and 0x0E ephemeral T22 outputs!");
+    assert_eq!(bob_defi_notes.len(), 2, "Bob recovered BOTH 0x05 and 0x0E ephemeral T22 outputs");
     let dn0 = bob_defi_notes[0];
     let dn1 = bob_defi_notes[1];
     let win0 = ledger.forest.witness_for(dn0.ephem_spend_sk.unwrap(), dn0.ephem_nk.unwrap(), dn0.rho, dn0.amount, t22_asset, dn0.global_pos);
     let win1 = ledger.forest.witness_for(dn1.ephem_spend_sk.unwrap(), dn1.ephem_nk.unwrap(), dn1.rho, dn1.amount, t22_asset, dn1.global_pos);
-    let s1 = dn0.nullifier.unwrap()[0];
-    let s2 = dn1.nullifier.unwrap()[0];
-    let mut snap_shards = vec![ImtShardSnapshot { shard_id: s1, next_idx: imt.shards[s1 as usize].next_idx(), root: imt.shards[s1 as usize].root() }];
-    if s2 != s1 {
-        snap_shards.push(ImtShardSnapshot { shard_id: s2, next_idx: imt.shards[s2 as usize].next_idx(), root: imt.shards[s2 as usize].root() });
-    }
+    let snap_shards = imt_snapshot_for(&imt, &[dn0, dn1].map(|n| n.nullifier.unwrap()));
     let m3_snap = PermissionSnapshot {
         slot: 500, epoch, forest_seq: ledger.pool.next_seq,
         forest_hash: ledger.forest_snapshot_hash(), imt_shards: snap_shards,
@@ -1894,7 +1918,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         grant_id: [0x99; 32], cluster: "mainnet-beta".into(), program_id: *pid.as_array(),
         pool_pda: *pda::masp_pool_pda(&pid, epoch).0.as_array(), epoch,
         recipient: "desk.example".into(), purpose: "Institutional T22 threshold".into(),
-        mint: *t22_mint.as_array(), min_amount: 35_000_000, valid_from_sec: 1_766_000_000,
+        asset: t22_ref, min_amount: 35_000_000, valid_from_sec: 1_766_000_000,
         valid_until_sec: Some(1_766_086_400), cadence_sec: 0, max_uses: Some(1),
         proof_ttl_sec: 300, snapshot_kind: SnapshotKind::Live, historical_snapshot: None,
         single_use: true, revoked_at_sec: None,
@@ -1916,7 +1940,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let desk_terms = GrantExpectations {
         program_id: *pid.as_array(),
         purpose: Some("Institutional T22 threshold".into()),
-        ..GrantExpectations::new(*t22_mint.as_array(), 35_000_000, "desk.example")
+        ..GrantExpectations::new(t22_ref, 35_000_000, "desk.example")
     };
     let mut pv = PermissionProofVerifier::new();
     assert_eq!(
@@ -1932,10 +1956,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     };
     assert_eq!(present(&mut pv), Err(PermissionReject::UnissuedRequest));
     pv.register_issued_request(&req).unwrap();
-    present(&mut pv).expect("2-in Mode 3 permission verified!");
+    present(&mut pv).expect("2-in Mode 3 permission verified");
     assert_eq!(present(&mut pv), Err(PermissionReject::AlreadyUsed));
     let m3_expected = Mode3Expectations {
-        program_id: *pid.as_array(), epoch, mint: *t22_mint.as_array(), min_threshold: grant.min_amount,
+        program_id: *pid.as_array(), epoch, asset: t22_ref, min_threshold: grant.min_amount,
         verifier_id: vid, scope_id: DEFAULT_PERMISSION_SCOPE_ID, challenge: ch,
         current_slot: 510, max_expires_at_slot: 510 + 1_500,
     };
@@ -1953,75 +1977,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         ),
         Err(Mode3Reject::VerifierMismatch)
     );
-    println!("[T10] 100% Zero-Indexer Cold Seed Recovery ({} leaves) + Mode 1/2/3 Verified!", ledger.leaves.len());
+    println!("[T10] 100% Zero-Indexer Cold Seed Recovery ({} leaves) + Mode 1/2/3 verified", ledger.leaves.len());
 }
 
-/// Build a cryptographically valid Depth-30 (`next_idx = 0x2000_0001`, `act_d = 30`, `1,032 B` witness!)
-/// synthetic `ImtShard` state containing `2` real leaves at indices `0` and `0x2000_0000` (with empty subtrees
-/// in between) so the on-chain verifier executes ALL `30` SHA-256 levels on BOTH Phase 1 AND Phase 2 —
-/// proving the exact worst-case CU ceiling across 1 billion nullifiers per shard!
-fn build_worst_case_depth30_imt_shard(
-    epoch: u32,
-    shard: u8,
-    bump: u8,
-    nf_to_insert: &[u8; 32],
-) -> (Vec<u8>, Vec<u8>) {
-    // Place sentinel leaf 0: `(val=[0;32], next_val=[0xFF;32], next_idx=0)` at index 0,
-    // and set `next_idx = (1 << 29) + 1 = 0x2000_0001` so `act_d = imt_active_depth(next_idx) == 30`!
-    // Every populated subtree bit of `next_idx` is bit 29 (left half) and bit 0 (leaf at 0x2000_0000).
-    // Let leaf `0x2000_0000` hold `(val=[0xFF;32], next_val=[0xFF;32], next_idx=0)`? No, `low_idx = 0`
-    // has `val = [0;32] < nf < [0xFF;32]`, and let index `0x2000_0000` hold an arbitrary dummy leaf `h_hi`.
-    // Wait: in `ImtShardState::verify_and_insert`, Phase 1 checks:
-    //   `if ((n >> k) & 1) == 1 && (low_idx >> k) == ((n >> k) - 1) { require old_h == frontier[k] }`
-    // With `n = 0x3FFF_FFFF` (all 30 bits = 1, `act_d = 30`, `n.trailing_ones() = 30` — ABSOLUTE WORST CASE!),
-    // let's pick `n = (1u32 << 29) + 1` -> `n - 1 = 1 << 29` -> `(32 - (1u32<<29).leading_zeros()) = 30`!
-    // Even better: `n = 0x3FFF_FFFF` (`1,073,741,823`, literally the VERY LAST slot before 2^30 full!)
-    // so `act_d = 30` AND Phase 2 hashes ALL 30 frontier nodes (zero `EMPTY_IMT_NODES` shortcuts)!
-    let n: u32 = (1u32 << IMT_DEPTH) - 1; // 0x3FFF_FFFF = 1,073,741,823!
-    assert_eq!(imt_active_depth(n), 30);
-
-    // Construct a consistent sparse Depth-30 Merkle tree where:
-    // - leaf 0 is the sentinel `(val=[0;32], next_val=[0xFF;32], next_idx=0)` (so `low_idx = 0` brackets ANY `nf`!)
-    // - every sibling subtree at level `k` (`0..30`) is `EMPTY_IMT_NODES[k]`!
-    // Since `low_idx = 0`, at level `k`, `(n >> k)` is odd (`...1`), and `(low_idx >> k) == 0`.
-    // `((n >> k) - 1) == 0` ONLY at `k = 29` (`n >> 29 == 1`)!
-    // And for all `k = 0..29`, `frontier[k]` holds the left-sibling hash along `n`'s path = `EMPTY_IMT_NODES[k]`!
-    let leaf0 = hash_imt_leaf(HostSha256, &[0u8; 32], &[0xFFu8; 32], 0);
-    let mut cur = leaf0;
-    let mut frontier = EMPTY_IMT_NODES;
-    for (k, &empty_node) in EMPTY_IMT_NODES.iter().enumerate().take(IMT_DEPTH) {
-        if k == 29 {
-            frontier[29] = cur;
-        }
-        cur = hash_imt_node(HostSha256, k as u8, &cur, &empty_node);
-    }
-    let root = cur;
-
-    let mut acc_data = vec![0u8; IMT_SHARD_SIZE];
-    acc_data[0..8].copy_from_slice(&MAGIC_IMT);
-    acc_data[8..12].copy_from_slice(&epoch.to_le_bytes());
-    acc_data[12] = shard;
-    acc_data[13] = bump;
-    acc_data[16..20].copy_from_slice(&n.to_le_bytes());
-    acc_data[32..64].copy_from_slice(&root);
-    for (k, slot) in frontier.iter().enumerate().take(IMT_DEPTH) {
-        acc_data[64 + k * 32..64 + (k + 1) * 32].copy_from_slice(slot);
-    }
-
-    // Build exact 1,032-byte Depth-30 witness (`72 + 30 * 32 = 1,032 B`) for `nf_to_insert`!
-    let mut wit = Vec::with_capacity(72 + IMT_DEPTH * 32);
-    wit.extend_from_slice(&[0u8; 32]); // low_val
-    wit.extend_from_slice(&[0xFFu8; 32]); // low_next_val
-    wit.extend_from_slice(&0u32.to_le_bytes()); // low_next_idx
-    wit.extend_from_slice(&0u32.to_le_bytes()); // low_idx
-    for empty_node in EMPTY_IMT_NODES.iter().take(IMT_DEPTH) {
-        wit.extend_from_slice(empty_node);
-    }
-    assert_eq!(wit.len(), 1_032);
-    assert!(nf_to_insert > &[0u8; 32] && nf_to_insert < &[0xFFu8; 32]);
-    (acc_data, wit)
-}
-
+/// T11: compute units of the most expensive claims: spends whose shards are 30 levels deep and take their last leaf.
 #[test]
 fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
     let (mut svm, pid, authority, guardian) = setup_env();
@@ -2031,22 +1990,22 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
         &authority,
         &[],
         vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey(), &CLUSTER),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
             ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None,
                 false, true, 1, 0, 0, 0, 0, None,
-            ),
+            ).unwrap(),
         ],
     )
     .expect("bootstrap depth-30 CU stress epoch");
 
-    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let sol_asset = native_sol_asset_id();
     let alice = AudrenWallet::from_seed([0x33u8; 32]);
     let mut forest = RedundantForestClient::new();
 
-    // Deposit 3 SOL notes: 1 for SUITE_1IN_UNION (`0x04`) + 2 for 2-stage resumable SUITE_2IN_UNION (`0x13`+`0x14`)!
+    // Deposit 3 SOL notes: 1 for SUITE_1IN_UNION (`0x04`) + 2 for 2-stage resumable SUITE_2IN_UNION (`0x13`+`0x14`)
     let mut rhos = Vec::new();
     let mut gps = Vec::new();
     for i in 0u8..3 {
@@ -2056,16 +2015,26 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
             &authority,
             &[],
             vec![ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
                 1_000_000_000, &alice.owner_pk(), &rho, 0, Some((vt, sb, 0)), None, None,
-            )],
+            ).unwrap()],
         )
         .unwrap();
         gps.push(forest.append(cm));
         rhos.push(rho);
     }
 
-    // 1. SUITE_1IN_UNION at worst-case `act_d = 30` (n = 1,073,741,823 — literally last slot before 2^30 full!)
+    // Puts a shard with 2^30 - 1 leaves where the one of `nf` belongs, and returns its address and the witness for `nf`.
+    let deep_shard = |svm: &mut LiteSVM, nf: &[u8; 32]| {
+        let shard = imt_shard_of(nf);
+        let (address, bump) = pda::imt_shard_pda(&pid, epoch, shard);
+        let deep = shards::DeepShard::new((1 << 30) - 1);
+        let data = deep.account(epoch, shard, bump, &[]);
+        svm.set_account(address, Account { lamports: 30_000_000, data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
+        (address, deep.witness(nf))
+    };
+
+    // 1. SUITE_1IN_UNION
     let (c0_rho, c0_cm, c0_vt, c0_sb) = alice.seal_self_backup(1_000_000_000, sol_asset, [50; 12]).unwrap();
     let f1 = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let ctx1 = compute_spend_ctx(&pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 0, 0, None, None, None, Some((&c0_vt, &c0_sb)), None, None, None, None);
@@ -2081,9 +2050,7 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
         },
     ).unwrap();
     let nf1 = digest_to_bytes(&pub1.nf1);
-    let (sh1_pda, sh1_bump) = pda::imt_shard_pda(&pid, epoch, nf1[0]);
-    let (sh1_data, wit1) = build_worst_case_depth30_imt_shard(epoch, nf1[0], sh1_bump, &nf1);
-    svm.set_account(sh1_pda, Account { lamports: 10_000_000, data: sh1_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
+    let (sh1_pda, wit1) = deep_shard(&mut svm, &nf1);
     let (pb1, t1) = upload_proof_chunks(&mut svm, &pid, &authority, 2001, &pf1, 3_600, 2_000);
     let cu_union_d30 = send_ixs(
         &mut svm, &authority, &[],
@@ -2097,13 +2064,14 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
             memo_page1: Some(0), memo_page2: None, ct_page: None,
             proof_buf: Some((pb1.as_ref().unwrap(), true)), proof_inline: &t1, bound_relayer: None,
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     )
-    .expect("SUITE_1IN_UNION passes at worst-case Depth-30 IMT!");
+    .expect("SUITE_1IN_UNION passes at worst-case Depth-30 IMT");
     forest.append(c0_cm);
-    assert!(cu_union_d30 < 1_400_000);
+    assert!(cu_union_d30 <= CU_LIMIT_SPEND_UNION.into());
+    assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh1_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
 
-    // 2. Zero-Conjecture `SUITE_2IN_UNION` (`0x13` + `0x14`) with TWO distinct `act_d = 30` shards (`2 × 1,032 B` witnesses)!
+    // 2. `SUITE_2IN_UNION` (`0x13` + `0x14`) with two different shards of depth 30.
     let (c2_rho, c2_cm, c2_vt, c2_sb) = alice.seal_self_backup(2_000_000_000, sol_asset, [52; 12]).unwrap();
     let f2 = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
     let ctx2 = compute_spend_ctx(&pid, epoch, SUITE_2IN_UNION, f2, u32::MAX, 0, 0, None, None, None, Some((&c2_vt, &c2_sb)), None, None, None, None);
@@ -2121,13 +2089,9 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
     ).unwrap();
     let nf2a = digest_to_bytes(&pub2.nf1);
     let nf2b = digest_to_bytes(&pub2.nf2);
-    assert_ne!(nf2a[0], nf2b[0], "distinct shards for 2-in worst-case Depth-30 test");
-    let (sh2a_pda, sh2a_bump) = pda::imt_shard_pda(&pid, epoch, nf2a[0]);
-    let (sh2a_data, wit2a) = build_worst_case_depth30_imt_shard(epoch, nf2a[0], sh2a_bump, &nf2a);
-    svm.set_account(sh2a_pda, Account { lamports: 10_000_000, data: sh2a_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
-    let (sh2b_pda, sh2b_bump) = pda::imt_shard_pda(&pid, epoch, nf2b[0]);
-    let (sh2b_data, wit2b) = build_worst_case_depth30_imt_shard(epoch, nf2b[0], sh2b_bump, &nf2b);
-    svm.set_account(sh2b_pda, Account { lamports: 10_000_000, data: sh2b_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
+    assert_ne!(imt_shard_of(&nf2a), imt_shard_of(&nf2b), "distinct shards for 2-in worst-case Depth-30 test");
+    let (sh2a_pda, wit2a) = deep_shard(&mut svm, &nf2a);
+    let (sh2b_pda, wit2b) = deep_shard(&mut svm, &nf2b);
 
     let (pb2_opt, tail2) = upload_proof_chunks(&mut svm, &pid, &authority, 2003, &pf2, 3_600, 0);
     assert!(tail2.is_empty());
@@ -2139,9 +2103,9 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
         pub_amount: 0, relayer_fee: 0, asset_id: sol_asset, recipient: None, fee_dest: None,
         sb55: Some((&c2_vt, &c2_sb)), bob_ch55: None, bob_xwing: None,
         proof_buf: &pb2, bound_relayer: None, valid_until_slot: None,
-    });
+    }).unwrap();
     let cu_2in_txa = send_ixs(&mut svm, &authority, &[], vec![start_ix])
-        .expect("SUITE_2IN_UNION TX A passes cleanly!");
+        .expect("SUITE_2IN_UNION TX A passes cleanly");
     let cu_2in_txb_d30 = send_ixs(
         &mut svm, &authority, &[],
         vec![ix_finish_resumable_spend(&FinishResumableSpendParams {
@@ -2154,19 +2118,16 @@ fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
             mint: None, token_prog: None, recipient: None, fee_dest: None,
             sb55: Some((c2_vt, c2_sb)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
-        })],
+        }).unwrap()],
     )
-    .expect("SUITE_2IN_UNION TX B passes with 2× worst-case Depth-30 IMT shards!");
-    assert!(cu_2in_txa < 1_400_000);
-    assert!(cu_2in_txb_d30 < 1_400_000);
+    .expect("SUITE_2IN_UNION TX B passes with 2× worst-case Depth-30 IMT shards");
+    assert!(cu_2in_txa <= CU_LIMIT_START_RESUMABLE.into());
+    assert!(cu_2in_txb_d30 <= CU_LIMIT_FINISH_RESUMABLE.into());
     assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh2a_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
     assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh2b_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
 
     println!(
-        "[T11 WORST-CASE DEPTH-30 IMT (n=1,073,741,823, act_d=30)] 1IN_UNION={cu_union_d30} CU (headroom {}) | 2IN_UNION TX_A={cu_2in_txa} CU (headroom {}) | TX_B_2xD30={cu_2in_txb_d30} CU (headroom {})",
-        1_400_000 - cu_union_d30,
-        1_400_000 - cu_2in_txa,
-        1_400_000 - cu_2in_txb_d30,
+        "[T11] nullifier trees 30 levels deep: 0x04 SUITE_1IN_UNION={cu_union_d30} CU | SUITE_2IN_UNION 0x13={cu_2in_txa} CU, 0x14 with two such shards={cu_2in_txb_d30} CU"
     );
 }
 
@@ -2212,7 +2173,7 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     svm.warp_to_slot(cur_slot);
     let epoch = 0u32;
     let t22_id = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
-    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let sol_asset = native_sol_asset_id();
     let sol_vault = pda::asset_vault_pda(&pid, epoch, sol_asset).0;
 
     send_ixs(
@@ -2220,19 +2181,19 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         &authority,
         &[],
         vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey(), &CLUSTER),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_ciphertext_page(&pid, &authority.pubkey(), epoch, 0),
             ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None,
                 false, true, 1, 0, 0, 0, 0, None,
-            ),
+            ).unwrap(),
         ],
     )
     .expect("InitMaspEpoch + SOL vault");
 
-    // 1. Expanded Safe Token-2022 Allowlist: GroupPointer(20), TokenGroup(21), GroupMemberPointer(22), TokenGroupMember(23) PASS; Pausable(26) REJECTED!
+    // 1. Expanded Safe Token-2022 Allowlist: GroupPointer(20), TokenGroup(21), GroupMemberPointer(22), TokenGroupMember(23) PASS; Pausable(26) REJECTED
     let t22_group_mint = Address::new_from_array([0xE1u8; 32]);
     let t22_pausable_mint = Address::new_from_array([0xE2u8; 32]);
     create_t22_mint_with_extensions(
@@ -2254,9 +2215,9 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         &[],
         vec![ix_register_asset_vault(
             &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022,
-            Some(&t22_group_mint), Some(&t22_id),
+            token(&t22_group_mint, 6), Some(&t22_id),
             false, true, 1, 0, 0, 0, 0, None,
-        )],
+        ).unwrap()],
     )
     .expect("Allowlisted Token-2022 Group/Member extensions register cleanly");
 
@@ -2267,15 +2228,15 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
             &[],
             vec![ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022,
-                Some(&t22_pausable_mint), Some(&t22_id),
+                token(&t22_pausable_mint, 6), Some(&t22_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            )],
+            ).unwrap()],
         ),
         7120,
         "Forbidden Token-2022 Pausable(26) rejected",
     );
 
-    let grp_asset = derive_asset_id(t22_group_mint.as_array());
+    let grp_asset = token(&t22_group_mint, 6).id();
     let user_grp_ata = Keypair::new().pubkey();
     create_token_account(&mut svm, user_grp_ata, t22_id, t22_group_mint, authority.pubkey(), 50_000_000, false);
 
@@ -2289,9 +2250,9 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         &mut svm, &authority, &[],
         vec![ix_deposit_masp(
             &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022,
-            Some(&t22_group_mint), Some(&t22_id), Some(&user_grp_ata),
+            token(&t22_group_mint, 6), Some(&t22_id), Some(&user_grp_ata),
             25_000_000, &alice.owner_pk(), &r_grp, 0, Some((vt_grp, sb_grp, 0)), None, None,
-        )],
+        ).unwrap()],
     ).expect("Deposit into Token-2022 Group mint");
     let gp_grp = forest.append(cm_grp);
 
@@ -2302,9 +2263,9 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         send_ixs(
             &mut svm, &authority, &[],
             vec![ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
                 1_000_000_000, &alice.owner_pk(), &rho, 0, Some((vt, sb, 0)), None, None,
-            )],
+            ).unwrap()],
         ).expect("Deposit SOL");
         sol_gps.push(forest.append(cm));
         sol_rhos.push(rho);
@@ -2339,7 +2300,7 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     let wit1 = imt.build_witness(&nf1).unwrap();
     let (pbuf1, tail1) = upload_proof_chunks(&mut svm, &pid, &authority, 7001, &pf1, 3_600, 3_200);
 
-    // 2a. Tampered valid_until_slot fails ZK verification!
+    // 2a. Tampered valid_until_slot fails ZK verification
     assert!(
         send_ixs(
             &mut svm, &authority, &[],
@@ -2352,12 +2313,12 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
                 sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
                 proof_buf: Some((pbuf1.as_ref().unwrap(), false)), proof_inline: &tail1, bound_relayer: None,
                 valid_until_slot: Some(vus1 + 1),
-            })],
+            }).unwrap()],
         ).is_err(),
         "Tampering valid_until_slot MUST break ZK verification"
     );
 
-    // 2b. Stripping bit 0x20 fails ZK verification!
+    // 2b. Stripping bit 0x20 fails ZK verification
     assert!(
         send_ixs(
             &mut svm, &authority, &[],
@@ -2370,12 +2331,12 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
                 sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
                 proof_buf: Some((pbuf1.as_ref().unwrap(), false)), proof_inline: &tail1, bound_relayer: None,
                 valid_until_slot: None,
-            })],
+            }).unwrap()],
         ).is_err(),
         "Stripping SPEND_EXT_HAS_VALID_UNTIL MUST break ZK verification"
     );
 
-    // 2c. Expired clock (`slot = vus1 + 1`) fails fast with exact `7136`!
+    // 2c. Expired clock (`slot = vus1 + 1`) fails fast with exact `7136`
     svm.warp_to_slot(vus1 + 1);
     svm.expire_blockhash();
     assert_custom_err(
@@ -2390,13 +2351,13 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
                 sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
                 proof_buf: Some((pbuf1.as_ref().unwrap(), false)), proof_inline: &tail1, bound_relayer: None,
                 valid_until_slot: Some(vus1),
-            })],
+            }).unwrap()],
         ),
         7136,
         "Expired valid_until_slot on 0x04 rejected with ERR_TICKET_EXPIRED",
     );
 
-    // 2d. Exact inclusive boundary (`slot == vus1`) SUCCEEDS!
+    // 2d. Exact inclusive boundary (`slot == vus1`) SUCCEEDS
     svm.warp_to_slot(vus1);
     cur_slot = vus1;
     svm.expire_blockhash();
@@ -2411,13 +2372,13 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
             sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf1.as_ref().unwrap(), true)), proof_inline: &tail1, bound_relayer: None,
             valid_until_slot: Some(vus1),
-        })],
+        }).unwrap()],
     ).expect("0x04 SpendMasp succeeds at exact valid_until_slot boundary");
-    imt.insert(HostSha256, &nf1).unwrap();
+    imt.claim(HostSha256, &nf1).unwrap();
     spent_nfs.insert(nf1);
     assert_eq!(svm.get_account(&out_dest).unwrap().lamports, 1_000_000_000);
 
-    // 3. `0x13 StartResumableSpend` + `0x14 FinishResumableSpend` with `valid_until_slot` clamping `ProofState.expiry_slot`!
+    // 3. `0x13 StartResumableSpend` + `0x14 FinishResumableSpend` with `valid_until_slot` clamping `ProofState.expiry_slot`
     let vus2 = cur_slot + 20;
     let (m_rho, m_cm, m_vt, m_sb) = alice.seal_self_backup(2_000_000_000, sol_asset, [33; 12]).unwrap();
     let f2 = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
@@ -2443,7 +2404,7 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     assert!(tail2.is_empty());
     let pbuf2 = pbuf2_opt.unwrap();
 
-    // 3a. TX A when `slot > vus2` fails fast with `7136`!
+    // 3a. TX A when `slot > vus2` fails fast with `7136`
     svm.warp_to_slot(vus2 + 1);
     svm.expire_blockhash();
     let (start_exp, _) = ix_start_resumable_spend(&StartResumableSpendParams {
@@ -2453,10 +2414,10 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         pub_amount: 0, relayer_fee: 0, asset_id: sol_asset, recipient: None, fee_dest: None,
         sb55: Some((&m_vt, &m_sb)), bob_ch55: None, bob_xwing: None,
         proof_buf: &pbuf2, bound_relayer: None, valid_until_slot: Some(vus2),
-    });
+    }).unwrap();
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![start_exp]), 7136, "Expired TX A rejected with 7136");
 
-    // 3b. TX A at `cur_slot` succeeds and clamps `ProofState.expiry_slot` to `vus2`!
+    // 3b. TX A at `cur_slot` succeeds and clamps `ProofState.expiry_slot` to `vus2`
     svm.warp_to_slot(cur_slot);
     svm.expire_blockhash();
     let (start_ok, pstate_pda) = ix_start_resumable_spend(&StartResumableSpendParams {
@@ -2466,18 +2427,15 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         pub_amount: 0, relayer_fee: 0, asset_id: sol_asset, recipient: None, fee_dest: None,
         sb55: Some((&m_vt, &m_sb)), bob_ch55: None, bob_xwing: None,
         proof_buf: &pbuf2, bound_relayer: None, valid_until_slot: Some(vus2),
-    });
+    }).unwrap();
     send_ixs(&mut svm, &authority, &[], vec![start_ok]).expect("TX A with valid_until_slot passes");
     let ps_acc = svm.get_account(&pstate_pda).unwrap();
     let stored_expiry = u64::from_le_bytes(ps_acc.data[16..24].try_into().unwrap());
     assert_eq!(stored_expiry, vus2, "ProofState.expiry_slot must be clamped to valid_until_slot");
 
-    let wit2a = imt.build_witness(&nf2a).unwrap();
-    let mut imt_tmp = imt.clone();
-    imt_tmp.insert(HostSha256, &nf2a).unwrap();
-    let wit2b = imt_tmp.build_witness(&nf2b).unwrap();
+    let [wit2a, wit2b] = [nf2a, nf2b].map(|nf| imt.build_witness(&nf).unwrap());
 
-    // 3c. Warp to `vus2 + 1`: TX B MUST fail with `7136`!
+    // 3c. Warp to `vus2 + 1`: TX B MUST fail with `7136`
     svm.warp_to_slot(vus2 + 1);
     svm.expire_blockhash();
     assert_custom_err(
@@ -2492,13 +2450,13 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
                 asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
                 recipient: None, fee_dest: None, sb55: Some((m_vt, m_sb)),
                 bob_ch55: None, bob_xwing: None, memo_page1: Some(0), memo_page2: None, ct_page: None,
-            })],
+            }).unwrap()],
         ),
         7136,
         "TX B rejected past clamped valid_until_slot",
     );
 
-    // 3d. At `vus2`, TX B succeeds cleanly!
+    // 3d. At `vus2`, TX B succeeds cleanly
     svm.warp_to_slot(vus2);
     svm.expire_blockhash();
     send_ixs(
@@ -2512,30 +2470,30 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
             asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
             recipient: None, fee_dest: None, sb55: Some((m_vt, m_sb)),
             bob_ch55: None, bob_xwing: None, memo_page1: Some(0), memo_page2: None, ct_page: None,
-        })],
+        }).unwrap()],
     ).expect("TX B succeeds at exact clamped valid_until_slot boundary");
     let gp_merged = forest.append(m_cm);
-    imt.insert(HostSha256, &nf2a).unwrap();
-    imt.insert(HostSha256, &nf2b).unwrap();
+    imt.claim(HostSha256, &nf2a).unwrap();
+    imt.claim(HostSha256, &nf2b).unwrap();
     spent_nfs.insert(nf2a);
     spent_nfs.insert(nf2b);
 
     let dummy_rec = [7u8; 146];
     let dc0 = compute_defi_ctx(
         &pid, epoch, SUITE_1IN_UNION, 8, u32::MAX, 100, 0, 90,
-        &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None, None,
+        &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None, None, &[8; 32],
     );
     let dc1 = compute_defi_ctx(
         &pid, epoch, SUITE_1IN_UNION, 8, u32::MAX, 100, 0, 90,
-        &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None, Some(vus2),
+        &sol_vault, &sol_vault, &out_dest, &out_dest, &dummy_rec, None, &MOCK_ROUTER_ID, &[1], &[], None, None, Some(vus2), &[8; 32],
     );
     assert_ne!(dc0, dc1);
 
     // 4. Deterministic Seed-Recoverable Sender Bearer Claim Links (`derive_sender_bearer_seed` + `scan_sender_bearer_links`, cluster/epoch isolated)
-    let (_l0, s0, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 0, &[0u8; 32]).unwrap();
-    let (_l1, s1, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 1, &[0u8; 32]).unwrap();
-    let s0_mainnet = alice.derive_sender_bearer_seed(pid.as_array(), "mainnet-beta", epoch, 0).unwrap();
-    let s0_ep1 = alice.derive_sender_bearer_seed(pid.as_array(), "localnet", epoch + 1, 0).unwrap();
+    let (_l0, s0, _, _) = alice.create_sender_bearer_link(&SCOPE, 0, &AssetRef::NATIVE_SOL).unwrap();
+    let (_l1, s1, _, _) = alice.create_sender_bearer_link(&SCOPE, 1, &AssetRef::NATIVE_SOL).unwrap();
+    let s0_mainnet = alice.derive_sender_bearer_seed(&KeyScope { cluster: "mainnet-beta", ..SCOPE }, 0).unwrap();
+    let s0_ep1 = alice.derive_sender_bearer_seed(&KeyScope { epoch: 1, ..SCOPE }, 0).unwrap();
     assert_ne!(s0, s0_mainnet, "Cluster separation MUST prevent cross-cluster bearer key reuse");
     assert_ne!(s0, s0_ep1, "Epoch separation MUST prevent cross-epoch bearer key reuse");
     let b0_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &*s0]));
@@ -2547,13 +2505,13 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         &mut svm, &authority, &[],
         vec![
             ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
                 200_000_000, &b0_wallet.owner_pk(), &b0_rho, 0, Some((b0_vt, b0_sb, 0)), None, None,
-            ),
+            ).unwrap(),
             ix_deposit_masp(
-                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+                &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
                 300_000_000, &b1_wallet.owner_pk(), &b1_rho, 0, Some((b1_vt, b1_sb, 0)), None, None,
-            ),
+            ).unwrap(),
         ],
     ).expect("Fund deterministic bearer links #0 and #1");
     let gp_b0 = forest.append(b0_cm);
@@ -2589,9 +2547,9 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
             sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf_b0.as_ref().unwrap(), true)), proof_inline: &tail_b0, bound_relayer: None,
             valid_until_slot: None,
-        })],
+        }).unwrap()],
     ).expect("Claim bearer link #0");
-    imt.insert(HostSha256, &nf_b0).unwrap();
+    imt.claim(HostSha256, &nf_b0).unwrap();
     spent_nfs.insert(nf_b0);
 
     let pool_data = svm.get_account(&pda::masp_pool_pda(&pid, epoch).0).unwrap().data;
@@ -2604,7 +2562,7 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         SnapshotFloors::default(),
     ).expect("Verified gMA ledger");
 
-    let scanned = alice.scan_sender_bearer_links(&ledger, pid.as_array(), "localnet", &spent_nfs, 0, 32, 5).unwrap();
+    let scanned = alice.scan_sender_bearer_links(&ledger, &SCOPE, &spent_nfs, 0, 32, 5).unwrap();
     assert!(!scanned.truncated);
     assert_eq!(scanned.next_unused_index, 2);
     let discovered = scanned.links;
@@ -2617,24 +2575,24 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     assert_eq!(discovered[1].unspent_notes[0].amount, 300_000_000);
     assert_eq!(discovered[1].unspent_notes[0].global_pos, gp_b1);
 
-    // 5. Multi-TX `SelectiveDisclosureBundle` (`audren-disclosure-bundle/v1`) verified against live on-chain `LeafPage`s!
+    // 5. Multi-TX `SelectiveDisclosureBundle` (`audren-disclosure-bundle/v1`) verified against live on-chain `LeafPage`s
     let rcpt_grp = PaymentReceipt::build_with_ref(
-        epoch, gp_grp, &alice.owner_pk(), &r_grp, 25_000_000, *t22_group_mint.as_array(), *b"INV-GRP-001",
+        epoch, gp_grp, &alice.owner_pk(), &r_grp, 25_000_000, token(&t22_group_mint, 6), *b"INV-GRP-001",
     );
     let rcpt_merged = PaymentReceipt::build_with_ref(
-        epoch, gp_merged, &alice.owner_pk(), &m_rho, 2_000_000_000, [0u8; 32], *b"INV-SOL-002",
+        epoch, gp_merged, &alice.owner_pk(), &m_rho, 2_000_000_000, AssetRef::NATIVE_SOL, *b"INV-SOL-002",
     );
     let rcpt_b1 = PaymentReceipt::build_with_ref(
-        epoch, gp_b1, &b1_wallet.owner_pk(), &b1_rho, 300_000_000, [0u8; 32], *b"INV-SOL-003",
+        epoch, gp_b1, &b1_wallet.owner_pk(), &b1_rho, 300_000_000, AssetRef::NATIVE_SOL, *b"INV-SOL-003",
     );
     let bundle = SelectiveDisclosureBundle::new("Q4 Vendor Audit", vec![rcpt_grp.clone(), rcpt_merged.clone(), rcpt_b1.clone()], 1_766_000_000_000).unwrap();
-    let vaults = [on_chain_vault(&svm, &pid, epoch, &Address::default()), on_chain_vault(&svm, &pid, epoch, &t22_group_mint)];
+    let vaults = [AssetRef::NATIVE_SOL, token(&t22_group_mint, 6)].map(|a| on_chain_vault(&svm, &pid, epoch, &a));
     assert_eq!(bundle.verify_on_chain(ledger.epoch, &ledger.leaves, &vaults[..1]).failed_index, Some(0), "no vault for the T22 mint");
     let v_ok = bundle.verify_on_chain(ledger.epoch, &ledger.leaves, &vaults);
     assert!(v_ok.ok, "Multi-TX SelectiveDisclosureBundle verified against live LeafPages: {:?}", v_ok.reason);
     assert_eq!(v_ok.verified_count, 3);
-    assert_eq!(v_ok.totals_by_mint.get(&[0u8; 32]).copied(), Some(2_300_000_000));
-    assert_eq!(v_ok.totals_by_mint.get(t22_group_mint.as_array()).copied(), Some(25_000_000));
+    assert_eq!(v_ok.totals_by_asset.get(&AssetRef::NATIVE_SOL).copied(), Some(2_300_000_000));
+    assert_eq!(v_ok.totals_by_asset.get(&token(&t22_group_mint, 6)).copied(), Some(25_000_000));
 
     assert!(!bundle.verify_on_chain(ledger.epoch + 1, &ledger.leaves, &vaults).ok, "ledger of another epoch MUST fail closed");
     assert!(bundle.check_preimage_consistency().is_ok());
@@ -2712,7 +2670,7 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
         &mut svm,
         &authority,
         &[],
-        vec![ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey())],
+        vec![ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey(), &CLUSTER)],
     )
     .expect("InitMaspEpoch");
 
@@ -2802,9 +2760,9 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
                 &authority,
                 &[],
                 vec![ix_register_asset_vault(
-                    &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&hooked_mint), Some(&t22_id),
+                    &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&hooked_mint, 6), Some(&t22_id),
                     false, allow_freezable, 1, 0, 0, 0, 0, None,
-                )],
+                ).unwrap()],
             ),
             7120,
             "0x02 RegisterAssetVault: TransferHook(14) mint rejected",
@@ -2818,14 +2776,14 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
             &authority,
             &[],
             vec![ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&hooked_mint), Some(&t22_id),
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&hooked_mint, 6), Some(&t22_id),
                 true, true, 1, 1_000_000, 1_000_000, 100, 1_000_000_000, None,
-            )],
+            ).unwrap()],
         ),
         7120,
         "0x02 RegisterAssetVault (authority custom guard): TransferHook(14) mint rejected",
     );
-    let hooked_asset = derive_asset_id(hooked_mint.as_array());
+    let hooked_asset = token(&hooked_mint, 6).id();
     assert!(svm.get_account(&pda::asset_vault_pda(&pid, epoch, hooked_asset).0).is_none_or(|a| a.data.is_empty()));
     assert!(svm.get_account(&pda::vault_ata_pda(&pid, epoch, hooked_asset).0).is_none_or(|a| a.data.is_empty()));
 
@@ -2838,9 +2796,9 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
             &authority,
             &[],
             vec![ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&dormant_hook_mint), Some(&t22_id),
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&dormant_hook_mint, 6), Some(&t22_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            )],
+            ).unwrap()],
         ),
         7120,
         "0x02 RegisterAssetVault: dormant TransferHook(14) rejected",
@@ -2854,9 +2812,9 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
             &authority,
             &[],
             vec![ix_register_asset_vault(
-                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&layered_mint), Some(&t22_id),
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&layered_mint, 6), Some(&t22_id),
                 false, true, 1, 0, 0, 0, 0, None,
-            )],
+            ).unwrap()],
         ),
         7120,
         "0x02 RegisterAssetVault: MetadataPointer(18) + TransferHook(14) rejected",
@@ -2870,9 +2828,9 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
         &authority,
         &[],
         vec![ix_register_asset_vault(
-            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&plain_mint), Some(&t22_id),
+            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&plain_mint, 6), Some(&t22_id),
             false, true, 1, 0, 0, 0, 0, None,
-        )],
+        ).unwrap()],
     )
     .expect("allowlisted MetadataPointer(18) mint registers");
 
@@ -2885,11 +2843,10 @@ fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registrati
     create_hooked_token_account(&mut svm, hooked_reclaim, hooked_mint, authority.pubkey(), 0);
     create_token_account(&mut svm, plain_reclaim, t22_id, plain_mint, authority.pubkey(), 0, false);
     let init_card = |mint: &Address, reclaim_dest: &Address| {
-        let card = alice.derive_spending_card(0, ASSET_TOKEN_2022, mint.as_array(), reclaim_dest.as_array(), 200, 0);
+        let card = test_card(&alice, 0, ASSET_TOKEN_2022, mint.as_array(), reclaim_dest.as_array(), 200, 0);
         ix_init_spending_card(
-            &pid, &authority.pubkey(), ASSET_TOKEN_2022, true, Some(mint), Some(&t22_id),
-            &card.card_id, &card.root, &card.recovery_root, reclaim_dest, 200,
-        )
+            &authority.pubkey(), 0, &card.public(), true, Some(&t22_id),
+        ).unwrap()
     };
     let (hooked_card_ix, hooked_card_pda, hooked_card_ata) = init_card(&hooked_mint, &hooked_reclaim);
     assert_custom_err(
@@ -2952,6 +2909,23 @@ struct GuardNote {
     pos: u32,
 }
 
+/// A proven payout of one whole SOL note.
+struct SolExit {
+    proof: Vec<u8>,
+    nf: [u8; 32],
+    amount: u64,
+    recipient: Address,
+}
+
+/// A payout of two whole SOL notes after its `0x13`.
+struct StartedExit {
+    nfs: [[u8; 32]; 2],
+    amount: u64,
+    recipient: Address,
+    proof_buf: Address,
+    proof_state: Address,
+}
+
 /// Everything a full SOL exit needs besides the note itself.
 struct GuardEnv {
     svm: LiteSVM,
@@ -2967,16 +2941,19 @@ struct GuardEnv {
 
 impl GuardEnv {
     fn deposit_sol(&mut self, depositor: &Keypair, owner: &AudrenWallet, amount: u64, tag: u8) -> GuardNote {
-        let sol_asset = derive_asset_id(&[0u8; 32]);
-        let (rho, cm, _, _) = owner.seal_self_backup(amount, sol_asset, [tag; 12]).unwrap();
+        self.deposit_sol_with(depositor, owner, amount, [tag; 12])
+    }
+
+    fn deposit_sol_with(&mut self, depositor: &Keypair, owner: &AudrenWallet, amount: u64, nonce: [u8; 12]) -> GuardNote {
+        let (rho, cm, _, _) = owner.seal_self_backup(amount, native_sol_asset_id(), nonce).unwrap();
         send_ixs(
             &mut self.svm,
             depositor,
             &[],
             vec![ix_deposit_masp(
-                &self.pid, &depositor.pubkey(), self.epoch, ASSET_NATIVE_SOL, None, None, None,
+                &self.pid, &depositor.pubkey(), self.epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
                 amount, &owner.owner_pk(), &rho, 0, None, None, None,
-            )],
+            ).unwrap()],
         )
         .expect("SOL deposit");
         GuardNote { rho, amount, pos: self.forest.append(cm) }
@@ -2985,13 +2962,18 @@ impl GuardEnv {
     /// Full exit of `note` to `recipient` (no change note), relayed by `self.relayer`.
     /// Local nullifier state only advances when the transaction lands.
     fn exit_sol(&mut self, owner: &AudrenWallet, note: &GuardNote, recipient: &Address) -> Result<u64, String> {
-        let sol_asset = derive_asset_id(&[0u8; 32]);
+        let exit = self.prove_exit(owner, note, recipient);
+        let wit = self.imt.build_witness(&exit.nf).unwrap();
+        self.send_exit(&exit, &wit)
+    }
+
+    fn prove_exit(&mut self, owner: &AudrenWallet, note: &GuardNote, recipient: &Address) -> SolExit {
+        let sol_asset = native_sol_asset_id();
         let flags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
         let ctx = compute_spend_ctx(
             &self.pid, self.epoch, SUITE_1IN_UNION, flags, u32::MAX, note.amount, 0,
             Some(recipient), None, Some(&self.sol_vault), None, None, None, None, None,
         );
-        self.proof_nonce += 1;
         let (proof, public) = prove_audren_proof(
             HostSha256,
             &AudrenSpendWitness {
@@ -3005,34 +2987,84 @@ impl GuardEnv {
                 bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
                 pub_total: note.amount,
                 pub_asset: sol_asset,
-                rng_seed: [self.proof_nonce as u8; 32],
+                rng_seed: [note.pos as u8; 32],
                 target_auth_cap: None,
             },
         )
         .expect("prove full exit");
-        let nf1 = digest_to_bytes(&public.nf1);
-        let wit = self.imt.build_witness(&nf1).unwrap();
+        SolExit { proof, nf: digest_to_bytes(&public.nf1), amount: note.amount, recipient: *recipient }
+    }
+
+    /// Sends the exit with this nullifier witness, which the proof does not depend on.
+    fn send_exit(&mut self, exit: &SolExit, imt_wit: &[u8]) -> Result<u64, String> {
+        self.proof_nonce += 1;
         let (pbuf, tail) =
-            upload_proof_chunks(&mut self.svm, &self.pid, &self.relayer, 9_000 + self.proof_nonce, &proof, 3_600, 3_200);
-        let res = send_ixs(
-            &mut self.svm,
-            &self.relayer,
-            &[],
-            vec![ix_spend_masp(&SpendMaspParams {
-                pid: &self.pid, payer: &self.relayer.pubkey(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
-                target_seq: None, use_checkpoint: false,
-                live_next_seq: self.forest.state.next_seq, live_nf_count: self.nf_count,
-                nf1, imt_wit1: &wit, cm_chg: None, cm_bob: None,
-                pub_amount: note.amount, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset,
-                mint: None, token_prog: None, recipient: Some(recipient), fee_dest: None,
-                sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
-                proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
-                valid_until_slot: None,
-            })],
-        );
+            upload_proof_chunks(&mut self.svm, &self.pid, &self.relayer, 9_000 + self.proof_nonce, &exit.proof, 3_600, 3_200);
+        let ix = ix_spend_masp(&SpendMaspParams {
+            pid: &self.pid, payer: &self.relayer.pubkey(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: None, use_checkpoint: false,
+            live_next_seq: self.forest.state.next_seq, live_nf_count: self.nf_count,
+            nf1: exit.nf, imt_wit1: imt_wit, cm_chg: None, cm_bob: None,
+            pub_amount: exit.amount, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: native_sol_asset_id(),
+            mint: None, token_prog: None, recipient: Some(&exit.recipient), fee_dest: None,
+            sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
+            proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
+            valid_until_slot: None,
+        }).unwrap();
+        let res = send_ixs(&mut self.svm, &self.relayer, &[], vec![ix]);
         if res.is_ok() {
-            self.imt.insert(HostSha256, &nf1).unwrap();
-            self.nf_count += 1;
+            self.note_spent(&exit.nf);
+        }
+        res
+    }
+
+    fn note_spent(&mut self, nf: &[u8; 32]) {
+        self.imt.claim(HostSha256, nf).unwrap();
+        self.nf_count += 1;
+    }
+
+    /// Proves a payout of two whole notes together and sends `0x13 StartResumableSpend`.
+    fn start_two_note_exit(&mut self, owner: &AudrenWallet, notes: [&GuardNote; 2], recipient: &Address, nonce: u64) -> StartedExit {
+        let sol_asset = native_sol_asset_id();
+        let (pid, me, amount) = (self.pid, self.relayer.pubkey(), notes[0].amount + notes[1].amount);
+        let ctx = compute_spend_ctx(
+            &pid, self.epoch, SUITE_2IN_UNION, 0, u32::MAX, amount, 0, Some(recipient), None, Some(&self.sol_vault), None, None, None, None, None,
+        );
+        let [in1, in2] = notes.map(|n| self.forest.witness_for(owner.spend_sk(), owner.nk(), n.rho, n.amount, sol_asset, n.pos));
+        let (proof, public) = prove_audren_proof(HostSha256, &AudrenSpendWitness {
+            suite_id: SUITE_2IN_UNION, domain_ctx: ctx.to_vec(),
+            forest_roots: self.forest.forest_roots(), forest_base_pos: self.forest.forest_base_pos(),
+            in1, in2: Some(in2),
+            chg_owner_pk: [Kb::ZERO; 8], chg_rho: [Kb::ZERO; 8], chg_amount: 0, has_chg: false,
+            bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
+            pub_total: amount, pub_asset: sol_asset, rng_seed: [nonce as u8; 32], target_auth_cap: None,
+        }).expect("prove a two-note payout");
+        let nfs = [public.nf1, public.nf2].map(|nf| digest_to_bytes(&nf));
+        let proof_buf = upload_proof_chunks(&mut self.svm, &pid, &self.relayer, nonce, &proof, 3_600, 0).0.unwrap();
+        let (start, proof_state) = ix_start_resumable_spend(&StartResumableSpendParams {
+            pid: &pid, payer: &me, epoch: self.epoch, suite_id: SUITE_2IN_UNION, pstate_nonce: nonce, ttl_slots: 600,
+            target_seq: None, use_checkpoint: false, nf1: nfs[0], nf2: Some(nfs[1]), cm_chg: None, cm_bob: None,
+            pub_amount: amount, relayer_fee: 0, asset_id: sol_asset, recipient: Some(recipient), fee_dest: None,
+            sb55: None, bob_ch55: None, bob_xwing: None, proof_buf: &proof_buf, bound_relayer: None, valid_until_slot: None,
+        }).unwrap();
+        send_ixs(&mut self.svm, &self.relayer, &[], vec![start]).expect("0x13");
+        StartedExit { nfs, amount, recipient: *recipient, proof_buf, proof_state }
+    }
+
+    /// `0x14 FinishResumableSpend` with one nullifier witness for each note.
+    fn finish_two_note_exit(&mut self, exit: &StartedExit, wits: [&[u8]; 2]) -> Result<u64, String> {
+        let ix = ix_finish_resumable_spend(&FinishResumableSpendParams {
+            pid: &self.pid, payer: &self.relayer.pubkey(), epoch: self.epoch, suite_id: SUITE_2IN_UNION,
+            proof_state: &exit.proof_state, proof_buf: &exit.proof_buf, auto_close_proof: true,
+            live_next_seq: self.forest.state.next_seq, live_nf_count: self.nf_count,
+            nf1: exit.nfs[0], imt_wit1: wits[0], nf2: Some((exit.nfs[1], wits[1])), has_chg: false, has_bob: false,
+            pub_amount: exit.amount, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: native_sol_asset_id(),
+            mint: None, token_prog: None, recipient: Some(&exit.recipient), fee_dest: None,
+            sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
+        }).unwrap();
+        let res = send_ixs(&mut self.svm, &self.relayer, &[], vec![ix]);
+        if res.is_ok() {
+            exit.nfs.iter().for_each(|nf| self.note_spent(nf));
         }
         res
     }
@@ -3060,7 +3092,7 @@ impl GuardEnv {
 fn litesvm_vault_guard_bounds_net_outflow_and_cannot_be_exhausted_by_cycling() {
     let (svm, pid, authority, guardian) = setup_env();
     let epoch = 0u32;
-    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let sol_asset = native_sol_asset_id();
     let (max_out, max_single, win_slots) = (8 * SOL, 5 * SOL, 100u64);
     let mut env = GuardEnv {
         svm,
@@ -3077,12 +3109,12 @@ fn litesvm_vault_guard_bounds_net_outflow_and_cannot_be_exhausted_by_cycling() {
     env.svm.warp_to_slot(cur_slot);
     let relayer_pk = env.relayer.pubkey();
     let setup = vec![
-        ix_init_masp_epoch(&pid, &relayer_pk, epoch, 100, 10, &guardian.pubkey()),
+        ix_init_masp_epoch(&pid, &relayer_pk, epoch, 100, 10, &guardian.pubkey(), &CLUSTER),
         ix_init_leaf_page(&pid, &relayer_pk, epoch, 0),
         ix_register_asset_vault(
-            &pid, &relayer_pk, epoch, ASSET_NATIVE_SOL, None, None,
+            &pid, &relayer_pk, epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None,
             true, true, 1_000, max_out, max_single, win_slots, 0, None,
-        ),
+        ).unwrap(),
     ];
     let relayer = env.relayer.insecure_clone();
     send_ixs(&mut env.svm, &relayer, &[], setup).expect("epoch + governed SOL vault");
@@ -3252,7 +3284,7 @@ struct UsdcVaultPolicy {
 
 /// One opened Heavy-DeFi ticket (USDC -> Token-2022 through the mock DEX).
 struct SweepTicket {
-    bundle: audren_prover::EphemeralDefiBundle,
+    bundle: EphemeralDefi,
     nf: [u8; 32],
     esc_src: Address,
     esc_dst: Address,
@@ -3314,20 +3346,20 @@ impl SweepEnv {
             &authority,
             &[],
             vec![
-                ix_init_masp_epoch(&pid, &me, epoch, 100, 10, &guardian.pubkey()),
+                ix_init_masp_epoch(&pid, &me, epoch, 100, 10, &guardian.pubkey(), &CLUSTER),
                 ix_init_leaf_page(&pid, &me, epoch, 0),
                 ix_init_compact_memo_page(&pid, &me, epoch, 0),
                 ix_register_asset_vault(
-                    &pid, &me, epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id),
+                    &pid, &me, epoch, ASSET_SPL_TOKEN, token(&usdc_mint, 6), Some(&spl_id),
                     usdc_policy.guard_enabled, true, 1,
                     usdc_policy.max_out, usdc_policy.max_single, usdc_policy.win_slots, usdc_policy.tvl_cap, None,
-                ),
-                ix_register_asset_vault(&pid, &me, epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None),
+                ).unwrap(),
+                ix_register_asset_vault(&pid, &me, epoch, ASSET_TOKEN_2022, token(&t22_mint, 6), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None).unwrap(),
             ],
         )
         .expect("epoch + USDC and T22 vaults");
-        let usdc_asset = derive_asset_id(usdc_mint.as_array());
-        let t22_asset = derive_asset_id(t22_mint.as_array());
+        let usdc_asset = token(&usdc_mint, 6).id();
+        let t22_asset = token(&t22_mint, 6).id();
 
         // Mock DEX with liquidity on both sides.
         let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
@@ -3415,9 +3447,9 @@ impl SweepEnv {
         let (rho, _, _, _) = self.holder.seal_self_backup(amount, self.usdc_asset, [tag; 12]).unwrap();
         let pos = self.next_seq();
         let ix = ix_deposit_masp(
-            &self.pid, &self.me(), self.epoch, ASSET_SPL_TOKEN, Some(&self.usdc_mint), Some(&self.spl_id), Some(&self.holder_usdc),
+            &self.pid, &self.me(), self.epoch, ASSET_SPL_TOKEN, token(&self.usdc_mint, 6), Some(&self.spl_id), Some(&self.holder_usdc),
             amount, &self.holder.owner_pk(), &rho, 0, None, None, None,
-        );
+        ).unwrap();
         self.send(vec![ix])?;
         self.notes.push((rho, amount, pos));
         Ok(self.notes.len() - 1)
@@ -3439,8 +3471,18 @@ impl SweepEnv {
         ix
     }
 
-    fn escrow_for(&mut self, nf: &[u8; 32], tag: u8) -> (Address, Address, Vec<AccountMeta>) {
-        let (esc_auth, _) = pda::escrow_auth_pda(&self.pid, self.epoch, nf);
+    /// The keys of the holder's swap with this nonce.
+    fn defi_keys(&self, defi_nonce: u8) -> EphemeralDefi {
+        self.holder.derive_defi_ephemeral([defi_nonce; 12]).unwrap()
+    }
+
+    /// The escrow authority of the swap that spends `nf` with this nonce.
+    fn escrow_auth(&self, nf: &[u8; 32], defi_nonce: u8) -> Address {
+        pda::escrow_auth_pda(&self.pid, self.epoch, nf, &self.defi_keys(defi_nonce).escrow_salt).0
+    }
+
+    fn escrow_for(&mut self, nf: &[u8; 32], defi_nonce: u8, tag: u8) -> (Address, Address, Vec<AccountMeta>) {
+        let esc_auth = self.escrow_auth(nf, defi_nonce);
         let esc_src = Address::new_from_array([tag; 32]);
         let esc_dst = Address::new_from_array([tag + 1; 32]);
         create_token_account(&mut self.svm, esc_src, self.spl_id, self.usdc_mint, esc_auth, 0, false);
@@ -3495,7 +3537,7 @@ impl SweepEnv {
     /// `0x0D OpenDefiEscrow` over the whole note `note_idx` (refund-leftover ticket).
     fn open_ticket(&mut self, note_idx: usize, defi_nonce: u8, esc_tag: u8, expiry: u64, proof_nonce: u64) -> SweepTicket {
         let nf = self.nullifier(note_idx);
-        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, esc_tag);
+        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, defi_nonce, esc_tag);
         let accs_hash = hash_router_spec(&Self::router_ix(self.notes[note_idx].1 - self.unspent), &router_accs).1;
         self.open_ticket_on(note_idx, defi_nonce, expiry, proof_nonce, esc_src, esc_dst, router_accs, accs_hash)
     }
@@ -3522,7 +3564,7 @@ impl SweepEnv {
 
     /// Records a nullifier the program has just inserted.
     fn note_spent(&mut self, nf: &[u8; 32]) {
-        self.imt.insert(HostSha256, nf).unwrap();
+        self.imt.claim(HostSha256, nf).unwrap();
         self.nf_count += 1;
     }
 
@@ -3540,7 +3582,7 @@ impl SweepEnv {
         accs_hash: [u8; 32],
     ) -> (Instruction, SweepTicket) {
         let amount = self.notes[note_idx].1;
-        let bundle = self.holder.derive_defi_ephemeral([defi_nonce; 12]).unwrap();
+        let bundle = self.defi_keys(defi_nonce);
         let rec = encode_defi_rec_bundle(&bundle);
         let nf = self.nullifier(note_idx);
         let ix_hash = hash_router_spec(&Self::router_ix(amount - self.unspent), &router_accs).0;
@@ -3549,7 +3591,7 @@ impl SweepEnv {
             &self.pid, self.epoch, SUITE_1IN_UNION, flags, router_accs.len() as u8, u32::MAX,
             amount, 0, Self::MIN_OUT, expiry,
             &self.usdc_vault, &self.t22_vault, &esc_src, &esc_dst, &rec, None,
-            &MOCK_ROUTER_ID, &ix_hash, &accs_hash, None, None,
+            &MOCK_ROUTER_ID, &ix_hash, &accs_hash, None, None, &bundle.escrow_salt, &bundle.cancel_hash(),
         );
         let proof = self.prove_full_spend(note_idx, ctx, defi_nonce);
         let wit = self.imt.build_witness(&nf).unwrap();
@@ -3558,7 +3600,7 @@ impl SweepEnv {
             pid: &self.pid, payer: &self.me(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
             target_seq: u32::MAX, use_checkpoint: false,
             live_next_seq: self.next_seq(), live_nf_count: self.nf_count,
-            nf1: nf, imt_wit1: &wit, cm_chg: None, sb55: None,
+            nf1: nf, escrow_salt: bundle.escrow_salt, cancel_hash: bundle.cancel_hash(), imt_wit1: &wit, cm_chg: None, sb55: None,
             swap_in_amount: amount, relayer_fee: 0, min_out: Self::MIN_OUT, expiry_slot: expiry,
             refund_leftover: true, n_router: router_accs.len() as u8,
             src_asset_id: self.usdc_asset, src_mint: &self.usdc_mint, src_tok_prog: &self.spl_id,
@@ -3567,17 +3609,17 @@ impl SweepEnv {
             rec_bundle: rec, fee_ata: None, memo_page: None,
             proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail,
             bound_relayer: None,
-        });
+        }).unwrap();
         (ix, SweepTicket { bundle, nf, esc_src, esc_dst, router_accs })
     }
 
     /// `0x05 ExecViaEscrowMasp` over the whole note `note_idx`, with the proof uploaded and nothing sent.
     fn exec_ix(&mut self, note_idx: usize, defi_nonce: u8, esc_tag: u8, proof_nonce: u64, refund_leftover: bool) -> (Instruction, SweepTicket) {
         let amount = self.notes[note_idx].1;
-        let bundle = self.holder.derive_defi_ephemeral([defi_nonce; 12]).unwrap();
+        let bundle = self.defi_keys(defi_nonce);
         let rec = encode_defi_rec_bundle(&bundle);
         let nf = self.nullifier(note_idx);
-        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, esc_tag);
+        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, defi_nonce, esc_tag);
         let router_ix = Self::router_ix(amount - self.unspent);
         let mut flags = audren_core::EXEC_FLAG_PROOF_IN_ACC | audren_core::EXEC_FLAG_PRIVATE_OUT | audren_core::EXEC_FLAG_AUTO_CLOSE_PROOF;
         if refund_leftover {
@@ -3586,7 +3628,7 @@ impl SweepEnv {
         let ctx = compute_defi_ctx(
             &self.pid, self.epoch, SUITE_1IN_UNION, flags, u32::MAX, amount, 0, Self::MIN_OUT,
             &self.usdc_vault, &self.t22_vault, &esc_src, &esc_dst, &rec, None,
-            &MOCK_ROUTER_ID, &router_ix, &router_accs, None, None, None,
+            &MOCK_ROUTER_ID, &router_ix, &router_accs, None, None, None, &bundle.escrow_salt,
         );
         let proof = self.prove_full_spend(note_idx, ctx, defi_nonce);
         let wit = self.imt.build_witness(&nf).unwrap();
@@ -3594,7 +3636,7 @@ impl SweepEnv {
         let ix = ix_exec_via_escrow_masp(&ExecViaEscrowParams {
             pid: &self.pid, payer: &self.me(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
             target_seq: u32::MAX, use_checkpoint: false, live_next_seq: self.next_seq(), live_nf_count: self.nf_count,
-            nf1: nf, imt_wit1: &wit, cm_chg: None, sb55: None,
+            nf1: nf, escrow_salt: bundle.escrow_salt, imt_wit1: &wit, cm_chg: None, sb55: None,
             swap_in_amount: amount, relayer_fee: 0, min_out: Self::MIN_OUT, refund_leftover,
             src_asset_id: self.usdc_asset, src_mint: &self.usdc_mint, src_mint_writable: false, src_tok_prog: &self.spl_id,
             escrow_src_ata: &esc_src, escrow_dst_ata: &esc_dst,
@@ -3603,7 +3645,7 @@ impl SweepEnv {
             rec_bundle: rec, fee_ata: None, memo_page1: 0, memo_page2: None,
             proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail,
             bound_relayer: None, valid_until_slot: None,
-        });
+        }).unwrap();
         (ix, SweepTicket { bundle, nf, esc_src, esc_dst, router_accs })
     }
 
@@ -3638,13 +3680,20 @@ impl SweepEnv {
     /// `0x0E SettleDefiEscrow`: mode 0 (run the router leg) when `execute`, else mode 1 (timeout refund).
     fn settle_ix(&self, ticket: &SweepTicket, note_idx: usize, execute: bool) -> Instruction {
         let router_ix = Self::router_ix(self.notes[note_idx].1 - self.unspent);
+        self.settle_with(ticket, if execute {
+            SettleAction::Execute { router_prog: &MOCK_ROUTER_ID, router_accs: &ticket.router_accs, router_ix_data: &router_ix }
+        } else {
+            SettleAction::RefundExpired
+        })
+    }
+
+    fn settle_with(&self, ticket: &SweepTicket, action: SettleAction<'_>) -> Instruction {
         ix_settle_defi_escrow(
-            &self.pid, &self.me(), self.epoch, &ticket.nf,
+            &self.pid, &self.me(), self.epoch, &ticket.nf, &ticket.bundle.escrow_salt,
             self.usdc_asset, &self.usdc_mint, false, &self.spl_id, &ticket.esc_src, &ticket.esc_dst,
             self.t22_asset, &self.t22_mint, true, &self.t22_id,
-            self.next_seq(), true, 0, None,
-            execute.then_some((&MOCK_ROUTER_ID, ticket.router_accs.as_slice(), router_ix.as_slice())),
-        )
+            self.next_seq(), true, 0, None, action,
+        ).unwrap()
     }
 
     /// Full public exit of the USDC note `note_idx` to the token account `recipient`.
@@ -3669,10 +3718,10 @@ impl SweepEnv {
             sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
             valid_until_slot: None,
-        });
+        }).unwrap();
         let res = self.send(vec![ix]);
         if res.is_ok() {
-            self.imt.insert(HostSha256, &nf).unwrap();
+            self.imt.claim(HostSha256, &nf).unwrap();
             self.nf_count += 1;
         }
         res
@@ -3692,11 +3741,10 @@ fn litesvm_token2022_card_credits_match_the_wallet_estimates() {
     for account in [recipient, gateway, reclaim] {
         create_token_account(&mut env.svm, account, program, mint, payer, 0, true);
     }
-    let mut card = env.holder.derive_spending_card(0, ASSET_TOKEN_2022, mint.as_array(), reclaim.as_array(), 200, 0);
+    let mut card = test_card(&env.holder, 0, ASSET_TOKEN_2022, mint.as_array(), reclaim.as_array(), 200, 0);
     let (init, pda, ata) = ix_init_spending_card(
-        &pid, &payer, ASSET_TOKEN_2022, true, Some(&mint), Some(&program),
-        &card.card_id, &card.root, &card.recovery_root, &reclaim, 200,
-    );
+        &payer, 0, &card.public(), true, Some(&program),
+    ).unwrap();
     env.send(vec![init]).expect("open token Card");
     let load = token_transfer_checked(program, env.donor_t22, mint, ata, payer, 4_000_000, 6);
     env.send(vec![load]).expect("transfer funds to Card");
@@ -3705,25 +3753,24 @@ fn litesvm_token2022_card_credits_match_the_wallet_estimates() {
     let amount = 350_001;
     let fee = 1_001;
     let expiry = env.cur_slot + 50;
-    let tap = card.sign_tap_persisted(
-        HostSha256, pda.as_array(), 0, recipient.as_array(), gateway.as_array(),
-        amount, fee, 0, expiry, [0x43; 16], |_| Ok::<_, ()>(()),
+    let tap = card.sign_tap(
+        &CardTap { leaf_idx: 0, expiry_slot: expiry, recipient: recipient.as_array(), relayer: gateway.as_array(), amount, fee, flags: 0 }, |_| Ok::<_, ()>(()),
     ).unwrap();
     let pay = ix_card_pay(
         &pid, &payer, &pda, ASSET_TOKEN_2022, Some(&ata), Some(&mint), false,
         Some(&program), &recipient, Some(&gateway), 0, 0, amount, fee, expiry, &tap,
-    );
+    ).unwrap();
     env.send(vec![pay]).expect("pay recipient and gateway");
     let remaining = 3_900_000 - amount - fee;
     assert_eq!(read_token_amount(&env.svm, &ata), remaining);
     assert_eq!(read_token_amount(&env.svm, &recipient), 341_250);
     assert_eq!(read_token_amount(&env.svm, &gateway), 975);
 
-    let signature = card.sign_reclaim(HostSha256, pda.as_array(), reclaim.as_array()).unwrap();
+    let signature = card.sign_reclaim();
     let close = ix_card_reclaim(
         &pid, &payer, &pda, ASSET_TOKEN_2022, Some(&ata), Some(&mint), true,
         Some(&program), &reclaim, Some(&signature),
-    );
+    ).unwrap();
     env.send(vec![close]).expect("reclaim Card after fee-bearing transfers");
     assert_eq!(read_token_amount(&env.svm, &reclaim), SweepEnv::t22_fee(remaining));
     assert_eq!(&env.svm.get_account(&pda).unwrap().data[..8], &MAGIC_CARD_CLOSED);
@@ -3821,10 +3868,10 @@ fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
     // ---------------------------------------------------------------------
     // Path 3: `0x05` — exact-input fill, no refund flag, tokens already on the source escrow.
     // ---------------------------------------------------------------------
-    let bundle3 = env.holder.derive_defi_ephemeral([0x83; 12]).unwrap();
+    let bundle3 = env.defi_keys(0x83);
     let rec3 = encode_defi_rec_bundle(&bundle3);
     let nf3 = env.nullifier(2);
-    let (esc_src3, esc_dst3, router_accs3) = env.escrow_for(&nf3, 0x50);
+    let (esc_src3, esc_dst3, router_accs3) = env.escrow_for(&nf3, 0x83, 0x50);
     let donated_usdc3 = 5_000_000u64;
     env.donate_usdc(esc_src3, donated_usdc3);
     let router_ix = SweepEnv::router_ix(NOTE);
@@ -3832,7 +3879,7 @@ fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
     let ctx3 = compute_defi_ctx(
         &env.pid, env.epoch, SUITE_1IN_UNION, exec_flags, u32::MAX, NOTE, 0, SweepEnv::MIN_OUT,
         &env.usdc_vault, &env.t22_vault, &esc_src3, &esc_dst3, &rec3, None,
-        &MOCK_ROUTER_ID, &router_ix, &router_accs3, None, None, None,
+        &MOCK_ROUTER_ID, &router_ix, &router_accs3, None, None, None, &bundle3.escrow_salt,
     );
     let proof3 = env.prove_full_spend(2, ctx3, 0x83);
     let wit3 = env.imt.build_witness(&nf3).unwrap();
@@ -3843,7 +3890,7 @@ fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
     let exec_ix = ix_exec_via_escrow_masp(&ExecViaEscrowParams {
         pid: &env.pid, payer: &env.me(), epoch: env.epoch, suite_id: SUITE_1IN_UNION,
         target_seq: u32::MAX, use_checkpoint: false, live_next_seq: seq_before, live_nf_count: env.nf_count,
-        nf1: nf3, imt_wit1: &wit3, cm_chg: None, sb55: None,
+        nf1: nf3, escrow_salt: bundle3.escrow_salt, imt_wit1: &wit3, cm_chg: None, sb55: None,
         swap_in_amount: NOTE, relayer_fee: 0, min_out: SweepEnv::MIN_OUT, refund_leftover: false,
         src_asset_id: env.usdc_asset, src_mint: &env.usdc_mint, src_mint_writable: false, src_tok_prog: &env.spl_id,
         escrow_src_ata: &esc_src3, escrow_dst_ata: &esc_dst3,
@@ -3853,7 +3900,7 @@ fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
         proof_buf: Some((pbuf3.as_ref().unwrap(), true)), proof_inline: &tail3,
         bound_relayer: None,
         valid_until_slot: None,
-    });
+    }).unwrap();
     let exec_cu = env.send(vec![exec_ix]).expect("0x05 exact-input fill with extra tokens on the source escrow");
     // The vault paid out 30 USDC to the escrow and got back the 5 USDC that were left on it.
     assert_eq!(read_token_amount(&env.svm, &env.usdc_vault_ata), usdc_before.1 - NOTE + donated_usdc3);
@@ -4003,7 +4050,7 @@ fn litesvm_hostile_router_is_refused_and_the_input_is_refunded() {
     env.svm.airdrop(&attacker, 1_000_000_000).unwrap();
 
     let nf = env.nullifier(0);
-    let (esc_src, esc_dst, mut router_accs) = env.escrow_for(&nf, 0x30);
+    let (esc_src, esc_dst, mut router_accs) = env.escrow_for(&nf, 0x93, 0x30);
     router_accs.push(AccountMeta::new(attacker, false));
     let accs_hash = hash_router_spec(&SweepEnv::router_ix(NOTE), &router_accs).1;
     let expiry = env.cur_slot + 50;
@@ -4153,9 +4200,9 @@ fn litesvm_route_repeating_an_account_with_mixed_flags_settles_only_when_hashed_
     let router_ix = SweepEnv::router_ix(NOTE);
     // The mock DEX's ten accounts, then its input vault three more times as read-only: that vault
     // is listed writable once (position 2) and read-only three times.
-    let route = |env: &mut SweepEnv, note_idx: usize, esc_tag: u8| {
+    let route = |env: &mut SweepEnv, note_idx: usize, defi_nonce: u8, esc_tag: u8| {
         let nf = env.nullifier(note_idx);
-        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, esc_tag);
+        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, defi_nonce, esc_tag);
         accs.extend(std::iter::repeat_n(AccountMeta::new_readonly(env.dex_usdc_vault, false), 3));
         (esc_src, esc_dst, accs)
     };
@@ -4167,7 +4214,7 @@ fn litesvm_route_repeating_an_account_with_mixed_flags_settles_only_when_hashed_
     let expiry = env.cur_slot + 50;
 
     // ---- (1) Hash over the flags as listed. ----
-    let (esc_src, esc_dst, listed) = route(&mut env, 0, 0x30);
+    let (esc_src, esc_dst, listed) = route(&mut env, 0, 0x71, 0x30);
     assert_eq!(listed.iter().filter(|a| a.pubkey == env.dex_usdc_vault).map(|a| a.is_writable).collect::<Vec<_>>(), [true, false, false, false]);
     let stuck = env.open_ticket_on(0, 0x71, expiry, 7_001, esc_src, esc_dst, listed.clone(), hash_as_listed(&listed));
     assert_eq!(read_token_amount(&env.svm, &stuck.esc_src), NOTE, "the ticket is open and funded");
@@ -4178,8 +4225,8 @@ fn litesvm_route_repeating_an_account_with_mixed_flags_settles_only_when_hashed_
     assert_eq!(env.next_seq(), seq_before);
 
     // ---- (2) Hash over the normalised accounts. ----
-    let (esc_src, esc_dst, listed) = route(&mut env, 1, 0x40);
-    let esc_auth = pda::escrow_auth_pda(&env.pid, env.epoch, &env.nullifier(1)).0;
+    let (esc_src, esc_dst, listed) = route(&mut env, 1, 0x72, 0x40);
+    let esc_auth = env.escrow_auth(&env.nullifier(1), 0x72);
     let normalized = normalize_router_accounts_for_hash(&listed, &[], Some(&esc_auth));
     assert!(normalized.iter().filter(|a| a.pubkey == env.dex_usdc_vault).all(|a| a.is_writable));
     assert!(normalized.iter().filter(|a| a.pubkey == esc_auth).all(|a| !a.is_writable));
@@ -4215,9 +4262,9 @@ fn litesvm_route_marking_a_reserved_account_writable_settles_only_when_hashed_as
     env.deposit_usdc(NOTE, 2).unwrap();
     let router_ix = SweepEnv::router_ix(NOTE);
     let rent = Address::from_str_const("SysvarRent111111111111111111111111111111111");
-    let route = |env: &mut SweepEnv, note_idx: usize, esc_tag: u8| {
+    let route = |env: &mut SweepEnv, note_idx: usize, defi_nonce: u8, esc_tag: u8| {
         let nf = env.nullifier(note_idx);
-        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, esc_tag);
+        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, defi_nonce, esc_tag);
         accs.push(AccountMeta::new(rent, false));
         (esc_src, esc_dst, accs)
     };
@@ -4229,8 +4276,8 @@ fn litesvm_route_marking_a_reserved_account_writable_settles_only_when_hashed_as
     let expiry = env.cur_slot + 50;
 
     // ---- (1) Hash with the sysvar writable, as the route lists it. ----
-    let (esc_src, esc_dst, listed) = route(&mut env, 0, 0x50);
-    let esc_auth = pda::escrow_auth_pda(&env.pid, env.epoch, &env.nullifier(0)).0;
+    let (esc_src, esc_dst, listed) = route(&mut env, 0, 0x81, 0x50);
+    let esc_auth = env.escrow_auth(&env.nullifier(0), 0x81);
     let as_listed = hash_with_rent_flag(&normalize_router_accounts_for_hash(&listed, &[], Some(&esc_auth)), true);
     let stuck = env.open_ticket_on(0, 0x81, expiry, 8_001, esc_src, esc_dst, listed, as_listed);
     let settle = env.settle_ix(&stuck, 0, true);
@@ -4238,8 +4285,8 @@ fn litesvm_route_marking_a_reserved_account_writable_settles_only_when_hashed_as
     assert_eq!(read_token_amount(&env.svm, &stuck.esc_src), NOTE, "nothing moved");
 
     // ---- (2) The hash the client computes. ----
-    let (esc_src, esc_dst, listed) = route(&mut env, 1, 0x60);
-    let esc_auth = pda::escrow_auth_pda(&env.pid, env.epoch, &env.nullifier(1)).0;
+    let (esc_src, esc_dst, listed) = route(&mut env, 1, 0x82, 0x60);
+    let esc_auth = env.escrow_auth(&env.nullifier(1), 0x82);
     let normalized = normalize_router_accounts_for_hash(&listed, &[], Some(&esc_auth));
     assert!(normalized.iter().any(|a| a.pubkey == rent && !a.is_writable));
     let accs_hash = hash_router_spec(&router_ix, &normalized).1;
@@ -4253,1087 +4300,17 @@ fn litesvm_route_marking_a_reserved_account_writable_settles_only_when_hashed_as
     println!("[T18] route marking the rent sysvar writable: hashed as listed -> 7125 at 0x0E | hashed as read-only -> settled in {settle_cu} CU");
 }
 
-/// T19: Live-State `v1.0.0 -> v1.1.0` Upgrade Continuity, Item 4 Rolling-History Catch-Up &
-/// Tamper Rejection, Item 5 `0x06 RegisterStealthDir` FIPS 203 Boundaries & CU Budget,
-/// and Item 3 Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL, SPL, T22) + Rollback.
-#[test]
-fn litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim() {
-    upgrade_continuity("AUDREN_BASELINE_V1_0_0_ELF", true);
-}
-
-/// The same upgrade from the release that is live on mainnet and devnet.
-#[test]
-fn litesvm_upgrade_continuity_from_the_live_release() {
-    upgrade_continuity("AUDREN_BASELINE_V1_2_0_ELF", false);
-}
-
-/// Creates every account type with the release ELF that `baseline_var` names, then upgrades in place. Without that variable
-/// the accounts come from the candidate itself.
-fn upgrade_continuity(baseline_var: &str, before_auth_history: bool) {
-    let candidate_elf = resolve_verified_audren_elf();
-    let baseline_env = std::env::var(baseline_var).ok().filter(|s| !s.is_empty());
-    let has_baseline = baseline_env.is_some();
-    let initial_elf = match &baseline_env {
-        Some(p) => {
-            let pb = PathBuf::from(p);
-            if pb.is_absolute() { pb } else { workspace_root().join(pb) }
-        }
-        None => candidate_elf.clone(),
-    };
-
-    let mut svm = LiteSVM::new();
-    let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
-    let deploy = workspace_root().join("target/deploy");
-    svm.add_program_from_file(pid, &initial_elf).expect("load initial ELF (released baseline or candidate)");
-    svm.add_program_from_file(MOCK_ROUTER_ID, deploy.join("audren_mock_router.so")).expect("load mock router");
-    svm.add_program_from_file(MOCK_CPI_CALLER_ID, deploy.join("audren_mock_cpi_caller.so")).expect("load mock cpi caller");
-
-    let mut cur_slot = 500u64;
-    svm.warp_to_slot(cur_slot);
-    let authority = Keypair::new();
-    let guardian = Keypair::new();
-    let third_party = Keypair::new();
-    svm.airdrop(&authority.pubkey(), 200_000_000_000).unwrap();
-    svm.airdrop(&guardian.pubkey(), 10_000_000_000).unwrap();
-    svm.airdrop(&third_party.pubkey(), 20_000_000_000).unwrap();
-    setup_program_data(&mut svm, &pid, &authority.pubkey());
-
-    let spl_id = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
-    let t22_id = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
-    let epoch = 0u32;
-
-    // -------------------------------------------------------------------------
-    // Phase 1: Populate LIVE v1.0.0 state across all account types
-    // -------------------------------------------------------------------------
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 20, &guardian.pubkey()),
-            ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
-            ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
-            ix_init_ciphertext_page(&pid, &authority.pubkey(), epoch, 0),
-        ],
-    )
-    .expect("Init epoch + pages on initial ELF");
-
-    let sol_asset = derive_asset_id(&[0u8; 32]);
-    let usdc_mint = Keypair::new().pubkey();
-    let t22_mint = Keypair::new().pubkey();
-    let usdc_asset = derive_asset_id(usdc_mint.as_array());
-    let t22_asset = derive_asset_id(t22_mint.as_array());
-    create_spl_mint(&mut svm, usdc_mint, 6, Some(authority.pubkey()));
-    create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% TransferFee
-
-    let auth_usdc = Keypair::new().pubkey();
-    let auth_t22 = Keypair::new().pubkey();
-    create_token_account(&mut svm, auth_usdc, spl_id, usdc_mint, authority.pubkey(), 500_000_000, false);
-    create_token_account(&mut svm, auth_t22, t22_id, t22_mint, authority.pubkey(), 500_000_000, true);
-
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0, 0, None),
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), false, true, 1, 0, 0, 0, 0, None),
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None),
-        ],
-    )
-    .expect("Register SOL, SPL USDC, and T22 vaults");
-
-    let alice = AudrenWallet::from_seed([0x41u8; 32]);
-    let bob = AudrenWallet::from_seed([0x42u8; 32]);
-    let alice_pub = alice.public_address();
-    let bob_pub = bob.public_address();
-    let mut forest = RedundantForestClient::new();
-    let mut imt = ImtClient::new();
-
-    // Register StealthDir on v1.0.0
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_register_stealth_dir(&pid, &authority.pubkey(), &alice_pub.owner_pk, &alice_pub.xwing_pk)],
-    )
-    .expect("v1.0.0 RegisterStealthDir");
-
-    // Deposit 3 SOL notes + 2 USDC notes + 1 T22 note with SelfBackups (populates LeafPage & CompactMemoPage)
-    let mut sol_notes = Vec::new();
-    for i in 0..3u8 {
-        let amt = 2_000_000_000u64;
-        let (rho, cm, vt, sb) = alice.seal_self_backup(amt, sol_asset, [10 + i; 12]).unwrap();
-        send_ixs(
-            &mut svm,
-            &authority,
-            &[],
-            vec![ix_deposit_masp(
-                &pid,
-                &authority.pubkey(),
-                epoch,
-                ASSET_NATIVE_SOL,
-                None,
-                None,
-                None,
-                amt,
-                &alice.owner_pk(),
-                &rho,
-                forest.state.next_seq >> 8,
-                Some((vt, sb, 0)),
-                None,
-                None,
-            )],
-        )
-        .expect("v1.0.0 SOL deposit");
-        let gp = forest.append(cm);
-        sol_notes.push((rho, amt, gp));
-    }
-    let (u_rho, u_cm, u_vt, u_sb) = alice.seal_self_backup(50_000_000, usdc_asset, [20; 12]).unwrap();
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_deposit_masp(
-            &pid,
-            &authority.pubkey(),
-            epoch,
-            ASSET_SPL_TOKEN,
-            Some(&usdc_mint),
-            Some(&spl_id),
-            Some(&auth_usdc),
-            50_000_000,
-            &alice.owner_pk(),
-            &u_rho,
-            forest.state.next_seq >> 8,
-            Some((u_vt, u_sb, 0)),
-            None,
-            None,
-        )],
-    )
-    .expect("v1.0.0 USDC deposit");
-    let u_gp = forest.append(u_cm);
-
-    let t22_net = 40_000_000u64 - (40_000_000u64 * 250 / 10_000); // 39,000,000 net after 2.5% fee
-    let (t_rho, t_cm, t_vt, t_sb) = alice.seal_self_backup(t22_net, t22_asset, [21; 12]).unwrap();
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_deposit_masp(
-            &pid,
-            &authority.pubkey(),
-            epoch,
-            ASSET_TOKEN_2022,
-            Some(&t22_mint),
-            Some(&t22_id),
-            Some(&auth_t22),
-            40_000_000,
-            &alice.owner_pk(),
-            &t_rho,
-            forest.state.next_seq >> 8,
-            Some((t_vt, t_sb, 0)),
-            None,
-            None,
-        )],
-    )
-    .expect("v1.0.0 T22 deposit");
-    let _t_gp = forest.append(t_cm);
-
-    // Spend sol_notes[0] -> change + Bob X-Wing stealth mail (populates CiphertextPage(0) + NullifierPage(0) + ImtShard)
-    let (chg_rho0, chg_cm0, chg_vt0, chg_sb0) = alice.seal_self_backup(1_500_000_000, sol_asset, [30; 12]).unwrap();
-    let (bob_rho0, bob_cm0, bob_mail0, _ch_ab) = send_stealth_xwing_deterministic(
-        &bob_pub.owner_pk,
-        &bob_pub.xwing_pk,
-        500_000_000,
-        sol_asset,
-        [0x77; INV_REF_LEN],
-        [0x55; 64],
-    )
-    .unwrap();
-    let f_mail = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_HAS_BOB_XWING;
-    let ctx_mail = compute_spend_ctx(
-        &pid,
-        epoch,
-        SUITE_1IN_UNION,
-        f_mail,
-        u32::MAX,
-        0,
-        0,
-        None,
-        None,
-        None,
-        Some((&chg_vt0, &chg_sb0)),
-        None,
-        Some(&bob_mail0),
-        None,
-        None,
-    );
-    let (pf_mail, pub_mail) = prove_audren_proof(
-        HostSha256,
-        &AudrenSpendWitness {
-            suite_id: SUITE_1IN_UNION,
-            domain_ctx: ctx_mail.to_vec(),
-            forest_roots: forest.forest_roots(),
-            forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk(), alice.nk(), sol_notes[0].0, sol_notes[0].1, sol_asset, sol_notes[0].2),
-            in2: None,
-            chg_owner_pk: alice.owner_pk(),
-            chg_rho: chg_rho0,
-            chg_amount: 1_500_000_000,
-            has_chg: true,
-            bob_owner_pk: bob.owner_pk(),
-            bob_rho: bob_rho0,
-            bob_amount: 500_000_000,
-            has_bob: true,
-            pub_total: 0,
-            pub_asset: [Kb::ZERO; 2],
-            rng_seed: [0x91; 32],
-            target_auth_cap: None,
-        },
-    )
-    .unwrap();
-    let nf_mail = digest_to_bytes(&pub_mail.nf1);
-    let wit_mail = imt.build_witness(&nf_mail).unwrap();
-    let (pbuf_mail, tail_mail) = upload_proof_chunks(&mut svm, &pid, &authority, 9001, &pf_mail, 3_600, 2_800);
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_spend_masp(&SpendMaspParams {
-            pid: &pid,
-            payer: &authority.pubkey(),
-            epoch,
-            suite_id: SUITE_1IN_UNION,
-            target_seq: None,
-            use_checkpoint: false,
-            live_next_seq: forest.state.next_seq,
-            live_nf_count: 0,
-            nf1: nf_mail,
-            imt_wit1: &wit_mail,
-            cm_chg: Some(chg_cm0),
-            cm_bob: Some(bob_cm0),
-            pub_amount: 0,
-            relayer_fee: 0,
-            asset_kind: ASSET_NATIVE_SOL,
-            asset_id: sol_asset,
-            mint: None,
-            token_prog: None,
-            recipient: None,
-            fee_dest: None,
-            sb55: Some((chg_vt0, chg_sb0)),
-            bob_ch55: None,
-            bob_xwing: Some(&bob_mail0),
-            memo_page1: Some(0),
-            memo_page2: None,
-            ct_page: Some(0),
-            proof_buf: Some((pbuf_mail.as_ref().unwrap(), true)),
-            proof_inline: &tail_mail,
-            bound_relayer: None,
-            valid_until_slot: None,
-        })],
-    )
-    .expect("v1.0.0 SpendMasp with SelfBackup + Bob X-Wing mail");
-    let _gp_chg0 = forest.append(chg_cm0);
-    let _gp_bob0 = forest.append(bob_cm0);
-    imt.insert(HostSha256, &nf_mail).unwrap();
-
-    // Open a LIVE v1.0.0 ProofState (`0x13`) over sol_notes[1] + sol_notes[2] to finish AFTER upgrade!
-    let (m_rho, m_cm, m_vt, m_sb) = alice.seal_self_backup(4_000_000_000, sol_asset, [31; 12]).unwrap();
-    let f_2in = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
-    let ctx_2in = compute_spend_ctx(
-        &pid,
-        epoch,
-        SUITE_2IN_UNION,
-        f_2in,
-        u32::MAX,
-        0,
-        0,
-        None,
-        None,
-        None,
-        Some((&m_vt, &m_sb)),
-        None,
-        None,
-        None,
-        None,
-    );
-    let (pf_2in, pub_2in) = prove_audren_proof(
-        HostSha256,
-        &AudrenSpendWitness {
-            suite_id: SUITE_2IN_UNION,
-            domain_ctx: ctx_2in.to_vec(),
-            forest_roots: forest.forest_roots(),
-            forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk(), alice.nk(), sol_notes[1].0, sol_notes[1].1, sol_asset, sol_notes[1].2),
-            in2: Some(forest.witness_for(alice.spend_sk(), alice.nk(), sol_notes[2].0, sol_notes[2].1, sol_asset, sol_notes[2].2)),
-            chg_owner_pk: alice.owner_pk(),
-            chg_rho: m_rho,
-            chg_amount: 4_000_000_000,
-            has_chg: true,
-            bob_owner_pk: [Kb::ZERO; 8],
-            bob_rho: [Kb::ZERO; 8],
-            bob_amount: 0,
-            has_bob: false,
-            pub_total: 0,
-            pub_asset: [Kb::ZERO; 2],
-            rng_seed: [0x92; 32],
-            target_auth_cap: None,
-        },
-    )
-    .unwrap();
-    let nf2a = digest_to_bytes(&pub_2in.nf1);
-    let nf2b = digest_to_bytes(&pub_2in.nf2);
-    let (pbuf_2in_opt, _) = upload_proof_chunks(&mut svm, &pid, &authority, 9002, &pf_2in, 3_600, 0);
-    let pbuf_2in = pbuf_2in_opt.unwrap();
-    let (ix_start_2in, pstate_pda) = ix_start_resumable_spend(&StartResumableSpendParams {
-        pid: &pid,
-        payer: &authority.pubkey(),
-        epoch,
-        suite_id: SUITE_2IN_UNION,
-        pstate_nonce: 9002,
-        ttl_slots: 500,
-        target_seq: None,
-        use_checkpoint: false,
-        nf1: nf2a,
-        nf2: Some(nf2b),
-        cm_chg: Some(m_cm),
-        cm_bob: None,
-        pub_amount: 0,
-        relayer_fee: 0,
-        asset_id: sol_asset,
-        recipient: None,
-        fee_dest: None,
-        sb55: Some((&m_vt, &m_sb)),
-        bob_ch55: None,
-        bob_xwing: None,
-        proof_buf: &pbuf_2in,
-        bound_relayer: None,
-        valid_until_slot: None,
-    });
-    send_ixs(&mut svm, &authority, &[], vec![ix_start_2in]).expect("v1.0.0 StartResumableSpend");
-
-    // Open a LIVE v1.0.0 DefiTicket (`0x0D`) over u_gp (USDC -> T22) to settle AFTER upgrade!
-    let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![Instruction::new_with_bytes(
-            MOCK_ROUTER_ID,
-            &[0u8], // TAG_INIT_DEX
-            vec![
-                AccountMeta::new(authority.pubkey(), true),
-                AccountMeta::new(dex_pool, false),
-                AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
-            ],
-        )],
-    )
-    .expect("Init Mock DEX");
-    let dex_usdc_vault = Keypair::new().pubkey();
-    let dex_t22_vault = Keypair::new().pubkey();
-    create_token_account(&mut svm, dex_usdc_vault, spl_id, usdc_mint, dex_pool, 0, false);
-    create_token_account(&mut svm, dex_t22_vault, t22_id, t22_mint, dex_pool, 200_000_000, true);
-    let usdc_vault_pda = pda::asset_vault_pda(&pid, epoch, usdc_asset).0;
-    let t22_vault_pda = pda::asset_vault_pda(&pid, epoch, t22_asset).0;
-    let nf_defi_expected = digest_to_bytes(&hash_nullifier(&alice.nk(), &u_rho, u_gp));
-    let (esc_auth, _) = pda::escrow_auth_pda(&pid, epoch, &nf_defi_expected);
-    let esc_src = Keypair::new().pubkey();
-    let esc_dst = Keypair::new().pubkey();
-    create_token_account(&mut svm, esc_src, spl_id, usdc_mint, esc_auth, 0, false);
-    create_token_account(&mut svm, esc_dst, t22_id, t22_mint, esc_auth, 0, true);
-    let swap_in = 30_000_000u64;
-    let swap_out_gross = 40_000_000u64;
-    let mut router_ix = vec![1u8]; // TAG_SWAP
-    router_ix.extend_from_slice(&swap_in.to_le_bytes());
-    router_ix.extend_from_slice(&swap_out_gross.to_le_bytes());
-    router_ix.push(6);
-    router_ix.push(6);
-    let router_accs = vec![
-        AccountMeta::new_readonly(esc_auth, false),
-        AccountMeta::new(esc_src, false),
-        AccountMeta::new(dex_usdc_vault, false),
-        AccountMeta::new_readonly(dex_pool, false),
-        AccountMeta::new(dex_t22_vault, false),
-        AccountMeta::new(esc_dst, false),
-        AccountMeta::new_readonly(usdc_mint, false),
-        AccountMeta::new(t22_mint, false),
-        AccountMeta::new_readonly(spl_id, false),
-        AccountMeta::new_readonly(t22_id, false),
-    ];
-    let norm_router = normalize_router_accounts_for_hash(&router_accs, &[], Some(&esc_auth));
-    let (rix_hash, raccs_hash) = hash_router_spec(&router_ix, &norm_router);
-    let rec_prep = alice.derive_defi_ephemeral([0x44; 12]).unwrap();
-    let rec_bundle = encode_defi_rec_bundle(&rec_prep);
-    let (dchg_rho, dchg_cm, dchg_vt, dchg_sb) = alice.seal_self_backup(20_000_000, usdc_asset, [32; 12]).unwrap();
-    let tkt_flags = audren_core::TKT_FLAG_HAS_CHG | audren_core::TKT_FLAG_HAS_SB55 | TKT_FLAG_REFUND_LEFTOVER;
-    let tkt_expiry = cur_slot + 300;
-    let ctx_tkt = compute_ticket_open_ctx(
-        &pid,
-        epoch,
-        SUITE_1IN_UNION,
-        tkt_flags,
-        norm_router.len() as u8,
-        u32::MAX,
-        swap_in,
-        0,
-        1_000_000,
-        tkt_expiry,
-        &usdc_vault_pda,
-        &t22_vault_pda,
-        &esc_src,
-        &esc_dst,
-        &rec_bundle,
-        None,
-        &MOCK_ROUTER_ID,
-        &rix_hash,
-        &raccs_hash,
-        Some((&dchg_vt, &dchg_sb)),
-        None,
-    );
-    let (pf_tkt, pub_tkt) = prove_audren_proof(
-        HostSha256,
-        &AudrenSpendWitness {
-            suite_id: SUITE_1IN_UNION,
-            domain_ctx: ctx_tkt.to_vec(),
-            forest_roots: forest.forest_roots(),
-            forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk(), alice.nk(), u_rho, 50_000_000, usdc_asset, u_gp),
-            in2: None,
-            chg_owner_pk: alice.owner_pk(),
-            chg_rho: dchg_rho,
-            chg_amount: 20_000_000,
-            has_chg: true,
-            bob_owner_pk: [Kb::ZERO; 8],
-            bob_rho: [Kb::ZERO; 8],
-            bob_amount: 0,
-            has_bob: false,
-            pub_total: swap_in,
-            pub_asset: usdc_asset,
-            rng_seed: [0x93; 32],
-            target_auth_cap: None,
-        },
-    )
-    .unwrap();
-    let nf_defi = digest_to_bytes(&pub_tkt.nf1);
-    assert_eq!(nf_defi, nf_defi_expected);
-    let wit_defi = imt.build_witness(&nf_defi).unwrap();
-    let (pbuf_tkt, tail_tkt) = upload_proof_chunks(&mut svm, &pid, &authority, 9003, &pf_tkt, 3_600, 2_800);
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_open_defi_escrow(&OpenDefiEscrowParams {
-            pid: &pid,
-            payer: &authority.pubkey(),
-            epoch,
-            suite_id: SUITE_1IN_UNION,
-            target_seq: u32::MAX,
-            use_checkpoint: false,
-            live_next_seq: forest.state.next_seq,
-            live_nf_count: 1,
-            nf1: nf_defi,
-            imt_wit1: &wit_defi,
-            cm_chg: Some(dchg_cm),
-            sb55: Some((dchg_vt, dchg_sb)),
-            swap_in_amount: swap_in,
-            relayer_fee: 0,
-            min_out: 1_000_000,
-            expiry_slot: tkt_expiry,
-            refund_leftover: true,
-            n_router: norm_router.len() as u8,
-            src_asset_id: usdc_asset,
-            src_mint: &usdc_mint,
-            src_tok_prog: &spl_id,
-            escrow_src_ata: &esc_src,
-            escrow_dst_ata: &esc_dst,
-            dst_asset_id: t22_asset,
-            router_prog: &MOCK_ROUTER_ID,
-            router_ix_hash: rix_hash,
-            router_accs_hash: raccs_hash,
-            rec_bundle,
-            fee_ata: None,
-            memo_page: Some(0),
-            proof_buf: Some((pbuf_tkt.as_ref().unwrap(), true)),
-            proof_inline: &tail_tkt,
-            bound_relayer: None,
-        })],
-    )
-    .expect("v1.0.0 OpenDefiEscrow");
-    let _gp_dchg = forest.append(dchg_cm);
-    imt.insert(HostSha256, &nf_defi).unwrap();
-
-    // Initialize a LIVE v1.0.0 SOL Spending Card to pay & reclaim AFTER upgrade
-    let card_reclaim_sol = Keypair::new().pubkey();
-    let mut v10_card = alice.derive_spending_card(0, ASSET_NATIVE_SOL, &[0u8; 32], card_reclaim_sol.as_array(), 100, 0);
-    let (ix_v10_card, v10_card_pda, _) = ix_init_spending_card(
-        &pid,
-        &authority.pubkey(),
-        ASSET_NATIVE_SOL,
-        true,
-        None,
-        None,
-        &v10_card.card_id,
-        &v10_card.root,
-        &v10_card.recovery_root,
-        &card_reclaim_sol,
-        100,
-    );
-    send_ixs(&mut svm, &authority, &[], vec![ix_v10_card]).expect("v1.0.0 InitSpendingCard");
-    svm.airdrop(&v10_card_pda, 500_000_000).unwrap();
-
-    // Pre-upgrade check: v1.0.0 has no authority history, so its PoolConfig fields MUST be zero (`auth_version == 0`)!
-    let pre_cfg = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
-    let (_, pre_hist) = ParsedPoolConfig::parse_with_history(&pre_cfg).expect("parse pre-upgrade PoolConfig");
-    if has_baseline && before_auth_history {
-        assert_eq!(pre_hist.auth_version, 0, "v1.0.0 PoolConfig must have auth_version == 0 before upgrade");
-        assert_eq!(pre_hist.auth_memo_count, 0);
-        assert_eq!(pre_hist.auth_ct_count, 0);
-    }
-
-    // -------------------------------------------------------------------------
-    // Phase 2: LIVE IN-PLACE UPGRADE TO CANDIDATE v1.1.0 ELF (no account reset!)
-    // -------------------------------------------------------------------------
-    svm.add_program_from_file(pid, &candidate_elf).expect("in-place upgrade to candidate v1.1.0 ELF");
-    cur_slot = warp_slots(&mut svm, &mut cur_slot, 5);
-
-    // 2a. Pre-upgrade ProofState (`0x13`) settles cleanly via `0x14 FinishResumableSpend` BEFORE catch-up!
-    let wit2a = imt.build_witness(&nf2a).unwrap();
-    let mut imt_tmp = imt.clone();
-    imt_tmp.insert(HostSha256, &nf2a).unwrap();
-    let wit2b = imt_tmp.build_witness(&nf2b).unwrap();
-    let cu_finish_post = send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_finish_resumable_spend(&FinishResumableSpendParams {
-            pid: &pid,
-            payer: &authority.pubkey(),
-            epoch,
-            suite_id: SUITE_2IN_UNION,
-            proof_state: &pstate_pda,
-            proof_buf: &pbuf_2in,
-            auto_close_proof: true,
-            live_next_seq: forest.state.next_seq,
-            live_nf_count: 2,
-            nf1: nf2a,
-            imt_wit1: &wit2a,
-            nf2: Some((nf2b, &wit2b)),
-            has_chg: true,
-            has_bob: false,
-            pub_amount: 0,
-            relayer_fee: 0,
-            asset_kind: ASSET_NATIVE_SOL,
-            asset_id: sol_asset,
-            mint: None,
-            token_prog: None,
-            recipient: None,
-            fee_dest: None,
-            sb55: Some((m_vt, m_sb)),
-            bob_ch55: None,
-            bob_xwing: None,
-            memo_page1: Some(0),
-            memo_page2: None,
-            ct_page: None,
-        })],
-    )
-    .expect("Post-upgrade 0x14 FinishResumableSpend of v1.0.0 ProofState");
-    let _gp_m = forest.append(m_cm);
-    imt.insert(HostSha256, &nf2a).unwrap();
-    imt.insert(HostSha256, &nf2b).unwrap();
-
-    // 2b. Pre-upgrade DefiTicket (`0x0D`) settles cleanly via `0x0E SettleDefiEscrow` BEFORE catch-up!
-    let cu_settle_post = send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_settle_defi_escrow(
-            &pid,
-            &authority.pubkey(),
-            epoch,
-            &nf_defi,
-            usdc_asset,
-            &usdc_mint,
-            false,
-            &spl_id,
-            &esc_src,
-            &esc_dst,
-            t22_asset,
-            &t22_mint,
-            true,
-            &t22_id,
-            forest.state.next_seq,
-            true,
-            0,
-            None,
-            Some((&MOCK_ROUTER_ID, &norm_router, &router_ix)),
-        )],
-    )
-    .expect("Post-upgrade 0x0E SettleDefiEscrow of v1.0.0 DefiTicket");
-    let out_net_t22 = swap_out_gross - (swap_out_gross * 250 / 10_000);
-    let out_net_vault = out_net_t22 - (out_net_t22 * 250 / 10_000);
-    let dst_cm = hash_note_u64(&rec_prep.ephem_pk, &rec_prep.dst_rho, out_net_vault, t22_asset);
-    let _gp_dst = forest.append(dst_cm);
-
-    // 2c. Pre-upgrade Card pays via `0x0F` cleanly post-upgrade!
-    let merchant = Keypair::new().pubkey();
-    let tap0_proof = v10_card
-        .sign_tap_persisted(
-            HostSha256,
-            v10_card_pda.as_array(),
-            0,
-            merchant.as_array(),
-            &[0u8; 32],
-            100_000_000,
-            0,
-            0,
-            cur_slot + 50,
-            [0x33; 16],
-            |_| Ok::<_, ()>(()),
-        )
-        .unwrap();
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_card_pay(&pid, &authority.pubkey(), &v10_card_pda, ASSET_NATIVE_SOL, None, None, false, None, &merchant, None, 0, 0, 100_000_000, 0, cur_slot + 50, &tap0_proof)],
-    )
-    .expect("Post-upgrade 0x0F CardPay on v1.0.0 card");
-    assert_eq!(svm.get_account(&merchant).unwrap().lamports, 100_000_000);
-
-    // -------------------------------------------------------------------------
-    // Phase 3: Item 4 Permissionless Rolling-History Catch-Up, Verification & Tamper Proof
-    // -------------------------------------------------------------------------
-    // Gap rejection: uninitialized page 1 fails with 7102 (ERR_BAD_OWNER), and pre-initialized page 1
-    // while active_memo_page/active_ct_page == 0 fails with 7122 (`ERR_BAD_MEMO_PAGE`).
-    assert_custom_err(
-        send_ixs(&mut svm, &third_party, &[], vec![ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 1)]),
-        7102,
-        "Catch-up uninitialized page 1 rejected with 7102",
-    );
-    send_ixs(
-        &mut svm,
-        &third_party,
-        &[],
-        vec![
-            ix_init_compact_memo_page(&pid, &third_party.pubkey(), epoch, 1),
-            ix_init_ciphertext_page(&pid, &third_party.pubkey(), epoch, 1),
-        ],
-    )
-    .expect("Pre-init page 1 (active + 1)");
-    svm.expire_blockhash();
-    assert_custom_err(
-        send_ixs(&mut svm, &third_party, &[], vec![ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 1)]),
-        7142,
-        "Catch-up page_id > active_memo_page rejected with 7142",
-    );
-    assert_custom_err(
-        send_ixs(&mut svm, &third_party, &[], vec![ix_catch_up_ciphertext_page(&pid, &third_party.pubkey(), epoch, 1)]),
-        7142,
-        "Catch-up page_id > active_ct_page rejected with 7142",
-    );
-
-    // Permissionless catch-up from unprivileged `third_party` catches up ALL pre-upgrade + transitional records!
-    let cu_catchup_memo = send_ixs(
-        &mut svm,
-        &third_party,
-        &[],
-        vec![ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 0)],
-    )
-    .expect("Permissionless 0x08 memo catch-up");
-    let cu_catchup_ct = send_ixs(
-        &mut svm,
-        &third_party,
-        &[],
-        vec![ix_catch_up_ciphertext_page(&pid, &third_party.pubkey(), epoch, 0)],
-    )
-    .expect("Permissionless 0x07 ct catch-up");
-
-    // Idempotent replay succeeds with no head mutation
-    let cfg_after_catchup = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
-    svm.expire_blockhash();
-    send_ixs(
-        &mut svm,
-        &third_party,
-        &[],
-        vec![
-            ix_catch_up_compact_memo_page(&pid, &third_party.pubkey(), epoch, 0),
-            ix_catch_up_ciphertext_page(&pid, &third_party.pubkey(), epoch, 0),
-        ],
-    )
-    .expect("Idempotent catch-up replay");
-    assert_eq!(svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data, cfg_after_catchup);
-
-    // Independently recompute rolling SHA-256 heads from raw pages and assert exact match!
-    let mp0 = svm.get_account(&pda::memo_page_pda(&pid, epoch, 0).0).unwrap().data;
-    let cp0 = svm.get_account(&pda::ct_page_pda(&pid, epoch, 0).0).unwrap().data;
-    let (_, hist) = ParsedPoolConfig::parse_with_history(&cfg_after_catchup).expect("parse post-catchup PoolConfig");
-    assert_eq!(hist.auth_version, POOL_CFG_AUTH_VERSION_V1);
-    let memo_count = u16::from_le_bytes(mp0[16..18].try_into().unwrap()) as u32;
-    let ct_count = u16::from_le_bytes(cp0[18..20].try_into().unwrap()) as u32;
-    assert_eq!(hist.auth_memo_count, memo_count);
-    assert_eq!(hist.auth_ct_count, ct_count);
-    let mut exp_memo_head = [0u8; 32];
-    for i in 0..memo_count {
-        let off = COMPACT_MEMO_HDR + (i as usize) * COMPACT_MEMO_ENTRY;
-        exp_memo_head = compute_history_chain_step(DOM_MEMO_CHAIN, pid.as_array(), epoch, i, &exp_memo_head, &mp0[off..off + COMPACT_MEMO_ENTRY]);
-    }
-    assert_eq!(hist.memo_chain_head, exp_memo_head, "on-chain memo_chain_head matches independent SHA-256 chain");
-    let mut exp_ct_head = [0u8; 32];
-    for i in 0..ct_count {
-        let off = CT_PAGE_HDR + (i as usize) * CT_REC_TOTAL;
-        exp_ct_head = compute_history_chain_step(DOM_MAIL_CHAIN, pid.as_array(), epoch, i, &exp_ct_head, &cp0[off..off + CT_REC_TOTAL]);
-    }
-    assert_eq!(hist.ct_chain_head, exp_ct_head, "on-chain ct_chain_head matches independent SHA-256 chain");
-
-    // Verify new post-catchup deposit atomically advances memo_chain_head in-line without needing catch-up!
-    let (post_rho, post_cm, post_vt, post_sb) = alice.seal_self_backup(100_000_000, sol_asset, [33; 12]).unwrap();
-    send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![ix_deposit_masp(
-            &pid,
-            &authority.pubkey(),
-            epoch,
-            ASSET_NATIVE_SOL,
-            None,
-            None,
-            None,
-            100_000_000,
-            &alice.owner_pk(),
-            &post_rho,
-            forest.state.next_seq >> 8,
-            Some((post_vt, post_sb, 0)),
-            None,
-            None,
-        )],
-    )
-    .expect("Post-catchup SOL deposit advances memo_chain_head atomically");
-    let _ = forest.append(post_cm);
-
-    let pool_now = svm.get_account(&pda::masp_pool_pda(&pid, epoch).0).unwrap().data;
-    let cfg_now = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
-    let lp0_now = svm.get_account(&pda::leaf_page_pda(&pid, epoch, 0).0).unwrap().data;
-    let mp0_now = svm.get_account(&pda::memo_page_pda(&pid, epoch, 0).0).unwrap().data;
-    let cp0_now = svm.get_account(&pda::ct_page_pda(&pid, epoch, 0).0).unwrap().data;
-    let hist_now = ParsedPoolConfigHistory::parse(&cfg_now).unwrap();
-    assert_eq!(hist_now.auth_memo_count, memo_count + 1, "post-catchup append atomically advanced auth_memo_count");
-
-    let ledger = AudrenLedgerState::from_gma_verified_for_program(
-        pid.as_array(),
-        epoch,
-        &pool_now,
-        &cfg_now,
-        &[lp0_now.as_slice()],
-        &[Some(mp0_now.as_slice())],
-        &[Some(cp0_now.as_slice())],
-        SnapshotFloors::default(),
-    )
-    .expect("Authenticated rolling-chain gMA sync passes");
-    let (rec_alice, _) = alice.recover_all_from_gma(&ledger, None, 16);
-    let (rec_bob, _) = bob.recover_all_from_gma(&ledger, None, 16);
-    assert!(rec_alice.len() >= 6, "Alice recovered all pre- and post-upgrade notes");
-    assert_eq!(rec_bob.len(), 1, "Bob recovered X-Wing stealth mail across upgrade");
-
-    // 1-bit tamper on memo payload MUST be rejected with InconsistentSnapshot!
-    let mut bad_mp = mp0_now.clone();
-    bad_mp[COMPACT_MEMO_HDR + 12] ^= 0x01;
-    let err_mp = AudrenLedgerState::from_gma_verified_for_program(
-        pid.as_array(),
-        epoch,
-        &pool_now,
-        &cfg_now,
-        &[lp0_now.as_slice()],
-        &[Some(bad_mp.as_slice())],
-        &[Some(cp0_now.as_slice())],
-        SnapshotFloors::default(),
-    )
-    .err()
-    .expect("1-bit memo tamper MUST fail closed");
-    assert!(matches!(err_mp, LedgerError::InconsistentSnapshot(_)));
-
-    // 1-bit tamper on mail payload MUST be rejected with InconsistentSnapshot!
-    let mut bad_cp = cp0_now.clone();
-    bad_cp[CT_PAGE_HDR + 20] ^= 0x01;
-    let err_cp = AudrenLedgerState::from_gma_verified_for_program(
-        pid.as_array(),
-        epoch,
-        &pool_now,
-        &cfg_now,
-        &[lp0_now.as_slice()],
-        &[Some(mp0_now.as_slice())],
-        &[Some(bad_cp.as_slice())],
-        SnapshotFloors::default(),
-    )
-    .err()
-    .expect("1-bit mail tamper MUST fail closed");
-    assert!(matches!(err_cp, LedgerError::InconsistentSnapshot(_)));
-
-    // Measure worst-case full 128-entry CompactMemoPage catch-up CU + multi-page rollover gap rejection!
-    let cu_full_128_catchup = {
-        let mut s2 = LiteSVM::new();
-        s2.add_program_from_file(pid, &candidate_elf).unwrap();
-        let p2 = Keypair::new();
-        s2.airdrop(&p2.pubkey(), 20_000_000_000).unwrap();
-        setup_program_data(&mut s2, &pid, &p2.pubkey());
-        send_ixs(
-            &mut s2,
-            &p2,
-            &[],
-            vec![
-                ix_init_masp_epoch(&pid, &p2.pubkey(), 0, 100, 20, &p2.pubkey()),
-                ix_init_compact_memo_page(&pid, &p2.pubkey(), 0, 0),
-                ix_init_compact_memo_page(&pid, &p2.pubkey(), 0, 1),
-            ],
-        )
-        .unwrap();
-        // Inject 128 valid memo entries on page 0 + 1 entry on page 1 with active_memo_page=1 and auth_version=0
-        let cfg_pda = pda::pool_config_pda(&pid, 0).0;
-        let mp0_pda = pda::memo_page_pda(&pid, 0, 0).0;
-        let mp1_pda = pda::memo_page_pda(&pid, 0, 1).0;
-        let mut cfg_acc = s2.get_account(&cfg_pda).unwrap();
-        cfg_acc.data[160..164].copy_from_slice(&1u32.to_le_bytes()); // active_memo_page = 1
-        cfg_acc.data[176..256].fill(0); // auth_version = 0 (legacy v1.0.0 state)
-        s2.set_account(cfg_pda, cfg_acc).unwrap();
-        let mut mp0_acc = s2.get_account(&mp0_pda).unwrap();
-        mp0_acc.data[16..18].copy_from_slice(&(COMPACT_MEMO_CAP as u16).to_le_bytes());
-        for i in 0..COMPACT_MEMO_CAP {
-            let off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-            mp0_acc.data[off] = 0;
-            mp0_acc.data[off + 1..off + 5].copy_from_slice(&(i as u32).to_le_bytes());
-            mp0_acc.data[off + 5] = 0;
-            mp0_acc.data[off + 6..off + 9].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
-            mp0_acc.data[off + 9..off + 64].fill((i & 0xFF) as u8);
-        }
-        s2.set_account(mp0_pda, mp0_acc).unwrap();
-        let mut mp1_acc = s2.get_account(&mp1_pda).unwrap();
-        mp1_acc.data[16..18].copy_from_slice(&1u16.to_le_bytes());
-        mp1_acc.data[COMPACT_MEMO_HDR + 1..COMPACT_MEMO_HDR + 5].copy_from_slice(&128u32.to_le_bytes());
-        s2.set_account(mp1_pda, mp1_acc).unwrap();
-
-        // Catching up page 1 BEFORE page 0 MUST fail with 7142 (gap check)!
-        assert_custom_err(
-            send_ixs(&mut s2, &p2, &[], vec![ix_catch_up_compact_memo_page(&pid, &p2.pubkey(), 0, 1)]),
-            7142,
-            "Out-of-order page 1 catch-up before page 0 rejected with 7142",
-        );
-        // Full 128-entry page 0 catch-up MUST succeed well below 60,000 CU!
-        let cu_p0 = send_ixs(&mut s2, &p2, &[], vec![ix_catch_up_compact_memo_page(&pid, &p2.pubkey(), 0, 0)])
-            .expect("Full 128-entry page 0 catch-up");
-        assert!(cu_p0 < 60_000, "Full 128-entry catch-up CU ({cu_p0}) must stay under 60,000 CU");
-        // Now page 1 catch-up succeeds and reaches auth_memo_count == 129!
-        s2.expire_blockhash();
-        send_ixs(&mut s2, &p2, &[], vec![ix_catch_up_compact_memo_page(&pid, &p2.pubkey(), 0, 1)])
-            .expect("Page 1 catch-up after page 0");
-        let cfg_done = s2.get_account(&cfg_pda).unwrap().data;
-        assert_eq!(ParsedPoolConfigHistory::parse(&cfg_done).unwrap().auth_memo_count, 129);
-        cu_p0
-    };
-
-    // -------------------------------------------------------------------------
-    // Phase 4: Item 5 `0x06 RegisterStealthDir` FIPS 203 Boundaries & 25k CU Compat
-    // -------------------------------------------------------------------------
-    let reg_user = Keypair::new();
-    svm.airdrop(&reg_user.pubkey(), 5_000_000_000).unwrap();
-    let valid_pk = bob_pub.xwing_pk;
-    assert!(try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &valid_pk).is_ok());
-
-    // Zero X-Wing PK -> 7110 (`ERR_BAD_NOTE`)
-    assert_custom_err(
-        send_ixs(&mut svm, &reg_user, &[], vec![ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &[0u8; XWING_PK_LEN])]),
-        7110,
-        "0x06 all-zero xwing_pk rejected with 7110",
-    );
-    // Coefficient 3329 at even index 0, odd index 1, last index 767, and 4095 -> 7110 (`ERR_BAD_NOTE`)
-    for (label, idx, val) in [
-        ("coeff[0]=3329", 0usize, 3329u16),
-        ("coeff[1]=3329", 1usize, 3329u16),
-        ("coeff[767]=3329", 767usize, 3329u16),
-        ("coeff[384]=4095", 384usize, 4095u16),
-    ] {
-        let mut bad = valid_pk;
-        let pair = idx / 2;
-        let b = pair * 3;
-        if idx % 2 == 0 {
-            bad[b] = (val & 0xFF) as u8;
-            bad[b + 1] = (bad[b + 1] & 0xF0) | ((val >> 8) as u8 & 0x0F);
-        } else {
-            bad[b + 1] = (bad[b + 1] & 0x0F) | (((val & 0x0F) as u8) << 4);
-            bad[b + 2] = (val >> 4) as u8;
-        }
-        assert!(try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &bad).is_err());
-        assert_custom_err(
-            send_ixs(&mut svm, &reg_user, &[], vec![ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &bad)]),
-            7110,
-            label,
-        );
-    }
-    // Non-canonical owner_pk limb >= KB_P -> 8102
-    let mut bad_owner_pk = bob_pub.owner_pk;
-    bad_owner_pk[0] = Kb(KB_P);
-    assert_custom_err(
-        send_ixs(&mut svm, &reg_user, &[], vec![ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bad_owner_pk, &valid_pk)]),
-        8102,
-        "0x06 non-canonical owner_pk rejected with 8102",
-    );
-
-    // Valid 0x06 create MUST fit inside legacy 25,000 CU limit!
-    let ix_reg_valid = try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &bob_pub.owner_pk, &valid_pk).unwrap();
-    let tx_25k = Transaction::new(
-        &[&reg_user],
-        Message::new(&[cb_set_cu(25_000), ix_reg_valid], Some(&reg_user.pubkey())),
-        svm.latest_blockhash(),
-    );
-    let cu_06_create = svm.send_transaction(tx_25k).expect("0x06 create fits within 25,000 CU").compute_units_consumed;
-    // Rotate existing StealthDir
-    let cu_06_rotate = send_ixs(
-        &mut svm,
-        &reg_user,
-        &[],
-        vec![try_ix_register_stealth_dir(&pid, &reg_user.pubkey(), &alice_pub.owner_pk, &alice_pub.xwing_pk).unwrap()],
-    )
-    .expect("0x06 rotate succeeds");
-    // Prefunded StealthDir PDA (lamports pre-sent before first 0x06)
-    let prefund_user = Keypair::new();
-    svm.airdrop(&prefund_user.pubkey(), 5_000_000_000).unwrap();
-    let (prefund_sdir, _) = pda::stealth_dir_pda(&pid, &prefund_user.pubkey());
-    svm.airdrop(&prefund_sdir, 1_000_000).unwrap();
-    let cu_06_prefund = send_ixs(
-        &mut svm,
-        &prefund_user,
-        &[],
-        vec![try_ix_register_stealth_dir(&pid, &prefund_user.pubkey(), &bob_pub.owner_pk, &valid_pk).unwrap()],
-    )
-    .expect("0x06 prefunded PDA succeeds");
-
-    // -------------------------------------------------------------------------
-    // Phase 5: Item 3 Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL, SPL, T22) + Rollback
-    // -------------------------------------------------------------------------
-    // 5a. SOL atomic reclaim + reinit
-    let sol_c1 = alice.derive_spending_card(1, ASSET_NATIVE_SOL, &[0u8; 32], card_reclaim_sol.as_array(), 100, 0);
-    let reclaim_sig_v10 = v10_card.sign_reclaim(HostSha256, v10_card_pda.as_array(), card_reclaim_sol.as_array()).unwrap();
-    let (ix_sol_c1, sol_c1_pda, _) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_NATIVE_SOL, true, None, None,
-        &sol_c1.card_id, &sol_c1.root, &sol_c1.recovery_root, &card_reclaim_sol, 100,
-    );
-    let cu_atomic_sol = send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![
-            ix_card_reclaim(&pid, &authority.pubkey(), &v10_card_pda, ASSET_NATIVE_SOL, None, None, false, None, &card_reclaim_sol, Some(&reclaim_sig_v10)),
-            ix_sol_c1,
-        ],
-    )
-    .expect("Atomic SOL 0x11 + 0x0C succeeds");
-    assert_eq!(&svm.get_account(&v10_card_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
-    assert!(ParsedCardState::parse(&svm.get_account(&sol_c1_pda).unwrap().data).is_ok());
-
-    // 5b. SPL atomic reclaim + reinit
-    let spl_dest = Keypair::new().pubkey();
-    create_token_account(&mut svm, spl_dest, spl_id, usdc_mint, authority.pubkey(), 0, false);
-    let spl_c0 = alice.derive_spending_card(0, ASSET_SPL_TOKEN, usdc_mint.as_array(), spl_dest.as_array(), 100, 0);
-    let spl_c1 = alice.derive_spending_card(1, ASSET_SPL_TOKEN, usdc_mint.as_array(), spl_dest.as_array(), 100, 0);
-    let (ix_spl_c0, spl_c0_pda, spl_c0_ata) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
-        &spl_c0.card_id, &spl_c0.root, &spl_c0.recovery_root, &spl_dest, 100,
-    );
-    send_ixs(&mut svm, &authority, &[], vec![ix_spl_c0]).unwrap();
-    let mut spl_ata_acc = svm.get_account(&spl_c0_ata).unwrap();
-    spl_ata_acc.data[64..72].copy_from_slice(&5_000_000u64.to_le_bytes());
-    svm.set_account(spl_c0_ata, spl_ata_acc).unwrap();
-    let spl_reclaim_sig = spl_c0.sign_reclaim(HostSha256, spl_c0_pda.as_array(), spl_dest.as_array()).unwrap();
-    let (ix_spl_c1, spl_c1_pda, _) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
-        &spl_c1.card_id, &spl_c1.root, &spl_c1.recovery_root, &spl_dest, 100,
-    );
-    let cu_atomic_spl = send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![
-            ix_card_reclaim(&pid, &authority.pubkey(), &spl_c0_pda, ASSET_SPL_TOKEN, Some(&spl_c0_ata), Some(&usdc_mint), false, Some(&spl_id), &spl_dest, Some(&spl_reclaim_sig)),
-            ix_spl_c1,
-        ],
-    )
-    .expect("Atomic SPL 0x11 + 0x0C succeeds");
-    assert_eq!(&svm.get_account(&spl_c0_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
-    assert_eq!(read_token_amount(&svm, &spl_dest), 5_000_000);
-    assert!(ParsedCardState::parse(&svm.get_account(&spl_c1_pda).unwrap().data).is_ok());
-
-    // 5c. T22 (TransferFee) atomic reclaim + reinit
-    let t22_dest = Keypair::new().pubkey();
-    create_token_account(&mut svm, t22_dest, t22_id, t22_mint, authority.pubkey(), 0, true);
-    let t22_c0 = alice.derive_spending_card(0, ASSET_TOKEN_2022, t22_mint.as_array(), t22_dest.as_array(), 100, 0);
-    let t22_c1 = alice.derive_spending_card(1, ASSET_TOKEN_2022, t22_mint.as_array(), t22_dest.as_array(), 100, 0);
-    let (ix_t22_c0, t22_c0_pda, t22_c0_ata) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_TOKEN_2022, true, Some(&t22_mint), Some(&t22_id),
-        &t22_c0.card_id, &t22_c0.root, &t22_c0.recovery_root, &t22_dest, 100,
-    );
-    send_ixs(&mut svm, &authority, &[], vec![ix_t22_c0]).unwrap();
-    let mut t22_ata_acc = svm.get_account(&t22_c0_ata).unwrap();
-    t22_ata_acc.data[64..72].copy_from_slice(&4_000_000u64.to_le_bytes());
-    svm.set_account(t22_c0_ata, t22_ata_acc).unwrap();
-    let t22_reclaim_sig = t22_c0.sign_reclaim(HostSha256, t22_c0_pda.as_array(), t22_dest.as_array()).unwrap();
-    let (ix_t22_c1, t22_c1_pda, _) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_TOKEN_2022, true, Some(&t22_mint), Some(&t22_id),
-        &t22_c1.card_id, &t22_c1.root, &t22_c1.recovery_root, &t22_dest, 100,
-    );
-    let cu_atomic_t22 = send_ixs(
-        &mut svm,
-        &authority,
-        &[],
-        vec![
-            ix_card_reclaim(&pid, &authority.pubkey(), &t22_c0_pda, ASSET_TOKEN_2022, Some(&t22_c0_ata), Some(&t22_mint), true, Some(&t22_id), &t22_dest, Some(&t22_reclaim_sig)),
-            ix_t22_c1,
-        ],
-    )
-    .expect("Atomic T22 0x11 + 0x0C succeeds");
-    assert_eq!(&svm.get_account(&t22_c0_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
-    assert_eq!(read_token_amount(&svm, &t22_dest), 3_900_000); // 4M minus 2.5% transfer fee
-    assert!(ParsedCardState::parse(&svm.get_account(&t22_c1_pda).unwrap().data).is_ok());
-
-    // 5d. Negative rollback check: valid 0x11 + failing 0x0C MUST revert atomically leaving card LIVE!
-    let rollback_sig = sol_c1.sign_reclaim(HostSha256, sol_c1_pda.as_array(), card_reclaim_sol.as_array()).unwrap();
-    let (bad_init, _, _) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_NATIVE_SOL, true, None, None,
-        &[0u8; 32], &sol_c1.root, &sol_c1.recovery_root, &card_reclaim_sol, 100,
-    );
-    assert_custom_err(
-        send_ixs(
-            &mut svm,
-            &authority,
-            &[],
-            vec![
-                ix_card_reclaim(&pid, &authority.pubkey(), &sol_c1_pda, ASSET_NATIVE_SOL, None, None, false, None, &card_reclaim_sol, Some(&rollback_sig)),
-                bad_init,
-            ],
-        ),
-        7110,
-        "Failing second ix rolls back 0x11 CardReclaim atomically",
-    );
-    assert!(
-        ParsedCardState::parse(&svm.get_account(&sol_c1_pda).unwrap().data).is_ok(),
-        "Card PDA must remain live and un-tombstoned after atomic rollback"
-    );
-
-    println!(
-        "[T19] Upgrade continuity ({baseline_var} set: {has_baseline}): 0x14={cu_finish_post} CU, 0x0E={cu_settle_post} CU | catch-up: memo={cu_catchup_memo} CU, ct={cu_catchup_ct} CU, full-128={cu_full_128_catchup} CU | 0x06: create={cu_06_create} CU, rotate={cu_06_rotate} CU, prefund={cu_06_prefund} CU | atomic 0x11+0x0C: SOL={cu_atomic_sol} CU, SPL={cu_atomic_spl} CU, T22={cu_atomic_t22} CU PASS!"
-    );
-}
-
-/// T20: Audren `v1.2.0` — `0x03 DepositMasp` (`DEP_FLAG_HAS_DEFI_DST = 0x04`) & `0x12 CardSwap`
+/// T20: `0x03 DepositMasp` (`DEP_FLAG_HAS_DEFI_DST = 0x04`) & `0x12 CardSwap`
 /// (`CARD_FLAG_RE_SHIELD = 0x04`): SOL + Token-2022 2.5% Transfer-Fee exact post-fee `MEMO_FLAG_DEFI_DST = 2`,
 /// watch-only FVK + cold-seed gMA recovery + real `0x04 SpendMasp` of re-shielded notes, atomic close+tombstone,
 /// and adversarial tamper / wrong-vault / firewall / pause / attester rejection.
 #[test]
-fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
+fn litesvm_deposit_defi_dst_and_card_swap_reshield() {
     let candidate_elf = resolve_verified_audren_elf();
     let mut svm = LiteSVM::new();
     let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
     let deploy = workspace_root().join("target/deploy");
-    svm.add_program_from_file(pid, &candidate_elf).expect("load candidate v1.2.0 ELF");
+    svm.add_program_from_file(pid, &candidate_elf).expect("load the program");
     svm.add_program_from_file(MOCK_ROUTER_ID, deploy.join("audren_mock_router.so")).expect("load mock router");
 
     let cur_slot = 800u64;
@@ -5355,7 +4332,7 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &authority,
         &[],
         vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 20, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 20, &guardian.pubkey(), &CLUSTER),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_ciphertext_page(&pid, &authority.pubkey(), epoch, 0),
@@ -5363,12 +4340,12 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
     )
     .expect("Init epoch 0 + pages");
 
-    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let sol_asset = native_sol_asset_id();
     let usdc_mint = Keypair::new().pubkey();
     let t22_mint = Keypair::new().pubkey();
     let attested_mint = Keypair::new().pubkey();
-    let t22_asset = derive_asset_id(t22_mint.as_array());
-    let attested_asset = derive_asset_id(attested_mint.as_array());
+    let t22_asset = token(&t22_mint, 6).id();
+    let attested_asset = token(&attested_mint, 6).id();
     create_spl_mint(&mut svm, usdc_mint, 6, Some(authority.pubkey()));
     create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% TransferFee
     create_spl_mint(&mut svm, attested_mint, 6, Some(authority.pubkey()));
@@ -5385,10 +4362,10 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &authority,
         &[],
         vec![
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0, 0, None),
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), false, true, 1, 0, 0, 0, 0, None),
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None),
-            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), false, true, 1, 0, 0, 0, 0, Some(&attester.pubkey())),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, false, true, 1, 0, 0, 0, 0, None).unwrap(),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&usdc_mint, 6), Some(&spl_id), false, true, 1, 0, 0, 0, 0, None).unwrap(),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&t22_mint, 6), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None).unwrap(),
+            ix_register_asset_vault(&pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id), false, true, 1, 0, 0, 0, 0, Some(&attester.pubkey())).unwrap(),
         ],
     )
     .expect("Register SOL, USDC, T22, and Attested vaults");
@@ -5403,10 +4380,10 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &authority,
         &[],
         vec![ix_deposit_masp_defi_dst(
-            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
             1_234_567_890, &b_sol.ephem_pk, &b_sol.dst_rho, 0,
             b_sol.defi_nonce, b_sol.view_tag_dst, b_sol.mask_dst, 0, None, None,
-        )],
+        ).unwrap()],
     )
     .expect("0x03 DepositMasp SOL + DEP_FLAG_HAS_DEFI_DST");
 
@@ -5416,42 +4393,42 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &authority,
         &[],
         vec![ix_deposit_masp_defi_dst(
-            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id),
+            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, token(&t22_mint, 6), Some(&t22_id),
             Some(&auth_t22), 20_000_000, &b_t22.ephem_pk, &b_t22.dst_rho, 0,
             b_t22.defi_nonce, b_t22.view_tag_dst, b_t22.mask_dst, 0, None, None,
-        )],
+        ).unwrap()],
     )
     .expect("0x03 DepositMasp T22 (2.5% fee) + DEP_FLAG_HAS_DEFI_DST");
 
     // 1b. Negative checks on `0x03 DEP_FLAG_HAS_DEFI_DST`:
     //   - combining bit 0 (SB55) + bit 2 (DEFI_DST) -> 7101
     let mut bad_combo = ix_deposit_masp_defi_dst(
-        &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+        &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
         10_000, &b_sol.ephem_pk, &b_sol.dst_rho, 0,
         b_sol.defi_nonce, b_sol.view_tag_dst, b_sol.mask_dst, 0, None, None,
-    );
+    ).unwrap();
     bad_combo.data[1] = DEP_FLAG_HAS_SB55 | DEP_FLAG_HAS_DEFI_DST;
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![bad_combo]), 7101, "0x03 SB55|DEFI_DST rejected");
 
     //   - read-only PoolConfig -> 7101
     let mut bad_ro_cfg = ix_deposit_masp_defi_dst(
-        &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+        &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, None,
         10_000, &b_sol.ephem_pk, &b_sol.dst_rho, 0,
         b_sol.defi_nonce, b_sol.view_tag_dst, b_sol.mask_dst, 0, None, None,
-    );
+    ).unwrap();
     bad_ro_cfg.accounts[3].is_writable = false;
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![bad_ro_cfg]), 7101, "0x03 DEFI_DST readonly PoolConfig rejected");
 
-    //   - attested vault missing attester signer -> 7148, with valid attester -> succeeds!
+    //   - attested vault missing attester signer -> 7148, with valid attester -> succeeds
     let b_att = alice.derive_defi_ephemeral([0xA3u8; 12]).unwrap();
     assert_custom_err(
         send_ixs(
             &mut svm, &authority, &[],
             vec![ix_deposit_masp_defi_dst(
-                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id),
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id),
                 Some(&auth_attested), 5_000_000, &b_att.ephem_pk, &b_att.dst_rho, 0,
                 b_att.defi_nonce, b_att.view_tag_dst, b_att.mask_dst, 0, None, None,
-            )],
+            ).unwrap()],
         ),
         7148,
         "0x03 DEFI_DST missing deposit_attester rejected",
@@ -5459,14 +4436,14 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
     send_ixs(
         &mut svm, &authority, &[&attester],
         vec![ix_deposit_masp_defi_dst(
-            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id),
+            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, token(&attested_mint, 6), Some(&spl_id),
             Some(&auth_attested), 5_000_000, &b_att.ephem_pk, &b_att.dst_rho, 0,
             b_att.defi_nonce, b_att.view_tag_dst, b_att.mask_dst, 0, None, Some(&attester.pubkey()),
-        )],
+        ).unwrap()],
     )
     .expect("0x03 DEFI_DST with deposit_attester succeeds");
 
-    // 2. `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (USDC Card -> Mock Router -> Shielded T22 MASP Vault in 1 TX!)
+    // 2. `0x12 CardSwap` with `CARD_FLAG_RE_SHIELD = 0x04` (USDC Card -> Mock Router -> Shielded T22 MASP Vault in 1 TX)
     let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
     send_ixs(
         &mut svm,
@@ -5495,11 +4472,10 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
     create_token_account(&mut svm, reclaim_usdc, spl_id, usdc_mint, authority.pubkey(), 0, false);
     create_token_account(&mut svm, other_t22, t22_id, t22_mint, authority.pubkey(), 0, true);
 
-    let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc.as_array(), 200, 0);
+    let mut card = test_card(&alice, 0, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc.as_array(), 200, 0);
     let (ix_card_init, card_pda, card_ata) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
-        &card.card_id, &card.root, &card.recovery_root, &reclaim_usdc, 200,
-    );
+        &authority.pubkey(), 0, &card.public(), true, Some(&spl_id),
+    ).unwrap();
     send_ixs(&mut svm, &authority, &[], vec![ix_card_init]).expect("Init USDC card");
     let mut ca = svm.get_account(&card_ata).unwrap();
     ca.data[64..72].copy_from_slice(&40_000_000u64.to_le_bytes());
@@ -5542,93 +4518,94 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &b_cswap.mask_dst,
     );
     let pf_reshield = card
-        .sign_swap_persisted(
-            HostSha256, card_pda.as_array(), 0, &sig_dst, MOCK_ROUTER_ID.as_array(),
-            &[0u8; 32], 15_000_000, 13_650_000, CARD_FLAG_RE_SHIELD, cur_slot + 100,
-            &cs_ix_h, &cs_acc_h, [0x44; 16], |_| Ok::<_, ()>(()),
+        .sign_swap(
+            &CardSwap {
+                leaf_idx: 0, expiry_slot: cur_slot + 100, dst_ata: &sig_dst, router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0u8; 32],
+                max_in: 15_000_000, min_out: 13_650_000, flags: CARD_FLAG_RE_SHIELD, router_ix_hash: &cs_ix_h, router_accs_hash: &cs_acc_h,
+            }, |_| Ok::<_, ()>(()),
         )
         .unwrap();
 
     // 2a. Negative adversarial checks BEFORE valid execution:
-    //   - Tampered `owner_pk` (relayer note theft attempt) -> rejected `8601`!
+    //   - Tampered `owner_pk` (relayer note theft attempt) -> rejected `8601`
     let mut tampered_owner = ix_card_swap_reshield(&CardSwapReshieldParams {
         pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
         src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
         router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
         max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
         proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
         owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
         view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
         memo_page_id: 0, deposit_attester: None,
-    });
+    }).unwrap();
     let owner_off = 926 + cswap_router_ix.len() + 5;
     tampered_owner.data[owner_off] ^= 0x01;
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![tampered_owner]), 8601, "CardSwap re-shield tampered owner_pk rejected");
 
-    //   - Tampered `defi_nonce` -> rejected `8601`!
+    //   - Tampered `defi_nonce` -> rejected `8601`
     let mut tampered_nonce = ix_card_swap_reshield(&CardSwapReshieldParams {
         pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
         src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
         router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
         max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
         proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
         owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
         view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
         memo_page_id: 0, deposit_attester: None,
-    });
+    }).unwrap();
     let nonce_off = 926 + cswap_router_ix.len() + 69;
     tampered_nonce.data[nonce_off] ^= 0x01;
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![tampered_nonce]), 8601, "CardSwap re-shield tampered defi_nonce rejected");
 
-    //   - Wrong `dst_ata` (not canonical `dst_vault_ata`) -> rejected `7119`!
+    //   - Wrong `dst_ata` (not canonical `dst_vault_ata`) -> rejected `7119`
     let mut bad_dst_ata = ix_card_swap_reshield(&CardSwapReshieldParams {
         pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
         src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
         router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
         max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
         proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
         owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
         view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
         memo_page_id: 0, deposit_attester: None,
-    });
+    }).unwrap();
     bad_dst_ata.accounts[3] = AccountMeta::new(other_t22, false);
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![bad_dst_ata]), 7119, "CardSwap re-shield wrong dst_ata rejected");
 
-    //   - Extra trailing account when deposit_attester == 0 -> rejected `7101`!
+    //   - Extra trailing account when deposit_attester == 0 -> rejected `7101`
     let mut extra_tail = ix_card_swap_reshield(&CardSwapReshieldParams {
         pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
         src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
         router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
         max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
         proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
         owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
         view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
         memo_page_id: 0, deposit_attester: None,
-    });
+    }).unwrap();
     extra_tail.accounts.push(AccountMeta::new_readonly(other_t22, false));
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![extra_tail]), 7101, "CardSwap re-shield extra tail account rejected");
 
-    //   - Firewall: smuggling `masp_pool` into `router_accs` -> rejected `7125`!
+    //   - Firewall: smuggling `masp_pool` into `router_accs` -> rejected `7125`
     let mut fw_accs = cswap_router_accs.clone();
     fw_accs.push(AccountMeta::new_readonly(masp_pool_pda, false));
     let fw_ix = ix_card_swap_reshield(&CardSwapReshieldParams {
         pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
         src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-        dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+        dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
         router_accs: &fw_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
         max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
         proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
         owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
         view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
         memo_page_id: 0, deposit_attester: None,
-    });
+    }).unwrap();
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![fw_ix]), 7125, "CardSwap re-shield masp_pool in router_accs rejected");
 
-    //   - Attested dst vault missing attester signer -> rejected `7148`!
+    //   - Attested dst vault missing attester signer -> rejected `7148`
     let att_router_accs = vec![
         AccountMeta::new_readonly(card_pda, false),
         AccountMeta::new(card_ata, false),
@@ -5644,38 +4621,38 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
     let missing_att = ix_card_swap_reshield(&CardSwapReshieldParams {
         pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
         src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-        dst_mint: &attested_mint, dst_tok_prog: &spl_id, router_prog: &MOCK_ROUTER_ID,
+        dst_asset: token(&attested_mint, 6), dst_tok_prog: &spl_id, router_prog: &MOCK_ROUTER_ID,
         router_accs: &att_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
         max_in: 15_000_000, min_out: 13_000_000, expiry_slot: cur_slot + 100,
         proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
         owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
         view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
         memo_page_id: 0, deposit_attester: None,
-    });
+    }).unwrap();
     assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![missing_att]), 7148, "CardSwap re-shield missing attester rejected");
 
-    // 2b. Execute valid 1-TX `0x12 CardSwap + CARD_FLAG_RE_SHIELD`!
+    // 2b. Execute valid 1-TX `0x12 CardSwap + CARD_FLAG_RE_SHIELD`
     let tvl_before = u64::from_le_bytes(svm.get_account(&t22_vault_pda).unwrap().data[200..208].try_into().unwrap());
     let cu_cswap_reshield = send_ixs(
         &mut svm, &authority, &[],
         vec![ix_card_swap_reshield(&CardSwapReshieldParams {
             pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
             src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-            dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+            dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
             router_accs: &cswap_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
             max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
             proof: &pf_reshield, router_ix_data: &cswap_router_ix, epoch,
             owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
             view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
             memo_page_id: 0, deposit_attester: None,
-        })],
+        }).unwrap()],
     )
-    .expect("1-TX 0x12 CardSwap + CARD_FLAG_RE_SHIELD succeeds!");
+    .expect("1-TX 0x12 CardSwap + CARD_FLAG_RE_SHIELD succeeds");
     assert_eq!(read_token_amount(&svm, &card_ata), 25_000_000);
     let tvl_after = u64::from_le_bytes(svm.get_account(&t22_vault_pda).unwrap().data[200..208].try_into().unwrap());
     assert_eq!(tvl_after - tvl_before, 13_650_000, "exact post-2.5%-fee net_credit recorded in AssetVault");
 
-    // 2c. Execute valid 1-TX `0x12 CardSwap` with `CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD` (0x05) -> drains card & tombstones!
+    // 2c. Execute valid 1-TX `0x12 CardSwap` with `CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD` (0x05) -> drains card & tombstones
     let b_cswap_close = alice.derive_defi_ephemeral([0xA5u8; 12]).unwrap();
     let mut close_router_ix = vec![1u8];
     close_router_ix.extend_from_slice(&25_000_000u64.to_le_bytes());
@@ -5694,10 +4671,11 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &b_cswap_close.mask_dst,
     );
     let pf_close_rs = card
-        .sign_swap_persisted(
-            HostSha256, card_pda.as_array(), 1, &cl_sig_dst, MOCK_ROUTER_ID.as_array(),
-            &[0u8; 32], 25_000_000, 19_500_000, CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD,
-            cur_slot + 100, &cl_ix_h, &cl_acc_h, [0x55; 16], |_| Ok::<_, ()>(()),
+        .sign_swap(
+            &CardSwap {
+                leaf_idx: 1, expiry_slot: cur_slot + 100, dst_ata: &cl_sig_dst, router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0u8; 32],
+                max_in: 25_000_000, min_out: 19_500_000, flags: CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD, router_ix_hash: &cl_ix_h, router_accs_hash: &cl_acc_h,
+            }, |_| Ok::<_, ()>(()),
         )
         .unwrap();
     let cu_cswap_close = send_ixs(
@@ -5705,7 +4683,7 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         vec![ix_card_swap_reshield(&CardSwapReshieldParams {
             pid: &pid, payer: &authority.pubkey(), card_pda: &card_pda, card_ata: &card_ata,
             src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-            dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+            dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
             router_accs: &cswap_router_accs, flags: CARD_FLAG_CLOSE_CARD | CARD_FLAG_RE_SHIELD,
             leaf_idx: 1, max_in: 25_000_000, min_out: 19_500_000, expiry_slot: cur_slot + 100,
             proof: &pf_close_rs, router_ix_data: &close_router_ix, epoch,
@@ -5713,12 +4691,12 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
             defi_nonce: b_cswap_close.defi_nonce, view_tag: b_cswap_close.view_tag_dst,
             mask_16: b_cswap_close.mask_dst, leaf_page_id: 0, memo_page_id: 0,
             deposit_attester: None,
-        })],
+        }).unwrap()],
     )
-    .expect("1-TX 0x12 CardSwap CLOSE_CARD | RE_SHIELD succeeds!");
+    .expect("1-TX 0x12 CardSwap CLOSE_CARD | RE_SHIELD succeeds");
     assert_eq!(&svm.get_account(&card_pda).unwrap().data[0..8], &MAGIC_CARD_CLOSED);
 
-    // 3. Pure-gMA Ledger Sync + Watch-Only FVK + Cold-Seed Recovery across ALL 5 shielded notes!
+    // 3. Pure-gMA Ledger Sync + Watch-Only FVK + Cold-Seed Recovery across ALL 5 shielded notes
     let pool_raw = svm.get_account(&pda::masp_pool_pda(&pid, epoch).0).unwrap().data;
     let cfg_raw = svm.get_account(&pda::pool_config_pda(&pid, epoch).0).unwrap().data;
     let lp0 = svm.get_account(&pda::leaf_page_pda(&pid, epoch, 0).0).unwrap().data;
@@ -5733,7 +4711,7 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         &[None],
         SnapshotFloors::default(),
     )
-    .expect("Verified pure-gMA ledger recovery for v1.2.0 notes");
+    .expect("Verified pure-gMA ledger recovery");
     assert_eq!(ledger.pool.next_seq, 5);
 
     let (fvk_hints, _) = fvk.scan_credits(&ledger, 16);
@@ -5749,7 +4727,7 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
     assert!(cold_notes.iter().any(|n| n.asset_id == sol_asset && n.amount == 1_234_567_890));
     assert!(cold_notes.iter().any(|n| n.asset_id == attested_asset && n.amount == 5_000_000));
 
-    // 4. Prove the CardSwap re-shielded T22 note (`13,650,000`) is 100% genuinely spendable via `0x04 SpendMasp`!
+    // 4. Prove the CardSwap re-shielded T22 note (`13,650,000`) is 100% genuinely spendable via `0x04 SpendMasp`
     let cswap_note = cold_notes
         .iter()
         .find(|n| n.asset_id == t22_asset && n.amount == 13_650_000)
@@ -5809,22 +4787,21 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
         sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None,
         ct_page: None, proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail,
         bound_relayer: None, valid_until_slot: None,
-    });
+    }).unwrap();
     let cu_spend_reshield = send_ixs(&mut svm, &authority, &[], vec![spend_ix])
-        .expect("0x04 SpendMasp spends CardSwap re-shielded T22 note!");
+        .expect("0x04 SpendMasp spends CardSwap re-shielded T22 note");
     assert_eq!(read_token_amount(&svm, &dest_t22), 13_308_750, "13,650,000 minus 2.5% T22 exit fee");
 
-    // 5. Verify paused pool (`PAUSE_SOFT`) rejects `0x12 CardSwap + CARD_FLAG_RE_SHIELD` with `7138`!
+    // 5. Verify paused pool (`PAUSE_SOFT`) rejects `0x12 CardSwap + CARD_FLAG_RE_SHIELD` with `7138`
     send_ixs(
         &mut svm, &guardian, &[],
         vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_SOFT], None)],
     )
     .expect("Soft pause");
-    let mut card2 = alice.derive_spending_card(1, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc.as_array(), 200, 0);
+    let mut card2 = test_card(&alice, 1, ASSET_SPL_TOKEN, usdc_mint.as_array(), reclaim_usdc.as_array(), 200, 0);
     let (ix_c2, card2_pda, card2_ata) = ix_init_spending_card(
-        &pid, &authority.pubkey(), ASSET_SPL_TOKEN, true, Some(&usdc_mint), Some(&spl_id),
-        &card2.card_id, &card2.root, &card2.recovery_root, &reclaim_usdc, 200,
-    );
+        &authority.pubkey(), 0, &card2.public(), true, Some(&spl_id),
+    ).unwrap();
     send_ixs(&mut svm, &authority, &[], vec![ix_c2]).unwrap();
     let mut ca2 = svm.get_account(&card2_ata).unwrap();
     ca2.data[64..72].copy_from_slice(&20_000_000u64.to_le_bytes());
@@ -5843,10 +4820,11 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
     ];
     let (p_ix_h, p_acc_h) = hash_router_spec(&cswap_router_ix, &paused_router_accs);
     let pf_paused = card2
-        .sign_swap_persisted(
-            HostSha256, card2_pda.as_array(), 0, &sig_dst, MOCK_ROUTER_ID.as_array(),
-            &[0u8; 32], 15_000_000, 13_650_000, CARD_FLAG_RE_SHIELD, cur_slot + 100,
-            &p_ix_h, &p_acc_h, [0x66; 16], |_| Ok::<_, ()>(()),
+        .sign_swap(
+            &CardSwap {
+                leaf_idx: 0, expiry_slot: cur_slot + 100, dst_ata: &sig_dst, router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0u8; 32],
+                max_in: 15_000_000, min_out: 13_650_000, flags: CARD_FLAG_RE_SHIELD, router_ix_hash: &p_ix_h, router_accs_hash: &p_acc_h,
+            }, |_| Ok::<_, ()>(()),
         )
         .unwrap();
     assert_custom_err(
@@ -5855,21 +4833,21 @@ fn litesvm_v1_2_deposit_defi_dst_and_card_swap_reshield() {
             vec![ix_card_swap_reshield(&CardSwapReshieldParams {
                 pid: &pid, payer: &authority.pubkey(), card_pda: &card2_pda, card_ata: &card2_ata,
                 src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
-                dst_mint: &t22_mint, dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
+                dst_asset: token(&t22_mint, 6), dst_tok_prog: &t22_id, router_prog: &MOCK_ROUTER_ID,
                 router_accs: &paused_router_accs, flags: CARD_FLAG_RE_SHIELD, leaf_idx: 0,
                 max_in: 15_000_000, min_out: 13_650_000, expiry_slot: cur_slot + 100,
                 proof: &pf_paused, router_ix_data: &cswap_router_ix, epoch,
                 owner_pk: &b_cswap.ephem_pk, rho: &b_cswap.dst_rho, defi_nonce: b_cswap.defi_nonce,
                 view_tag: b_cswap.view_tag_dst, mask_16: b_cswap.mask_dst, leaf_page_id: 0,
                 memo_page_id: 0, deposit_attester: None,
-            })],
+            }).unwrap()],
         ),
         7138,
         "CardSwap re-shield rejected when pool paused",
     );
 
     println!(
-        "[T20] v1.2.0 0x03 DEFI_DST (SOL={cu_dep_sol} CU, T22={cu_dep_t22} CU) + 0x12 CardSwap RE_SHIELD ({cu_cswap_reshield} CU, close={cu_cswap_close} CU) + 0x04 SpendMasp ({cu_spend_reshield} CU) PASS!"
+        "[T20] 0x03 DEFI_DST (SOL={cu_dep_sol} CU, T22={cu_dep_t22} CU) + 0x12 CardSwap RE_SHIELD ({cu_cswap_reshield} CU, close={cu_cswap_close} CU) + 0x04 SpendMasp ({cu_spend_reshield} CU) PASS!"
     );
 }
 
@@ -5911,7 +4889,7 @@ fn attested_vault_swap_output(path: u8) {
         // 0x0D asks too, so nobody locks an input into a ticket that could only be refunded.
         let expiry = env.cur_slot + 50;
         let nf = env.nullifier(1);
-        let (esc_src, esc_dst, accs) = env.escrow_for(&nf, 0x40);
+        let (esc_src, esc_dst, accs) = env.escrow_for(&nf, 0xA2, 0x40);
         let accs_hash = hash_router_spec(&SweepEnv::router_ix(NOTE), &accs).1;
         let (open, ticket) = env.open_ticket_ix(1, 0xA2, expiry, 7_002, esc_src, esc_dst, accs, accs_hash);
         assert_custom_err(env.send_signed(&[], open.clone()), 7148, "0x0D without the attester");
@@ -6027,7 +5005,7 @@ fn refund_note_ignores_extra_tokens(path: u8) {
         // The attack: the user's own route takes the clean input out and puts other USDC into the source escrow, which
         // would come back as a leftover note that no attester has seen.
         let nf = env.nullifier(1);
-        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, 0x40);
+        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, 0xB5, 0x40);
         (accs[2], accs[4], accs[5]) = (AccountMeta::new(env.donor_usdc, false), AccountMeta::new(env.dex_usdc_vault, false), AccountMeta::new(esc_src, false));
         (accs[7], accs[9]) = (AccountMeta::new_readonly(env.usdc_mint, false), AccountMeta::new_readonly(env.spl_id, false));
         let accs_hash = hash_router_spec(&SweepEnv::router_ix(NOTE), &accs).1;
@@ -6087,12 +5065,13 @@ fn open_t22_ticket(
     let (rho, _, _, _) = env.holder.seal_self_backup(amount, asset, [tag; 12]).unwrap();
     let pos = env.next_seq();
     let deposit = ix_deposit_masp(
-        &pid, &me, env.epoch, ASSET_TOKEN_2022, Some(&mint), Some(&t22), Some(&env.donor_t22), gross, &env.holder.owner_pk(), &rho, 0, None, None, None,
-    );
+        &pid, &me, env.epoch, ASSET_TOKEN_2022, token(&mint, 6), Some(&t22), Some(&env.donor_t22), gross, &env.holder.owner_pk(), &rho, 0, None, None, None,
+    ).unwrap();
     env.send(vec![deposit]).expect("Token-2022 deposit");
 
     let nf = digest_to_bytes(&hash_nullifier(&env.holder.nk(), &rho, pos));
-    let esc_auth = pda::escrow_auth_pda(&pid, env.epoch, &nf).0;
+    let bundle = env.defi_keys(tag);
+    let esc_auth = env.escrow_auth(&nf, tag);
     let [esc_src, esc_dst, fee_account] = [0u8, 1, 2].map(|i| Address::new_from_array([tag + i; 32]));
     create_token_account(&mut env.svm, esc_src, t22, mint, esc_auth, 0, true);
     create_token_account(&mut env.svm, esc_dst, env.spl_id, env.usdc_mint, esc_auth, 0, false);
@@ -6101,14 +5080,13 @@ fn open_t22_ticket(
     let fee = fee.map(|(f, to)| (f, [esc_src, env.t22_vault_ata, fee_account][to as usize]));
     let (relayer_fee, fee_ata) = (fee.map_or(0, |f| f.0), fee.map(|f| f.1));
     let router_accs = vec![AccountMeta::new_readonly(esc_auth, false), AccountMeta::new(esc_src, false)];
-    let bundle = env.holder.derive_defi_ephemeral([tag; 12]).unwrap();
     let rec = encode_defi_rec_bundle(&bundle);
     let (ix_hash, accs_hash) = hash_router_spec(&[1], &router_accs);
     let flags = TKT_FLAG_PROOF_IN_ACC | TKT_FLAG_AUTO_CLOSE_PROOF | TKT_FLAG_REFUND_LEFTOVER;
     let swap_in = amount - relayer_fee;
     let ctx = compute_ticket_open_ctx(
         &pid, env.epoch, SUITE_1IN_UNION, flags, 2, u32::MAX, swap_in, relayer_fee, 1, expiry, &env.t22_vault, &env.usdc_vault, &esc_src, &esc_dst,
-        &rec, fee_ata.as_ref(), &MOCK_ROUTER_ID, &ix_hash, &accs_hash, None, None,
+        &rec, fee_ata.as_ref(), &MOCK_ROUTER_ID, &ix_hash, &accs_hash, None, None, &bundle.escrow_salt, &bundle.cancel_hash(),
     );
     let (forest, _) = sync_forest(&env.svm, &pid, env.epoch);
     let (proof, _) = prove_audren_proof(
@@ -6126,20 +5104,21 @@ fn open_t22_ticket(
     let (pbuf, tail) = upload_proof_chunks(&mut env.svm, &pid, &env.authority, 7_400 + tag as u64, &proof, 3_600, 2_500);
     let open = ix_open_defi_escrow(&OpenDefiEscrowParams {
         pid: &pid, payer: &me, epoch: env.epoch, suite_id: SUITE_1IN_UNION, target_seq: u32::MAX, use_checkpoint: false,
-        live_next_seq: env.next_seq(), live_nf_count: env.nf_count, nf1: nf, imt_wit1: &wit, cm_chg: None, sb55: None,
+        live_next_seq: env.next_seq(), live_nf_count: env.nf_count, nf1: nf, escrow_salt: bundle.escrow_salt,
+        cancel_hash: bundle.cancel_hash(), imt_wit1: &wit, cm_chg: None, sb55: None,
         swap_in_amount: swap_in, relayer_fee, min_out: 1, expiry_slot: expiry, refund_leftover: true, n_router: 2,
         src_asset_id: asset, src_mint: &mint, src_tok_prog: &t22, escrow_src_ata: &esc_src, escrow_dst_ata: &esc_dst, dst_asset_id: env.usdc_asset,
         router_prog: &MOCK_ROUTER_ID, router_ix_hash: ix_hash, router_accs_hash: accs_hash, rec_bundle: rec, fee_ata: fee_ata.as_ref(), memo_page: None,
         proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
-    });
+    }).unwrap();
     let opened = env.send(vec![open]);
     if opened.is_ok() {
         env.note_spent(&nf);
     }
     let refund = ix_settle_defi_escrow(
-        &pid, &me, env.epoch, &nf, asset, &mint, true, &t22, &esc_src, &esc_dst, env.usdc_asset, &env.usdc_mint, false, &env.spl_id,
-        env.next_seq(), true, 0, None, None,
-    );
+        &pid, &me, env.epoch, &nf, &bundle.escrow_salt, asset, &mint, true, &t22, &esc_src, &esc_dst, env.usdc_asset, &env.usdc_mint, false, &env.spl_id,
+        env.next_seq(), true, 0, None, SettleAction::RefundExpired,
+    ).unwrap();
     (opened, SweepTicket { bundle, nf, esc_src, esc_dst, router_accs }, refund)
 }
 
@@ -6176,9 +5155,9 @@ fn litesvm_a_refund_the_transfer_fee_eats_whole_closes_only_for_one_unit() {
 
     let refund = |env: &SweepEnv| {
         ix_settle_defi_escrow(
-            &env.pid, &env.me(), env.epoch, &large.nf, env.t22_asset, &env.t22_mint, true, &env.t22_id, &large.esc_src, &large.esc_dst,
-            env.usdc_asset, &env.usdc_mint, false, &env.spl_id, env.next_seq(), true, 0, None, None,
-        )
+            &env.pid, &env.me(), env.epoch, &large.nf, &large.bundle.escrow_salt, env.t22_asset, &env.t22_mint, true, &env.t22_id, &large.esc_src, &large.esc_dst,
+            env.usdc_asset, &env.usdc_mint, false, &env.spl_id, env.next_seq(), true, 0, None, SettleAction::RefundExpired,
+        ).unwrap()
     };
     set_fee(&mut env, 10_000);
     let ix = refund(&env);
@@ -6264,7 +5243,7 @@ fn litesvm_frozen_destination_vault_account_does_not_block_the_refund() {
 /// A native SOL pool with one holder, for payouts to Cards.
 fn sol_pool_env() -> GuardEnv {
     let (svm, pid, authority, guardian) = setup_env();
-    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let sol_asset = native_sol_asset_id();
     let mut env = GuardEnv {
         svm, pid, relayer: authority, epoch: 0,
         sol_vault: pda::asset_vault_pda(&pid, 0, sol_asset).0,
@@ -6274,9 +5253,9 @@ fn sol_pool_env() -> GuardEnv {
     let me = env.relayer.pubkey();
     let relayer = env.relayer.insecure_clone();
     send_ixs(&mut env.svm, &relayer, &[], vec![
-        ix_init_masp_epoch(&pid, &me, 0, 100, 10, &guardian.pubkey()),
+        ix_init_masp_epoch(&pid, &me, 0, 100, 10, &guardian.pubkey(), &CLUSTER),
         ix_init_leaf_page(&pid, &me, 0, 0),
-        ix_register_asset_vault(&pid, &me, 0, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0, 0, None),
+        ix_register_asset_vault(&pid, &me, 0, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, false, true, 1, 0, 0, 0, 0, None).unwrap(),
     ]).expect("epoch + SOL vault");
     env
 }
@@ -6304,10 +5283,10 @@ fn sol_sent_to_a_closed_card(path: u8) {
     let two_b = env.deposit_sol(&relayer, &alice, 3 * SOL, 3);
 
     let open_card = |env: &mut GuardEnv, nonce: u64, inactivity: u64| {
-        let card = alice.derive_spending_card(nonce, ASSET_NATIVE_SOL, &[0u8; 32], reclaim_dest.as_array(), inactivity, 0);
+        let card = test_card(&alice, nonce, ASSET_NATIVE_SOL, &[0u8; 32], reclaim_dest.as_array(), inactivity, 0);
         let (ix, card_pda, _) = ix_init_spending_card(
-            &pid, &me, ASSET_NATIVE_SOL, true, None, None, &card.card_id, &card.root, &card.recovery_root, &reclaim_dest, inactivity,
-        );
+            &me, 0, &card.public(), true, None,
+        ).unwrap();
         send_ixs(&mut env.svm, &relayer, &[], vec![ix, sol_transfer(&me, &card_pda, SOL)]).expect("open and fund a SOL Card");
         (card, card_pda)
     };
@@ -6320,11 +5299,11 @@ fn sol_sent_to_a_closed_card(path: u8) {
     env.svm.warp_to_slot(200);
     env.svm.expire_blockhash();
     send_ixs(&mut env.svm, &stranger, &[], vec![
-        ix_card_reclaim(&pid, &stranger.pubkey(), &idle_pda, ASSET_NATIVE_SOL, None, None, false, None, &reclaim_dest, None),
+        ix_card_reclaim(&pid, &stranger.pubkey(), &idle_pda, ASSET_NATIVE_SOL, None, None, false, None, &reclaim_dest, None).unwrap(),
     ]).expect("permissionless timeout reclaim");
     let tomb = env.svm.get_account(&idle_pda).unwrap();
     assert_eq!((&tomb.data[..8], tomb.data.len()), (&MAGIC_CARD_CLOSED[..], 16));
-    assert_eq!(env.lamports(&reclaim_dest), 2 * SOL + env.svm.minimum_balance_for_rent_exemption(288) - tomb.lamports);
+    assert_eq!(env.lamports(&reclaim_dest), 2 * SOL + env.svm.minimum_balance_for_rent_exemption(CARD_ACCOUNT_SIZE) - tomb.lamports);
 
     if path == 1 {
         // 0x04
@@ -6336,41 +5315,10 @@ fn sol_sent_to_a_closed_card(path: u8) {
     }
     if path == 2 {
         // 0x13 + 0x14
-        let sol_asset = derive_asset_id(&[0u8; 32]);
-        let sol_vault = env.sol_vault;
         let resumable = |env: &mut GuardEnv, recipient: &Address, nonce: u64| {
-            let ctx = compute_spend_ctx(
-                &pid, 0, SUITE_2IN_UNION, 0, u32::MAX, 5 * SOL, 0, Some(recipient), None, Some(&sol_vault), None, None, None, None, None,
-            );
-            let input = |n: &GuardNote| env.forest.witness_for(alice.spend_sk(), alice.nk(), n.rho, n.amount, sol_asset, n.pos);
-            let (proof, public) = prove_audren_proof(HostSha256, &AudrenSpendWitness {
-                suite_id: SUITE_2IN_UNION, domain_ctx: ctx.to_vec(),
-                forest_roots: env.forest.forest_roots(), forest_base_pos: env.forest.forest_base_pos(),
-                in1: input(&two_a), in2: Some(input(&two_b)),
-                chg_owner_pk: [Kb::ZERO; 8], chg_rho: [Kb::ZERO; 8], chg_amount: 0, has_chg: false,
-                bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
-                pub_total: 5 * SOL, pub_asset: sol_asset, rng_seed: [nonce as u8; 32], target_auth_cap: None,
-            }).expect("prove a two-note payout");
-            let (nf1, nf2) = (digest_to_bytes(&public.nf1), digest_to_bytes(&public.nf2));
-            let (pbuf, _) = upload_proof_chunks(&mut env.svm, &pid, &relayer, nonce, &proof, 3_600, 0);
-            let pbuf = pbuf.unwrap();
-            let (start, pstate) = ix_start_resumable_spend(&StartResumableSpendParams {
-                pid: &pid, payer: &me, epoch: 0, suite_id: SUITE_2IN_UNION, pstate_nonce: nonce, ttl_slots: 600,
-                target_seq: None, use_checkpoint: false, nf1, nf2: Some(nf2), cm_chg: None, cm_bob: None,
-                pub_amount: 5 * SOL, relayer_fee: 0, asset_id: sol_asset, recipient: Some(recipient), fee_dest: None,
-                sb55: None, bob_ch55: None, bob_xwing: None, proof_buf: &pbuf, bound_relayer: None, valid_until_slot: None,
-            });
-            send_ixs(&mut env.svm, &relayer, &[], vec![start]).expect("0x13");
-            let mut imt = env.imt.clone();
-            let wit1 = imt.build_witness_and_insert(HostSha256, &nf1).unwrap();
-            let wit2 = imt.build_witness_and_insert(HostSha256, &nf2).unwrap();
-            send_ixs(&mut env.svm, &relayer, &[], vec![ix_finish_resumable_spend(&FinishResumableSpendParams {
-                pid: &pid, payer: &me, epoch: 0, suite_id: SUITE_2IN_UNION, proof_state: &pstate, proof_buf: &pbuf, auto_close_proof: true,
-                live_next_seq: env.forest.state.next_seq, live_nf_count: env.nf_count,
-                nf1, imt_wit1: &wit1, nf2: Some((nf2, &wit2)), has_chg: false, has_bob: false, pub_amount: 5 * SOL, relayer_fee: 0,
-                asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None, recipient: Some(recipient), fee_dest: None,
-                sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
-            })])
+            let exit = env.start_two_note_exit(&alice, [&two_a, &two_b], recipient, nonce);
+            let wits = exit.nfs.map(|nf| env.imt.build_witness(&nf).unwrap());
+            env.finish_two_note_exit(&exit, [&wits[0], &wits[1]])
         };
         assert_custom_err(resumable(&mut env, &idle_pda, 9_101), 7112, "0x14 payout to a closed Card");
         let live_before = env.lamports(&live_pda);
@@ -6381,30 +5329,30 @@ fn sol_sent_to_a_closed_card(path: u8) {
         // 0x0F to a closed Card, and to another account of the program.
         let expiry = 250;
         for (leaf, recipient) in [(0u16, idle_pda), (1, env.sol_vault)] {
-            let tap = live.sign_tap_persisted(
-                HostSha256, live_pda.as_array(), leaf, recipient.as_array(), &[0; 32], SOL, 0, 0, expiry, [leaf as u8; 16], |_| Ok::<_, ()>(()),
+            let tap = live.sign_tap(
+                &CardTap { leaf_idx: leaf, expiry_slot: expiry, recipient: recipient.as_array(), relayer: &[0; 32], amount: SOL, fee: 0, flags: 0 }, |_| Ok::<_, ()>(()),
             ).unwrap();
-            let pay = ix_card_pay(&pid, &me, &live_pda, ASSET_NATIVE_SOL, None, None, false, None, &recipient, None, 0, leaf, SOL, 0, expiry, &tap);
+            let pay = ix_card_pay(&pid, &me, &live_pda, ASSET_NATIVE_SOL, None, None, false, None, &recipient, None, 0, leaf, SOL, 0, expiry, &tap).unwrap();
             assert_custom_err(send_ixs(&mut env.svm, &relayer, &[], vec![pay]), 7112, "tap to an account that cannot use the SOL");
         }
     }
     if path == 4 {
         // A plain transfer cannot be refused, so it can be swept.
-        let sweep = |card: &audren_prover::PqSpendingCard, dest: &Address, inactivity: u64| {
-            ix_card_sweep_closed(&pid, &stranger.pubkey(), ASSET_NATIVE_SOL, None, &card.card_id, &card.root, &card.recovery_root, dest, inactivity)
-        };
-        assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![sweep(&idle, &reclaim_dest, 50)]), 7111, "nothing to sweep");
+        let sweep = |card: &SpendingCard| ix_card_sweep_closed(&stranger.pubkey(), &card.public());
+        assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![sweep(&idle)]), 7111, "nothing to sweep");
         send_ixs(&mut env.svm, &relayer, &[], vec![sol_transfer(&me, &idle_pda, 7 * SOL)]).expect("late plain transfer");
-        let mut redirected = sweep(&idle, &reclaim_dest, 50);
+        let mut redirected = sweep(&idle);
         redirected.accounts[2].pubkey = stranger.pubkey();
         assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![redirected]), 7103, "sweep to someone else");
-        let mut wrong_timeout = sweep(&idle, &reclaim_dest, 51);
+        let mut other_terms = idle.public();
+        other_terms.terms.inactivity_slots = 51;
+        let mut wrong_timeout = ix_card_sweep_closed(&stranger.pubkey(), &other_terms);
         wrong_timeout.accounts[1].pubkey = idle_pda;
         assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![wrong_timeout]), 7103, "parameters of another Card");
-        assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![sweep(&live, &reclaim_dest, 0)]), 7104, "sweep of a live Card");
+        assert_custom_err(send_ixs(&mut env.svm, &stranger, &[], vec![sweep(&live)]), 7104, "sweep of a live Card");
         let before = env.lamports(&reclaim_dest);
         env.svm.expire_blockhash();
-        send_ixs(&mut env.svm, &stranger, &[], vec![sweep(&idle, &reclaim_dest, 50)]).expect("anyone can sweep a closed Card");
+        send_ixs(&mut env.svm, &stranger, &[], vec![sweep(&idle)]).expect("anyone can sweep a closed Card");
         assert_eq!(env.lamports(&reclaim_dest) - before, 7 * SOL);
         assert_eq!(env.svm.get_account(&idle_pda).unwrap().data, tomb.data, "still closed");
         assert_eq!(env.lamports(&idle_pda), tomb.lamports, "and still rent-exempt");
@@ -6456,7 +5404,7 @@ fn dust_on_a_closing_card(native: bool, swap: bool) {
     let mut env = SweepEnv::new(UsdcVaultPolicy::default());
     let (pid, me) = (env.pid, env.me());
     let (usdc, spl) = (env.usdc_mint, env.spl_id);
-    let rent = env.svm.minimum_balance_for_rent_exemption(288);
+    let rent = env.svm.minimum_balance_for_rent_exemption(CARD_ACCOUNT_SIZE);
     let expiry = env.cur_slot + 50;
     let [merchant, sol_reclaim, merchant_usdc, usdc_reclaim, swap_out] = [0x61u8, 0x62, 0x63, 0x64, 0x65].map(|b| Address::new_from_array([b; 32]));
     for acc in [merchant, sol_reclaim] {
@@ -6472,13 +5420,13 @@ fn dust_on_a_closing_card(native: bool, swap: bool) {
     for dust in [1u64, 0] {
         if native {
             // Native SOL tap.
-            let mut card = env.holder.derive_spending_card(dust, ASSET_NATIVE_SOL, &[0; 32], sol_reclaim.as_array(), 0, 0);
+            let mut card = test_card(&env.holder, dust, ASSET_NATIVE_SOL, &[0; 32], sol_reclaim.as_array(), 0, 0);
             let (init, card_pda, _) = ix_init_spending_card(
-                &pid, &me, ASSET_NATIVE_SOL, true, None, None, &card.card_id, &card.root, &card.recovery_root, &sol_reclaim, 0,
-            );
+                &me, 0, &card.public(), true, None,
+            ).unwrap();
             env.send(vec![init, sol_transfer(&me, &card_pda, SOL)]).expect("SOL Card");
-            let tap = card.sign_tap_persisted(
-                HostSha256, card_pda.as_array(), 0, merchant.as_array(), &[0; 32], SOL, 0, CARD_FLAG_CLOSE_CARD, expiry, [1; 16], |_| Ok::<_, ()>(()),
+            let tap = card.sign_tap(
+                &CardTap { leaf_idx: 0, expiry_slot: expiry, recipient: merchant.as_array(), relayer: &[0; 32], amount: SOL, fee: 0, flags: CARD_FLAG_CLOSE_CARD }, |_| Ok::<_, ()>(()),
             ).unwrap();
             if dust > 0 {
                 env.send(vec![sol_transfer(&me, &card_pda, dust)]).expect("dust");
@@ -6486,21 +5434,21 @@ fn dust_on_a_closing_card(native: bool, swap: bool) {
             let paid = lamports(&env, &merchant);
             env.send(vec![ix_card_pay(
                 &pid, &me, &card_pda, ASSET_NATIVE_SOL, None, None, false, None, &merchant, None, CARD_FLAG_CLOSE_CARD, 0, SOL, 0, expiry, &tap,
-            )]).unwrap_or_else(|e| panic!("closing SOL tap with {dust} lamports of dust: {e}"));
+            ).unwrap()]).unwrap_or_else(|e| panic!("closing SOL tap with {dust} lamports of dust: {e}"));
             assert_eq!(lamports(&env, &merchant) - paid, SOL);
             assert_eq!(is_closed(&env, &card_pda), dust == 0);
             if dust > 0 {
                 assert_eq!(lamports(&env, &card_pda), rent + dust);
-                let sig = card.sign_reclaim(HostSha256, card_pda.as_array(), sol_reclaim.as_array()).unwrap();
-                env.send(vec![ix_card_reclaim(&pid, &me, &card_pda, ASSET_NATIVE_SOL, None, None, false, None, &sol_reclaim, Some(&sig))]).expect("reclaim");
+                let sig = card.sign_reclaim();
+                env.send(vec![ix_card_reclaim(&pid, &me, &card_pda, ASSET_NATIVE_SOL, None, None, false, None, &sol_reclaim, Some(&sig)).unwrap()]).expect("reclaim");
                 assert!(is_closed(&env, &card_pda));
             }
         } else {
             let nonce = 10 + 2 * dust + u64::from(swap);
-            let mut card = env.holder.derive_spending_card(nonce, ASSET_SPL_TOKEN, usdc.as_array(), usdc_reclaim.as_array(), 0, 0);
+            let mut card = test_card(&env.holder, nonce, ASSET_SPL_TOKEN, usdc.as_array(), usdc_reclaim.as_array(), 0, 0);
             let (init, card_pda, card_ata) = ix_init_spending_card(
-                &pid, &me, ASSET_SPL_TOKEN, true, Some(&usdc), Some(&spl), &card.card_id, &card.root, &card.recovery_root, &usdc_reclaim, 0,
-            );
+                &me, 0, &card.public(), true, Some(&spl),
+            ).unwrap();
             env.send(vec![init]).expect("USDC Card");
             env.donate_usdc(card_ata, 5_000_000);
             let ix = if swap {
@@ -6513,23 +5461,24 @@ fn dust_on_a_closing_card(native: bool, swap: bool) {
                 ];
                 let route = SweepEnv::router_ix(5_000_000);
                 let (ix_h, accs_h) = hash_router_spec(&route, &accs);
-                let sig = card.sign_swap_persisted(
-                    HostSha256, card_pda.as_array(), 0, swap_out.as_array(), MOCK_ROUTER_ID.as_array(), &[0; 32],
-                    5_000_000, SweepEnv::MIN_OUT, CARD_FLAG_CLOSE_CARD, expiry, &ix_h, &accs_h, [2; 16], |_| Ok::<_, ()>(()),
+                let sig = card.sign_swap(
+                    &CardSwap {
+                        leaf_idx: 0, expiry_slot: expiry, dst_ata: swap_out.as_array(), router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0; 32],
+                        max_in: 5_000_000, min_out: SweepEnv::MIN_OUT, flags: CARD_FLAG_CLOSE_CARD, router_ix_hash: &ix_h, router_accs_hash: &accs_h,
+                    }, |_| Ok::<_, ()>(()),
                 ).unwrap();
                 ix_card_swap(
                     &pid, &me, &card_pda, &card_ata, &swap_out, &usdc, false, &spl, &env.t22_mint, &env.t22_id, &MOCK_ROUTER_ID, &accs,
                     CARD_FLAG_CLOSE_CARD, 0, 5_000_000, SweepEnv::MIN_OUT, expiry, &sig, &route,
-                )
+                ).unwrap()
             } else {
-                let tap = card.sign_tap_persisted(
-                    HostSha256, card_pda.as_array(), 0, merchant_usdc.as_array(), &[0; 32], 5_000_000, 0, CARD_FLAG_CLOSE_CARD, expiry, [3; 16],
-                    |_| Ok::<_, ()>(()),
+                let tap = card.sign_tap(
+                    &CardTap { leaf_idx: 0, expiry_slot: expiry, recipient: merchant_usdc.as_array(), relayer: &[0; 32], amount: 5_000_000, fee: 0, flags: CARD_FLAG_CLOSE_CARD }, |_| Ok::<_, ()>(()),
                 ).unwrap();
                 ix_card_pay(
                     &pid, &me, &card_pda, ASSET_SPL_TOKEN, Some(&card_ata), Some(&usdc), false, Some(&spl), &merchant_usdc, None,
                     CARD_FLAG_CLOSE_CARD, 0, 5_000_000, 0, expiry, &tap,
-                )
+                ).unwrap()
             };
             if dust > 0 {
                 env.donate_usdc(card_ata, dust);
@@ -6569,7 +5518,7 @@ fn closing_a_token_card(path: u8) {
     create_spl_mint(&mut env.svm, WSOL_MINT, 9, None);
     let (pid, me, spl) = (env.pid, env.me(), env.spl_id);
     let rent = |env: &SweepEnv, len: usize| env.svm.minimum_balance_for_rent_exemption(len);
-    let rent_back = rent(&env, 288) + rent(&env, 165) - rent(&env, 16);
+    let rent_back = rent(&env, CARD_ACCOUNT_SIZE) + rent(&env, 165) - rent(&env, 16);
     let lamports = |env: &SweepEnv, a: &Address| env.svm.get_account(a).map_or(0, |x| x.lamports);
     let stranger = Keypair::new();
     env.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
@@ -6585,16 +5534,16 @@ fn closing_a_token_card(path: u8) {
             } else {
                 create_token_account(&mut env.svm, dest, spl, mint, me, 0, false);
             }
-            let card = env.holder.derive_spending_card(nonce, ASSET_SPL_TOKEN, mint.as_array(), dest.as_array(), 10, 0);
+            let card = test_card(&env.holder, nonce, ASSET_SPL_TOKEN, mint.as_array(), dest.as_array(), 10, 0);
             let (init, card_pda, card_ata) = ix_init_spending_card(
-                &pid, &me, ASSET_SPL_TOKEN, true, Some(&mint), Some(&spl), &card.card_id, &card.root, &card.recovery_root, &dest, 10,
-            );
+                &me, 0, &card.public(), true, Some(&spl),
+            ).unwrap();
             env.send(vec![init, sol_transfer(&me, &card_pda, card_stray), sol_transfer(&me, &card_ata, ata_stray)]).expect("Card with stray SOL");
             env.warp(11);
             let (dest_before, stranger_before) = (lamports(&env, &dest), lamports(&env, &stranger.pubkey()));
             let reclaim = ix_card_reclaim(
                 &pid, &stranger.pubkey(), &card_pda, ASSET_SPL_TOKEN, Some(&card_ata), Some(&mint), false, Some(&spl), &dest, None,
-            );
+            ).unwrap();
             send_ixs(&mut env.svm, &stranger, &[], vec![reclaim]).expect("timeout reclaim by a stranger");
             assert_eq!(lamports(&env, &stranger.pubkey()) + FEE - stranger_before, rent_back, "{mint}: the submitter gets rent only");
             assert_eq!(lamports(&env, &dest) - dest_before, card_stray + ata_stray, "{mint}: everything else goes to reclaim_dest");
@@ -6611,21 +5560,20 @@ fn closing_a_token_card(path: u8) {
             create_wsol_account(&mut env.svm, acc, me, 0, 0);
         }
         let expiry = env.cur_slot + 50;
-        let mut card = env.holder.derive_spending_card(7, ASSET_SPL_TOKEN, WSOL_MINT.as_array(), dest.as_array(), 0, 0);
+        let mut card = test_card(&env.holder, 7, ASSET_SPL_TOKEN, WSOL_MINT.as_array(), dest.as_array(), 0, 0);
         let (init, card_pda, card_ata) = ix_init_spending_card(
-            &pid, &me, ASSET_SPL_TOKEN, true, Some(&WSOL_MINT), Some(&spl), &card.card_id, &card.root, &card.recovery_root, &dest, 0,
-        );
+            &me, 0, &card.public(), true, Some(&spl),
+        ).unwrap();
         let sync = Instruction::new_with_bytes(spl, &[17], vec![AccountMeta::new(card_ata, false)]);
         env.send(vec![init, sol_transfer(&me, &card_ata, SOL), sync]).expect("wrapped SOL Card");
         let mut tap = |env: &mut SweepEnv, leaf: u16, amount: u64| {
-            let sig = card.sign_tap_persisted(
-                HostSha256, card_pda.as_array(), leaf, merchant.as_array(), &[0; 32], amount, 0, CARD_FLAG_CLOSE_CARD, expiry, [leaf as u8; 16],
-                |_| Ok::<_, ()>(()),
+            let sig = card.sign_tap(
+                &CardTap { leaf_idx: leaf, expiry_slot: expiry, recipient: merchant.as_array(), relayer: &[0; 32], amount, fee: 0, flags: CARD_FLAG_CLOSE_CARD }, |_| Ok::<_, ()>(()),
             ).unwrap();
             let mut ix = ix_card_pay(
                 &pid, &me, &card_pda, ASSET_SPL_TOKEN, Some(&card_ata), Some(&WSOL_MINT), false, Some(&spl), &merchant, None,
                 CARD_FLAG_CLOSE_CARD, leaf, amount, 0, expiry, &sig,
-            );
+            ).unwrap();
             ix.accounts[0].pubkey = stranger.pubkey();
             let before = env.svm.get_account(&stranger.pubkey()).unwrap().lamports;
             send_ixs(&mut env.svm, &stranger, &[], vec![ix]).expect("closing tap");
@@ -6635,9 +5583,7 @@ fn closing_a_token_card(path: u8) {
         assert_eq!(tap(&mut env, 0, SOL), rent_back, "rent only");
         assert_eq!((lamports(&env, &card_ata), lamports(&env, &card_pda)), (0, rent(&env, 16) + card_stray + 1_000_000));
         let before = lamports(&env, &dest);
-        env.send(vec![ix_card_sweep_closed(
-            &pid, &me, ASSET_SPL_TOKEN, Some(&WSOL_MINT), &card.card_id, &card.root, &card.recovery_root, &dest, 0,
-        )]).expect("sweep the closed token Card");
+        env.send(vec![ix_card_sweep_closed(&me, &card.public())]).expect("sweep the closed token Card");
         assert_eq!(lamports(&env, &dest) - before, card_stray + 1_000_000);
     }
 }
@@ -6676,33 +5622,33 @@ impl TestCard {
         let me = env.me();
         let sol = kind == ASSET_NATIVE_SOL;
         let mint_key = if sol { [0; 32] } else { *mint.as_array() };
-        let card = env.holder.derive_spending_card(nonce, kind, &mint_key, dest.as_array(), inactivity, 0);
+        let card = test_card(&env.holder, nonce, kind, &mint_key, dest.as_array(), inactivity, 0);
         let (init, pda, ata) = ix_init_spending_card(
-            &env.pid, &me, kind, true, (!sol).then_some(&mint), (!sol).then_some(&prog), &card.card_id, &card.root, &card.recovery_root, &dest, inactivity,
-        );
+            &me, 0, &card.public(), true, (!sol).then_some(&prog),
+        ).unwrap();
         env.send(vec![init]).expect("open the Card");
         Self { card, pda, ata, kind, mint, prog, dest }
     }
 
     fn closing_tap(&mut self, env: &SweepEnv, payer: &Address, to: Address, amount: u64) -> Instruction {
         let expiry = env.cur_slot + 1_000;
-        let sig = self.card.sign_tap_persisted(
-            HostSha256, self.pda.as_array(), 0, to.as_array(), &[0; 32], amount, 0, CARD_FLAG_CLOSE_CARD, expiry, [0; 16], |_| Ok::<_, ()>(()),
+        let sig = self.card.sign_tap(
+            &CardTap { leaf_idx: 0, expiry_slot: expiry, recipient: to.as_array(), relayer: &[0; 32], amount, fee: 0, flags: CARD_FLAG_CLOSE_CARD }, |_| Ok::<_, ()>(()),
         ).unwrap();
         let sol = self.kind == ASSET_NATIVE_SOL;
         ix_card_pay(
             &env.pid, payer, &self.pda, self.kind, (!sol).then_some(&self.ata), (!sol).then_some(&self.mint), false, (!sol).then_some(&self.prog),
             &to, None, CARD_FLAG_CLOSE_CARD, 0, amount, 0, expiry, &sig,
-        )
+        ).unwrap()
     }
 
     fn reclaim(&self, env: &SweepEnv, payer: &Address, cold: bool) -> Instruction {
-        let sig = cold.then(|| self.card.sign_reclaim(HostSha256, self.pda.as_array(), self.dest.as_array()).unwrap());
+        let sig = cold.then(|| self.card.sign_reclaim());
         let sol = self.kind == ASSET_NATIVE_SOL;
         ix_card_reclaim(
             &env.pid, payer, &self.pda, self.kind, (!sol).then_some(&self.ata), (!sol).then_some(&self.mint), false, (!sol).then_some(&self.prog),
             &self.dest, sig.as_ref(),
-        )
+        ).unwrap()
     }
 
     fn is_closed(&self, env: &SweepEnv) -> bool {
@@ -6773,14 +5719,16 @@ fn litesvm_a_rent_change_neither_blocks_nor_misdirects_a_closing_card() {
             route.extend_from_slice(&[6, 9]);
             let (ix_h, accs_h) = hash_router_spec(&route, &accs);
             let expiry = env.cur_slot + 50;
-            let sig = swapper.card.sign_swap_persisted(
-                HostSha256, swapper.pda.as_array(), 0, out.as_array(), MOCK_ROUTER_ID.as_array(), &[0; 32], 1_000_000, SOL, 0, expiry, &ix_h, &accs_h,
-                [0; 16], |_| Ok::<_, ()>(()),
+            let sig = swapper.card.sign_swap(
+                &CardSwap {
+                    leaf_idx: 0, expiry_slot: expiry, dst_ata: out.as_array(), router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0; 32],
+                    max_in: 1_000_000, min_out: SOL, flags: 0, router_ix_hash: &ix_h, router_accs_hash: &accs_h,
+                }, |_| Ok::<_, ()>(()),
             ).unwrap();
             let swap = ix_card_swap(
                 &env.pid, &me, &swapper.pda, &swapper.ata, &out, &usdc, false, &spl, &WSOL_MINT, &spl, &MOCK_ROUTER_ID, &accs, 0, 0, 1_000_000, SOL,
                 expiry, &sig, &route,
-            );
+            ).unwrap();
             env.send(vec![swap]).unwrap_or_else(|e| panic!("{label}: swap into wrapped SOL: {e}"));
             assert!(read_token_amount(&env.svm, &out) >= SOL, "{label}");
         }
@@ -6804,7 +5752,7 @@ fn litesvm_a_rent_change_neither_blocks_nor_misdirects_a_closing_card() {
     env.send(vec![ix]).expect("reclaim");
     // All it held, less today's rent of the 16-byte account that marks a closed Card.
     assert!(card.is_closed(&env));
-    assert_eq!(lamports(&env, &dest), SOL + (288 + 128) * 696 + 2_500_000 - (16 + 128) * 6_960, "the SOL goes to reclaim_dest");
+    assert_eq!(lamports(&env, &dest), SOL + (CARD_ACCOUNT_SIZE as u64 + 128) * 696 + 2_500_000 - (16 + 128) * 6_960, "the SOL goes to reclaim_dest");
 }
 
 /// T26c: neither one stray lamport nor a fee-only Token-2022 transfer from a stranger stops a Card from closing.
@@ -6869,10 +5817,10 @@ fn hostile_card_swap_output(path: u8) {
         env.svm.expire_blockhash();
     };
     let expiry = env.cur_slot + 50;
-    let mut card = env.holder.derive_spending_card(0, ASSET_SPL_TOKEN, usdc.as_array(), usdc_reclaim.as_array(), 0, 0);
+    let mut card = test_card(&env.holder, 0, ASSET_SPL_TOKEN, usdc.as_array(), usdc_reclaim.as_array(), 0, 0);
     let (init, card_pda, card_ata) = ix_init_spending_card(
-        &pid, &me, ASSET_SPL_TOKEN, true, Some(&usdc), Some(&spl), &card.card_id, &card.root, &card.recovery_root, &usdc_reclaim, 0,
-    );
+        &me, 0, &card.public(), true, Some(&spl),
+    ).unwrap();
     env.send(vec![init]).expect("USDC Card");
     env.donate_usdc(card_ata, 5_000_000);
     create_token_account(&mut env.svm, own_out, env.t22_id, env.t22_mint, card_pda, 0, true);
@@ -6892,14 +5840,16 @@ fn hostile_card_swap_output(path: u8) {
         route.extend_from_slice(&[6, if out_mint == WSOL_MINT { 9 } else { 6 }]);
         let (ix_h, accs_h) = hash_router_spec(&route, &accs);
         let min_out = amount * 9 / 10;
-        let sig = card.sign_swap_persisted(
-            HostSha256, card_pda.as_array(), leaf, out.as_array(), MOCK_ROUTER_ID.as_array(), &[0; 32],
-            1_000_000, min_out, 0, expiry, &ix_h, &accs_h, [leaf as u8; 16], |_| Ok::<_, ()>(()),
+        let sig = card.sign_swap(
+            &CardSwap {
+                leaf_idx: leaf, expiry_slot: expiry, dst_ata: out.as_array(), router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0; 32],
+                max_in: 1_000_000, min_out, flags: 0, router_ix_hash: &ix_h, router_accs_hash: &accs_h,
+            }, |_| Ok::<_, ()>(()),
         ).unwrap();
         ix_card_swap(
             &pid, &me, &card_pda, &card_ata, &out, &usdc, false, &spl, &out_mint, &out_prog, &MOCK_ROUTER_ID, &accs,
             0, leaf, 1_000_000, min_out, expiry, &sig, &route,
-        )
+        ).unwrap()
     };
     let to_own_account = swap(0, own_out, env.t22_mint, env.t22_id, env.dex_t22_vault, 2_000_000);
     let to_wsol = swap(1, wsol_out, WSOL_MINT, spl, dex_wsol, SOL);
@@ -6931,10 +5881,10 @@ fn hostile_card_swap_output(path: u8) {
         let [dex_wsol, wsol_reclaim] = [0x87u8, 0x88].map(|b| Address::new_from_array([b; 32]));
         create_wrapped_account(&mut env.svm, (mint, prog), dex_wsol, dex_pool, 10 * SOL, 0);
         create_wrapped_account(&mut env.svm, (mint, prog), wsol_reclaim, me, 0, 0);
-        let mut card = env.holder.derive_spending_card(1, kind, mint.as_array(), wsol_reclaim.as_array(), 0, 0);
+        let mut card = test_card(&env.holder, 1, kind, mint.as_array(), wsol_reclaim.as_array(), 0, 0);
         let (init, card_pda, card_ata) = ix_init_spending_card(
-            &pid, &me, kind, true, Some(&mint), Some(&prog), &card.card_id, &card.root, &card.recovery_root, &wsol_reclaim, 0,
-        );
+            &me, 0, &card.public(), true, Some(&prog),
+        ).unwrap();
         env.send(vec![init, sol_transfer(&me, &card_ata, 3 * SOL)]).expect("wrapped SOL Card, not synced");
         let t22_out = Address::new_from_array([0x86; 32]);
         create_token_account(&mut env.svm, t22_out, env.t22_id, env.t22_mint, me, 0, true);
@@ -6951,14 +5901,16 @@ fn hostile_card_swap_output(path: u8) {
         route.extend_from_slice(&[9, 6]);
         let (ix_h, accs_h) = hash_router_spec(&route, &accs);
         for (leaf, max_in, code) in [(0u16, SOL, Some(7124)), (1, 2 * SOL, None)] {
-            let sig = card.sign_swap_persisted(
-                HostSha256, card_pda.as_array(), leaf, t22_out.as_array(), MOCK_ROUTER_ID.as_array(), &[0; 32],
-                max_in, 1_000_000, 0, expiry, &ix_h, &accs_h, [leaf as u8; 16], |_| Ok::<_, ()>(()),
+            let sig = card.sign_swap(
+                &CardSwap {
+                    leaf_idx: leaf, expiry_slot: expiry, dst_ata: t22_out.as_array(), router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0; 32],
+                    max_in, min_out: 1_000_000, flags: 0, router_ix_hash: &ix_h, router_accs_hash: &accs_h,
+                }, |_| Ok::<_, ()>(()),
             ).unwrap();
             let ix = ix_card_swap(
                 &pid, &me, &card_pda, &card_ata, &t22_out, &mint, false, &prog, &env.t22_mint, &env.t22_id, &MOCK_ROUTER_ID, &accs,
                 0, leaf, max_in, 1_000_000, expiry, &sig, &route,
-            );
+            ).unwrap();
             match code {
                 Some(code) => assert_custom_err(env.send(vec![ix]), code, "router takes more than max_in"),
                 None => { env.send(vec![ix]).expect("the synced balance is spendable up to max_in"); }
@@ -6999,10 +5951,10 @@ fn authority_configures_a_raced_vault(path: u8) {
     let attester = Address::new_from_array([0xAB; 32]);
     let register = |who: &Address, mint: &Address, guard: bool, min: u64, cap: u64, att: Option<&Address>| {
         let (out, single, win) = if guard { (40_000_000, 30_000_000, 100) } else { (0, 0, 0) };
-        ix_register_asset_vault(&pid, who, 0, ASSET_SPL_TOKEN, Some(mint), Some(&spl), guard, true, min, out, single, win, cap, att)
+        ix_register_asset_vault(&pid, who, 0, ASSET_SPL_TOKEN, token(mint, 6), Some(&spl), guard, true, min, out, single, win, cap, att).unwrap()
     };
     let vault_data = |env: &SweepEnv, mint: &Address| {
-        env.svm.get_account(&pda::asset_vault_pda(&pid, 0, derive_asset_id(mint.as_array())).0).unwrap().data
+        env.svm.get_account(&pda::asset_vault_pda(&pid, 0, token(mint, 6).id()).0).unwrap().data
     };
 
     if path == 1 {
@@ -7057,10 +6009,10 @@ fn hostile_router_on_a_token2022_card(mode: u8, stray_sol: u64) {
     env.svm.airdrop(&attacker, SOL).unwrap();
     create_token_account(&mut env.svm, reclaim, t22, t22_mint, me, 0, true);
     create_token_account(&mut env.svm, out, spl, usdc, me, 0, false);
-    let mut card = env.holder.derive_spending_card(0, ASSET_TOKEN_2022, t22_mint.as_array(), reclaim.as_array(), 0, 0);
+    let mut card = test_card(&env.holder, 0, ASSET_TOKEN_2022, t22_mint.as_array(), reclaim.as_array(), 0, 0);
     let (init, card_pda, card_ata) = ix_init_spending_card(
-        &pid, &me, ASSET_TOKEN_2022, true, Some(&t22_mint), Some(&t22), &card.card_id, &card.root, &card.recovery_root, &reclaim, 0,
-    );
+        &me, 0, &card.public(), true, Some(&t22),
+    ).unwrap();
     let load = token_transfer_checked(t22, env.donor_t22, t22_mint, card_ata, me, 5_000_000, 6);
     env.send(vec![init, load.clone(), sol_transfer(&me, &card_ata, stray_sol)]).expect("Token-2022 Card with SOL on its token account");
 
@@ -7078,14 +6030,16 @@ fn hostile_router_on_a_token2022_card(mode: u8, stray_sol: u64) {
     route.extend_from_slice(&[6, 6]);
     let (ix_h, accs_h) = hash_router_spec(&route, &accs);
     let expiry = env.cur_slot + 50;
-    let sig = card.sign_swap_persisted(
-        HostSha256, card_pda.as_array(), 0, out.as_array(), MOCK_ROUTER_ID.as_array(), &[0; 32],
-        1_000_000, 900_000, 0, expiry, &ix_h, &accs_h, [0; 16], |_| Ok::<_, ()>(()),
+    let sig = card.sign_swap(
+        &CardSwap {
+            leaf_idx: 0, expiry_slot: expiry, dst_ata: out.as_array(), router_prog: MOCK_ROUTER_ID.as_array(), bound_payer: &[0; 32],
+            max_in: 1_000_000, min_out: 900_000, flags: 0, router_ix_hash: &ix_h, router_accs_hash: &accs_h,
+        }, |_| Ok::<_, ()>(()),
     ).unwrap();
     let swap = ix_card_swap(
         &pid, &me, &card_pda, &card_ata, &out, &t22_mint, false, &t22, &usdc, &spl, &MOCK_ROUTER_ID, &accs,
         0, 0, 1_000_000, 900_000, expiry, &sig, &route,
-    );
+    ).unwrap();
 
     let set_mode = |env: &mut SweepEnv, mode: u8| {
         let mut pool = env.svm.get_account(&env.dex_pool).unwrap();
@@ -7225,7 +6179,7 @@ fn litesvm_whole_note_payment_can_carry_an_empty_change_note_with_a_bound_backup
     let relayer = env.relayer.insecure_clone();
     let (pid, me) = (env.pid, relayer.pubkey());
     send_ixs(&mut env.svm, &relayer, &[], vec![ix_init_compact_memo_page(&pid, &me, 0, 0)]).expect("memo page");
-    let sol = derive_asset_id(&[0u8; 32]);
+    let sol = native_sol_asset_id();
     let owner = AudrenWallet::from_seed([0x5a; 32]);
     let note = env.deposit_sol(&relayer, &owner, 1_000_000_000, 0x21);
     let recipient = Address::new_unique();
@@ -7270,7 +6224,7 @@ fn litesvm_whole_note_payment_can_carry_an_empty_change_note_with_a_bound_backup
             sb55, bob_ch55: None, bob_xwing: None, memo_page1: sb55.map(|_| 0), memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
             valid_until_slot: None,
-        })
+        }).unwrap()
     };
 
     for byte in [0, 11, 12, 54] {

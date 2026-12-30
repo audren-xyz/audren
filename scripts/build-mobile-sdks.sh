@@ -20,7 +20,6 @@ trap 'rm -rf "$TMP_SWIFT"' EXIT
 "$ROOT/target/release/uniffi-bindgen" generate \
   --library "$LIB_PATH" \
   --language swift \
-  --config "$ROOT/crates/audren-ffi/uniffi.toml" \
   --out-dir "$TMP_SWIFT"
 mkdir -p "$ROOT/packages/swift/Sources/AudrenFFI/include" "$ROOT/packages/swift/Sources/AudrenSDK"
 cp "$TMP_SWIFT/audren_ffiFFI.h" "$ROOT/packages/swift/Sources/AudrenFFI/include/"
@@ -32,7 +31,6 @@ mkdir -p "$ROOT/packages/kotlin/src/main/kotlin"
 "$ROOT/target/release/uniffi-bindgen" generate \
   --library "$LIB_PATH" \
   --language kotlin \
-  --config "$ROOT/crates/audren-ffi/uniffi.toml" \
   --out-dir "$ROOT/packages/kotlin/src/main/kotlin"
 
 echo "[4/4] Mobile bindings regenerated cleanly."

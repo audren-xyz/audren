@@ -1,15 +1,17 @@
-//! `audren-prover` — Unified Native & WASM Post-Quantum Cryptography Suite for **Audren**.
+//! The cryptography of **Audren** (protocol version 2), natively and in WebAssembly.
 //!
-//! Zero-conjecture SmallWood+GKR spend proofs (`SUITE_1IN_UNION` & `SUITE_2IN_UNION`),
-//! zero trusted setup (`0 B` proving key!), verbatim Plonky3 `Poseidon2-KoalaBear-t32`,
-//! in-circuit split viewing key (`nk` vs cold `spend_sk`), `O(1)` redundant forest, Depth-30 IMT,
-//! Hybrid X-Wing + 55 B encrypted-invoice Contact Channels, 1,024-tap WOTS+ Spending Card,
-//! and BIP-350 Bech32m addresses & viewing keys (`aud1`, `audpq1`, `audfvk1`, `audivk1`, `audb1`).
+//! - SmallWood+GKR spend proofs for one or two notes (`SUITE_1IN_UNION`, `SUITE_2IN_UNION`), without a trusted setup or a
+//!   proving key
+//! - The note tree and the nullifier shards, and the witnesses for them
+//! - Hybrid X-Wing mails, Contact Channels, self-backup memos and one-time keys for swaps
+//! - Spending Cards with 1,024 WOTS+ signatures
+//! - Bech32m addresses, viewing keys and claim links (`aud1`, `audpq1`, `audfvk1`, `audivk1`, `audb1`)
 
 pub mod address;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+pub use audren_stark_core::fill_os_random;
 pub use audren_stark_core::field::{
     amount_to_limbs, digest_from_bytes, digest_to_bytes, Digest, Kb, Kb4, KB_P, MAX_NOTE_AMOUNT,
 };
@@ -34,27 +36,28 @@ pub use audren_stark_core::smallwood::{
     SwParams, SwVerifyScratch, DEFAULT_MAX_GRIND_ITERS, SW_1IN_UNION, SW_2IN_UNION,
 };
 pub use audren_stark_core::wallet::{
-    asset_id_from_mint, build_full_base_pos,
+    build_full_base_pos,
     card_pq::{
-        compute_card_config_hash, derive_card_id, derive_card_swap_rand16, derive_card_tap_rand16,
-        verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, PqSpendingCard,
-        CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CARD_TREE_HEIGHT,
-        DOM_CARD_SWAP_RAND16, DOM_CARD_TAP_RAND16, WOTS_CHAINS, WOTS_N, WOTS_SIG_LEN,
+        derive_card_id, open_card_number, seal_card_number, verify_card_reclaim_sig, verify_card_sig,
+        verify_card_swap_sig, CardSignError, CardSwap, CardTap, CardTerms, PqSpendingCard, CARD_HINT_LEN,
+        CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CARD_TREE_HEIGHT, WOTS_CHAINS, WOTS_N, WOTS_SIG_LEN,
     },
     digest_from_seed,
     forest::RedundantForestClient,
     forest_slot_height,
     imt::{
         build_synthetic_depth_shard_and_witness, hash_imt_leaf, hash_imt_node, imt_active_depth,
-        imt_witness_len, ImtClient, ImtLeaf, ImtShardClient, ImtShardState, EMPTY_IMT_NODES,
-        IMT_DEPTH, IMT_INIT_ROOT, IMT_MAX_LEAVES_PER_SHARD, IMT_SENTINEL_LEAF, IMT_SHARDS,
+        imt_shard_of, imt_witness_len, imt_witness_len_at, ImtClient, ImtLeaf, ImtShardClient, ImtShardMut,
+        EMPTY_IMT_NODES, IMT_BAD_WITNESS, IMT_BAD_WITNESS_LEN, IMT_DEPTH, IMT_DOUBLE_SPEND, IMT_FULL,
+        IMT_INIT_ROOT, IMT_MAX_LEAVES_PER_SHARD, IMT_QUEUE_FULL, IMT_RING, IMT_SENTINEL_LEAF, IMT_SHARDS,
+        IMT_WITNESS_HDR,
     },
     pq_wallet::{
         ct_eq_3, derive_defi_ephemeral, derive_defi_ephemeral_random, open_defi_dyn_memo,
         receive_stealth_xwing, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
-        send_stealth_xwing_random, zeroize_bytes, AudrenIdentity, AudrenPublicAddress,
+        zeroize_bytes, AudrenIdentity, AudrenPublicAddress,
         ContactChannel, DecryptedNote, EphemeralDefiBundle, FullViewingKey, IncomingViewingKey,
-        PaymentReceipt, XWingScanner, CHANNEL_MEMO_LEN, CH_DIR_INIT_TO_RESP,
+        XWingScanner, CHANNEL_MEMO_LEN, CH_DIR_INIT_TO_RESP,
         COMPACT_MEMO_PAYLOAD_LEN, DEFI_MEMO_LEN, FVK_BYTES_LEN, INV_REF_LEN, IVK_BYTES_LEN,
         MLKEM768_CT_LEN, MLKEM768_EK_LEN, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
         X25519_LEN, XWING_CT_LEN, XWING_LABEL, XWING_PK_LEN,
@@ -64,6 +67,7 @@ pub use audren_stark_core::wallet::{
     SUBTREE_CAPACITY, UNOCCUPIED_BASE_POS, UNOCCUPIED_ROOT,
 };
 
+use audren_core::MAX_ASSET_ID_ATTEMPT;
 use sha2::{Digest as ShaDigest, Sha256};
 
 /// SHA-256 helper over multiple byte slices (matches Solana `sol_sha256` bit-for-bit).
@@ -76,20 +80,166 @@ pub fn sha256_slices(slices: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Canonical 62-bit MASP `asset_id: [Kb; 2]` from a 32-byte Solana mint address (`[0; 32]` = Native SOL).
+/// Decimals of native SOL.
+pub const SOL_DECIMALS: u8 = 9;
+
+/// The 62-bit id under which notes hold a token: a hash of the mint, its decimals and `attempt`.
+///
+/// `decimals` is part of the id, so a wrong value gives the id of an asset that no vault and no note has, never a wrong
+/// amount. `attempt` is 0 unless a colliding mint took the vault of attempt 0 before. Native SOL is
+/// [`native_sol_asset_id`].
 #[inline]
-pub fn derive_asset_id(mint: &[u8; 32]) -> [Kb; 2] {
-    asset_id_from_mint(HostSha256, mint)
+pub fn derive_asset_id(mint: &[u8; 32], decimals: u8, attempt: u8) -> [Kb; 2] {
+    audren_stark_core::wallet::derive_asset_id(HostSha256, mint, decimals, attempt)
 }
 
-/// Deterministic 32-byte fingerprint of an X-Wing public key (`SHA256("AUDR-KEM-ID|" || xwing_pk)`).
+/// Asset id of native SOL: the zero mint with 9 decimals and attempt 0.
 #[inline]
-pub fn kem_id_from_xwing_pk(xwing_pk: &[u8; XWING_PK_LEN]) -> [u8; 32] {
-    sha256_slices(&[b"AUDR-KEM-ID|", xwing_pk])
+pub fn native_sol_asset_id() -> [Kb; 2] {
+    AssetRef::NATIVE_SOL.id()
 }
 
-/// Derive a one-time portable Bearer Claim Link identity (`audb1...`) from a 32-byte bearer seed.
-/// Anyone holding the claim link can compute `(owner_pk, rho)` and spend the note into their own vault!
+/// A token, named by everything its asset id is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AssetRef {
+    /// 32 zero bytes for native SOL.
+    pub mint: [u8; 32],
+    pub decimals: u8,
+    /// `AssetVault.attempt`: 0, unless a colliding mint already had the vault of the attempt before.
+    pub attempt: u8,
+}
+
+impl AssetRef {
+    pub const NATIVE_SOL: Self = Self { mint: [0; 32], decimals: SOL_DECIMALS, attempt: 0 };
+
+    /// A token whose vault uses attempt 0, as every normal token does.
+    pub const fn new(mint: [u8; 32], decimals: u8) -> Self {
+        Self { mint, decimals, attempt: 0 }
+    }
+
+    pub fn is_native_sol(&self) -> bool {
+        self.mint == [0u8; 32]
+    }
+
+    /// Whether the program could have a vault for it: native SOL has 9 decimals and only attempt 0, a token at most attempt 3.
+    pub fn is_possible(&self) -> bool {
+        self.attempt <= MAX_ASSET_ID_ATTEMPT && (!self.is_native_sol() || *self == Self::NATIVE_SOL)
+    }
+
+    pub fn id(&self) -> [Kb; 2] {
+        derive_asset_id(&self.mint, self.decimals, self.attempt)
+    }
+}
+
+/// Names both receiving keys of a wallet at once. A short address (`aud1…`) and the wallet's signature in the receiving
+/// directory commit to it.
+#[inline]
+pub fn derive_key_id(owner_pk: &[u8; 32], xwing_pk: &[u8; XWING_PK_LEN]) -> [u8; 32] {
+    sha256_slices(&[b"AUDR-KEY-ID|", owner_pk, xwing_pk])
+}
+
+/// What shows that the `nk` in a full viewing key belongs to its `owner_pk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FvkProof {
+    /// Surplus commitment of the proof.
+    pub rem_cm: [u8; 32],
+    pub proof: Vec<u8>,
+}
+
+/// The proof is an ordinary Mode 3 proof about one made-up note in a made-up forest. Anybody who has the key can rebuild
+/// both, so the proof only holds when its maker knows a `spend_sk` with `owner_pk = H_PK(spend_sk, nk)`.
+struct FvkStatement {
+    rho: Digest,
+    forest: RedundantForestClient,
+    asset_id: [Kb; 2],
+    verifier_id: [u8; 32],
+    challenge: [u8; 32],
+}
+
+/// Not the number of any epoch a pool can have, so the proof can never be taken for one about real holdings.
+const FVK_PROOF_EPOCH: u32 = u32::MAX;
+const FVK_PROOF_SCOPE: u32 = 2;
+
+impl FvkStatement {
+    fn new(fvk: &FullViewingKey, fvk_bytes: &[u8; FVK_BYTES_LEN]) -> Self {
+        let asset_id = native_sol_asset_id();
+        // `owner_pk || nk` is how the serialized key begins.
+        let rho = digest_from_seed(HostSha256, b"AUDR-FVK-RHO|", &fvk_bytes[..64]);
+        let mut forest = RedundantForestClient::new();
+        forest.append(hash_note_u64(&fvk.owner_pk, &rho, 1, asset_id));
+        Self {
+            rho,
+            forest,
+            asset_id,
+            verifier_id: sha256_slices(&[b"AUDR-FVK-VERIFIER|"]),
+            challenge: sha256_slices(&[b"AUDR-FVK-PROOF|", fvk_bytes]),
+        }
+    }
+}
+
+/// Make the proof that a full viewing key travels with (`audfvk1…`). The same wallet always gets the same proof: its
+/// randomness follows from the spend key.
+pub fn prove_fvk(identity: &AudrenIdentity) -> Result<FvkProof, &'static str> {
+    let fvk_bytes = identity.fvk.to_bytes();
+    let st = FvkStatement::new(&identity.fvk, &fvk_bytes);
+    let note = st.forest.witness_for(identity.spend_sk, identity.nk(), st.rho, 1, st.asset_id, 0);
+    let mut spend_sk = digest_to_bytes(&identity.spend_sk);
+    let rng_seed = sha256_slices(&[b"AUDR-FVK-RNG|", &spend_sk, &*fvk_bytes]);
+    zeroize_bytes(&mut spend_sk);
+    let (proof, _, _, rem_cm) = prove_mode3_permission(
+        HostSha256,
+        SUITE_1IN_UNION,
+        &audren_core::DEFAULT_PROGRAM_ID,
+        FVK_PROOF_EPOCH,
+        st.forest.forest_roots(),
+        st.forest.forest_base_pos(),
+        note,
+        None,
+        1,
+        u64::MAX,
+        &st.verifier_id,
+        FVK_PROOF_SCOPE,
+        &st.challenge,
+        rng_seed,
+    )?;
+    Ok(FvkProof { rem_cm: digest_to_bytes(&rem_cm), proof })
+}
+
+/// Read a full viewing key that somebody presented. It fails unless `proof` shows that the key's `nk` belongs to its
+/// `owner_pk`; with a wrong `nk` every spent note would look unspent.
+pub fn verify_fvk(fvk_bytes: &[u8; FVK_BYTES_LEN], proof: &FvkProof) -> Result<FullViewingKey, &'static str> {
+    const NOT_PROVEN: &str = "the proof in this full viewing key does not verify";
+    let fvk = FullViewingKey::from_bytes(fvk_bytes)?;
+    let st = FvkStatement::new(&fvk, fvk_bytes);
+    let rem_cm = digest_from_bytes(&proof.rem_cm).map_err(|_| NOT_PROVEN)?;
+    let nf1 = hash_nullifier_checked(&fvk.nk, &st.rho, 0).map_err(|_| NOT_PROVEN)?;
+    let mut scratch = Box::new(AudrenVerifyScratch::zeroed());
+    verify_mode3_permission(
+        HostSha256,
+        SUITE_1IN_UNION,
+        &audren_core::DEFAULT_PROGRAM_ID,
+        FVK_PROOF_EPOCH,
+        &st.forest.forest_roots(),
+        &st.forest.forest_base_pos(),
+        nf1,
+        [Kb::ZERO; 8],
+        rem_cm,
+        1,
+        st.asset_id,
+        u64::MAX,
+        0,
+        &st.verifier_id,
+        FVK_PROOF_SCOPE,
+        &st.challenge,
+        &proof.proof,
+        &mut scratch,
+    )
+    .map_err(|_| NOT_PROVEN)?;
+    Ok(fvk)
+}
+
+/// The identity and the `rho` of the note behind a claim link (`audb1...`). Whoever has the link can derive them too, and
+/// spend the note.
 #[inline]
 pub fn derive_bearer_note_keys(bearer_seed: &[u8; 32]) -> (AudrenIdentity, Digest) {
     let id_seed = sha256_slices(&[b"AUDR-BEARER-ID|", bearer_seed]);
@@ -105,7 +255,7 @@ mod tests {
     #[test]
     fn bearer_claim_link_roundtrip_and_commitment() {
         let seed = [0x9Au8; 32];
-        let asset = derive_asset_id(&[0xAAu8; 32]);
+        let asset = derive_asset_id(&[0xAAu8; 32], 6, 0);
         let hint = [(asset[0].0 & 0xFF) as u8, ((asset[0].0 >> 8) & 0xFF) as u8];
         let link = address::encode_bearer_link(&seed, hint);
         assert!(link.starts_with("audb1"));
@@ -120,5 +270,67 @@ mod tests {
         assert_eq!(rho1, rho2);
         let cm = hash_note_u64(&id1.owner_pk, &rho1, 25_000_000, asset);
         assert_ne!(cm, ZERO_NOTE_DIGEST);
+    }
+
+    #[test]
+    fn an_asset_id_depends_on_mint_decimals_and_attempt() {
+        let mint = [0xAAu8; 32];
+        let ids = [
+            derive_asset_id(&mint, 6, 0),
+            derive_asset_id(&mint, 9, 0),
+            derive_asset_id(&mint, 6, 1),
+            derive_asset_id(&[0xABu8; 32], 6, 0),
+            native_sol_asset_id(),
+        ];
+        for (i, a) in ids.iter().enumerate() {
+            assert!(ids[i + 1..].iter().all(|b| a != b));
+        }
+    }
+
+    #[test]
+    fn a_key_id_commits_to_both_receiving_keys() {
+        let (owner, xwing) = ([1u8; 32], [2u8; XWING_PK_LEN]);
+        let id = derive_key_id(&owner, &xwing);
+        let mut other = xwing;
+        other[XWING_PK_LEN - 1] ^= 1;
+        assert_ne!(id, derive_key_id(&owner, &other));
+        assert_ne!(id, derive_key_id(&[3u8; 32], &xwing));
+    }
+
+    #[test]
+    fn a_full_viewing_key_proves_that_its_nk_belongs_to_its_owner_key() {
+        let id = AudrenIdentity::from_seed([0x42; 32]);
+        let key = id.fvk.to_bytes();
+        let proof = prove_fvk(&id).unwrap();
+        assert_eq!(proof, prove_fvk(&id).unwrap(), "one wallet, one proof");
+        assert_eq!(verify_fvk(&key, &proof).unwrap().nk, id.nk());
+
+        // The proof covers all 192 bytes: another `nk`, another backup key or another incoming key breaks it.
+        for at in [32usize, 64, 100, 191] {
+            let mut changed = *key;
+            changed[at] ^= 1;
+            assert!(verify_fvk(&changed, &proof).is_err(), "byte {at}");
+        }
+        // Nor does the proof of one wallet vouch for the key of another.
+        let other = AudrenIdentity::from_seed([0x43; 32]);
+        assert!(verify_fvk(&other.fvk.to_bytes(), &proof).is_err());
+
+        let mut bad = proof.clone();
+        bad.rem_cm[0] ^= 1;
+        assert!(verify_fvk(&key, &bad).is_err());
+        let mut bad = proof.clone();
+        bad.rem_cm = [0xff; 32];
+        assert!(verify_fvk(&key, &bad).is_err(), "not a canonical commitment");
+        let mut bad = proof.clone();
+        let mid = bad.proof.len() / 2;
+        bad.proof[mid] ^= 1;
+        assert!(verify_fvk(&key, &bad).is_err());
+        for len in [0, 1, proof.proof.len() - 1] {
+            let short = FvkProof { proof: proof.proof[..len].to_vec(), ..proof.clone() };
+            assert!(verify_fvk(&key, &short).is_err(), "{len} bytes");
+        }
+        let mut long = proof.clone();
+        long.proof.push(0);
+        assert!(verify_fvk(&key, &long).is_err());
     }
 }

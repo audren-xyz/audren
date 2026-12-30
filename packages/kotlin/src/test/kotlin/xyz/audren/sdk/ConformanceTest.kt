@@ -7,290 +7,346 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+/** The bindings against `spec/test-vectors.json`, the file every Audren SDK is tested with. */
 class ConformanceTest {
-    private fun hexToBytes(hex: String): ByteArray =
+    private fun bytes(hex: String): ByteArray =
         ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
 
-    private fun bytesToHex(bytes: ByteArray): String =
-        bytes.joinToString("") { "%02x".format(it) }
+    private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    private fun fill(value: Int, size: Int = 32) = ByteArray(size) { value.toByte() }
+
+    private fun utf8(text: String) = text.toByteArray(Charsets.UTF_8)
+
+    private val vectors = JSONObject(File("../../spec/test-vectors.json").readText())
+    private val interop = vectors.getJSONObject("interop")
+    private val pid = vectors.getString("program_id")
+    private val constants = audrenProtocolConstants()
+
+    private val aliceVector = vectors.getJSONObject("wallets").getJSONObject("alice")
+    private val bobVector = vectors.getJSONObject("wallets").getJSONObject("bob")
+    private val aliceSeed = bytes(aliceVector.getString("master_seed_hex"))
+    private val bobSeed = bytes(bobVector.getString("master_seed_hex"))
+    private val alice = audrenWalletFromSeed(aliceSeed)
+    private val bob = audrenWalletFromSeed(bobSeed)
+    private val bobKeys = FfiReceivingKeys(bob.ownerPk, bob.xwingPk)
+
+    private val sol = FfiAsset(mintBytes = ByteArray(32), decimals = 9u)
+    private val wsol = FfiAsset(
+        mintBytes = bytes("069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001"),
+        decimals = 9u,
+    )
+    private val wsolId = audrenDeriveAssetId(wsol)
+
+    private val poseidon = vectors.getJSONObject("poseidon2_kb")
+    private val rho0 = bytes(poseidon.getString("rho0_hex"))
+    private val amount0 = poseidon.getLong("amount0").toULong()
+    private val cm0 = audrenHashNote(alice.ownerPk, rho0, amount0, wsolId)
+
+    /** `AssetVault` account of a token. */
+    private fun assetVault(asset: FfiAsset): ByteArray {
+        val d = ByteArray(288)
+        utf8("AUDRVLT2").copyInto(d)
+        audrenDeriveAssetId(asset).copyInto(d, 12)
+        d[20] = if (asset.mintBytes.all { it == 0.toByte() }) 0 else 1
+        d[21] = asset.decimals.toByte()
+        d[27] = asset.attempt.toByte()
+        asset.mintBytes.copyInto(d, 32)
+        return d
+    }
+
+    /** `LeafPage` account whose first note is `commitment`. */
+    private fun leafPage(commitment: ByteArray): ByteArray {
+        val d = ByteArray(8_256)
+        utf8("AUDRLFP2").copyInto(d)
+        d[16] = 1
+        commitment.copyInto(d, 64)
+        return d
+    }
 
     @Test
-    fun matchesCanonicalVectorsByteForByte() {
-        val vecFile = File("../../spec/test-vectors.json").canonicalFile
-        val v = JSONObject(vecFile.readText())
+    fun walletsAndHashes() {
+        assertEquals(2u.toUByte(), constants.protocolVersion)
+        assertEquals(11u, constants.merkleDepth4ary)
+        assertEquals(889_192_448u, constants.epochCapacity)
+        assertEquals(30u, constants.imtDepth)
+        assertEquals(64u, constants.imtShards)
+        assertEquals(1024u.toUShort(), constants.cardMaxTaps)
 
-        val c = audrenProtocolConstants()
-        assertEquals(1u.toUByte(), c.protocolVersion)
-        assertEquals(11u, c.merkleDepth4ary)
-        assertEquals(889_192_448u, c.epochCapacity)
-        assertEquals(30u, c.imtDepth)
-        assertEquals(1024u.toUShort(), c.cardMaxTaps)
-
-        val wallets = v.getJSONObject("wallets")
-        val aliceV = wallets.getJSONObject("alice")
-        val bobV = wallets.getJSONObject("bob")
-        val aliceSeed = hexToBytes(aliceV.getString("master_seed_hex"))
-        val bobSeed = hexToBytes(bobV.getString("master_seed_hex"))
-        val alice = audrenWalletFromSeed(aliceSeed)
-        val bob = audrenWalletFromSeed(bobSeed)
-
-        // The wallet record carries no spend authority; `spend_sk` only leaves through its dedicated export.
-        val aliceSpendSk = audrenExportSpendKey(aliceSeed)
-        assertEquals(aliceV.getString("spend_sk_hex"), bytesToHex(aliceSpendSk))
-        assertContentEquals(alice.ownerPk, audrenHashPk(aliceSpendSk, alice.nk))
-        // `toString()` (logs, string templates) is the redacted Rust formatter.
+        for ((wallet, vector) in listOf(alice to aliceVector, bob to bobVector)) {
+            assertEquals(vector.getString("nk_hex"), hex(wallet.nk))
+            assertEquals(vector.getString("owner_pk_hex"), hex(wallet.ownerPk))
+            assertEquals(vector.getString("xwing_pk_hex"), hex(wallet.xwingPk))
+            assertEquals(vector.getString("key_id_hex"), hex(wallet.keyId))
+            assertEquals(vector.getString("full_address"), wallet.fullAddress)
+            assertEquals(vector.getString("ivk_bech32"), wallet.ivkBech32)
+        }
+        // The wallet record carries no spend authority; the spend key only leaves through its dedicated export.
+        val spendKey = audrenExportSpendKey(aliceSeed)
+        assertEquals(aliceVector.getString("spend_sk_hex"), hex(spendKey))
+        assertContentEquals(alice.ownerPk, audrenHashPk(spendKey, alice.nk))
+        // What logs and string templates print holds no key.
         for (printed in listOf(alice.toString(), "$alice")) {
             assertTrue(printed.contains("<REDACTED>"))
-            assertFalse(printed.contains(alice.fvkBech32))
             assertFalse(printed.contains(alice.ivkBech32))
         }
-        assertEquals(aliceV.getString("nk_hex"), bytesToHex(alice.nk))
-        assertEquals(aliceV.getString("owner_pk_hex"), bytesToHex(alice.ownerPk))
-        assertEquals(aliceV.getString("xwing_pk_hex"), bytesToHex(alice.xwingPk))
-        assertEquals(aliceV.getString("full_address"), alice.fullAddress)
-        assertEquals(aliceV.getString("fvk_bech32"), alice.fvkBech32)
-        assertEquals(aliceV.getString("ivk_bech32"), alice.ivkBech32)
-        assertEquals(bobV.getString("full_address"), bob.fullAddress)
 
-        val compactAddr = bobV.getString("compact_address")
-        val decC = audrenDecodeCompactAddress(compactAddr)
-        assertEquals(bytesToHex(bob.ownerPk), bytesToHex(decC.ownerPk))
-        assertEquals(compactAddr, audrenEncodeCompactAddress(decC.ownerPk, decC.dirOwner))
+        // The text form of the viewing key carries a proof, which is checked when somebody presents it.
+        val viewingKey = audrenExportFvk(aliceSeed)
+        assertEquals(aliceVector.getString("fvk_bech32"), viewingKey)
+        assertContentEquals(alice.fvk, audrenDecodeFvk(viewingKey))
+        assertFailsWith<AudrenFfiException.InvalidInput> { audrenDecodeFvk(viewingKey.dropLast(1)) }
 
-        val bearerV = v.getJSONObject("bearer")
-        val decB = audrenDecodeBearerLink(bearerV.getString("link"))
-        assertEquals(bearerV.getString("owner_pk_hex"), bytesToHex(decB.ownerPk))
+        assertEquals(poseidon.getString("cm0_hex"), hex(cm0))
+        assertEquals(poseidon.getString("nf0_pos0_hex"), hex(audrenHashNullifier(alice.nk, rho0, 0u)))
+        val assetIds = interop.getJSONArray("asset_ids")
+        assertEquals(assetIds.getJSONObject(0).getString("asset_id_hex"), hex(audrenDeriveAssetId(sol)))
+        assertEquals(assetIds.getJSONObject(1).getString("asset_id_hex"), hex(wsolId))
+        for (i in 2 until assetIds.length()) {
+            val a = assetIds.getJSONObject(i)
+            val asset = FfiAsset(fill(1), a.getInt("decimals").toUByte(), a.getInt("attempt").toUByte())
+            assertEquals(a.getString("asset_id_hex"), hex(audrenDeriveAssetId(asset)))
+        }
 
-        val pid = v.getString("program_id")
-        val wsolAsset = hexToBytes(v.getJSONObject("assets").getString("wsol_asset_id_hex"))
-        val pdas = v.getJSONObject("pdas")
-        assertEquals(pdas.getJSONObject("pool_config_0").getString("address"), audrenPdaPoolConfig(pid, 0u).address)
-        assertEquals(pdas.getJSONObject("masp_pool_0").getString("address"), audrenPdaMaspPool(pid, 0u).address)
-        assertEquals(pdas.getJSONObject("root_hist_0").getString("address"), audrenPdaRootHist(pid, 0u).address)
-        assertEquals(pdas.getJSONObject("checkpoint_ring_0").getString("address"), audrenPdaCheckpointRing(pid, 0u).address)
-        assertEquals(pdas.getJSONObject("asset_vault_wsol").getString("address"), audrenPdaAssetVault(pid, 0u, wsolAsset).address)
-        assertEquals(pdas.getJSONObject("vault_ata_wsol").getString("address"), audrenPdaVaultAta(pid, 0u, wsolAsset).address)
-        assertEquals(pdas.getJSONObject("leaf_page_0").getString("address"), audrenPdaLeafPage(pid, 0u, 0u).address)
-        assertEquals(pdas.getJSONObject("nf_page_0").getString("address"), audrenPdaNfPage(pid, 0u, 0u).address)
-        assertEquals(pdas.getJSONObject("memo_page_0").getString("address"), audrenPdaMemoPage(pid, 0u, 0u).address)
-        assertEquals(pdas.getJSONObject("ct_page_0").getString("address"), audrenPdaCtPage(pid, 0u, 0u).address)
-        assertEquals(pdas.getJSONObject("proof_state_42").getString("address"), audrenPdaProofState(pid, bobV.getString("dir_owner"), 42uL).address)
+        val pdas = vectors.getJSONObject("pdas")
+        fun address(name: String) = pdas.getJSONObject(name).getString("address")
+        val nf0 = bytes(poseidon.getString("nf0_pos0_hex"))
+        val escrowSalt = bytes(vectors.getJSONObject("self_backup_and_defi").getString("escrow_salt_hex"))
+        assertEquals(address("pool_config_0"), audrenPdaPoolConfig(pid, 0u).address)
+        assertEquals(address("masp_pool_0"), audrenPdaMaspPool(pid, 0u).address)
+        assertEquals(address("asset_vault_wsol"), audrenPdaAssetVault(pid, 0u, wsolId).address)
+        assertEquals(address("leaf_page_0"), audrenPdaLeafPage(pid, 0u, 0u).address)
+        assertEquals(address("nf_page_0"), audrenPdaNfPage(pid, 0u, 0u).address)
+        assertEquals(address("memo_page_0"), audrenPdaMemoPage(pid, 0u, 0u).address)
+        assertEquals(address("ct_page_0"), audrenPdaCtPage(pid, 0u, 0u).address)
+        assertEquals(address("proof_state_42"), audrenPdaProofState(pid, bobVector.getString("dir_owner"), 42uL).address)
+        assertEquals(address("escrow_auth_nf0"), audrenPdaEscrowAuth(pid, 0u, nf0, escrowSalt).address)
+    }
 
-        val p2 = v.getJSONObject("poseidon2_kb")
-        val rho0 = hexToBytes(p2.getString("rho0_hex"))
-        val amt0 = p2.getLong("amount0").toULong()
-        val cm0 = audrenHashNote(alice.ownerPk, rho0, amt0, wsolAsset)
-        assertEquals(p2.getString("cm0_hex"), bytesToHex(cm0))
-        val nf0 = audrenHashNullifier(alice.nk, rho0, 0u)
-        assertEquals(p2.getString("nf0_pos0_hex"), bytesToHex(nf0))
+    @Test
+    fun recipients() {
+        val expected = interop.getJSONObject("receiving_keys")
+        val wallet = audrenWalletFromSeed(fill(1))
+        val keys = FfiReceivingKeys(wallet.ownerPk, wallet.xwingPk)
+        val owner = expected.getString("solana_owner")
+        val signature = bytes(expected.getString("directory_signature_hex"))
+        assertEquals(expected.getString("directory_text_mainnet"), audrenDirectoryText(owner, pid, "mainnet-beta", keys))
+        assertTrue(audrenVerifyDirectorySignature(owner, pid, "mainnet-beta", keys, signature))
+        assertFalse(audrenVerifyDirectorySignature(owner, pid, "devnet", keys, signature))
+        assertFalse(audrenVerifyDirectorySignature(owner, pid, "mainnet-beta", bobKeys, signature))
+        val short = audrenEncodeCompactAddress(wallet.keyId, owner)
+        assertEquals(expected.getString("aud1"), short)
+        assertEquals(owner, audrenDecodeCompactAddress(short).solanaOwner)
 
-        val xw = v.getJSONObject("xwing_and_channels")
-        val xwRef = hexToBytes(xw.getString("inv_ref_hex"))
-        val xwAmount = xw.getLong("amount").toULong()
-        val sent = audrenXwingSend(
-            bob.ownerPk,
-            bob.xwingPk,
-            xwAmount,
-            wsolAsset,
-            xwRef,
-            hexToBytes(xw.getString("coins_hex")),
-        )
-        assertEquals(xw.getString("mail_1166_hex"), bytesToHex(sent.mail1166))
-        val rec = audrenXwingReceive(bobSeed, sent.mail1166, sent.commitment)
-        assertEquals(xwAmount, rec.amount)
-        assertEquals(xw.getString("inv_ref_hex"), bytesToHex(rec.invRef))
+        // The directory entry as the program stores it.
+        fun entry(keys: FfiReceivingKeys): FfiAccount {
+            val d = ByteArray(1_360)
+            utf8("AUDRSDR2").copyInto(d)
+            val pda = audrenPdaStealthDir(pid, owner)
+            assertEquals(pda.address, audrenRecipientDirectoryEntry(owner, pid))
+            solanaOwnerBytes.copyInto(d, 8)
+            keys.ownerPk.copyInto(d, 40)
+            d[72] = 3 // active, X-Wing keys
+            d[73] = pda.bump.toByte()
+            signature.copyInto(d, 80)
+            keys.xwingPk.copyInto(d, 144)
+            return FfiAccount(pid, d)
+        }
+        for (recipient in listOf(owner, short)) {
+            assertContentEquals(keys.ownerPk, audrenRecipientKeys(recipient, pid, "mainnet-beta", entry(keys)).ownerPk)
+            // An RPC endpoint that answers with the keys of somebody else.
+            val forged = assertFailsWith<AudrenFfiException.Recipient> { audrenRecipientKeys(recipient, pid, "mainnet-beta", entry(bobKeys)) }
+            assertEquals("KeysNotGenuine", forged.code)
+            assertEquals("NotRegistered", assertFailsWith<AudrenFfiException.Recipient> { audrenRecipientKeys(recipient, pid, "mainnet-beta") }.code)
+        }
+        // The long address holds the keys, so there is nothing to read.
+        assertNull(audrenRecipientDirectoryEntry(wallet.fullAddress, pid))
+        assertContentEquals(keys.xwingPk, audrenRecipientKeys(wallet.fullAddress, pid, "mainnet-beta").xwingPk)
+        assertEquals("ViewingKey", assertFailsWith<AudrenFfiException.Recipient> { audrenRecipientDirectoryEntry(wallet.ivkBech32, pid) }.code)
+    }
+
+    /** Public key of the Ed25519 seed `fill(3)`. */
+    private val solanaOwnerBytes = bytes("ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1")
+
+    @Test
+    fun paymentsAndBackups() {
+        val xwing = vectors.getJSONObject("xwing_and_channels")
+        val mail = bytes(xwing.getString("mail_1166_hex"))
+        val received = audrenXwingReceive(bobSeed, mail, bytes(xwing.getString("cm_hex")))
+        assertEquals(xwing.getLong("amount").toULong(), received.amount)
+        assertEquals(xwing.getString("inv_ref_hex"), hex(received.invRef))
         // A mail only opens against the on-chain commitment it was paid into.
-        assertFailsWith<AudrenFfiException> { audrenXwingReceive(bobSeed, sent.mail1166, cm0) }
-        // Default coins are fresh OS randomness: two mails never share a KEM ciphertext, key or nonce.
-        val rndA = audrenXwingSend(bob.ownerPk, bob.xwingPk, xwAmount, wsolAsset, xwRef, null)
-        val rndB = audrenXwingSend(bob.ownerPk, bob.xwingPk, xwAmount, wsolAsset, xwRef, null)
-        assertFalse(rndA.mail1166.contentEquals(rndB.mail1166))
-        assertEquals(xwAmount, audrenXwingReceive(bobSeed, rndA.mail1166, rndA.commitment).amount)
+        assertFailsWith<AudrenFfiException> { audrenXwingReceive(bobSeed, mail, cm0) }
 
-        val sbV = v.getJSONObject("self_backup_and_defi")
-        val sbRef = hexToBytes(sbV.getString("sb_inv_ref_hex"))
-        val sb = audrenSelfBackupSeal(
-            alice.fvkBech32,
-            amt0,
-            wsolAsset,
-            sbRef,
-            hexToBytes(sbV.getString("sb_nonce_hex")),
+        // Every payment has its own keys.
+        fun send() = audrenSendFirstContact(aliceSeed, pid, "mainnet-beta", 0u, bobKeys, 5_000uL, wsolId, utf8("INV-2026-01"))
+        val first = send()
+        val second = send()
+        assertFalse(first.mail1166.contentEquals(second.mail1166) || first.salt11.contentEquals(second.salt11))
+        assertEquals("INV-2026-01", audrenInvRefText(audrenXwingReceive(bobSeed, first.mail1166, first.commitment).invRef))
+        assertTrue(first.toString().contains("<REDACTED>"))
+
+        // The salt travels in the backup of the change note, so the seed alone finds the payment again.
+        val change = audrenSelfBackupSeal(alice.fvk, 700uL, wsolId, first.salt11)
+        assertContentEquals(first.salt11, audrenSelfBackupOpen(alice.fvk, change.viewTag, change.memo55, change.commitment).invRef)
+
+        val backup = vectors.getJSONObject("self_backup_and_defi")
+        val sealed = audrenSelfBackupSeal(
+            alice.fvk, amount0, wsolId, bytes(backup.getString("sb_inv_ref_hex")), bytes(backup.getString("sb_nonce_hex")),
         )
-        assertEquals(sbV.getString("sb_memo55_hex"), bytesToHex(sb.memo55))
-        assertEquals(amt0, audrenSelfBackupOpen(alice.fvkBech32, sb.viewTag, sb.memo55, sb.commitment).amount)
-        val sbRndA = audrenSelfBackupSeal(alice.fvkBech32, amt0, wsolAsset, sbRef, null)
-        val sbRndB = audrenSelfBackupSeal(alice.fvkBech32, amt0, wsolAsset, sbRef, null)
-        assertFalse(sbRndA.rho.contentEquals(sbRndB.rho))
+        assertEquals(backup.getString("sb_memo55_hex"), hex(sealed.memo55))
 
-        val cardV = v.getJSONObject("spending_card")
-        val wsolMintBytes = byteArrayOf(
-            6, 155.toByte(), 136.toByte(), 87, 254.toByte(), 171.toByte(), 129.toByte(), 132.toByte(),
-            251.toByte(), 104, 127, 99, 70, 24, 192.toByte(), 53,
-            218.toByte(), 196.toByte(), 57, 220.toByte(), 26, 235.toByte(), 59, 85,
-            152.toByte(), 160.toByte(), 240.toByte(), 0, 0, 0, 0, 1,
-        )
-        val cder = audrenCardDerive(pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL)
-        assertEquals(cardV.getString("card_pda"), cder.cardPda)
-        assertEquals(cardV.getString("card_ata"), cder.cardAta)
-        assertEquals(cardV.getString("wots_root_hex"), bytesToHex(cder.wotsRoot))
-        val recSig = audrenCardSignReclaim(pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL)
-        assertEquals(cardV.getString("reclaim_sig_576_hex"), bytesToHex(recSig))
-        assertTrue(audrenCardVerifyReclaim(cder.cardId, cder.cardPda, cder.recoveryRoot, cardV.getString("reclaim_dest"), recSig))
+        val swap = audrenDeriveDefiEphemeral(aliceSeed, bytes(backup.getString("defi_nonce_hex")))
+        assertEquals(backup.getString("defi_rec_146_hex"), hex(swap.recBundle146))
+        assertEquals(backup.getString("escrow_salt_hex"), hex(swap.escrowSalt))
+        assertEquals(backup.getString("cancel_key_hex"), hex(swap.cancelKey))
+        assertEquals(backup.getString("cancel_hash_hex"), hex(swap.cancelHash))
 
-        // Cold reclaim of a card found on chain: the call derives the address itself, and signs (the
-        // same bytes as above) only for the wallet's own card on the card's own cluster.
-        fun cardAccount(wotsRoot: ByteArray): ByteArray {
-            val d = ByteArray(288)
-            "AUDRCRD1".toByteArray(Charsets.UTF_8).copyInto(d, 0)
-            cder.cardId.copyInto(d, 8)
-            wotsRoot.copyInto(d, 40)
-            d[72] = 1
-            wsolMintBytes.copyInto(d, 80)
-            cder.recoveryRoot.copyInto(d, 144)
-            ByteArray(32) { 0x55 }.copyInto(d, 176) // reclaim_dest
-            d[208] = 200.toByte()
-            audrenPdaCardAta(pid, cder.cardPda).bytes.copyInto(d, 224)
-            cder.configHash.copyInto(d, 256)
-            return d
-        }
-        val ownCard = cardAccount(cder.wotsRoot)
-        assertEquals(cder.cardPda, audrenMatchCardAccount(aliceSeed, ownCard, "mainnet-beta", 8uL)?.cardPda)
-        assertContentEquals(recSig, audrenCardSignColdReclaim(aliceSeed, ownCard, cder.cardPda, "mainnet-beta"))
-        assertEquals(null, audrenMatchCardAccount(aliceSeed, ownCard, "devnet", 8uL))
-        assertFailsWith<AudrenFfiException.InvalidInput>("a mainnet card number is refused on devnet") {
-            audrenMatchCardAccount(aliceSeed, ownCard, "devnet", 8uL, listOf(0uL))
-        }
-        assertFailsWith<AudrenFfiException>("a devnet flow must not produce a signature that a mainnet card accepts") {
-            audrenCardSignColdReclaim(aliceSeed, ownCard, cder.cardPda, "devnet")
-        }
-        assertFailsWith<AudrenFfiException>("another address is not the wallet's card") {
-            audrenCardSignColdReclaim(aliceSeed, ownCard, cder.cardAta, "mainnet-beta")
-        }
-        assertFailsWith<AudrenFfiException> {
-            audrenCardSignColdReclaim(aliceSeed, cardAccount(ByteArray(32) { 0x66 }), cder.cardPda, "mainnet-beta")
-        }
-        assertFailsWith<AudrenFfiException.InvalidInput>("signing for an unchecked address is refused") {
-            audrenCardSignColdReclaimFast(ByteArray(32) { 1 }, cder.cardId, cder.cardPda, cardV.getString("reclaim_dest"))
-        }
-
-        // A bearer link string is spend authority: it must not appear when the record, or a result
-        // that contains it, is printed.
-        val bearer = audrenCreateSenderBearerLink(aliceSeed, pid, "mainnet-beta", 0u, 0uL, ByteArray(32))
-        assertTrue(bearer.link.startsWith("audb1"))
+        val linkVector = interop.getJSONObject("claim_link")
+        val link = audrenCreateSenderBearerLink(fill(1), pid, "mainnet-beta", 0u, 0uL, sol)
+        assertEquals(linkVector.getString("link"), link.link)
+        assertEquals(linkVector.getString("bearer_seed_hex"), hex(link.bearerSeed))
         // The link is funded with a sealed memo, not with the record's own `rho`, which nobody can find.
-        val solAsset = audrenDeriveAssetId(ByteArray(32))
-        val funding = audrenSealBearerFundingMemo(bearer.bearerSeed, 500uL, solAsset)
-        assertFalse(funding.rho.contentEquals(bearer.rho))
-        assertEquals(55, funding.memo55.size)
-        assertEquals(bytesToHex(funding.commitment), bytesToHex(audrenHashNote(bearer.ownerPk, funding.rho, 500uL, solAsset)))
-        assertFailsWith<AudrenFfiException.InvalidInput> { audrenSealBearerFundingMemo(bearer.bearerSeed, 0uL, solAsset) }
-        val discovered = FfiDiscoveredBearerLink(0uL, "claimable", bearer.link, bearer.bearerSeed, emptyList(), emptyList())
-        val scanResult = FfiSenderBearerScanResult(listOf(discovered), 1uL, false)
-        for (printed in listOf(bearer.toString(), discovered.toString(), scanResult.toString(), listOf(discovered).toString())) {
-            assertFalse(printed.contains(bearer.link), printed)
+        val solId = audrenDeriveAssetId(sol)
+        val funding = audrenSealBearerFundingMemo(link.bearerSeed, 500uL, solId)
+        assertFalse(funding.rho.contentEquals(link.rho))
+        assertContentEquals(funding.commitment, audrenHashNote(link.ownerPk, funding.rho, 500uL, solId))
+        assertFailsWith<AudrenFfiException.InvalidInput> { audrenSealBearerFundingMemo(link.bearerSeed, 0uL, solId) }
+        // Whoever has the link has the money: no record that holds one prints it.
+        val discovered = FfiDiscoveredBearerLink(0uL, "claimable", link.link, link.bearerSeed, emptyList(), emptyList())
+        for (printed in listOf(link.toString(), discovered.toString(), FfiSenderBearerScanResult(listOf(discovered), 1uL, false).toString())) {
+            assertFalse(printed.contains(link.link), printed)
             assertTrue(printed.contains("<REDACTED>"), printed)
         }
+    }
 
-        // Card taps: the canonical vector proof verifies, signing is deterministic per payment, and a
-        // leaf below the host-persisted counter is refused.
-        val merchantAta = cardV.getString("merchant_ata")
-        assertTrue(
-            audrenCardVerifyTap(
-                cder.cardId, cder.cardPda, cder.wotsRoot, 0u.toUShort(), 10_000uL, merchantAta, null,
-                5_000_000uL, 0uL, 0u.toUByte(), hexToBytes(cardV.getString("pay_tap0_proof_896_hex")),
-            ),
+    @Test
+    fun spendingCards() {
+        val vector = vectors.getJSONObject("spending_card")
+        val terms = FfiCardTerms(
+            programId = pid, cluster = vector.getString("cluster"), assetKind = 1u, mintBytes = wsol.mintBytes,
+            reclaimDest = vector.getString("reclaim_dest"), inactivitySlots = vector.getLong("inactivity_slots").toULong(),
         )
-        fun signTap(persistedNextTap: Int, leafIdx: Int, amount: ULong): ByteArray =
-            audrenCardSignTap(
-                pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL,
-                persistedNextTap.toUShort(), leafIdx.toUShort(), merchantAta, null, amount, 0uL, 0u.toUByte(), 10_000uL,
-            )
-        val tap = signTap(0, 0, 5_000_000uL)
-        assertContentEquals(tap, signTap(0, 0, 5_000_000uL), "identical retry must return the identical one-time signature")
-        assertTrue(
-            audrenCardVerifyTap(
-                cder.cardId, cder.cardPda, cder.wotsRoot, 0u.toUShort(), 10_000uL, merchantAta, null,
-                5_000_000uL, 0uL, 0u.toUByte(), tap,
-            ),
-        )
-        assertFailsWith<AudrenFfiException> { signTap(1, 0, 5_000_000uL) }
-        assertFailsWith<AudrenFfiException> { signTap(1, 0, 6_000_000uL) }
-        signTap(1, 1, 6_000_000uL)
+        val number = vector.getLong("card_number").toULong()
+        val card = audrenCardDerive(aliceSeed, terms, number)
+        assertEquals(vector.getString("card_id_hex"), hex(card.cardId))
+        assertEquals(vector.getString("wots_root_hex"), hex(card.wotsRoot))
+        assertEquals(vector.getString("hint_hex"), hex(card.hint))
+        assertEquals(vector.getString("config_hash_hex"), hex(card.configHash))
+        assertEquals(vector.getString("card_pda"), card.cardPda)
+        assertEquals(vector.getString("card_ata"), card.cardAta)
+        assertFalse(card.cardId.contentEquals(audrenCardDerive(aliceSeed, terms.copy(cluster = "devnet"), number).cardId))
+        assertNotEquals(audrenCardDerive(aliceSeed, terms).cardNumber, audrenCardDerive(aliceSeed, terms).cardNumber)
 
-        // Cross-language `card_signing_rand16` vector: the signing randomness (first 16 bytes of the
-        // 896 B proof) must equal the pinned bytes in every SDK.
-        val r16 = v.getJSONObject("card_signing_rand16")
-        val r16Tap = r16.getJSONObject("tap")
-        val r16Swap = r16.getJSONObject("swap")
-        assertEquals(r16Tap.getString("card_id_hex"), bytesToHex(cder.cardId))
-        val tapLeaf = r16Tap.getString("leaf_idx").toUShort()
-        val vecTap = audrenCardSignTap(
-            pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL,
-            tapLeaf, tapLeaf, r16Tap.getString("recipient"), r16Tap.getString("relayer"),
-            r16Tap.getString("amount").toULong(), r16Tap.getString("fee").toULong(), r16Tap.getString("flags").toUByte(),
-            r16Tap.getString("expiry_slot").toULong(),
-        )
-        assertEquals(r16Tap.getString("rand16_hex"), bytesToHex(vecTap.copyOfRange(0, 16)))
-        val swapLeaf = r16Swap.getString("leaf_idx").toUShort()
-        val vecSwap = audrenCardSignSwap(
-            pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL,
-            swapLeaf, swapLeaf, r16Swap.getString("dst_ata"), r16Swap.getString("router_prog"), r16Swap.getString("bound_payer"),
-            r16Swap.getString("max_in").toULong(), r16Swap.getString("min_out").toULong(), r16Swap.getString("flags").toUByte(),
-            r16Swap.getString("expiry_slot").toULong(),
-            hexToBytes(r16Swap.getString("router_ix_hash_hex")), hexToBytes(r16Swap.getString("router_accs_hash_hex")),
-        )
-        assertEquals(r16Swap.getString("rand16_hex"), bytesToHex(vecSwap.copyOfRange(0, 16)))
+        // Signing is deterministic for each payment, and a leaf below the stored counter signs nothing.
+        fun tap(leaf: Int, amount: ULong) =
+            FfiCardTap(leafIdx = leaf.toUShort(), recipient = vector.getString("merchant_ata"), amount = amount, expirySlot = 10_000uL)
+        fun sign(storedNextTap: Int, tap: FfiCardTap) = audrenCardSignTap(aliceSeed, number, terms, storedNextTap.toUShort(), tap)
+        val proof = sign(0, tap(0, 5_000_000uL))
+        assertEquals(vector.getString("pay_tap0_proof_896_hex"), hex(proof))
+        assertTrue(audrenCardVerifyTap(card.cardId, card.configHash, card.wotsRoot, tap(0, 5_000_000uL), proof))
+        assertFalse(audrenCardVerifyTap(card.cardId, card.configHash, card.wotsRoot, tap(0, 5_000_001uL), proof))
+        assertFailsWith<AudrenFfiException.StateException> { sign(1, tap(0, 5_000_000uL)) }
+        assertFailsWith<AudrenFfiException.StateException> { sign(1, tap(0, 6_000_000uL)) }
+        sign(1, tap(1, 6_000_000uL))
 
-        // DeFi escrow tickets are parsed from account data and matched locally among ALL program tickets.
-        val ticketSize = c.defiTicketSize.toInt()
+        val rand16 = vectors.getJSONObject("card_signing_rand16")
+        val r = rand16.getJSONObject("tap")
+        val vectorTap = FfiCardTap(
+            leafIdx = r.getString("leaf_idx").toUShort(), recipient = r.getString("recipient"), amount = r.getString("amount").toULong(),
+            expirySlot = r.getString("expiry_slot").toULong(), relayer = r.getString("relayer"), fee = r.getString("fee").toULong(),
+            flags = r.getString("flags").toUByte(),
+        )
+        assertEquals(r.getString("rand16_hex"), hex(sign(0, vectorTap).copyOf(16)))
+        val s = rand16.getJSONObject("swap")
+        val swap = FfiCardSwap(
+            leafIdx = s.getString("leaf_idx").toUShort(), dstAta = s.getString("dst_ata"), routerProg = s.getString("router_prog"),
+            maxIn = s.getString("max_in").toULong(), minOut = s.getString("min_out").toULong(),
+            routerIxHash = bytes(s.getString("router_ix_hash_hex")), routerAccsHash = bytes(s.getString("router_accs_hash_hex")),
+            expirySlot = s.getString("expiry_slot").toULong(), boundPayer = s.getString("bound_payer"), flags = s.getString("flags").toUByte(),
+        )
+        val swapProof = audrenCardSignSwap(aliceSeed, number, terms, 0u, swap)
+        assertEquals(s.getString("rand16_hex"), hex(swapProof.copyOf(16)))
+        assertTrue(audrenCardVerifySwap(card.cardId, card.configHash, card.wotsRoot, swap, swapProof))
+
+        // The seed finds the Card among all accounts, and what it finds is enough to close it.
+        fun account(wotsRoot: ByteArray): ByteArray {
+            val d = ByteArray(constants.cardAccountSize.toInt())
+            utf8("AUDRCRD2").copyInto(d)
+            card.cardId.copyInto(d, 8)
+            wotsRoot.copyInto(d, 40)
+            d[72] = 1
+            d[73] = 9
+            d[76] = 3
+            wsol.mintBytes.copyInto(d, 80)
+            card.recoveryRoot.copyInto(d, 144)
+            reclaimDestBytes.copyInto(d, 176)
+            d[208] = terms.inactivitySlots.toByte()
+            card.configHash.copyInto(d, 256)
+            card.hint.copyInto(d, 288)
+            return d
+        }
+        val lookAlike = account(fill(0x66))
+        val found = audrenFindSpendingCards(aliceSeed, pid, terms.cluster, listOf(lookAlike, account(card.wotsRoot))).single()
+        assertEquals(card.cardPda, found.card.cardPda)
+        assertEquals(number, found.card.cardNumber)
+        assertEquals(3u.toUShort(), found.accountNextTap)
+        assertTrue(audrenFindSpendingCards(aliceSeed, pid, "devnet", listOf(account(card.wotsRoot))).isEmpty())
+        val reclaim = audrenCardSignReclaim(aliceSeed, found.card.cardNumber, found.card.terms)
+        assertEquals(vector.getString("reclaim_sig_576_hex"), hex(reclaim))
+        assertTrue(audrenCardVerifyReclaim(card.cardId, card.configHash, card.recoveryRoot, terms.reclaimDest, reclaim))
+    }
+
+    /** The bytes of `reclaim_dest` in the `spending_card` vector. */
+    private val reclaimDestBytes = fill(0x55)
+
+    @Test
+    fun swapTickets() {
+        val keys = audrenDeriveDefiEphemeral(aliceSeed)
         fun ticket(epoch: Int, nf1: ByteArray): ByteArray {
-            val d = ByteArray(ticketSize)
-            "AUDRTKT1".toByteArray(Charsets.UTF_8).copyInto(d, 0)
+            val d = ByteArray(constants.defiTicketSize.toInt())
+            utf8("AUDRTKT2").copyInto(d)
             d[8] = epoch.toByte()
             d[32] = 42
             nf1.copyInto(d, 56)
+            keys.defiNonce.copyInto(d, 344)
+            keys.escrowSalt.copyInto(d, 480)
+            keys.cancelHash.copyInto(d, 512)
             return d
         }
-        val nfSample = ByteArray(32) { 0xAA.toByte() }
-        val parsedTicket = audrenParseDefiTicket(ticket(0, nfSample))
-        assertContentEquals(nfSample, parsedTicket.nf1)
-        assertEquals(42uL, parsedTicket.expirySlot)
-        assertFailsWith<AudrenFfiException>("a lamport-only address is not a ticket") { audrenParseDefiTicket(ByteArray(0)) }
-        val matched = audrenMatchDefiTickets(
-            pid,
-            0u,
-            listOf(ticket(0, ByteArray(32) { 0xBB.toByte() }), ticket(1, nfSample), ByteArray(0), ticket(0, nfSample)),
-            listOf(nfSample),
-        )
-        assertEquals(1, matched.size)
-        assertEquals(0u, matched[0].ticket.epoch, "a ticket of another epoch never matches")
-        assertEquals(audrenPdaDefiTicket(pid, 0u, nfSample).address, matched[0].ticketPda)
-        assertEquals(audrenPdaEscrowAuth(pid, 0u, nfSample).address, matched[0].escrowAuthPda)
-
+        val own = fill(0xAA)
+        val all = listOf(ticket(0, fill(0xBB)), ticket(1, own), ByteArray(0), ticket(0, own))
+        val found = audrenMatchDefiTickets(pid, 0u, all, listOf(own)).single()
+        assertEquals(0u, found.ticket.epoch, "a ticket of another epoch never matches")
+        assertEquals(42uL, found.ticket.expirySlot)
+        assertEquals(audrenPdaDefiTicket(pid, 0u, own).address, found.ticketPda)
+        assertEquals(audrenPdaEscrowAuth(pid, 0u, own, keys.escrowSalt).address, found.escrowAuthPda)
+        // The seed and the ticket give the key that cancels the swap.
+        assertContentEquals(keys.cancelKey, audrenDeriveDefiEphemeral(aliceSeed, found.ticket.defiNonce).cancelKey)
+        assertFailsWith<AudrenFfiException.MalformedAccount>("an address that only holds lamports is not a ticket") {
+            audrenParseDefiTicket(ByteArray(0))
+        }
         // A ledger read reports its cause by exception type, never by message text.
         assertFailsWith<AudrenFfiException.MalformedAccount> { audrenPlanLedgerFetch(ByteArray(0), ByteArray(0)) }
+    }
 
-        // Mode 3: a relying party states three values (token, minimum, its own identity); every other
-        // term defaults to the strict one. A grant that differs is refused by code before the proof is read.
-        val zero32 = ByteArray(32)
-        val m3Snapshot = FfiPermissionSnapshot(1uL, 0u, 0u, zero32, emptyList())
-        fun m3Grant(
-            cluster: String = "mainnet-beta",
-            minAmount: ULong = 1_000uL,
-            ttl: ULong = 300uL,
-            pinned: FfiPermissionSnapshot? = null,
-            singleUse: Boolean = true,
-        ) = FfiPermissionGrant(
-            grantId = ByteArray(32) { 9 }, cluster = cluster, programId = pid, epoch = 0u,
-            recipient = "desk.example", purpose = "Eligibility", mintBytes = zero32, minAmount = minAmount,
-            validFromSec = 0uL, validUntilSec = null, cadenceSec = 0uL, maxUses = null, proofTtlSec = ttl,
-            historicalSnapshot = pinned, singleUse = singleUse, revokedAtSec = null,
+    @Test
+    fun proofPermissionTerms() {
+        // A relying party states three values (token, minimum, its own name); every other term defaults to the strict one. A
+        // grant that differs is refused by code before the proof is read.
+        val snapshot = FfiPermissionSnapshot(1uL, 0u, 0u, ByteArray(32), emptyList())
+        val grant = FfiPermissionGrant(
+            grantId = fill(9), cluster = "mainnet-beta", programId = pid, epoch = 0u, recipient = "desk.example", purpose = "Eligibility",
+            asset = sol, minAmount = 1_000uL, validFromSec = 0uL, validUntilSec = null, cadenceSec = 0uL, maxUses = null, proofTtlSec = 300uL,
+            historicalSnapshot = null, singleUse = true, revokedAtSec = null,
         )
-        val m3Terms = FfiPermissionRequestTerms(ByteArray(32) { 8 }, 0uL, 0uL, 0uL, 300uL)
-        val m3Placeholder = FfiMode3Presentation(
-            FfiPermissionRequest(ByteArray(32) { 9 }, ByteArray(32) { 8 }, 0uL, 0uL, 0uL, 300uL, m3Snapshot),
+        val issued = FfiPermissionRequestTerms(fill(8), 0uL, 0uL, 0uL, 300uL)
+        val placeholder = FfiMode3Presentation(
+            FfiPermissionRequest(fill(9), fill(8), 0uL, 0uL, 0uL, 300uL, snapshot),
             FfiMode3Proof(
                 suiteId = 0u, programId = pid, epoch = 0u, expiresAtSlot = 0uL, verifierId = ByteArray(0), scopeId = 1u,
                 proof = ByteArray(0), nf1 = ByteArray(0), nf2 = null, cmSurplus = ByteArray(0), imtShard1 = 0u,
@@ -298,129 +354,82 @@ class ConformanceTest {
                 threshold = 0uL, assetId = ByteArray(0), challenge = ByteArray(0),
             ),
         )
-        val desk = FfiGrantExpectations(mintBytes = zero32, minAmount = 1_000uL, recipient = "desk.example")
-        fun m3Code(grant: FfiPermissionGrant, terms: FfiGrantExpectations): String? =
-            audrenVerifyMode3Presentation(terms, grant, m3Terms, m3Placeholder, ByteArray(0), emptyList(), ByteArray(0), null, 1uL, 1uL).code
-        assertEquals("ClusterMismatch", m3Code(m3Grant(cluster = "devnet"), desk))
-        assertEquals("MinAmountMismatch", m3Code(m3Grant(minAmount = 999uL), desk))
-        assertEquals("TermsMismatch", m3Code(m3Grant(ttl = 3_601uL), desk))
-        assertEquals("TermsMismatch", m3Code(m3Grant(singleUse = false), desk))
-        assertEquals("HistoricalSnapshotUntrusted", m3Code(m3Grant(pinned = m3Snapshot), desk))
-        assertEquals(
-            "RecipientMismatch",
-            m3Code(m3Grant(), FfiGrantExpectations(mintBytes = zero32, minAmount = 1_000uL, recipient = "rival.example")),
-        )
-        assertEquals(
-            "ProgramMismatch",
-            m3Code(
-                m3Grant(),
-                FfiGrantExpectations(
-                    mintBytes = zero32, minAmount = 1_000uL, recipient = "desk.example",
-                    programId = "11111111111111111111111111111111",
-                ),
-            ),
-        )
+        val desk = FfiGrantExpectations(asset = sol, minAmount = 1_000uL, recipient = "desk.example")
+        fun code(grant: FfiPermissionGrant, desk: FfiGrantExpectations): String? =
+            audrenVerifyMode3Presentation(desk, grant, issued, placeholder, ByteArray(0), emptyList(), ByteArray(0), null, 1uL, 1uL).code
+        assertEquals("ClusterMismatch", code(grant.copy(cluster = "devnet"), desk))
+        assertEquals("MinAmountMismatch", code(grant.copy(minAmount = 999uL), desk))
+        assertEquals("MintMismatch", code(grant.copy(asset = sol.copy(decimals = 6u)), desk))
+        assertEquals("TermsMismatch", code(grant.copy(proofTtlSec = 3_601uL), desk))
+        assertEquals("TermsMismatch", code(grant.copy(singleUse = false), desk))
+        assertEquals("HistoricalSnapshotUntrusted", code(grant.copy(historicalSnapshot = snapshot), desk))
+        assertEquals("RecipientMismatch", code(grant, desk.copy(recipient = "rival.example")))
+        assertEquals("ProgramMismatch", code(grant, desk.copy(programId = "11111111111111111111111111111111")))
         // A grant that meets every term gets past them; the placeholder proof is then refused as input.
-        assertFailsWith<AudrenFfiException.InvalidInput> { m3Code(m3Grant(), desk) }
+        assertFailsWith<AudrenFfiException.InvalidInput> { code(grant, desk) }
+    }
 
-        // Router spec hashing over the flags the program sees: one account listed writable once and
-        // read-only three times is writable everywhere, the authority is read-only everywhere, and an
-        // account the transaction marks writable is writable. The System Program is read-only even when a
-        // route lists it writable: Solana never lets a transaction write it.
+    @Test
+    fun routes() {
+        // Hashed with the flags the program sees: one account listed writable once and read-only twice is writable everywhere, the
+        // authority is read-only, and an account the transaction marks writable is writable. The System Program is read-only
+        // even when a route lists it writable: Solana never lets a transaction write it.
         val wsol = "So11111111111111111111111111111111111111112"
         val usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-        val systemProgram = "11111111111111111111111111111111"
-        val listedRoute = listOf(
+        val listed = listOf(
             FfiRouterAccount(wsol, true), FfiRouterAccount(wsol, false), FfiRouterAccount(pid, true),
-            FfiRouterAccount(wsol, false), FfiRouterAccount(usdc, false), FfiRouterAccount(systemProgram, true),
+            FfiRouterAccount(wsol, false), FfiRouterAccount(usdc, false), FfiRouterAccount("11111111111111111111111111111111", true),
         )
-        val routerSpec = audrenHashRouterSpec("route".toByteArray(Charsets.UTF_8), listedRoute, listOf(usdc), pid)
-        assertEquals(listOf(true, true, false, true, true, false), routerSpec.accounts.map { it.isWritable })
-        assertEquals(listedRoute.map { it.pubkey }, routerSpec.accounts.map { it.pubkey })
-        assertEquals("c59e64c662b6ec84fc07de1bdb96bb174ac95089674d01a06573c7463be53d2d", bytesToHex(routerSpec.routerAccsHash))
-        assertEquals("8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976", bytesToHex(routerSpec.routerIxHash))
-        val routerSpecAgain = audrenHashRouterSpec("route".toByteArray(Charsets.UTF_8), routerSpec.accounts, emptyList(), pid)
-        assertContentEquals(routerSpec.routerAccsHash, routerSpecAgain.routerAccsHash)
+        val spec = audrenHashRouterSpec(utf8("route"), listed, listOf(usdc), pid)
+        assertEquals(listOf(true, true, false, true, true, false), spec.accounts.map { it.isWritable })
+        assertEquals(listed.map { it.pubkey }, spec.accounts.map { it.pubkey })
+        assertEquals("c59e64c662b6ec84fc07de1bdb96bb174ac95089674d01a06573c7463be53d2d", hex(spec.routerAccsHash))
+        assertEquals("8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976", hex(spec.routerIxHash))
+        assertContentEquals(spec.routerAccsHash, audrenHashRouterSpec(utf8("route"), spec.accounts, emptyList(), pid).routerAccsHash)
+    }
 
-        // Verify byte-for-byte cross-language Scoped Single-TX View Key (`audtx1...`) parity
-        val expectedAudtx1 = "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx"
-        val txViewKey = audrenEncodeTxViewKey(
-            "mainnet-beta",
-            pid,
-            0u,
-            0u,
-            amt0,
-            wsolMintBytes,
-            alice.ownerPk,
-            rho0,
-            "INV-2026-01".toByteArray(Charsets.UTF_8),
-            null,
-        )
-        assertEquals(expectedAudtx1, txViewKey)
-        val decTx = audrenDecodeTxViewKey(txViewKey)
-        assertEquals("mainnet-beta", decTx.cluster)
-        assertEquals(amt0, decTx.amount)
-        assertEquals("INV-2026-01", audrenInvRefText(decTx.invRef))
-        assertEquals(p2.getString("cm0_hex"), bytesToHex(decTx.commitment))
-        val leafPage = ByteArray(8_256)
-        "AUDRLFP1".toByteArray(Charsets.UTF_8).copyInto(leafPage, 0)
-        leafPage[16] = 1
-        decTx.commitment.copyInto(leafPage, 64)
-        // The chain names a token by a 62-bit id; the pool's vault for that id names the mint.
-        fun vault(mint: ByteArray, asset: ByteArray = wsolAsset, kind: Byte = 1): ByteArray {
-            val d = ByteArray(288)
-            "AUDRVLT1".toByteArray(Charsets.UTF_8).copyInto(d, 0)
-            asset.copyInto(d, 12)
-            d[20] = kind
-            mint.copyInto(d, 32)
-            return d
-        }
-        assertTrue(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, vault(wsolMintBytes), null, null))
-        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, vault(wsolMintBytes), null, "devnet"), "a mainnet key must not verify against another cluster")
-        // Mode 1 receipt: preimage consistency is not verification; verification needs the on-chain leaf page.
-        val receipt = FfiPaymentReceiptInput(0u, 0u, alice.ownerPk, rho0, amt0, wsolMintBytes, ByteArray(0), decTx.commitment)
-        val fakeAmount = 9_000_000_000_000uL
-        val fabricated = FfiPaymentReceiptInput(
-            0u, 0u, alice.ownerPk, rho0, fakeAmount, wsolMintBytes, ByteArray(0),
-            audrenHashNote(alice.ownerPk, rho0, fakeAmount, wsolAsset),
-        )
-        assertTrue(audrenPaymentReceiptIsPreimageConsistent(fabricated))
-        assertFalse(audrenVerifyPaymentReceipt(fabricated, leafPage, vault(wsolMintBytes)))
-        assertTrue(audrenVerifyPaymentReceipt(receipt, leafPage, vault(wsolMintBytes)))
-        assertFalse(audrenVerifyPaymentReceipt(receipt, ByteArray(0), vault(wsolMintBytes)))
-        assertTrue(audrenAssetVaultHoldsMint(vault(wsolMintBytes), 0u, wsolMintBytes))
-        assertFalse(audrenVerifyPaymentReceipt(receipt, leafPage, vault(ByteArray(32) { 7 })))
-        assertFalse(audrenVerifyPaymentReceipt(receipt, leafPage, ByteArray(0)))
-        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, ByteArray(0), null, null), "without its vault a token is not confirmed")
-        assertEquals("INV-1", audrenInvRefText("INV\u202E-1\n".toByteArray(Charsets.UTF_8)))
-        assertTrue(receipt.toString().contains("<REDACTED>"))
-        leafPage[64] = (leafPage[64].toInt() xor 1).toByte()
-        assertFalse(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, vault(wsolMintBytes), null, null))
+    @Test
+    fun receiptsAndViewKeys() {
+        val vector = interop.getJSONObject("payment_receipt")
+        val token = FfiAsset(fill(1), decimals = 6u, attempt = 1u)
+        val owner = audrenWalletFromSeed(fill(1)).ownerPk
+        val rho = bytes(vector.getString("rho_hex"))
+        val amount = vector.getString("amount").toULong()
+        val key = audrenEncodeTxViewKey("mainnet-beta", pid, 0u, 7u, amount, token, owner, rho, utf8("INV-2026-01"), null)
+        assertEquals(vector.getString("audtx1"), key)
+        val decoded = audrenDecodeTxViewKey(key)
+        assertEquals("mainnet-beta", decoded.cluster)
+        assertEquals(amount, decoded.amount)
+        assertEquals(1u.toUByte(), decoded.asset.attempt)
+        assertEquals("INV-2026-01", audrenInvRefText(decoded.invRef))
+        assertEquals("INV-1", audrenInvRefText(utf8("INV\u202E-1\n")))
 
-        // Full-flags Native SOL + short 9-byte invRef + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 default-program pinning
-        val expectedFullFlags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5"
+        // Checked against the page the note is on. The verifier names the program and the cluster it read from.
         val customPid = "H5hM4fqRjygvCYXnp6dgFLgZ6o4uJ8Q9z7dAsTfapHmF"
-        val fullFlagsKey = audrenEncodeTxViewKey(
-            "devnet",
-            customPid,
-            0u,
-            0u,
-            500_000_000uL,
-            ByteArray(32),
-            alice.ownerPk,
-            rho0,
-            "INV-Q4-01".toByteArray(Charsets.UTF_8),
-            ByteArray(64) { 0x55 },
-        )
-        assertEquals(expectedFullFlags, fullFlagsKey)
-        val decFull = audrenDecodeTxViewKey(fullFlagsKey)
-        val lpCustom = ByteArray(8_256)
-        "AUDRLFP1".toByteArray(Charsets.UTF_8).copyInto(lpCustom, 0)
-        lpCustom[16] = 1
-        decFull.commitment.copyInto(lpCustom, 64)
-        val solVault = vault(ByteArray(32), audrenDeriveAssetId(ByteArray(32)), 0)
-        assertFalse(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, solVault, null, "devnet"))
-        assertFalse(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, solVault, customPid, null), "a devnet key must fail the default mainnet-beta expectation")
-        assertTrue(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, solVault, customPid, "devnet"))
+        val devnetKey = audrenEncodeTxViewKey("devnet", customPid, 0u, 0u, 500uL, sol, alice.ownerPk, rho0, utf8("INV-Q4-01"), fill(0x55, 64))
+        val page = leafPage(audrenDecodeTxViewKey(devnetKey).commitment)
+        assertTrue(audrenVerifyTxViewKeyLeafPage(devnetKey, page, assetVault(sol), customPid, "devnet"))
+        assertFalse(audrenVerifyTxViewKeyLeafPage(devnetKey, page, assetVault(sol), customPid, null), "the default is mainnet-beta")
+        assertFalse(audrenVerifyTxViewKeyLeafPage(devnetKey, page, assetVault(sol), null, "devnet"), "another program must be named")
+        assertFalse(audrenVerifyTxViewKeyLeafPage(devnetKey, page, ByteArray(0), customPid, "devnet"), "without its vault a token is unknown")
+
+        // A receipt that adds up is not a payment. The note on the chain is.
+        val receipt = FfiPaymentReceiptInput(0u, 0u, alice.ownerPk, rho0, amount0, wsol, ByteArray(0), cm0)
+        val made = receipt.copy(amount = 9_000_000_000_000uL, commitment = audrenHashNote(alice.ownerPk, rho0, 9_000_000_000_000uL, wsolId))
+        val paid = leafPage(cm0)
+        assertTrue(audrenPaymentReceiptIsPreimageConsistent(made))
+        assertFalse(audrenVerifyPaymentReceipt(made, paid, assetVault(wsol)))
+        assertTrue(audrenVerifyPaymentReceipt(receipt, paid, assetVault(wsol)))
+        assertFalse(audrenVerifyPaymentReceipt(receipt, ByteArray(0), assetVault(wsol)))
+        assertFalse(audrenVerifyPaymentReceipt(receipt, paid, assetVault(token)))
+        assertFalse(audrenVerifyPaymentReceipt(receipt, paid, ByteArray(0)))
+        assertTrue(receipt.toString().contains("<REDACTED>"))
+
+        // Which token an id is, according to the pool.
+        val named = audrenAssetOfVault(assetVault(token), 0u, audrenDeriveAssetId(token))
+        assertContentEquals(token.mintBytes, named?.mintBytes)
+        assertEquals(token.decimals, named?.decimals)
+        assertNull(audrenAssetOfVault(assetVault(token), 0u, wsolId))
+        assertNull(audrenAssetOfVault(ByteArray(0), 0u, wsolId))
     }
 }

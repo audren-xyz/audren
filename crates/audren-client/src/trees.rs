@@ -1,9 +1,9 @@
 //! Zero-Indexer `getMultipleAccounts` (`gMA`) Account Parsers & Verified Forest/IMT Sync.
 //!
 //! Reconstructs the `O(1)` `889,192,448`-note/epoch `RedundantForestClient` purely from sequential
-//! `LeafPage` accounts (`AUDRLFP1`), parses sequential `CompactMemoPage` (`AUDRMEM1`) and
-//! `CiphertextPage` (`AUDRCTP1`) accounts, and verifies exact bit-for-bit equality against on-chain
-//! `MaspPool` (`AUDRMSP1`) and `ImtShard` (`AUDRIM30`) consensus state.
+//! `LeafPage` accounts (`AUDRLFP2`), parses sequential `CompactMemoPage` (`AUDRMEM2`) and
+//! `CiphertextPage` (`AUDRCTP2`) accounts, and verifies exact bit-for-bit equality against on-chain
+//! `MaspPool` (`AUDRMSP2`) and `ImtShard` (`AUDRIMT2`) consensus state.
 //!
 //! # What the caller must pass
 //!
@@ -20,15 +20,12 @@
 //! # What is authenticated against what
 //!
 //! - `LeafPage`s: fully, against the `MaspPool` roots (every non-tail page must be full).
-//! - `NullifierPage`s: fully, against the `ImtShard` root of every shard that holds a nullifier.
-//! - `CompactMemoPage`s / `CiphertextPage`s: structurally (page sequence, fullness of every page
-//!   below the active one and room left in the active one, strict record headers, entry positions
-//!   inside the `MaspPool` snapshot) AND cryptographically over the covered prefix
-//!   `[0..auth_memo_count)` / `[0..auth_ct_count)` against `PoolConfig.memo_chain_head` /
-//!   `PoolConfig.ct_chain_head` when `auth_version == 1`. Uncovered active records are supplied by
-//!   the RPC; a note is only ever credited when its decrypted opening reproduces the authenticated
-//!   leaf commitment at its position (and on-chain commitments cannot force a sender to encrypt a
-//!   usable memo).
+//! - `NullifierPage`s: fully, against the `ImtShard` of every shard that holds a nullifier: its tree root, its two
+//!   counters and its log of the last claims.
+//! - `CompactMemoPage`s / `CiphertextPage`s: fully, against the counts and the rolling SHA-256 heads in `PoolConfig`, which
+//!   cover every record since the first one. A note is only ever credited when its decrypted opening reproduces the
+//!   authenticated leaf commitment at its position (and on-chain commitments cannot force a sender to encrypt a usable
+//!   memo).
 //! - `MaspPool`, `PoolConfig` and the `ImtShard` accounts themselves are the trust anchors read
 //!   from RPC: an endpoint that supplies both forged/stale anchors and matching pages is not
 //!   detected here (and providers can refuse service). [`SnapshotFloors`] lets the caller reject a
@@ -36,14 +33,12 @@
 //!
 //! # Reading under concurrent writes
 //!
-//! All accounts of one call must describe the same chain state. A page or maintenance catch-up read
-//! later than `MaspPool` / `PoolConfig` fails the call with [`LedgerError::InconsistentSnapshot`]
-//! rather than being partially scanned. This crate performs no network I/O, so the retry is the
+//! All accounts of one call must describe the same chain state. A page read later than `MaspPool` / `PoolConfig` fails the call with
+//! [`LedgerError::InconsistentSnapshot`] rather than being partially scanned. This crate performs no network I/O, so the retry is the
 //! caller's: after a failed call, read BOTH `MaspPool` and `PoolConfig` again and compare their
 //! bytes with the `pool_data` and `cfg_data` that were passed in.
 //!
-//! - Either account's bytes changed: the ledger or `PoolConfig` history state moved during the
-//!   read. Fetch every account again and repeat the call, at most 4 attempts in total.
+//! - Either account's bytes changed: the ledger moved during the read. Fetch every account again and repeat the call, at most 4 attempts in total.
 //! - Neither account's bytes changed: the failure is not a race. Do not retry; surface the error.
 //!
 //! [`LedgerError`] tells the three causes apart by variant, never by message text.
@@ -54,21 +49,22 @@ use audren_core::{
     ACTIVE_CKPT_SIZE, ACTIVE_SLOTS, ASSET_NATIVE_SOL, ASSET_VAULT_SIZE, CARD_ACCOUNT_SIZE,
     CHECKPOINT_RING_SIZE, CKPT_RING_CAP, CKPT_RING_HDR, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
     COMPACT_MEMO_HDR, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_CAP, CT_PAGE_HDR, CT_PAGE_SIZE, CT_REC_HDR,
-    CT_REC_TOTAL, DEFAULT_PROGRAM_ID, DEFI_TICKET_SIZE, DOM_MAIL_CHAIN, DOM_MEMO_CHAIN,
-    FOREST_SUBTREES, IMT_DEPTH, IMT_SHARD_SIZE, KEM_MODE_XWING, LEAF_PAGE_CAP, LEAF_PAGE_HDR,
+    CT_REC_TOTAL, DEFAULT_PROGRAM_ID, DEFI_TICKET_CANCEL_HASH_OFF, DEFI_TICKET_SALT_OFF, DEFI_TICKET_SIZE, DIR_REVOKED,
+    DOM_MAIL_CHAIN, DOM_MEMO_CHAIN, FOREST_SUBTREES, IMT_DEPTH, IMT_FRONTIER_OFF, IMT_LOG_OFF, IMT_MAX_LEAVES_PER_SHARD,
+    IMT_RING, IMT_ROOTS_OFF, IMT_SHARD_SIZE, KEM_MODE_XWING, LEAF_PAGE_CAP, LEAF_PAGE_HDR,
     LEAF_PAGE_SIZE, MAGIC_CARD, MAGIC_CARD_CLOSED, MAGIC_CFG, MAGIC_CKPT, MAGIC_CMP, MAGIC_CTP,
     MAGIC_DIR, MAGIC_IMT, MAGIC_LEAF, MAGIC_NF_PAGE, MAGIC_POOL, MAGIC_PROOF_STATE, MAGIC_TKT,
     MAGIC_VAULT, MASP_ACT_BP_OFF, MASP_POOL_SIZE, MASP_ROOTS_OFF, MEMO_FLAG_CONTACT_CH,
     MERKLE_DEPTH_4ARY, NF_PAGE_CAP, NF_PAGE_HDR, NF_PAGE_SIZE, POOL_CFG_AUTH_CT_COUNT_OFF,
     POOL_CFG_AUTH_MEMO_COUNT_OFF, POOL_CFG_AUTH_VERSION_OFF, POOL_CFG_AUTH_VERSION_V1,
-    POOL_CFG_CT_HEAD_OFF, POOL_CFG_MEMO_HEAD_OFF, POOL_CONFIG_SIZE, PROOF_STATE_SIZE,
-    SELF_BACKUP_LEN, STEALTH_DIR_HDR, STEALTH_DIR_SIZE, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
-    XWING_PK_LEN,
+    POOL_CFG_CLUSTER_ID_OFF, POOL_CFG_CT_HEAD_OFF, POOL_CFG_MEMO_HEAD_OFF, POOL_CONFIG_SIZE, PROOF_STATE_SIZE,
+    SELF_BACKUP_LEN, STEALTH_DIR_HDR, STEALTH_DIR_SIG_OFF, STEALTH_DIR_SIZE, STEALTH_XWING_MAIL_LEN, VAULT_ATTEMPT_OFF,
+    VIEW_TAG_LEN, XWING_PK_LEN,
 };
 use audren_prover::{
-    build_full_base_pos, derive_asset_id, digest_from_bytes, digest_to_bytes, hash_imt_leaf, hash_imt_node,
-    imt_active_depth, sha256_slices, Digest, HostSha256, ImtClient, Kb, RedundantForestClient,
-    EMPTY_IMT_NODES, IMT_SHARDS, UNOCCUPIED_BASE_POS,
+    build_full_base_pos, digest_from_bytes, digest_to_bytes, hash_imt_leaf, hash_imt_node,
+    imt_shard_of, imt_witness_len, sha256_slices, Digest, HostSha256, ImtClient, ImtShardClient, Kb, RedundantForestClient,
+    AssetRef, CARD_HINT_LEN, EMPTY_IMT_NODES, IMT_BAD_WITNESS, IMT_SHARDS, IMT_WITNESS_HDR, UNOCCUPIED_BASE_POS,
 };
 
 #[inline]
@@ -96,6 +92,11 @@ fn a32(b: &[u8], off: usize) -> [u8; 32] {
     out
 }
 
+/// `N` consecutive 32-byte values at `b[off..]`.
+fn list32<const N: usize>(b: &[u8], off: usize) -> [[u8; 32]; N] {
+    core::array::from_fn(|i| a32(b, off + i * 32))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedPoolConfig {
     pub epoch: u32,
@@ -110,12 +111,13 @@ pub struct ParsedPoolConfig {
     pub active_memo_page: u32,
     pub active_ct_page: u32,
     pub min_ckpt_interval_slots: u64,
+    /// Genesis hash of the cluster this pool is on.
+    pub cluster_id: [u8; 32],
 }
 
-/// Rolling SHA-256 history-authentication fields stored in `PoolConfig[176..256]`.
+/// Rolling SHA-256 heads over every memo and mail written so far, stored in `PoolConfig[176..256]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ParsedPoolConfigHistory {
-    pub auth_version: u8,
     pub auth_memo_count: u32,
     pub auth_ct_count: u32,
     pub memo_chain_head: [u8; 32],
@@ -127,18 +129,11 @@ impl ParsedPoolConfigHistory {
         if data.len() != POOL_CONFIG_SIZE || data[0..8] != MAGIC_CFG {
             return Err("invalid PoolConfig");
         }
-        let auth_version = data[POOL_CFG_AUTH_VERSION_OFF];
-        if auth_version == 0 {
-            if data[POOL_CFG_MEMO_HEAD_OFF..POOL_CONFIG_SIZE].iter().any(|&b| b != 0) {
-                return Err("non-zero PoolConfig history reservation under auth_version == 0");
-            }
-            return Ok(Self::default());
-        }
-        if auth_version != POOL_CFG_AUTH_VERSION_V1 {
+        if data[POOL_CFG_AUTH_VERSION_OFF] != POOL_CFG_AUTH_VERSION_V1 {
             return Err("unsupported PoolConfig auth_version");
         }
-        if data[POOL_CFG_AUTH_VERSION_OFF + 1..POOL_CONFIG_SIZE].iter().any(|&b| b != 0) {
-            return Err("non-zero PoolConfig reserved tail under auth_version == 1");
+        if data[POOL_CFG_AUTH_VERSION_OFF + 1..POOL_CFG_CLUSTER_ID_OFF].iter().any(|&b| b != 0) {
+            return Err("non-zero PoolConfig reserved bytes");
         }
         let memo_chain_head = a32(data, POOL_CFG_MEMO_HEAD_OFF);
         let ct_chain_head = a32(data, POOL_CFG_CT_HEAD_OFF);
@@ -150,8 +145,13 @@ impl ParsedPoolConfigHistory {
         if auth_ct_count == 0 && ct_chain_head != [0u8; 32] {
             return Err("non-zero ct_chain_head for zero auth_ct_count");
         }
+        // Every record is counted when it is written, so the counts also say which pages are being written to.
+        if r_u32(data, 160) != auth_memo_count / COMPACT_MEMO_CAP as u32
+            || r_u32(data, 164) != auth_ct_count / CT_PAGE_CAP as u32
+        {
+            return Err("PoolConfig active pages do not match its record counts");
+        }
         Ok(Self {
-            auth_version,
             auth_memo_count,
             auth_ct_count,
             memo_chain_head,
@@ -193,7 +193,11 @@ impl ParsedPoolConfig {
             active_memo_page: r_u32(data, 160),
             active_ct_page: r_u32(data, 164),
             min_ckpt_interval_slots: r_u64(data, 168),
+            cluster_id: a32(data, POOL_CFG_CLUSTER_ID_OFF),
         };
+        if cfg.cluster_id == [0u8; 32] {
+            return Err("PoolConfig without a cluster id");
+        }
         Ok((cfg, history))
     }
 
@@ -363,14 +367,33 @@ impl ParsedMaspPool {
     }
 }
 
+/// One nullifier shard as of one moment. A note is spent when its nullifier is in the tree under `root` OR in `pending`: a
+/// spend that lands while others do is queued first and folded into the tree later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImtShardSnapshot {
+    pub shard_id: u8,
+    /// Leaves of the tree, the sentinel included.
+    pub next_idx: u32,
+    pub root: [u8; 32],
+    /// Spent, but not in the tree yet, oldest first (at most `IMT_RING`).
+    pub pending: Vec<[u8; 32]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedImtShard {
     pub epoch: u32,
     pub shard: u8,
     pub bump: u8,
+    /// Leaves of the tree, the sentinel included.
     pub next_idx: u32,
+    /// Nullifiers spent into this shard so far. The first `next_idx - 1` are in the tree, the rest are pending.
+    pub claimed: u32,
     pub root: [u8; 32],
     pub frontier: [[u8; 32]; IMT_DEPTH],
+    /// `roots[f % IMT_RING]` is the root of the tree when it held `f` nullifiers.
+    pub roots: [[u8; 32]; IMT_RING],
+    /// `log[i % IMT_RING]` is the nullifier that was spent as number `i` (from 0).
+    pub log: [[u8; 32]; IMT_RING],
 }
 
 impl ParsedImtShard {
@@ -378,19 +401,38 @@ impl ParsedImtShard {
         if data.len() != IMT_SHARD_SIZE || data[0..8] != MAGIC_IMT {
             return Err("invalid ImtShard");
         }
-        let mut frontier = [[0u8; 32]; IMT_DEPTH];
-        for (k, slot) in frontier.iter_mut().enumerate() {
-            let off = 64 + k * 32;
-            slot.copy_from_slice(&data[off..off + 32]);
-        }
-        Ok(Self {
+        let shard = Self {
             epoch: r_u32(data, 8),
             shard: data[12],
             bump: data[13],
             next_idx: r_u32(data, 16),
+            claimed: r_u32(data, 20),
             root: a32(data, 32),
-            frontier,
-        })
+            frontier: list32(data, IMT_FRONTIER_OFF),
+            roots: list32(data, IMT_ROOTS_OFF),
+            log: list32(data, IMT_LOG_OFF),
+        };
+        let Some(folded) = shard.next_idx.checked_sub(1) else {
+            return Err("ImtShard without its sentinel");
+        };
+        if usize::from(shard.shard) >= IMT_SHARDS
+            || shard.next_idx > IMT_MAX_LEAVES_PER_SHARD
+            || shard.claimed < folded
+            || (shard.claimed - folded) as usize > IMT_RING
+            || shard.roots[folded as usize % IMT_RING] != shard.root
+        {
+            return Err("ImtShard counters or roots contradict each other");
+        }
+        Ok(shard)
+    }
+
+    /// Nullifiers that are spent but not in the tree yet, oldest first.
+    pub fn pending(&self) -> Vec<[u8; 32]> {
+        (self.next_idx - 1..self.claimed).map(|i| self.log[i as usize % IMT_RING]).collect()
+    }
+
+    pub fn snapshot(&self) -> ImtShardSnapshot {
+        ImtShardSnapshot { shard_id: self.shard, next_idx: self.next_idx, root: self.root, pending: self.pending() }
     }
 }
 
@@ -405,6 +447,8 @@ pub struct ParsedAssetVault {
     pub guard_enabled: bool,
     pub allow_freezable: bool,
     pub vata_bump: u8,
+    /// Which attempt of [`audren_prover::derive_asset_id`] this vault uses: 0, unless a colliding mint already had the vault before it.
+    pub attempt: u8,
     pub mint_key: [u8; 32],
     pub tok_prog_key: [u8; 32],
     pub canon_vault_key: [u8; 32],
@@ -428,13 +472,15 @@ pub struct ParsedAssetVault {
 }
 
 impl ParsedAssetVault {
+    /// Fails unless the vault's mint, decimals and attempt give its asset id, so an endpoint cannot make up a mint or a
+    /// number of decimals for an asset.
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() != ASSET_VAULT_SIZE || data[0..8] != MAGIC_VAULT {
             return Err("invalid AssetVault");
         }
         let a0 = r_u32(data, 12);
         let a1 = r_u32(data, 16);
-        Ok(Self {
+        let vault = Self {
             epoch: r_u32(data, 8),
             asset_id: [Kb(a0), Kb(a1)],
             asset_kind: data[20],
@@ -444,6 +490,7 @@ impl ParsedAssetVault {
             guard_enabled: data[24] != 0,
             allow_freezable: data[25] != 0,
             vata_bump: data[26],
+            attempt: data[VAULT_ATTEMPT_OFF],
             mint_key: a32(data, 32),
             tok_prog_key: a32(data, 64),
             canon_vault_key: a32(data, 96),
@@ -457,38 +504,66 @@ impl ParsedAssetVault {
             vault_tvl_cap: r_u64(data, 192),
             tracked_tvl: r_u64(data, 200),
             deposit_attester: a32(data, 208),
-        })
+        };
+        if !vault.names_its_asset() {
+            return Err("AssetVault mint, decimals and attempt do not give its asset id");
+        }
+        Ok(vault)
     }
 
-    /// `true` when this vault holds `mint` (32 zero bytes for native SOL) in `epoch`.
+    /// The token this vault holds.
+    pub fn asset(&self) -> AssetRef {
+        AssetRef { mint: self.mint_key, decimals: self.decimals, attempt: self.attempt }
+    }
+
+    fn names_its_asset(&self) -> bool {
+        let asset = self.asset();
+        asset.is_possible()
+            && (self.asset_kind == ASSET_NATIVE_SOL) == asset.is_native_sol()
+            && self.asset_id == asset.id()
+    }
+
+    /// `true` when this vault holds `asset` in `epoch`.
     ///
     /// A note, receipt or threshold proof names its token only by the 62-bit `asset_id`. A second
     /// mint with the id of a well-known one takes about `2^62` hashes to find, and whoever registers
     /// it first in an epoch owns that id there. The vault stores the full mint, so check it before
     /// showing or accepting an amount as a named token. Read the vault from
-    /// [`crate::pda::asset_vault_pda`]`(program, epoch, derive_asset_id(mint))`, owned by the program;
-    /// when there is no such account, no note of that token exists in the epoch.
-    pub fn holds_mint(&self, epoch: u32, mint: &[u8; 32]) -> bool {
-        self.epoch == epoch
-            && self.mint_key == *mint
-            && (self.asset_kind == ASSET_NATIVE_SOL) == (*mint == [0u8; 32])
-            && self.asset_id == derive_asset_id(mint)
+    /// [`crate::pda::asset_vault_pda`]`(program, epoch, asset.id())`, owned by the program; when there is no such account,
+    /// no note of that token exists in the epoch.
+    pub fn holds(&self, epoch: u32, asset: &AssetRef) -> bool {
+        self.epoch == epoch && self.asset() == *asset && self.names_its_asset()
     }
 }
 
-/// `true` when one of `vaults`, the on-chain vaults read for this check, holds `mint` in `epoch`
-/// ([`ParsedAssetVault::holds_mint`]). Without a vault for the mint the answer is `false`.
-pub fn asset_vaults_hold_mint(vaults: &[ParsedAssetVault], epoch: u32, mint: &[u8; 32]) -> bool {
-    vaults.iter().any(|vault| vault.holds_mint(epoch, mint))
+/// `true` when one of `vaults`, the on-chain vaults read for this check, holds `asset` in `epoch`
+/// ([`ParsedAssetVault::holds`]). Without a vault for it the answer is `false`.
+pub fn asset_vaults_hold(vaults: &[ParsedAssetVault], epoch: u32, asset: &AssetRef) -> bool {
+    vaults.iter().any(|vault| vault.holds(epoch, asset))
 }
 
+/// Which token `asset_id` is in `epoch`, according to `vaults`, the on-chain vaults read for this check. `None` when no
+/// vault says: then the asset has no name, so show its id and not a token.
+pub fn asset_named_by_vaults(vaults: &[ParsedAssetVault], epoch: u32, asset_id: [Kb; 2]) -> Option<AssetRef> {
+    vaults.iter().find(|v| v.asset_id == asset_id && v.holds(epoch, &v.asset())).map(ParsedAssetVault::asset)
+}
+
+/// A directory entry as the endpoint returned it. Its keys are not checked: pay only to keys from
+/// [`crate::directory::Recipient::keys`], which verifies them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedStealthDir {
     pub owner: [u8; 32],
-    pub owner_pk: Digest,
-    pub kem_mode: u8,
     pub bump: u8,
+    /// `None` when the owner revoked the entry, which is for good.
+    pub keys: Option<ParsedStealthDirKeys>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedStealthDirKeys {
+    pub owner_pk: Digest,
     pub xwing_pk: [u8; XWING_PK_LEN],
+    /// Signature of the Solana wallet over [`crate::directory::directory_text`], stored unchecked by the program.
+    pub signature: [u8; 64],
 }
 
 impl ParsedStealthDir {
@@ -496,19 +571,22 @@ impl ParsedStealthDir {
         if data.len() != STEALTH_DIR_SIZE || data[0..8] != MAGIC_DIR {
             return Err("invalid StealthDir");
         }
-        let pk_raw: [u8; 32] = a32(data, 40);
-        let owner_pk = digest_from_bytes(&pk_raw).map_err(|_| "non-canonical owner_pk")?;
-        Ok(Self {
-            owner: a32(data, 8),
-            owner_pk,
-            kem_mode: data[72],
-            bump: data[73],
-            xwing_pk: {
-                let mut pk = [0u8; XWING_PK_LEN];
-                pk.copy_from_slice(&data[STEALTH_DIR_HDR..STEALTH_DIR_HDR + XWING_PK_LEN]);
-                pk
-            },
-        })
+        let keys = match data[72] {
+            KEM_MODE_XWING => {
+                let mut signature = [0u8; 64];
+                signature.copy_from_slice(&data[STEALTH_DIR_SIG_OFF..STEALTH_DIR_SIG_OFF + 64]);
+                let mut xwing_pk = [0u8; XWING_PK_LEN];
+                xwing_pk.copy_from_slice(&data[STEALTH_DIR_HDR..STEALTH_DIR_HDR + XWING_PK_LEN]);
+                Some(ParsedStealthDirKeys {
+                    owner_pk: digest_from_bytes(&a32(data, 40)).map_err(|_| "non-canonical owner_pk")?,
+                    xwing_pk,
+                    signature,
+                })
+            }
+            DIR_REVOKED => None,
+            _ => return Err("unknown StealthDir state"),
+        };
+        Ok(Self { owner: a32(data, 8), bump: data[73], keys })
     }
 }
 
@@ -544,6 +622,8 @@ pub struct ParsedCardAccount {
     pub reclaim_after_slot: u64,
     pub card_ata_key: [u8; 32],
     pub config_hash: [u8; 32],
+    /// Tells the wallet the number of its own Card; noise to everybody else.
+    pub hint: [u8; CARD_HINT_LEN],
 }
 
 impl ParsedCardState {
@@ -554,6 +634,8 @@ impl ParsedCardState {
         if data.len() != CARD_ACCOUNT_SIZE || data[0..8] != MAGIC_CARD {
             return Err("invalid CardAccount");
         }
+        let mut hint = [0u8; CARD_HINT_LEN];
+        hint.copy_from_slice(&data[288..288 + CARD_HINT_LEN]);
         Ok(Self::Active(Box::new(ParsedCardAccount {
             card_id: a32(data, 8),
             wots_root: a32(data, 40),
@@ -569,6 +651,7 @@ impl ParsedCardState {
             reclaim_after_slot: r_u64(data, 216),
             card_ata_key: a32(data, 224),
             config_hash: a32(data, 256),
+            hint,
         })))
     }
 }
@@ -592,6 +675,12 @@ pub struct ParsedDefiTicket {
     pub router_prog: [u8; 32],
     pub router_ix_hash: [u8; 32],
     pub router_accs_hash: [u8; 32],
+    /// Which swap of the wallet this is. With the seed it gives the key that cancels the ticket
+    /// ([`crate::AudrenWallet::defi_ephemeral_of_ticket`]).
+    pub defi_nonce: [u8; 12],
+    pub escrow_salt: [u8; 32],
+    /// Whoever knows its preimage may cancel the ticket.
+    pub cancel_hash: [u8; 32],
 }
 
 impl ParsedDefiTicket {
@@ -614,9 +703,12 @@ impl ParsedDefiTicket {
             router_prog: a32(data, 152),
             router_ix_hash: a32(data, 184),
             router_accs_hash: a32(data, 216),
+            defi_nonce: core::array::from_fn(|i| data[344 + i]),
             funded_delta: r_u64(data, 394),
             escrow_src_ata: a32(data, 402),
             escrow_dst_ata: a32(data, 434),
+            escrow_salt: a32(data, DEFI_TICKET_SALT_OFF),
+            cancel_hash: a32(data, DEFI_TICKET_CANCEL_HASH_OFF),
         })
     }
 }
@@ -652,45 +744,65 @@ pub fn compute_forest_snapshot_hash(
     sha256_slices(&[b"AUDR-FOREST-SNAP|", &buf])
 }
 
-/// Pure read-only verification of a Depth-30 `ImtShard` non-membership witness against an on-chain
-/// `(shard_root, next_idx)` — zero state mutation, used by Mode 3 Proof Permissions!
-pub fn verify_imt_non_membership_bytes(
-    shard_root: &[u8; 32],
-    next_idx: u32,
-    nf: &[u8; 32],
-    witness_bytes: &[u8],
-) -> bool {
-    if next_idx == 0 {
+/// Checks that `nf` is NOT spent as of `shard`: the witness excludes it from the tree, and it is not pending.
+pub fn verify_imt_unspent(shard: &ImtShardSnapshot, nf: &[u8; 32], witness: &[u8]) -> bool {
+    let Some(base) = shard.next_idx.checked_sub(1) else {
+        return false;
+    };
+    if shard.next_idx > IMT_MAX_LEAVES_PER_SHARD
+        || imt_shard_of(nf) != shard.shard_id
+        || shard.pending.contains(nf)
+        || witness.len() != imt_witness_len(base)
+    {
         return false;
     }
-    let act_d = imt_active_depth(next_idx);
-    if witness_bytes.len() != 72 + act_d * 32 {
-        return false;
-    }
-    let low_val: [u8; 32] = a32(witness_bytes, 0);
-    let low_next_val: [u8; 32] = a32(witness_bytes, 32);
-    let low_next_idx = r_u32(witness_bytes, 64);
-    let low_idx = r_u32(witness_bytes, 68);
-    if low_idx >= next_idx || !(low_val < *nf && *nf < low_next_val) {
+    let low_val: [u8; 32] = a32(witness, 0);
+    let low_next_val: [u8; 32] = a32(witness, 32);
+    let low_next_idx = r_u32(witness, 64);
+    let low_idx = r_u32(witness, 68);
+    if r_u32(witness, 72) != base || low_idx > base || !(low_val < *nf && *nf < low_next_val) {
         return false;
     }
     let mut h = hash_imt_leaf(HostSha256, &low_val, &low_next_val, low_next_idx);
     for (k, &empty_node) in EMPTY_IMT_NODES.iter().enumerate().take(IMT_DEPTH) {
-        let sib = if k < act_d {
-            let off = 72 + k * 32;
-            let mut s = [0u8; 32];
-            s.copy_from_slice(&witness_bytes[off..off + 32]);
-            s
-        } else {
-            empty_node
-        };
+        let off = IMT_WITNESS_HDR + k * 32;
+        let sib = if off < witness.len() { a32(witness, off) } else { empty_node };
         h = if ((low_idx >> k) & 1) == 0 {
             hash_imt_node(HostSha256, k as u8, &h, &sib)
         } else {
             hash_imt_node(HostSha256, k as u8, &sib, &h)
         };
     }
-    h == *shard_root
+    h == shard.root
+}
+
+/// The shards of these nullifiers as a permission snapshot lists them, each once. A shard that nobody has spent into has no
+/// account on chain; the mirror still knows its (empty) tree.
+pub fn imt_snapshot_for(imt: &ImtClient, nullifiers: &[[u8; 32]]) -> Vec<ImtShardSnapshot> {
+    let mut out: Vec<ImtShardSnapshot> = Vec::new();
+    for shard_id in nullifiers.iter().map(imt_shard_of) {
+        if out.iter().all(|s| s.shard_id != shard_id) {
+            let shard = &imt.shards[usize::from(shard_id)];
+            out.push(ImtShardSnapshot {
+                shard_id, next_idx: shard.next_idx(), root: shard.root(), pending: shard.pending.iter().copied().collect(),
+            });
+        }
+    }
+    out
+}
+
+
+/// Witnesses for `0x17 FoldNullifiers` that move the oldest pending nullifiers of `shard` into its tree, at most `max` of
+/// them: empty when nothing is pending. A witness is `76 + 32 * depth` bytes, so a transaction carries one to a few.
+///
+/// Whoever sends a spend adds them for the shards it touches when a mirror shows pending entries, and must when a spend
+/// was answered with `7151` (32 pending).
+pub fn fold_witnesses(imt: &ImtClient, shard: u8, max: usize) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mirror = imt.shards.get(usize::from(shard)).ok_or("a nullifier shard is 0 to 63")?;
+    if mirror.pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    mirror.clone().fold(HostSha256, max).map_err(|_| "the nullifier mirror contradicts itself")
 }
 
 /// Why a set of fetched accounts was not accepted as a ledger snapshot.
@@ -707,7 +819,7 @@ pub enum LedgerError {
     /// disagree with the `MaspPool` / `PoolConfig` counters, roots, or rolling history heads, a
     /// page below the active one is not full or is missing, an entry points past
     /// `MaspPool.next_seq`, or a shard that holds nullifiers has no matching `ImtShard` account.
-    /// This is what a write or history catch-up landing between two reads looks like; it is also
+    /// This is what a write landing between two reads looks like; it is also
     /// what an endpoint withholding or substituting pages looks like. The two are told apart by
     /// re-reading BOTH `MaspPool` and `PoolConfig`: changed bytes in either account mean a race
     /// (fetch everything again), unchanged bytes in both mean the endpoint is serving an impossible
@@ -959,16 +1071,14 @@ fn parse_memo_pages(
             if global_pos >= pool.next_seq {
                 return Err(Inconsistent("CompactMemoPage entry at or beyond MaspPool.next_seq"));
             }
-            if history.auth_version == POOL_CFG_AUTH_VERSION_V1 && ordinal < history.auth_memo_count {
-                chain_head = compute_history_chain_step(
-                    DOM_MEMO_CHAIN,
-                    program_id,
-                    pool.epoch,
-                    ordinal,
-                    &chain_head,
-                    &d[off..off + COMPACT_MEMO_ENTRY],
-                );
-            }
+            chain_head = compute_history_chain_step(
+                DOM_MEMO_CHAIN,
+                program_id,
+                pool.epoch,
+                ordinal,
+                &chain_head,
+                &d[off..off + COMPACT_MEMO_ENTRY],
+            );
             ordinal = ordinal
                 .checked_add(1)
                 .ok_or(Malformed("CompactMemoPage ordinal overflow"))?;
@@ -979,13 +1089,10 @@ fn parse_memo_pages(
             memos.push(CompactMemoEntry { global_pos, flags: d[off + 5], view_tag, payload });
         }
     }
-    if history.auth_memo_count > ordinal {
-        return Err(Inconsistent("PoolConfig.auth_memo_count exceeds observed CompactMemoPage entries"));
+    if history.auth_memo_count != ordinal {
+        return Err(Inconsistent("PoolConfig.auth_memo_count differs from the CompactMemoPage entries"));
     }
-    if history.auth_version == POOL_CFG_AUTH_VERSION_V1
-        && history.auth_memo_count > 0
-        && chain_head != history.memo_chain_head
-    {
+    if chain_head != history.memo_chain_head {
         return Err(Inconsistent("CompactMemoPage rolling SHA-256 chain head mismatch"));
     }
     Ok(memos)
@@ -1056,16 +1163,14 @@ fn parse_ct_pages(
             if global_pos >= pool.next_seq {
                 return Err(Inconsistent("CiphertextPage record at or beyond MaspPool.next_seq"));
             }
-            if history.auth_version == POOL_CFG_AUTH_VERSION_V1 && ordinal < history.auth_ct_count {
-                chain_head = compute_history_chain_step(
-                    DOM_MAIL_CHAIN,
-                    program_id,
-                    pool.epoch,
-                    ordinal,
-                    &chain_head,
-                    &d[off..off + CT_REC_TOTAL],
-                );
-            }
+            chain_head = compute_history_chain_step(
+                DOM_MAIL_CHAIN,
+                program_id,
+                pool.epoch,
+                ordinal,
+                &chain_head,
+                &d[off..off + CT_REC_TOTAL],
+            );
             ordinal = ordinal
                 .checked_add(1)
                 .ok_or(Malformed("CiphertextPage ordinal overflow"))?;
@@ -1082,13 +1187,10 @@ fn parse_ct_pages(
             return Err(Malformed("CiphertextPage record count does not match its write cursor"));
         }
     }
-    if history.auth_ct_count > ordinal {
-        return Err(Inconsistent("PoolConfig.auth_ct_count exceeds observed CiphertextPage entries"));
+    if history.auth_ct_count != ordinal {
+        return Err(Inconsistent("PoolConfig.auth_ct_count differs from the CiphertextPage records"));
     }
-    if history.auth_version == POOL_CFG_AUTH_VERSION_V1
-        && history.auth_ct_count > 0
-        && chain_head != history.ct_chain_head
-    {
+    if chain_head != history.ct_chain_head {
         return Err(Inconsistent("CiphertextPage rolling SHA-256 chain head mismatch"));
     }
     Ok(mails)
@@ -1189,16 +1291,16 @@ impl AudrenLedgerState {
         })
     }
 
-    /// Reconstruct all 256 Depth-30 `ImtShard` trees from the complete ordered `NullifierPage`
-    /// sequence and authenticate the result against on-chain `ImtShard` roots, returning the
-    /// client IMT (for non-membership witnesses) and the authenticated spent-nullifier list.
+    /// Rebuild all 64 nullifier shards from the complete ordered `NullifierPage` sequence and authenticate the result
+    /// against the on-chain `ImtShard` accounts, returning the client mirror (for witnesses, and for "is it spent?", which
+    /// counts pending nullifiers too) and the authenticated spent-nullifier list.
     ///
     /// - `nf_pages`: raw data of the program-owned `NullifierPage` PDAs
     ///   `0..pool.nf_page_count()` in order (every non-tail page must be full; the total must
     ///   equal `MaspPool.nf_count`).
     /// - `imt_accounts`: `(shard_id, raw account data)` of the program-owned `ImtShard` PDAs.
-    ///   **Every shard that holds at least one nullifier must be present** and must match the
-    ///   reconstructed `(root, next_idx)`; a shard with no nullifier may be omitted (the program
+    ///   **Every shard that holds at least one nullifier must be present** and must match the pages in its tree root,
+    ///   `next_idx`, `claimed` and log; a shard with no nullifier may be omitted (the program
     ///   creates shard accounts lazily). Entries with zero-length data are uninitialised
     ///   addresses and are treated as absent.
     ///
@@ -1222,7 +1324,8 @@ impl AudrenLedgerState {
         if nf_pages.len() != expected_pages {
             return Err(Malformed("missing NullifierPage(s) for MaspPool.nf_count"));
         }
-        let mut imt = ImtClient::new();
+        // The order in the pages is the order of the spends, and so the order in which a shard folds them into its tree.
+        let mut claims: Vec<Vec<[u8; 32]>> = vec![Vec::new(); IMT_SHARDS];
         let mut nullifiers = Vec::with_capacity(nf_pages.len() * NF_PAGE_CAP);
         for (expected_pid, d) in nf_pages.iter().enumerate() {
             if d.is_empty() {
@@ -1245,27 +1348,27 @@ impl AudrenLedgerState {
             }
             for s in 0..count {
                 let off = NF_PAGE_HDR + s * 32;
-                let mut nf = [0u8; 32];
-                nf.copy_from_slice(&d[off..off + 32]);
-                imt.insert(HostSha256, &nf).map_err(|_| Malformed("duplicate/invalid nullifier in NullifierPage"))?;
+                let nf = a32(d, off);
+                claims[usize::from(imt_shard_of(&nf))].push(nf);
                 nullifiers.push(nf);
             }
         }
         if nullifiers.len() != self.pool.nf_count as usize {
             return Err(Inconsistent("NullifierPage count mismatch against MaspPool.nf_count"));
         }
-        self.verify_imt_shards(imt_accounts, &imt)?;
+        let imt = self.mirror_imt_shards(imt_accounts, &claims)?;
         Ok((imt, nullifiers))
     }
 
-    /// Check every supplied `ImtShard` account against the reconstructed client IMT and require
-    /// an account for every shard the reconstruction populated.
-    fn verify_imt_shards(
+    /// Build the mirror of every shard from its claims and check it against the shard's account. A shard with claims must
+    /// have one.
+    fn mirror_imt_shards(
         &mut self,
         imt_accounts: &[(u8, &[u8])],
-        client_imt: &ImtClient,
-    ) -> Result<(), LedgerError> {
-        let mut authenticated = [false; IMT_SHARDS];
+        claims: &[Vec<[u8; 32]>],
+    ) -> Result<ImtClient, LedgerError> {
+        const MISMATCH: LedgerError = Inconsistent("NullifierPage reconstruction mismatch against on-chain ImtShard");
+        let mut imt = ImtClient::new();
         let mut parsed_shards = HashMap::new();
         for &(shard_id, raw) in imt_accounts {
             if raw.is_empty() {
@@ -1275,23 +1378,30 @@ impl AudrenLedgerState {
             if parsed.epoch != self.epoch || parsed.shard != shard_id {
                 return Err(Malformed("ImtShard epoch/shard mismatch"));
             }
-            if authenticated[shard_id as usize] {
+            let shard_claims = &claims[usize::from(shard_id)];
+            let folded = (parsed.next_idx - 1) as usize;
+            if parsed.claimed as usize != shard_claims.len() {
+                return Err(MISMATCH);
+            }
+            let mirror = ImtShardClient::from_claims(HostSha256, shard_claims, folded).map_err(|e| match e {
+                IMT_BAD_WITNESS => MISMATCH,
+                _ => Malformed("duplicate/invalid nullifier in NullifierPage"),
+            })?;
+            let log_agrees = (shard_claims.len().saturating_sub(IMT_RING)..shard_claims.len())
+                .all(|i| parsed.log[i % IMT_RING] == shard_claims[i]);
+            if mirror.next_idx() != parsed.next_idx || mirror.root() != parsed.root || !log_agrees {
+                return Err(MISMATCH);
+            }
+            if parsed_shards.insert(shard_id, parsed).is_some() {
                 return Err(Malformed("duplicate ImtShard account"));
             }
-            let cs = &client_imt.shards[shard_id as usize];
-            if cs.next_idx() != parsed.next_idx || cs.root() != parsed.root {
-                return Err(Inconsistent("NullifierPage reconstruction mismatch against on-chain ImtShard"));
-            }
-            authenticated[shard_id as usize] = true;
-            parsed_shards.insert(shard_id, parsed);
+            imt.shards[usize::from(shard_id)] = mirror;
         }
-        for (shard_id, shard) in client_imt.shards.iter().enumerate() {
-            if shard.next_idx() > 1 && !authenticated[shard_id] {
-                return Err(Inconsistent("missing ImtShard account for a shard that holds nullifiers"));
-            }
+        if (0u8..).zip(claims).any(|(id, c)| !c.is_empty() && !parsed_shards.contains_key(&id)) {
+            return Err(Inconsistent("missing ImtShard account for a shard that holds nullifiers"));
         }
         self.imt_shards = parsed_shards;
-        Ok(())
+        Ok(imt)
     }
 
     /// The counters of this accepted snapshot, to persist and pass as `floors` on the next read
@@ -1316,8 +1426,8 @@ impl AudrenLedgerState {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use audren_core::{IMT_SHARD_SIZE, MASP_POOL_SIZE, POOL_CONFIG_SIZE};
-    use audren_prover::{digest_from_seed, ImtShardClient};
+    use audren_core::{CLUSTER_ID_DEVNET, IMT_SHARD_SIZE, MASP_POOL_SIZE, POOL_CONFIG_SIZE};
+    use audren_prover::{digest_from_seed, ImtShardMut};
 
     pub fn test_digest(i: u32) -> Digest {
         digest_from_seed(HostSha256, b"TEST-LEAF|", &i.to_le_bytes())
@@ -1344,13 +1454,42 @@ pub(crate) mod test_support {
         d
     }
 
-    pub fn cfg_bytes(epoch: u32, active_memo_page: u32, active_ct_page: u32) -> Vec<u8> {
+    /// The `PoolConfig` the program has after writing the records of these pages, whose rolling heads bind `program_id`.
+    pub fn cfg_bytes_for(
+        program_id: &[u8; 32],
+        epoch: u32,
+        memo_pages: &[Option<Vec<u8>>],
+        ct_pages: &[Option<Vec<u8>>],
+    ) -> Vec<u8> {
+        let records = |pages: &[Option<Vec<u8>>], count_off: usize, hdr: usize, len: usize| -> Vec<Vec<u8>> {
+            pages
+                .iter()
+                .flatten()
+                .filter(|p| !p.is_empty())
+                .flat_map(|p| (0..r_u16(p, count_off) as usize).map(move |i| p[hdr + i * len..hdr + (i + 1) * len].to_vec()))
+                .collect()
+        };
+        let head = |tag: &[u8], records: &[Vec<u8>]| {
+            (0u32..).zip(records).fold([0u8; 32], |h, (i, r)| compute_history_chain_step(tag, program_id, epoch, i, &h, r))
+        };
+        let memos = records(memo_pages, 16, COMPACT_MEMO_HDR, COMPACT_MEMO_ENTRY);
+        let mails = records(ct_pages, 18, CT_PAGE_HDR, CT_REC_TOTAL);
         let mut d = vec![0u8; POOL_CONFIG_SIZE];
         d[0..8].copy_from_slice(&MAGIC_CFG);
         d[8..12].copy_from_slice(&epoch.to_le_bytes());
-        d[160..164].copy_from_slice(&active_memo_page.to_le_bytes());
-        d[164..168].copy_from_slice(&active_ct_page.to_le_bytes());
+        d[160..164].copy_from_slice(&((memos.len() / COMPACT_MEMO_CAP) as u32).to_le_bytes());
+        d[164..168].copy_from_slice(&((mails.len() / CT_PAGE_CAP) as u32).to_le_bytes());
+        d[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32].copy_from_slice(&head(DOM_MEMO_CHAIN, &memos));
+        d[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32].copy_from_slice(&head(DOM_MAIL_CHAIN, &mails));
+        d[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&(memos.len() as u32).to_le_bytes());
+        d[POOL_CFG_AUTH_CT_COUNT_OFF..POOL_CFG_AUTH_CT_COUNT_OFF + 4].copy_from_slice(&(mails.len() as u32).to_le_bytes());
+        d[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+        d[POOL_CFG_CLUSTER_ID_OFF..POOL_CFG_CLUSTER_ID_OFF + 32].copy_from_slice(&CLUSTER_ID_DEVNET);
         d
+    }
+
+    pub fn cfg_bytes(epoch: u32, memo_pages: &[Option<Vec<u8>>], ct_pages: &[Option<Vec<u8>>]) -> Vec<u8> {
+        cfg_bytes_for(&DEFAULT_PROGRAM_ID, epoch, memo_pages, ct_pages)
     }
 
     pub fn leaf_pages(epoch: u32, leaves: &[Digest]) -> Vec<Vec<u8>> {
@@ -1424,24 +1563,28 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    pub fn imt_shard_bytes(epoch: u32, shard: u8, client: &ImtShardClient) -> Vec<u8> {
-        let mut d = vec![0u8; IMT_SHARD_SIZE];
-        d[0..8].copy_from_slice(&MAGIC_IMT);
-        d[8..12].copy_from_slice(&epoch.to_le_bytes());
-        d[12] = shard;
-        d[16..20].copy_from_slice(&client.next_idx().to_le_bytes());
-        d[32..64].copy_from_slice(&client.root());
-        d
-    }
-
-    /// `(shard_id, account data)` for every shard of `imt` that holds a nullifier.
-    pub fn populated_imt_shards(epoch: u32, imt: &ImtClient) -> Vec<(u8, Vec<u8>)> {
-        imt.shards
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.next_idx() > 1)
-            .map(|(i, s)| (i as u8, imt_shard_bytes(epoch, i as u8, s)))
-            .collect()
+    /// The accounts the program has after these spends, when the last `pending` of them were sent with witnesses that are one
+    /// spend too old to go straight into the tree. With all spends in one shard, that many wait in its queue.
+    pub fn imt_shard_accounts(epoch: u32, nullifiers: &[[u8; 32]], pending: usize) -> Vec<(u8, Vec<u8>)> {
+        let mut accounts: std::collections::BTreeMap<u8, Vec<u8>> = Default::default();
+        let mut mirror = ImtClient::new();
+        let mut stale = None;
+        for (i, nf) in nullifiers.iter().enumerate() {
+            let is_late = i + pending >= nullifiers.len();
+            if i + pending + 1 == nullifiers.len() {
+                stale = Some(mirror.clone());
+            }
+            let shard = imt_shard_of(nf);
+            let bytes = accounts.entry(shard).or_insert_with(|| {
+                let mut d = vec![0u8; IMT_SHARD_SIZE];
+                ImtShardMut::init(&mut d, epoch, shard, 255).unwrap();
+                d
+            });
+            let witness = stale.as_ref().filter(|_| is_late).unwrap_or(&mirror).build_witness(nf).unwrap();
+            ImtShardMut::new(bytes).unwrap().claim(HostSha256, nf, &witness).unwrap();
+            mirror.claim(HostSha256, nf).unwrap();
+        }
+        accounts.into_iter().collect()
     }
 
     /// Honest account set for a pool holding `leaves`, the given memo/mail entries on page 0 and
@@ -1466,22 +1609,41 @@ pub(crate) mod test_support {
             mails: &[CiphertextMailEntry],
             nullifiers: &[[u8; 32]],
         ) -> Self {
-            let epoch = 0;
+            Self::in_epoch(0, leaves, memos, mails, nullifiers)
+        }
+
+        pub fn in_epoch(
+            epoch: u32,
+            leaves: &[Digest],
+            memos: &[CompactMemoEntry],
+            mails: &[CiphertextMailEntry],
+            nullifiers: &[[u8; 32]],
+        ) -> Self {
             let forest = RedundantForestClient::from_leaf_commitments(leaves).unwrap();
-            let mut imt = ImtClient::new();
-            for nf in nullifiers {
-                imt.insert(HostSha256, nf).unwrap();
-            }
-            Self {
+            let mut chain = Self {
                 epoch,
                 pool: pool_bytes(epoch, &forest, nullifiers.len() as u32),
-                cfg: cfg_bytes(epoch, 0, 0),
+                cfg: Vec::new(),
                 leaf_pages: leaf_pages(epoch, leaves),
-                memo_pages: vec![Some(memo_page(epoch, 0, memos))],
-                ct_pages: vec![Some(ct_page(epoch, 0, mails))],
+                memo_pages: Vec::new(),
+                ct_pages: Vec::new(),
                 nf_pages: nf_pages(epoch, nullifiers),
-                imt_shards: populated_imt_shards(epoch, &imt),
-            }
+                imt_shards: imt_shard_accounts(epoch, nullifiers, 0),
+            };
+            chain.write_records(memos, mails);
+            chain
+        }
+
+        /// Replace all memos and mails, over as many pages as they fill.
+        pub fn write_records(&mut self, memos: &[CompactMemoEntry], mails: &[CiphertextMailEntry]) {
+            let epoch = self.epoch;
+            self.memo_pages = (0..=memos.len() / COMPACT_MEMO_CAP)
+                .map(|p| Some(memo_page(epoch, p as u32, memos.chunks(COMPACT_MEMO_CAP).nth(p).unwrap_or_default())))
+                .collect();
+            self.ct_pages = (0..=mails.len() / CT_PAGE_CAP)
+                .map(|p| Some(ct_page(epoch, p as u32, mails.chunks(CT_PAGE_CAP).nth(p).unwrap_or_default())))
+                .collect();
+            self.cfg = cfg_bytes(epoch, &self.memo_pages, &self.ct_pages);
         }
 
         pub fn ledger(&self, floors: SnapshotFloors) -> Result<AudrenLedgerState, LedgerError> {
@@ -1502,18 +1664,25 @@ pub(crate) mod test_support {
     }
 }
 
-/// An on-chain vault of `kind` with the asset id of `named` and the stored mint `stored`.
+/// Account data of the vault that holds `asset` in `epoch`.
 #[cfg(test)]
-pub(crate) fn test_vault(epoch: u32, kind: u8, named: &[u8; 32], stored: &[u8; 32]) -> ParsedAssetVault {
-    let id = derive_asset_id(named);
+pub(crate) fn test_vault_bytes(epoch: u32, asset_kind: u8, asset: &AssetRef) -> Vec<u8> {
+    let id = asset.id();
     let mut d = vec![0u8; ASSET_VAULT_SIZE];
     d[0..8].copy_from_slice(&MAGIC_VAULT);
     d[8..12].copy_from_slice(&epoch.to_le_bytes());
     d[12..16].copy_from_slice(&id[0].0.to_le_bytes());
     d[16..20].copy_from_slice(&id[1].0.to_le_bytes());
-    d[20] = kind;
-    d[32..64].copy_from_slice(stored);
-    ParsedAssetVault::parse(&d).unwrap()
+    d[20] = asset_kind;
+    d[21] = asset.decimals;
+    d[VAULT_ATTEMPT_OFF] = asset.attempt;
+    d[32..64].copy_from_slice(&asset.mint);
+    d
+}
+
+#[cfg(test)]
+pub(crate) fn test_vault(epoch: u32, asset: &AssetRef) -> ParsedAssetVault {
+    ParsedAssetVault::parse(&test_vault_bytes(epoch, u8::from(!asset.is_native_sol()), asset)).unwrap()
 }
 
 #[cfg(test)]
@@ -1540,8 +1709,14 @@ mod tests {
         (0..n).map(test_digest).collect()
     }
 
-    /// Mail records that fit one `CiphertextPage` before the program rolls over to the next.
-    const CT_PAGE_FULL_RECORDS: usize = (CT_PAGE_SIZE - CT_PAGE_HDR) / (CT_REC_HDR + STEALTH_XWING_MAIL_LEN);
+    /// A chain with one full page of each kind and `memo(2)`, `mail(2)` on the pages after them.
+    fn two_page_chain() -> Chain {
+        let mut chain = Chain::new(&leaves(3), &[], &[], &[]);
+        let memos: Vec<_> = (0..COMPACT_MEMO_CAP).map(|_| memo(1)).chain([memo(2)]).collect();
+        let mails: Vec<_> = (0..CT_PAGE_CAP).map(|_| mail(1)).chain([mail(2)]).collect();
+        chain.write_records(&memos, &mails);
+        chain
+    }
 
     #[test]
     fn honest_snapshot_is_accepted_and_entries_are_parsed() {
@@ -1554,79 +1729,84 @@ mod tests {
     }
 
     #[test]
-    fn memo_page_list_must_cover_exactly_zero_through_active_page() {
-        let mut chain = Chain::new(&leaves(3), &[memo(0)], &[], &[]);
-        chain.cfg = cfg_bytes(0, 1, 0);
-        let full: Vec<CompactMemoEntry> = (0..COMPACT_MEMO_CAP).map(|_| memo(1)).collect();
+    fn page_lists_must_cover_exactly_zero_through_the_active_page() {
+        let honest = two_page_chain();
+        let ledger = honest.ledger(SnapshotFloors::default()).unwrap();
+        assert_eq!((ledger.memos.len(), ledger.mails.len()), (COMPACT_MEMO_CAP + 1, CT_PAGE_CAP + 1));
+        assert_eq!((ledger.config.active_memo_page, ledger.config.active_ct_page), (1, 1));
 
-        // Truncated list (an RPC that lowered nothing but simply returned fewer pages).
-        chain.memo_pages = vec![Some(memo_page(0, 0, &full))];
-        assert_eq!(
-            chain.ledger(SnapshotFloors::default()).err(),
-            Some(LedgerError::Malformed("CompactMemoPage list must hold exactly pages 0..=active_memo_page"))
-        );
-        // Empty list.
-        chain.memo_pages = vec![];
-        assert!(chain.ledger(SnapshotFloors::default()).is_err());
-        // Extra page beyond the active one.
-        chain.memo_pages = vec![
-            Some(memo_page(0, 0, &full)),
-            Some(memo_page(0, 1, &[memo(2)])),
-            Some(memo_page(0, 2, &[])),
-        ];
-        assert!(chain.ledger(SnapshotFloors::default()).is_err());
-        // Exactly active + 1 pages, interior page full.
-        chain.memo_pages = vec![Some(memo_page(0, 0, &full)), Some(memo_page(0, 1, &[memo(2)]))];
-        let ledger = chain.ledger(SnapshotFloors::default()).unwrap();
-        assert_eq!(ledger.memos.len(), COMPACT_MEMO_CAP + 1);
+        // Truncated, empty, and one page too many.
+        for len in [1usize, 0, 3] {
+            let mut chain = honest.clone();
+            chain.memo_pages.resize(len, Some(memo_page(0, 2, &[])));
+            assert_eq!(
+                chain.ledger(SnapshotFloors::default()).err(),
+                Some(LedgerError::Malformed("CompactMemoPage list must hold exactly pages 0..=active_memo_page"))
+            );
+            let mut chain = honest.clone();
+            chain.ct_pages.resize(len, Some(ct_page(0, 2, &[])));
+            assert_eq!(
+                chain.ledger(SnapshotFloors::default()).err(),
+                Some(LedgerError::Malformed("CiphertextPage list must hold exactly pages 0..=active_ct_page"))
+            );
+        }
     }
 
     #[test]
-    fn memo_page_below_active_must_be_full() {
-        let mut chain = Chain::new(&leaves(3), &[], &[], &[]);
-        chain.cfg = cfg_bytes(0, 1, 0);
+    fn a_page_below_the_active_one_must_be_full() {
         // The RPC zeroes (or shortens) the count of a historical page to hide its notes.
         for hidden in [0usize, 1, COMPACT_MEMO_CAP - 1] {
-            let short: Vec<CompactMemoEntry> = (0..hidden).map(|_| memo(0)).collect();
-            chain.memo_pages = vec![Some(memo_page(0, 0, &short)), Some(memo_page(0, 1, &[]))];
+            let mut chain = two_page_chain();
+            chain.memo_pages[0] = Some(memo_page(0, 0, &vec![memo(1); hidden]));
             assert_eq!(
                 chain.ledger(SnapshotFloors::default()).err(),
                 Some(LedgerError::InconsistentSnapshot("non-full CompactMemoPage below active_memo_page")),
                 "interior page with {hidden} entries",
             );
         }
+        for hidden in [0usize, CT_PAGE_CAP - 1] {
+            let mut chain = two_page_chain();
+            chain.ct_pages[0] = Some(ct_page(0, 0, &vec![mail(1); hidden]));
+            assert_eq!(
+                chain.ledger(SnapshotFloors::default()).err(),
+                Some(LedgerError::InconsistentSnapshot("CiphertextPage below active_ct_page still has room")),
+                "interior page with {hidden} records",
+            );
+        }
+        // A full page whose `count` is lowered (cursor left at "no room") would otherwise still look full while hiding its
+        // trailing mails.
+        for hidden_count in [0u16, 1, CT_PAGE_CAP as u16 - 1] {
+            let mut chain = two_page_chain();
+            chain.ct_pages[0].as_mut().unwrap()[18..20].copy_from_slice(&hidden_count.to_le_bytes());
+            assert_eq!(
+                chain.ledger(SnapshotFloors::default()).err(),
+                Some(LedgerError::Malformed("CiphertextPage record count does not match its write cursor"))
+            );
+        }
     }
 
     #[test]
     fn only_the_active_page_slot_may_be_absent_and_zero_length_means_uninitialised() {
-        let mut chain = Chain::new(&leaves(3), &[], &[], &[]);
-        chain.cfg = cfg_bytes(0, 1, 1);
-        let full_memo: Vec<CompactMemoEntry> = (0..COMPACT_MEMO_CAP).map(|_| memo(0)).collect();
-        let full_ct: Vec<CiphertextMailEntry> = (0..CT_PAGE_FULL_RECORDS).map(|_| mail(0)).collect();
-        let memo0 = memo_page(0, 0, &full_memo);
-        let ct0 = ct_page(0, 0, &full_ct);
+        let mut honest = Chain::new(&leaves(3), &[], &[], &[]);
+        honest.write_records(&vec![memo(0); COMPACT_MEMO_CAP], &vec![mail(0); CT_PAGE_CAP]);
 
-        // Active page PDA does not exist yet.
-        chain.memo_pages = vec![Some(memo0.clone()), None];
-        chain.ct_pages = vec![Some(ct0.clone()), None];
-        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
-
-        // Active page PDA was sent lamports by a third party: it "exists" with zero-length data
+        // The active page does not exist yet, or was sent lamports by a third party: then it "exists" with zero-length data
         // and a foreign owner. That is an uninitialised page, not a malformed one.
-        chain.memo_pages = vec![Some(memo0.clone()), Some(vec![])];
-        chain.ct_pages = vec![Some(ct0.clone()), Some(vec![])];
-        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
-
-        // A historical page can never be absent, in either form.
         for missing in [None, Some(vec![])] {
-            chain.memo_pages = vec![missing.clone(), None];
-            chain.ct_pages = vec![Some(ct0.clone()), None];
+            let mut chain = honest.clone();
+            chain.memo_pages[1] = missing.clone();
+            chain.ct_pages[1] = missing.clone();
+            assert!(chain.ledger(SnapshotFloors::default()).is_ok());
+
+            // A historical page can never be absent, in either form.
+            let mut chain = honest.clone();
+            chain.memo_pages[0] = missing.clone();
             assert_eq!(
                 chain.ledger(SnapshotFloors::default()).err(),
                 Some(LedgerError::InconsistentSnapshot("missing historical CompactMemoPage"))
             );
-            chain.memo_pages = vec![Some(memo0.clone()), None];
-            chain.ct_pages = vec![missing, None];
+            let mut chain = honest.clone();
+            chain.ct_pages[0] = missing;
             assert_eq!(
                 chain.ledger(SnapshotFloors::default()).err(),
                 Some(LedgerError::InconsistentSnapshot("missing historical CiphertextPage"))
@@ -1635,39 +1815,40 @@ mod tests {
     }
 
     #[test]
-    fn ciphertext_page_below_active_must_have_no_room_left() {
-        let mut chain = Chain::new(&leaves(3), &[], &[], &[]);
-        chain.cfg = cfg_bytes(0, 0, 1);
-        for hidden in [0usize, CT_PAGE_FULL_RECORDS - 1] {
-            let short: Vec<CiphertextMailEntry> = (0..hidden).map(|_| mail(0)).collect();
-            chain.ct_pages = vec![Some(ct_page(0, 0, &short)), None];
-            assert_eq!(
-                chain.ledger(SnapshotFloors::default()).err(),
-                Some(LedgerError::InconsistentSnapshot("CiphertextPage below active_ct_page still has room")),
-                "interior page with {hidden} records",
-            );
+    fn a_record_on_the_active_page_cannot_be_hidden_added_or_changed() {
+        let honest = Chain::new(&leaves(4), &[memo(0), memo(1)], &[mail(0), mail(1)], &[]);
+        let memo_count = Some(LedgerError::InconsistentSnapshot("PoolConfig.auth_memo_count differs from the CompactMemoPage entries"));
+        let ct_count = Some(LedgerError::InconsistentSnapshot("PoolConfig.auth_ct_count differs from the CiphertextPage records"));
+        for memos in [&[memo(0)][..], &[], &[memo(0), memo(1), memo(2)]] {
+            let mut chain = honest.clone();
+            chain.memo_pages = vec![Some(memo_page(0, 0, memos))];
+            assert_eq!(chain.ledger(SnapshotFloors::default()).err(), memo_count);
         }
-        chain.ct_pages = vec![Some(ct_page(0, 0, &[]))];
+        for mails in [&[mail(0)][..], &[], &[mail(0), mail(1), mail(2)]] {
+            let mut chain = honest.clone();
+            chain.ct_pages = vec![Some(ct_page(0, 0, mails))];
+            assert_eq!(chain.ledger(SnapshotFloors::default()).err(), ct_count);
+        }
+        for page in [None, Some(vec![])] {
+            let mut chain = honest.clone();
+            chain.memo_pages = vec![page.clone()];
+            assert_eq!(chain.ledger(SnapshotFloors::default()).err(), memo_count);
+            let mut chain = honest.clone();
+            chain.ct_pages = vec![page];
+            assert_eq!(chain.ledger(SnapshotFloors::default()).err(), ct_count);
+        }
+        let mut chain = honest.clone();
+        chain.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR + COMPACT_MEMO_ENTRY + 10] ^= 1;
         assert_eq!(
             chain.ledger(SnapshotFloors::default()).err(),
-            Some(LedgerError::Malformed("CiphertextPage list must hold exactly pages 0..=active_ct_page"))
+            Some(LedgerError::InconsistentSnapshot("CompactMemoPage rolling SHA-256 chain head mismatch"))
         );
-
-        // A full historical page whose `count` is lowered (cursor left at "no room") would
-        // otherwise still look full while hiding its trailing mails.
-        let full: Vec<CiphertextMailEntry> = (0..CT_PAGE_FULL_RECORDS).map(|_| mail(0)).collect();
-        let honest = ct_page(0, 0, &full);
-        chain.ct_pages = vec![Some(honest.clone()), None];
-        assert_eq!(chain.ledger(SnapshotFloors::default()).unwrap().mails.len(), CT_PAGE_FULL_RECORDS);
-        for hidden_count in [0u16, 1, CT_PAGE_FULL_RECORDS as u16 - 1] {
-            let mut lowered = honest.clone();
-            lowered[18..20].copy_from_slice(&hidden_count.to_le_bytes());
-            chain.ct_pages = vec![Some(lowered), None];
-            assert_eq!(
-                chain.ledger(SnapshotFloors::default()).err(),
-                Some(LedgerError::Malformed("CiphertextPage record count does not match its write cursor"))
-            );
-        }
+        let mut chain = honest;
+        chain.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + CT_REC_TOTAL + CT_REC_HDR + 10] ^= 1;
+        assert_eq!(
+            chain.ledger(SnapshotFloors::default()).err(),
+            Some(LedgerError::InconsistentSnapshot("CiphertextPage rolling SHA-256 chain head mismatch"))
+        );
     }
 
     #[test]
@@ -1693,11 +1874,7 @@ mod tests {
     fn snapshot_behind_a_floor_of_its_own_epoch_is_stale() {
         let nfs: Vec<[u8; 32]> = (0..2).map(test_nullifier).collect();
         let mut chain = Chain::new(&leaves(3), &[], &[], &nfs);
-        chain.cfg = cfg_bytes(0, 2, 1);
-        let full_memo: Vec<CompactMemoEntry> = (0..COMPACT_MEMO_CAP).map(|_| memo(0)).collect();
-        let full_ct: Vec<CiphertextMailEntry> = (0..CT_PAGE_FULL_RECORDS).map(|_| mail(0)).collect();
-        chain.memo_pages = vec![Some(memo_page(0, 0, &full_memo)), Some(memo_page(0, 1, &full_memo)), None];
-        chain.ct_pages = vec![Some(ct_page(0, 0, &full_ct)), None];
+        chain.write_records(&vec![memo(0); 2 * COMPACT_MEMO_CAP], &vec![mail(0); CT_PAGE_CAP]);
 
         // The counters of an accepted snapshot are exactly the floors to persist, and the same
         // snapshot passes its own floors.
@@ -1729,8 +1906,7 @@ mod tests {
         // An endpoint serving the previous `PoolConfig` (one page fewer in each family) together
         // with page lists that are complete for it hides every later memo and mail; the floors
         // recorded from the newer snapshot reject it.
-        let mut old_cfg = Chain::new(&leaves(3), &[memo(0)], &[mail(0)], &nfs);
-        old_cfg.cfg = cfg_bytes(0, 0, 0);
+        let old_cfg = Chain::new(&leaves(3), &[memo(0)], &[mail(0)], &nfs);
         assert!(old_cfg.ledger(SnapshotFloors::default()).is_ok());
         assert_eq!(
             old_cfg.ledger(at).err(),
@@ -1757,18 +1933,7 @@ mod tests {
     fn floors_of_another_epoch_do_not_bound_a_snapshot() {
         // Epoch 1 has just opened: 3 notes, no spends, page 0 of each family. The caller still
         // holds the counters it accepted for epoch 0, all far above the new epoch's.
-        let epoch = 1;
-        let forest = RedundantForestClient::from_leaf_commitments(&leaves(3)).unwrap();
-        let chain = Chain {
-            epoch,
-            pool: pool_bytes(epoch, &forest, 0),
-            cfg: cfg_bytes(epoch, 0, 0),
-            leaf_pages: leaf_pages(epoch, &leaves(3)),
-            memo_pages: vec![Some(memo_page(epoch, 0, &[memo(1)]))],
-            ct_pages: vec![None],
-            nf_pages: vec![],
-            imt_shards: vec![],
-        };
+        let chain = Chain::in_epoch(1, &leaves(3), &[memo(1)], &[], &[]);
         let epoch0 = SnapshotFloors {
             epoch: 0,
             min_next_seq: 1_000,
@@ -1790,56 +1955,36 @@ mod tests {
 
     #[test]
     fn a_pool_config_older_than_its_pages_is_inconsistent() {
-        let full_memo: Vec<CompactMemoEntry> = (0..COMPACT_MEMO_CAP).map(|_| memo(0)).collect();
-        let full_ct: Vec<CiphertextMailEntry> = (0..CT_PAGE_FULL_RECORDS).map(|_| mail(0)).collect();
-
-        // The chain: memo page 0 filled up and `active_memo_page` moved to 1, where one more memo
-        // sits. The endpoint (or a read that fetched `PoolConfig` before that deposit) presents the
-        // previous config, under which page 0 is the active page and page 1 is never asked for.
-        let mut chain = Chain::new(&leaves(3), &[], &[], &[]);
-        chain.cfg = cfg_bytes(0, 1, 0);
-        chain.memo_pages = vec![Some(memo_page(0, 0, &full_memo)), Some(memo_page(0, 1, &[memo(2)]))];
-        assert_eq!(chain.ledger(SnapshotFloors::default()).unwrap().memos.len(), COMPACT_MEMO_CAP + 1);
-        chain.cfg = cfg_bytes(0, 0, 0);
-        chain.memo_pages.truncate(1);
+        // The chain filled page 0 and moved on to page 1. The endpoint (or a read that fetched `PoolConfig` too early)
+        // presents the config from one record before that, under which page 0 is the active page and page 1 is never
+        // asked for.
+        let newer = two_page_chain();
+        assert!(newer.ledger(SnapshotFloors::default()).is_ok());
+        let mut chain = newer.clone();
+        chain.write_records(&vec![memo(1); COMPACT_MEMO_CAP - 1], &[]);
+        chain.memo_pages[0] = newer.memo_pages[0].clone();
         assert_eq!(
             chain.ledger(SnapshotFloors::default()).err(),
             Some(LedgerError::InconsistentSnapshot(
                 "full CompactMemoPage at active_memo_page (PoolConfig older than the page)"
             ))
         );
-        // One entry short of full is an ordinary active page.
-        chain.memo_pages = vec![Some(memo_page(0, 0, &full_memo[1..]))];
-        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
-
-        // The same for the mail family.
-        let mut chain = Chain::new(&leaves(3), &[], &[], &[]);
-        chain.ct_pages = vec![Some(ct_page(0, 0, &full_ct))];
+        chain.write_records(&[], &vec![mail(1); CT_PAGE_CAP - 1]);
+        assert!(chain.ledger(SnapshotFloors::default()).is_ok(), "one record short of full is an ordinary active page");
+        chain.ct_pages[0] = newer.ct_pages[0].clone();
         assert_eq!(
             chain.ledger(SnapshotFloors::default()).err(),
             Some(LedgerError::InconsistentSnapshot(
                 "CiphertextPage at active_ct_page has no room (PoolConfig older than the page)"
             ))
         );
-        chain.ct_pages = vec![Some(ct_page(0, 0, &full_ct[1..]))];
-        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
     }
 
     #[test]
     fn accounts_of_another_epoch_are_not_the_requested_ledger() {
         // Epoch 1 exists on-chain and is perfectly consistent. The caller reads epoch 0 and the
         // endpoint answers with epoch 1's accounts at every address.
-        let forest = RedundantForestClient::from_leaf_commitments(&leaves(3)).unwrap();
-        let mut chain = Chain {
-            epoch: 1,
-            pool: pool_bytes(1, &forest, 0),
-            cfg: cfg_bytes(1, 0, 0),
-            leaf_pages: leaf_pages(1, &leaves(3)),
-            memo_pages: vec![Some(memo_page(1, 0, &[memo(1)]))],
-            ct_pages: vec![None],
-            nf_pages: vec![],
-            imt_shards: vec![],
-        };
+        let mut chain = Chain::in_epoch(1, &leaves(3), &[memo(1)], &[], &[]);
         assert!(chain.ledger(SnapshotFloors::default()).is_ok(), "read as epoch 1 it is an honest ledger");
         chain.epoch = 0;
         let wrong_pool = Some(LedgerError::Malformed("MaspPool reports a different epoch than the one requested"));
@@ -1854,7 +1999,7 @@ mod tests {
 
         // The right pool with another epoch's PoolConfig.
         let mut chain = Chain::new(&leaves(3), &[memo(1)], &[], &[]);
-        chain.cfg = cfg_bytes(1, 0, 0);
+        chain.cfg = Chain::in_epoch(1, &leaves(3), &[], &[], &[]).cfg;
         assert_eq!(
             chain.ledger(SnapshotFloors::default()).err(),
             Some(LedgerError::Malformed("PoolConfig reports a different epoch than the one requested"))
@@ -1927,7 +2072,7 @@ mod tests {
         assert!(matches!(spent_kind(&c), Some(LedgerError::Malformed(_))), "ImtShard listed twice");
         // A fourth spend (in a shard the first three already use) landed after the pool was read
         // and before the nullifier page was.
-        let same_shard = (3..).map(test_nullifier).find(|nf| nf[0] == nfs[0][0]).unwrap();
+        let same_shard = (3..).map(test_nullifier).find(|nf| imt_shard_of(nf) == imt_shard_of(&nfs[0])).unwrap();
         let four: Vec<[u8; 32]> = nfs.iter().copied().chain([same_shard]).collect();
         let mut c = Chain::new(&leaves(300), &[], &[], &nfs);
         c.nf_pages = Chain::new(&leaves(300), &[], &[], &four).nf_pages;
@@ -1970,10 +2115,10 @@ mod tests {
         for hide_as_empty in [false, true] {
             let mut hidden = Chain::new(&leaves(3), &[], &[], &nfs);
             hidden.nf_pages[0][off..off + 32].copy_from_slice(&forged);
-            hidden.imt_shards.retain(|(s, _)| *s != victim[0] && *s != forged[0]);
+            hidden.imt_shards.retain(|(s, _)| *s != imt_shard_of(&victim) && *s != imt_shard_of(&forged));
             if hide_as_empty {
-                hidden.imt_shards.push((victim[0], vec![]));
-                hidden.imt_shards.push((forged[0], vec![]));
+                hidden.imt_shards.push((imt_shard_of(&victim), vec![]));
+                hidden.imt_shards.push((imt_shard_of(&forged), vec![]));
             }
             let mut ledger = hidden.ledger(SnapshotFloors::default()).unwrap();
             assert_eq!(
@@ -1994,123 +2139,222 @@ mod tests {
         assert!(empty.spent_set(&mut ledger).unwrap().is_empty());
     }
 
-    #[test]
-    fn rolling_history_authentication_verifies_prefixes_rejects_tamper_and_binds_program_id() {
-        let mut chain = Chain::new(&leaves(4), &[memo(0), memo(1), memo(2)], &[mail(0), mail(1)], &[]);
-        let memo_page0 = chain.memo_pages[0].as_ref().unwrap();
-        let ct_page0 = chain.ct_pages[0].as_ref().unwrap();
+    /// 40 spends in one shard, the last `pending` of them still in its queue.
+    fn one_busy_shard(pending: usize) -> (Chain, Vec<[u8; 32]>) {
+        let nfs: Vec<[u8; 32]> = (0..).map(test_nullifier).filter(|nf| imt_shard_of(nf) == 5).take(40).collect();
+        let mut chain = Chain::new(&leaves(3), &[], &[], &nfs);
+        chain.imt_shards = imt_shard_accounts(0, &nfs, pending);
+        (chain, nfs)
+    }
 
-        let compute_memo_head = |pid: &[u8; 32], count: u32| -> [u8; 32] {
-            let mut h = [0u8; 32];
-            for ord in 0..count {
-                let off = COMPACT_MEMO_HDR + (ord as usize) * COMPACT_MEMO_ENTRY;
-                h = compute_history_chain_step(DOM_MEMO_CHAIN, pid, 0, ord, &h, &memo_page0[off..off + COMPACT_MEMO_ENTRY]);
-            }
-            h
-        };
-        let compute_ct_head = |pid: &[u8; 32], count: u32| -> [u8; 32] {
-            let mut h = [0u8; 32];
-            for ord in 0..count {
-                let off = CT_PAGE_HDR + (ord as usize) * CT_REC_TOTAL;
-                h = compute_history_chain_step(DOM_MAIL_CHAIN, pid, 0, ord, &h, &ct_page0[off..off + CT_REC_TOTAL]);
-            }
-            h
-        };
-        let apply_history = |cfg: &mut [u8], ver: u8, mc: u32, mh: [u8; 32], cc: u32, ch: [u8; 32]| {
-            cfg[POOL_CFG_MEMO_HEAD_OFF..POOL_CFG_MEMO_HEAD_OFF + 32].copy_from_slice(&mh);
-            cfg[POOL_CFG_CT_HEAD_OFF..POOL_CFG_CT_HEAD_OFF + 32].copy_from_slice(&ch);
-            cfg[POOL_CFG_AUTH_MEMO_COUNT_OFF..POOL_CFG_AUTH_MEMO_COUNT_OFF + 4].copy_from_slice(&mc.to_le_bytes());
-            cfg[POOL_CFG_AUTH_CT_COUNT_OFF..POOL_CFG_AUTH_CT_COUNT_OFF + 4].copy_from_slice(&cc.to_le_bytes());
-            cfg[POOL_CFG_AUTH_VERSION_OFF] = ver;
-        };
-
-        // 1. Full authenticated prefix on canonical DEFAULT_PROGRAM_ID passes
-        let mh3 = compute_memo_head(&DEFAULT_PROGRAM_ID, 3);
-        let ch2 = compute_ct_head(&DEFAULT_PROGRAM_ID, 2);
-        apply_history(&mut chain.cfg, POOL_CFG_AUTH_VERSION_V1, 3, mh3, 2, ch2);
-        let (_, hist) = ParsedPoolConfig::parse_with_history(&chain.cfg).unwrap();
-        assert_eq!(hist.auth_version, 1);
-        assert_eq!(hist.auth_memo_count, 3);
-        assert_eq!(hist.auth_ct_count, 2);
-        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
-
-        // 2. Partial authenticated prefix (e.g. mid catch-up or rollback + new append) passes
-        let mh2 = compute_memo_head(&DEFAULT_PROGRAM_ID, 2);
-        let ch1 = compute_ct_head(&DEFAULT_PROGRAM_ID, 1);
-        apply_history(&mut chain.cfg, POOL_CFG_AUTH_VERSION_V1, 2, mh2, 1, ch1);
-        assert!(chain.ledger(SnapshotFloors::default()).is_ok());
-
-        // 3. Tampering a byte inside the authenticated memo prefix is rejected as InconsistentSnapshot
-        let mut bad_memo = chain.clone();
-        bad_memo.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR + 10] ^= 0x01;
-        assert!(matches!(
-            bad_memo.ledger(SnapshotFloors::default()).err(),
-            Some(LedgerError::InconsistentSnapshot("CompactMemoPage rolling SHA-256 chain head mismatch"))
-        ));
-
-        // 4. Tampering a byte inside the authenticated mail prefix is rejected as InconsistentSnapshot
-        let mut bad_ct = chain.clone();
-        bad_ct.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + CT_REC_HDR + 10] ^= 0x01;
-        assert!(matches!(
-            bad_ct.ledger(SnapshotFloors::default()).err(),
-            Some(LedgerError::InconsistentSnapshot("CiphertextPage rolling SHA-256 chain head mismatch"))
-        ));
-
-        // 5. auth_count ahead of observed entries is rejected as InconsistentSnapshot
-        let mut ahead = chain.clone();
-        apply_history(&mut ahead.cfg, POOL_CFG_AUTH_VERSION_V1, 4, mh3, 2, ch2);
-        assert!(matches!(
-            ahead.ledger(SnapshotFloors::default()).err(),
-            Some(LedgerError::InconsistentSnapshot("PoolConfig.auth_memo_count exceeds observed CompactMemoPage entries"))
-        ));
-
-        // 6. auth_version > 1 and non-zero v0 reservation fail closed as Malformed
-        let mut bad_ver = chain.clone();
-        bad_ver.cfg[POOL_CFG_AUTH_VERSION_OFF] = 2;
-        assert!(matches!(bad_ver.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
-        let mut dirty_v0 = chain.clone();
-        dirty_v0.cfg[POOL_CFG_AUTH_VERSION_OFF] = 0;
-        assert!(matches!(dirty_v0.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
-
-        // 7. Strict record header checks: bad tree_idx, bad flags, mismatched mail view_tag, non-zero pad
-        let mut bad_tree = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
-        bad_tree.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR] = 1;
-        assert!(matches!(bad_tree.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
-        let mut bad_flag = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
-        bad_flag.memo_pages[0].as_mut().unwrap()[COMPACT_MEMO_HDR + 5] = 5;
-        assert!(matches!(bad_flag.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
-        let mut bad_vt = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
-        bad_vt.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + 8] ^= 0xff;
-        assert!(matches!(bad_vt.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
-        let mut bad_pad = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
-        bad_pad.ct_pages[0].as_mut().unwrap()[CT_PAGE_HDR + 11] = 1;
-        assert!(matches!(bad_pad.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_))));
-
-        // 8. Program-aware verification binds custom program_id
-        let custom_pid = [0x7Au8; 32];
-        let cmh = compute_memo_head(&custom_pid, 3);
-        let cch = compute_ct_head(&custom_pid, 2);
-        let mut custom_chain = Chain::new(&leaves(4), &[memo(0), memo(1), memo(2)], &[mail(0), mail(1)], &[]);
-        apply_history(&mut custom_chain.cfg, POOL_CFG_AUTH_VERSION_V1, 3, cmh, 2, cch);
-        let lp: Vec<&[u8]> = custom_chain.leaf_pages.iter().map(|v| v.as_slice()).collect();
-        let mp: Vec<Option<&[u8]>> = custom_chain.memo_pages.iter().map(|o| o.as_deref()).collect();
-        let cp: Vec<Option<&[u8]>> = custom_chain.ct_pages.iter().map(|o| o.as_deref()).collect();
-        assert!(AudrenLedgerState::from_gma_verified_for_program(
-            &custom_pid, 0, &custom_chain.pool, &custom_chain.cfg, &lp, &mp, &cp, SnapshotFloors::default()
-        ).is_ok());
-        assert!(custom_chain.ledger(SnapshotFloors::default()).is_err());
+    fn mirror(chain: &Chain) -> Result<ImtClient, LedgerError> {
+        let mut ledger = chain.ledger(SnapshotFloors::default())?;
+        let pages: Vec<&[u8]> = chain.nf_pages.iter().map(Vec::as_slice).collect();
+        let shards: Vec<(u8, &[u8])> = chain.imt_shards.iter().map(|(s, d)| (*s, d.as_slice())).collect();
+        ledger.reconstruct_imt_from_nf_pages(&pages, &shards).map(|(imt, _)| imt)
     }
 
     #[test]
-    fn a_vault_vouches_only_for_the_mint_it_stores() {
-        let mint = [0x22u8; 32];
-        assert!(test_vault(3, 1, &mint, &mint).holds_mint(3, &mint));
-        assert!(!test_vault(3, 1, &mint, &mint).holds_mint(4, &mint), "a vault of another epoch");
-        // What a colliding mint looks like: the id of `mint`, another stored key.
-        assert!(!test_vault(3, 1, &mint, &[0x23; 32]).holds_mint(3, &mint));
-        assert!(!test_vault(3, 1, &[0x23; 32], &mint).holds_mint(3, &mint));
-        assert!(test_vault(0, 0, &[0; 32], &[0; 32]).holds_mint(0, &[0; 32]));
-        assert!(!test_vault(0, 1, &[0; 32], &[0; 32]).holds_mint(0, &[0; 32]));
-        assert!(!test_vault(0, 0, &mint, &mint).holds_mint(0, &mint));
+    fn spends_that_wait_in_the_queue_are_spent_and_foldable() {
+        for pending in [0usize, 1, 7, IMT_RING] {
+            let (mut chain, nfs) = one_busy_shard(pending);
+            let imt = mirror(&chain).unwrap();
+            assert_eq!(imt.shards[5].pending.len(), pending);
+            assert!(nfs.iter().all(|nf| imt.contains(nf) && imt.build_witness(nf).is_err()));
+
+            let snapshot = ParsedImtShard::parse(&chain.imt_shards[0].1).unwrap().snapshot();
+            assert_eq!(snapshot.pending, nfs[40 - pending..]);
+            let unspent = (0..).map(|i| test_nullifier(1_000_000 + i)).find(|nf| imt_shard_of(nf) == 5).unwrap();
+            let witness = imt.build_witness(&unspent).unwrap();
+            assert!(verify_imt_unspent(&snapshot, &unspent, &witness));
+            // The same nullifier in the queue is spent, although the tree does not hold it.
+            let mut queued = snapshot.clone();
+            queued.pending.push(unspent);
+            assert!(!verify_imt_unspent(&queued, &unspent, &witness));
+            assert!(!verify_imt_unspent(&ImtShardSnapshot { shard_id: 6, ..snapshot.clone() }, &unspent, &witness));
+            assert!(!verify_imt_unspent(&ImtShardSnapshot { next_idx: 0, ..snapshot.clone() }, &unspent, &witness));
+            assert!(!verify_imt_unspent(&ImtShardSnapshot { next_idx: snapshot.next_idx + 1, ..snapshot.clone() }, &unspent, &witness));
+            for len in [0, IMT_WITNESS_HDR - 1, witness.len() - 1] {
+                assert!(!verify_imt_unspent(&snapshot, &unspent, &witness[..len]));
+            }
+
+            // The program takes the fold witnesses, after which nothing is pending and the pages still match.
+            let folds = fold_witnesses(&imt, 5, usize::MAX).unwrap();
+            assert_eq!(folds.len(), pending);
+            assert_eq!(fold_witnesses(&imt, 5, 3).unwrap(), folds[..pending.min(3)]);
+            for w in &folds {
+                assert_eq!(audren_prover::ImtShardMut::new(&mut chain.imt_shards[0].1).unwrap().fold(HostSha256, w), Ok(true));
+            }
+            assert!(mirror(&chain).unwrap().shards[5].pending.is_empty());
+        }
+        assert!(fold_witnesses(&ImtClient::new(), 64, 1).is_err());
+        assert!(fold_witnesses(&ImtClient::new(), 63, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_shard_must_agree_with_the_pages_in_root_counters_and_log() {
+        const MISMATCH: LedgerError =
+            LedgerError::InconsistentSnapshot("NullifierPage reconstruction mismatch against on-chain ImtShard");
+        const CONTRADICTION: LedgerError = LedgerError::Malformed("ImtShard counters or roots contradict each other");
+        let (honest, _) = one_busy_shard(3);
+        assert!(mirror(&honest).is_ok());
+        let with = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut c = honest.clone();
+            edit(&mut c.imt_shards[0].1);
+            mirror(&c).err().unwrap()
+        };
+        // 40 claims, 37 of them folded: `next_idx` is 38.
+        let set = |d: &mut Vec<u8>, off: usize, v: u32| d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        assert_eq!(with(&|d| set(d, 20, 41)), MISMATCH, "claimed ahead of the pages");
+        assert_eq!(with(&|d| set(d, 20, 39)), MISMATCH, "claimed behind the pages");
+        assert_eq!(with(&|d| set(d, 20, 36)), CONTRADICTION, "fewer claims than the tree holds");
+        assert_eq!(with(&|d| set(d, 20, 37 + 33)), CONTRADICTION, "more pending than the queue holds");
+        assert_eq!(with(&|d| set(d, 16, 39)), CONTRADICTION, "next_idx without its root");
+        assert_eq!(with(&|d| set(d, 16, 0)), LedgerError::Malformed("ImtShard without its sentinel"));
+        assert_eq!(with(&|d| d[32] ^= 1), CONTRADICTION, "root");
+        // A root that is consistent within the account but not the one of these nullifiers.
+        assert_eq!(
+            with(&|d| {
+                d[32] ^= 1;
+                d[IMT_ROOTS_OFF + (37 % IMT_RING) * 32] ^= 1;
+            }),
+            MISMATCH
+        );
+        // Every log entry counts, pending or not.
+        for i in [8usize, 36, 39] {
+            assert_eq!(with(&|d| d[IMT_LOG_OFF + (i % IMT_RING) * 32 + 9] ^= 1), MISMATCH, "log entry {i}");
+        }
+        assert_eq!(with(&|d| d[12] = 64), CONTRADICTION);
+        assert_eq!(with(&|d| d[12] = 6), LedgerError::Malformed("ImtShard epoch/shard mismatch"));
+
+        // Two spends of one shard in the wrong order are not the same history.
+        let mut swapped = honest.clone();
+        let (a, b) = (NF_PAGE_HDR + 38 * 32, NF_PAGE_HDR + 39 * 32);
+        let (first, second) = (a32(&swapped.nf_pages[0], a), a32(&swapped.nf_pages[0], b));
+        swapped.nf_pages[0][a..a + 32].copy_from_slice(&second);
+        swapped.nf_pages[0][b..b + 32].copy_from_slice(&first);
+        assert_eq!(mirror(&swapped).err(), Some(MISMATCH));
+        // One nullifier twice, once in the tree and once pending.
+        let mut twice = honest;
+        let earlier = a32(&twice.nf_pages[0], NF_PAGE_HDR);
+        twice.nf_pages[0][b..b + 32].copy_from_slice(&earlier);
+        assert_eq!(mirror(&twice).err(), Some(LedgerError::Malformed("duplicate/invalid nullifier in NullifierPage")));
+    }
+
+    #[test]
+    fn a_pool_config_must_be_complete() {
+        let honest = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
+        let (config, history) = ParsedPoolConfig::parse_with_history(&honest.cfg).unwrap();
+        assert_eq!(config.cluster_id, audren_core::CLUSTER_ID_DEVNET);
+        assert_eq!((history.auth_memo_count, history.auth_ct_count), (1, 1));
+        let refused = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut cfg = honest.cfg.clone();
+            edit(&mut cfg);
+            ParsedPoolConfig::parse(&cfg).is_err()
+        };
+        for version in [0u8, 2] {
+            assert!(refused(&|d| d[POOL_CFG_AUTH_VERSION_OFF] = version));
+        }
+        assert!(refused(&|d| d[POOL_CFG_AUTH_VERSION_OFF + 1] = 1));
+        assert!(refused(&|d| d[POOL_CFG_CLUSTER_ID_OFF - 1] = 1));
+        assert!(refused(&|d| d[POOL_CFG_CLUSTER_ID_OFF..].fill(0)));
+        assert!(refused(&|d| d[160] = 1), "active memo page without its records");
+        assert!(refused(&|d| d[164] = 1), "active mail page without its records");
+        assert!(refused(&|d| d.truncate(256)));
+    }
+
+    #[test]
+    fn record_headers_are_checked_strictly() {
+        let honest = Chain::new(&leaves(4), &[memo(0)], &[mail(0)], &[]);
+        let refused = |chain: Chain| matches!(chain.ledger(SnapshotFloors::default()).err(), Some(LedgerError::Malformed(_)));
+        for (off, value) in [(COMPACT_MEMO_HDR, 1u8), (COMPACT_MEMO_HDR + 5, 5)] {
+            let mut chain = honest.clone();
+            chain.memo_pages[0].as_mut().unwrap()[off] = value;
+            assert!(refused(chain), "memo byte {off}");
+        }
+        for off in [CT_PAGE_HDR + 8, CT_PAGE_HDR + 11] {
+            let mut chain = honest.clone();
+            chain.ct_pages[0].as_mut().unwrap()[off] ^= 0xff;
+            assert!(refused(chain), "mail byte {off}");
+        }
+    }
+
+    #[test]
+    fn the_rolling_heads_bind_the_program() {
+        let custom_pid = [0x7Au8; 32];
+        let mut chain = Chain::new(&leaves(4), &[memo(0), memo(1), memo(2)], &[mail(0), mail(1)], &[]);
+        chain.cfg = cfg_bytes_for(&custom_pid, 0, &chain.memo_pages, &chain.ct_pages);
+        let lp: Vec<&[u8]> = chain.leaf_pages.iter().map(|v| v.as_slice()).collect();
+        let mp: Vec<Option<&[u8]>> = chain.memo_pages.iter().map(|o| o.as_deref()).collect();
+        let cp: Vec<Option<&[u8]>> = chain.ct_pages.iter().map(|o| o.as_deref()).collect();
+        assert!(AudrenLedgerState::from_gma_verified_for_program(
+            &custom_pid, 0, &chain.pool, &chain.cfg, &lp, &mp, &cp, SnapshotFloors::default()
+        ).is_ok());
+        assert!(chain.ledger(SnapshotFloors::default()).is_err());
+    }
+
+    #[test]
+    fn a_vault_vouches_only_for_the_token_it_stores() {
+        let asset = AssetRef::new([0x22; 32], 6);
+        let vault = test_vault(3, &asset);
+        assert!(vault.holds(3, &asset));
+        assert!(!vault.holds(4, &asset), "a vault of another epoch");
+        for other in [AssetRef { mint: [0x23; 32], ..asset }, AssetRef { decimals: 9, ..asset }, AssetRef { attempt: 1, ..asset }] {
+            assert!(!vault.holds(3, &other));
+        }
+        assert!(test_vault(0, &AssetRef::NATIVE_SOL).holds(0, &AssetRef::NATIVE_SOL));
+        // What a colliding mint looks like: the id of `asset`, another stored key.
+        let colliding = ParsedAssetVault { mint_key: [0x23; 32], ..vault.clone() };
+        assert!(!colliding.holds(3, &asset) && !colliding.holds(3, &colliding.asset()));
+
+        let other = test_vault(3, &AssetRef::new([0x44; 32], 6));
+        let vaults = [other.clone(), vault.clone()];
+        assert_eq!(asset_named_by_vaults(&vaults, 3, vault.asset_id), Some(asset));
+        assert_eq!(asset_named_by_vaults(&vaults, 2, vault.asset_id), None);
+        assert_eq!(asset_named_by_vaults(&[other, colliding], 3, vault.asset_id), None);
+    }
+
+    #[test]
+    fn an_endpoint_cannot_make_up_the_mint_decimals_or_attempt_of_a_vault() {
+        for attempt in 0..=3 {
+            let asset = AssetRef { attempt, ..AssetRef::new([0x22; 32], 6) };
+            let honest = test_vault_bytes(0, 1, &asset);
+            let vault = ParsedAssetVault::parse(&honest).unwrap();
+            assert_eq!((vault.asset(), vault.asset_id), (asset, asset.id()));
+            // Kind, decimals, attempt, mint, asset id.
+            for (off, value) in [(20usize, 0u8), (21, 9), (27, attempt + 1), (32, 0x23), (12, honest[12] ^ 1)] {
+                let mut forged = honest.clone();
+                forged[off] = value;
+                assert!(ParsedAssetVault::parse(&forged).is_err(), "byte {off}");
+            }
+        }
+        let sol = AssetRef::NATIVE_SOL;
+        assert!(ParsedAssetVault::parse(&test_vault_bytes(0, 0, &sol)).is_ok());
+        assert!(ParsedAssetVault::parse(&test_vault_bytes(0, 1, &sol)).is_err());
+        assert!(ParsedAssetVault::parse(&test_vault_bytes(0, 0, &AssetRef { decimals: 6, ..sol })).is_err());
+        assert!(ParsedAssetVault::parse(&test_vault_bytes(0, 1, &AssetRef { attempt: 4, ..AssetRef::new([1; 32], 6) })).is_err());
+    }
+
+    #[test]
+    fn a_directory_entry_is_active_or_revoked_and_nothing_else() {
+        let id = audren_prover::AudrenIdentity::from_seed([5; 32]).fvk.public_address();
+        let mut d = vec![0u8; STEALTH_DIR_SIZE];
+        d[0..8].copy_from_slice(&MAGIC_DIR);
+        d[8..40].fill(7);
+        d[40..72].copy_from_slice(&digest_to_bytes(&id.owner_pk));
+        d[72] = KEM_MODE_XWING;
+        d[73] = 254;
+        d[STEALTH_DIR_SIG_OFF..STEALTH_DIR_SIG_OFF + 64].fill(9);
+        d[STEALTH_DIR_HDR..].copy_from_slice(&id.xwing_pk);
+        let entry = ParsedStealthDir::parse(&d).unwrap();
+        assert_eq!((entry.owner, entry.bump), ([7; 32], 254));
+        let keys = entry.keys.unwrap();
+        assert_eq!((keys.owner_pk, keys.xwing_pk, keys.signature), (id.owner_pk, id.xwing_pk, [9; 64]));
+
+        d[72] = DIR_REVOKED;
+        assert_eq!(ParsedStealthDir::parse(&d).unwrap().keys, None);
+        d[72] = 2;
+        assert!(ParsedStealthDir::parse(&d).is_err());
+        assert!(ParsedStealthDir::parse(&d[..STEALTH_DIR_SIZE - 1]).is_err());
     }
 }
