@@ -9,7 +9,8 @@ Enforces:
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
 5. Byte-identical `audren_prover.wasm` mirrors across `target/`, `packages/sdk/wasm/`, and `apps/web/public/wasm/`
-6. One version, `EXPECTED_VERSION`, in the workspace, program, web, SDK and mobile manifests and `idl/security.json`
+6. One version, `EXPECTED_VERSION`, in the workspace, program, web and mobile manifests and `idl/security.json`, and
+   `EXPECTED_NPM_VERSION` in the TypeScript SDK and everywhere it is named
 7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `APEX`, `APX8`, `v8.3`, `LMS_H10`, etc.)
 """
 
@@ -27,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TS_CONSTANTS = ROOT / "packages" / "sdk" / "src" / "constants.ts"
 EXPECTED_VERSION = "2.0.0"
+# npm never gives a number out twice, and 2.0.0 to 2.0.31 belong to a withdrawn line of the SDK.
+EXPECTED_NPM_VERSION = "2.1.0"
 EXPECTED_VERIFY_BASE_IMAGE = (
     "solanafoundation/solana-verifiable-build@sha256:"
     "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
@@ -416,8 +419,8 @@ def check_wasm_mirrors_and_versions() -> list[str]:
                 errs.append(f"{lock.relative_to(ROOT)} names {name} {version}, expected {EXPECTED_VERSION}")
 
     sdk_version = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text(encoding="utf-8")).get("version")
-    if sdk_version != EXPECTED_VERSION:
-        errs.append(f"packages/sdk/package.json version {sdk_version} != {EXPECTED_VERSION}")
+    if sdk_version != EXPECTED_NPM_VERSION:
+        errs.append(f"packages/sdk/package.json version {sdk_version} != {EXPECTED_NPM_VERSION}")
     else:
         sdk_doc_files = [
             ROOT / "README.md",

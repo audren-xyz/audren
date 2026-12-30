@@ -190,7 +190,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
     }
 
     // 3. The prover under the URL that names its content gets immutable + application/wasm
-    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm?v=5d7666e2"), env);
+    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm?v=e7fc2efa"), env);
     assert.equal(okWasm.status, 200);
     assert.equal(okWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.equal(okWasm.headers.get("content-type"), "application/wasm");
@@ -739,7 +739,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["getSlot", []],
       ["getEpochInfo", [{ commitment: "finalized" }]],
       ["getSlotLeader", [{ commitment: "confirmed" }]],
-      ["simulateTransaction", ["A".repeat(5_464), { ...b64cfg, sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "base64", addresses: [KEY_A] } }]],
+      ["simulateTransaction", ["A".repeat(5_464), { ...b64cfg, sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "base64", addresses: [KEY_A, KEY_B] } }]],
       ["getBalance", [KEY_A, { commitment: "confirmed" }]],
       ["getMinimumBalanceForRentExemption", [165]],
       ["getTokenAccountsByOwner", [KEY_A, { programId: TOKEN_PROGRAM }, b64cfg]],
@@ -760,7 +760,7 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
     assert.equal(relayed, allowed.length);
 
     // Anything else is refused with 400 before the upstream is contacted.
-    const testRun = { ...b64cfg, sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "base64", addresses: [KEY_A] } };
+    const testRun = { ...b64cfg, sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "base64", addresses: [KEY_A, KEY_B] } };
     const without = (key) => Object.fromEntries(Object.entries(testRun).filter(([k]) => k !== key));
     const refused = [
       // Only the SDK's own test run of a swap route is a simulation this proxy relays.
@@ -773,10 +773,11 @@ test("Request bodies are capped while they stream, RPC batches are refused, and 
       ["simulateTransaction", [TX_B64, { ...testRun, commitment: "processed" }]],
       ["simulateTransaction", [TX_B64, { ...testRun, encoding: "base58" }]],
       ["simulateTransaction", [TX_B64, { ...testRun, innerInstructions: true }]],
-      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "jsonParsed", addresses: [KEY_A] } }]],
-      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A, KEY_B] } }]],
-      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: ["not-a-key"] } }]],
-      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A], extra: 1 } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "jsonParsed", addresses: [KEY_A, KEY_B] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A, KEY_B, KEY_A] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A, "not-a-key"] } }]],
+      ["simulateTransaction", [TX_B64, { ...testRun, accounts: { encoding: "base64", addresses: [KEY_A, KEY_B], extra: 1 } }]],
       ...Object.keys(testRun).map((key) => ["simulateTransaction", [TX_B64, without(key)]]),
       ["getSlotLeader", [{ commitment: "confirmed", minContextSlot: 5 }]],
       ["getSlotLeader", [{ commitment: "confirmed" }, "extra"]],

@@ -61,7 +61,7 @@ console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFi
   },
   rust: {
     label: "Rust",
-    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }',
+    install: `audren-client = { git = "https://github.com/audren-xyz/audren", tag = "v${AUDREN.version}" }`,
     file: "main.rs",
     code: `use audren_client::audren_core::{ASSET_SPL_TOKEN, CLUSTER_ID_MAINNET, DEFAULT_PROGRAM_ID};
 use audren_client::audren_stark_core::sha_backend::HostSha256;
@@ -171,7 +171,7 @@ fun quickstart(
   },
   cpi: {
     label: "Solana Program CPI",
-    install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" }\npinocchio = "0.12"',
+    install: `audren-cpi = { git = "https://github.com/audren-xyz/audren", tag = "v${AUDREN.version}" }\npinocchio = "0.12"`,
     file: "lib.rs",
     code: `#![no_std]
 use audren_cpi::cpi::cpi_deposit_token;

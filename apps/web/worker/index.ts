@@ -1024,7 +1024,7 @@ const MAX_TEST_RUN_BASE64_CHARS = 5_464;
 
 /**
  * The test run of a swap route before anything is locked, exactly as the SDK sends it: unsigned, against
- * the current state, with one account read back. No other simulation is relayed.
+ * the current state, with the two token accounts of the swap read back. No other simulation is relayed.
  */
 function isSwapTestRun(p: unknown[]): boolean {
   const [tx, cfg] = p;
@@ -1040,9 +1040,8 @@ function isSwapTestRun(p: unknown[]): boolean {
     Object.keys(accounts).length === 2 &&
     accounts.encoding === "base64" &&
     Array.isArray(accounts.addresses) &&
-    accounts.addresses.length === 1 &&
-    typeof accounts.addresses[0] === "string" &&
-    BASE58_PUBKEY_RE.test(accounts.addresses[0])
+    accounts.addresses.length === 2 &&
+    accounts.addresses.every((k) => typeof k === "string" && BASE58_PUBKEY_RE.test(k))
   );
 }
 
@@ -1517,7 +1516,7 @@ async function fetchDocumentWithPolicy(
 }
 
 /** The first 8 hex digits of the prover's SHA-256 (`AUDREN.wasmSha256` in lib/protocol.ts), as the app requests it. */
-const PROVER_WASM_VERSION = "5d7666e2";
+const PROVER_WASM_VERSION = "e7fc2efa";
 
 function assetHeaders(assetResponse: Response, url: URL): Headers {
   const headers = new Headers(assetResponse.headers);
