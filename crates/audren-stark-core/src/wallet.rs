@@ -1206,12 +1206,10 @@ pub mod imt {
             self.shard_of(nf).contains(nf)
         }
 
+        /// Witness for `nf` from the tree as it is now. For a spend with two inputs, build both before claiming either: a
+        /// witness that already counts on the first input fails when anything else lands in the shard before it.
         pub fn build_witness(&self, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
             self.shard_of(nf).build_witness(nf)
-        }
-
-        pub fn build_witness_and_claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
-            self.shard_of_mut(nf).build_witness_and_claim(h, nf)
         }
 
         pub fn claim<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<(), u32> {
@@ -2749,6 +2747,14 @@ pub mod card_pq {
             volatile_wipe(&mut self.card_seed);
             volatile_wipe(&mut self.recovery_seed);
         }
+    }
+
+    /// `card_id` of the wallet's Card with this number and these terms: four hashes, where building the Card takes half a
+    /// million. Discovery uses it to reject a copied account cheaply.
+    #[cfg(feature = "prover")]
+    pub fn derive_card_id<H: Sha256Backend>(h: H, master_seed: &[u8; 32], card_number: u64, terms: &CardTerms) -> [u8; 32] {
+        let s = CardSecrets::derive(h, master_seed, card_number);
+        terms.card_id(h, &s.card_seed, &s.recovery_seed, &s.nonce_32)
     }
 
     #[cfg(feature = "prover")]

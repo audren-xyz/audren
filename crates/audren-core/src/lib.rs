@@ -1,4 +1,4 @@
-//! `audren-core` — Zero-Dependency `#![no_std]` Single Source of Truth for **Audren** (`PROTOCOL_VERSION = 1`).
+//! `audren-core` — Zero-Dependency `#![no_std]` Single Source of Truth for **Audren** (`PROTOCOL_VERSION = 2`).
 //!
 //! Defines every canonical protocol constant shared verbatim across:
 //! - On-chain sBPFv3 program (`program/`)
@@ -59,7 +59,8 @@ pub const UNOCCUPIED_BASE_POS: u32 = 1u32 << 30;
 pub const IMT_DEPTH: usize = 30;
 pub const IMT_SHARDS: usize = 64;
 pub const IMT_MAX_LEAVES_PER_SHARD: u32 = 1u32 << IMT_DEPTH;
-/// Tree roots and claimed nullifiers a shard remembers. A witness stays usable while up to `IMT_RING - 1` other spends land in its shard.
+/// Tree roots and claimed nullifiers a shard remembers. A witness stays usable while up to `IMT_RING - 1` other spends land in
+/// its shard, less the nullifiers that already waited there when it was made.
 pub const IMT_RING: usize = 32;
 
 #[inline(always)]
@@ -580,7 +581,8 @@ pub const CU_LIMIT_INIT_EPOCH: u32 = 90_000;
 pub const CU_LIMIT_REGISTER_VAULT: u32 = 80_000;
 pub const CU_LIMIT_DEPOSIT: u32 = 120_000;
 pub const CU_LIMIT_INIT_PAGE: u32 = 30_000;
-pub const CU_LIMIT_FOLD_NULLIFIERS: u32 = 60_000;
+/// For each witness of a `0x17 FoldNullifiers` (its first one at tree depth 30 costs about 22,000 CU).
+pub const CU_LIMIT_FOLD_NULLIFIERS: u32 = 25_000;
 pub const CU_LIMIT_UPLOAD_CHUNK: u32 = 20_000;
 pub const CU_LIMIT_SPEND_UNION: u32 = 1_380_000;
 pub const CU_LIMIT_START_RESUMABLE: u32 = 1_300_000;
@@ -612,8 +614,12 @@ mod tests {
         assert_eq!(LEAF_PAGE_SIZE, 8_256);
         assert_eq!(COMPACT_MEMO_PAGE_SIZE, 8_256);
         assert_eq!(CT_PAGE_SIZE, 9_600);
-        assert_eq!(STEALTH_DIR_SIZE, 1_296);
-        assert_eq!(IMT_SHARD_SIZE, 1_056);
+        assert_eq!(STEALTH_DIR_SIZE, 1_360);
+        assert_eq!(IMT_SHARD_SIZE, 3_072);
+        assert_eq!(IMT_LOG_OFF + IMT_RING * 32, IMT_SHARD_SIZE);
+        assert_eq!(POOL_CONFIG_SIZE, POOL_CFG_CLUSTER_ID_OFF + 32);
+        assert_eq!(CARD_ACCOUNT_SIZE, 304);
+        assert_eq!(DEFI_TICKET_SIZE, 544);
         assert_eq!(STEALTH_XWING_MAIL_LEN, 1_166);
         const { assert!(MASP_POOL_SIZE <= 10_240) };
         const { assert!(ROOT_HIST_SIZE <= 10_240) };
@@ -630,11 +636,11 @@ mod tests {
     #[test]
     fn instruction_tags_contiguous_and_fail_closed() {
         assert!(IxTag::from_u8(0x00).is_none());
-        for tag in 0x01..=0x16u8 {
+        for tag in 0x01..=0x17u8 {
             let parsed = IxTag::from_u8(tag).expect("valid Audren tag");
             assert_eq!(parsed as u8, tag);
         }
-        for tag in 0x17..=0xFFu8 {
+        for tag in 0x18..=0xFFu8 {
             assert!(IxTag::from_u8(tag).is_none());
         }
     }
@@ -683,11 +689,13 @@ mod tests {
             AudrenError::BadCheckpoint,
             AudrenError::MissingDepositAttester,
             AudrenError::ProofStateMismatch,
+            AudrenError::DirectoryEntryFinal,
+            AudrenError::NullifierQueueFull,
         ];
         for e in all {
             assert_eq!(AudrenError::from_u32(e.code()), Some(e));
         }
         assert!(AudrenError::from_u32(7100).is_none());
-        assert!(AudrenError::from_u32(7150).is_none());
+        assert!(AudrenError::from_u32(7152).is_none());
     }
 }

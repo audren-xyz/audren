@@ -528,7 +528,8 @@ mod tests {
         let mut multi = ImtClient::new();
         for i in 0u32..100 {
             let nf = digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-MULTI|", &i.to_le_bytes()));
-            multi.build_witness_and_claim(HostSha256, &nf).unwrap();
+            multi.build_witness(&nf).unwrap();
+            multi.claim(HostSha256, &nf).unwrap();
             assert!(multi.contains(&nf) && multi.shards[imt_shard_of(&nf) as usize].contains(&nf));
         }
         let (mut deep, deep_wit) = build_synthetic_depth_shard_and_witness(HostSha256, 30, 0, 0, 255);

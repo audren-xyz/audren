@@ -468,16 +468,16 @@ pub(crate) fn ix_card_pay(
 /// & permanently tombstones the card, retaining `16 B` tombstone rent; SPL/Token-2022 transfers remain subject to
 /// applicable Token-2022 transfer fees, and closed `card_ata` + excess PDA rent refund to reclaim payer `accounts[0]`):
 /// - `mode == 0` (**Zero-Wait Deterministic Stateless Cold-Seed WOTS+ Reclaim**):
-///   - Data (`578 B`): `[0x11, 0, sig(576)]` (payer-agnostic `576 B` signature over immutable `(card_pda, reclaim_dest)`)
-///   - Enforces `dest == card.reclaim_dest` and verifies the deterministic WOTS+ signature over `(card_pda, reclaim_dest)`
+///   - Data (`578 B`): `[0x11, 0, sig(576)]` (payer-agnostic `576 B` signature over immutable `(config_hash, reclaim_dest)`)
+///   - Enforces `dest == card.reclaim_dest` and verifies the deterministic WOTS+ signature over `(config_hash, reclaim_dest)`
 ///     -> sweeps remaining balance to `card.reclaim_dest` & tombstones card immediately!
 /// - `mode == 1` (**Permissionless Inactivity Timeout Reclaim**):
 ///   - Data (`2 B`): `[0x11, 1]`
 ///   - Requires `inactivity_slots > 0 && Clock::slot >= reclaim_after_slot && dest == card.reclaim_dest`!
 ///   - Sweeps remaining balance to `card.reclaim_dest` under the same fee/tombstone/excess-rent rules and tombstones card!
 /// - `mode == 2` (**Permissionless Sweep of a Closed Card**, see [`sweep_closed_card`]):
-///   - Data (`140 B`): `[0x11, 2, card_bump(1), asset_kind(1), card_id(32), mint(32), wots_root(32), recovery_root(32),
-///     inactivity_slots(8)]`; accounts `[payer (signer, wr), card_pda (wr), reclaim_dest (wr)]` for every asset kind
+///   - Data (`188 B`): `[0x11, 2, card_bump(1), asset_kind(1), card_id(32), mint(32), wots_root(32), recovery_root(32),
+///     inactivity_slots(8), cluster_id(32), hint(16)]`; accounts `[payer (signer, wr), card_pda (wr), reclaim_dest (wr)]` for every asset kind
 ///
 /// The submitter gets back rent only. Any other SOL on an SPL/Token-2022 card or its `card_ata` (for wrapped SOL, also
 /// lamports nobody synced) goes to `card.reclaim_dest`.

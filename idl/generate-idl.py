@@ -136,7 +136,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "RegisterStealthDir": {
-        "docs": "Publish the Hybrid X-Wing (ML-KEM-768 + X25519) receiving keys of a Solana address in its 1,360 B directory PDA. Written once: other keys fail with 7150, the same keys change nothing. Revoke form (3 B: `[0x06, 0, bump]`, same accounts): switches the entry off for good. `signature` is the owner's Ed25519 signature of the directory text; the program only stores it, and every payer must verify it before using the keys. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 §7.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession).",
+        "docs": "Publish the Hybrid X-Wing (ML-KEM-768 + X25519) receiving keys of a Solana address in its 1,360 B directory PDA. Written once: other keys fail with 7150, the same keys again replace only the signature. Revoke form (3 B: `[0x06, 0, bump]`, same accounts): switches the entry off for good. `signature` is the owner's Ed25519 signature of the directory text; the program only stores it, and every payer must verify it before using the keys. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 §7.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession).",
         "accounts": [("owner", True, True), ("stealthDir", False, True), ("systemProgram", False, False)],
         "args": [
             ("kemMode", "u8"), ("bump", "u8"),

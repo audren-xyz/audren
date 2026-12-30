@@ -750,7 +750,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
 //   accounts: [owner_signer, stealth_dir_pda, system_prog] (3)
 //   The keys of an entry never change: whoever steals the Solana key later can switch the entry off, but cannot redirect
 //   payments. `signature` is the owner's Ed25519 signature of the directory text. Payers check it, so an RPC cannot invent
-//   an entry. The program only stores it.
+//   an entry. The program only stores it, so registering the same keys again replaces it: a wrong one can be corrected.
 // =============================================================================
 #[inline(never)]
 fn ix_register_stealth_dir(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -794,13 +794,17 @@ fn ix_register_stealth_dir(program_id: &Address, accounts: &mut [AccountView], d
     digest_from_bytes(&pk_b).map_err(ProgramError::Custom)?;
 
     if accounts[1].owned_by(program_id) {
-        let d = accounts[1].try_borrow()?;
+        if !accounts[1].is_writable() {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        let mut d = accounts[1].try_borrow_mut()?;
         if d.len() != STEALTH_DIR_SIZE || d[0..8] != MAGIC_DIR {
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
         if d[72] != KEM_MODE_XWING || d[40..72] != pk_b || d[STEALTH_DIR_HDR..] != *xwing_pk {
             return Err(ProgramError::Custom(ERR_DIR_FINAL));
         }
+        d[audren_core::STEALTH_DIR_SIG_OFF..STEALTH_DIR_HDR].copy_from_slice(&data[SIG_AT..]);
         return Ok(());
     }
     let b = [bump];
