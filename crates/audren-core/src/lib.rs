@@ -532,6 +532,8 @@ pub const JUPITER_CPI_EXCLUDED_DEXES: &[&str] = &[
     "GoonFi",
     "BisonFi",
     "AlphaQ",
+    "Manifest",
+    "Kipseli",
 ];
 
 pub const CU_LIMIT_INIT_EPOCH: u32 = 90_000;

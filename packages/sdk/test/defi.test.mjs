@@ -352,6 +352,10 @@ test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDire
   assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("ZeroFi"));
   assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("Hadron"));
 
+  // Both fail for a Card or escrow address as user, seen on Mainnet
+  for (const list of [JUPITER_CPI_EXCLUDED_DEXES, BLOXROUTE_CPI_EXCLUDED_DEXES]) {
+    assert.ok(list.includes("Manifest") && list.includes("Kipseli"));
+  }
   // Copies of JUPITER_CPI_EXCLUDED_DEXES MUST preserve BLOXROUTE_CPI_EXCLUDED_DEXES
   assert.deepEqual(normalizeBloxrouteExcludeDexes([...JUPITER_CPI_EXCLUDED_DEXES]), [...BLOXROUTE_CPI_EXCLUDED_DEXES]);
   // Custom caller exclusions MUST union with BLOXROUTE_CPI_EXCLUDED_DEXES and preserve caller venues

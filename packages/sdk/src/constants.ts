@@ -433,7 +433,10 @@ export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const USDC_MINT_DEVNET = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
 
-/** AMM labels excluded from Jupiter CPI calls when quoting routes executed inside `0x05`/`0x0E`/`0x12`. */
+/**
+ * AMM labels excluded from Jupiter CPI calls when quoting routes executed inside `0x05`/`0x0E`/`0x12`. `Manifest` wants
+ * the user account writable, which the Card or escrow address never is, and `Kipseli` refuses a program address as user.
+ */
 export const JUPITER_CPI_EXCLUDED_DEXES = [
   "SolFi",
   "SolFi V2",
@@ -444,6 +447,8 @@ export const JUPITER_CPI_EXCLUDED_DEXES = [
   "GoonFi",
   "BisonFi",
   "AlphaQ",
+  "Manifest",
+  "Kipseli",
 ] as const;
 
 /** Empirically verified Compute Unit limits per instruction (`0x01..=0x16`, incl. worst-case Depth-30 IMT!). */

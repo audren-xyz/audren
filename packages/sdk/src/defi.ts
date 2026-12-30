@@ -178,9 +178,10 @@ export const BLOXROUTE_SUPPORTED_DEXES: readonly string[] = [
   "Hadron",
 ];
 
-/** bloXroute venues that introspect instructions sysvar or reject PDA CPI callers. */
+/** bloXroute venues that introspect instructions sysvar, reject PDA CPI callers, or want the user account writable. */
 export const BLOXROUTE_CPI_EXCLUDED_DEXES: readonly string[] = [
   "Kipseli",
+  "Manifest",
   "BisonFi",
   "GoonFi",
   "SolFiV2",
