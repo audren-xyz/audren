@@ -22,15 +22,15 @@
 
 import fs from "node:fs";
 import {
-  ASSET_KIND,
-  CLUSTER_GENESIS_HASH,
+  CLUSTER_ID_DEVNET,
+  CLUSTER_ID_MAINNET,
   DEFAULT_PROGRAM_ID,
   MASP_POOL_SIZE,
+  NATIVE_SOL_ASSET,
   POOL_CONFIG_SIZE,
   SolanaRpcClient,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
-  TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   USDC_MINT_DEVNET,
   WSOL_MINT,
@@ -44,6 +44,8 @@ import {
   createEd25519Signer,
   ctPagePda,
   deriveAssetId,
+  deriveNativeSolAssetId,
+  findAsset,
   ixInitCiphertextPage,
   ixInitCompactMemoPage,
   ixInitLeafPage,
@@ -53,8 +55,6 @@ import {
   maspPoolPda,
   memoPagePda,
   nfPagePda,
-  parseAssetVault,
-  parsePoolConfig,
   poolConfigPda,
   rootHistPda,
   vaultAuthPda,
@@ -122,7 +122,7 @@ async function sendLegacy(instructions, extraSigners = [], cuLimit = 300_000) {
   return { sig, slot: conf.slot };
 }
 
-const solAssetId = deriveAssetId(new Uint8Array(32), 9);
+const solAssetId = deriveNativeSolAssetId();
 const usdcAssetId = deriveAssetId(usdcMint, 6);
 
 const report = {
@@ -150,8 +150,8 @@ const report = {
 };
 
 // 0. The genesis hash goes into the PoolConfig for good, and every Card and receiving address is bound to it.
-const genesisHash = await rpc.getGenesisHash();
-if (genesisHash !== CLUSTER_GENESIS_HASH[cluster]) {
+const genesisHash = await rpc.call("getGenesisHash", []);
+if (genesisHash !== (isMainnet ? CLUSTER_ID_MAINNET : CLUSTER_ID_DEVNET)) {
   console.error(`ERROR: this RPC endpoint does not serve ${cluster} (genesis hash ${genesisHash}).`);
   process.exit(1);
 }
@@ -167,10 +167,7 @@ if (!progInfo || !progInfo.executable) {
 const vaultTargets = [
   {
     label: "Native SOL",
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    mint: undefined,
-    tokenProg: undefined,
-    vaultAddr: report.solAssetVault,
+    asset: NATIVE_SOL_ASSET,
     minDeposit: 1_000_000n, // 0.001 SOL
     guardEnabled: true,
     guardMaxOut: 500_000_000_000n, // 500 SOL / window
@@ -179,11 +176,8 @@ const vaultTargets = [
   },
   {
     label: "USDC",
-    assetKind: ASSET_KIND.SPL_TOKEN,
-    mint: usdcMint,
-    decimals: 6,
+    asset: { mint: usdcMint, decimals: 6 },
     tokenProg: SPL_TOKEN_PROGRAM_ID,
-    vaultAddr: report.usdcAssetVault,
     minDeposit: 10_000n, // 0.01 USDC
     guardEnabled: true,
     guardMaxOut: 100_000_000_000n, // 100,000 USDC / window
@@ -198,16 +192,10 @@ for (const mint of extraMints) {
     console.error(`ERROR: --register-mint ${mint} not found on ${cluster}.`);
     process.exit(1);
   }
-  const isT22 = mintInfo.owner === TOKEN_2022_PROGRAM_ID;
-  const decimals = mintInfo.data[44];
-  const aid = deriveAssetId(mint, decimals);
   vaultTargets.push({
     label: mint,
-    assetKind: isT22 ? ASSET_KIND.TOKEN_2022 : ASSET_KIND.SPL_TOKEN,
-    mint,
-    decimals,
+    asset: { mint, decimals: mintInfo.data[44] },
     tokenProg: mintInfo.owner,
-    vaultAddr: assetVaultPda(programId, epoch, aid).address,
     minDeposit: 1n,
     guardEnabled: false,
     guardMaxOut: 0n,
@@ -221,9 +209,7 @@ function registerVaultIx(v) {
     programId,
     payerOrAuth: payer.publicKey,
     epoch,
-    assetKind: v.assetKind,
-    mint: v.mint,
-    decimals: v.decimals,
+    asset: v.asset,
     tokenProg: v.tokenProg,
     guardEnabled: v.guardEnabled,
     allowFreezable: true,
@@ -289,13 +275,8 @@ function vaultDifferences(expected, onChain) {
     .map(([field, actual, wanted]) => `${field} is ${actual}, expected ${wanted}`);
 }
 
-const existingVaults = await rpc.getMultipleAccounts(
-  vaultTargets.map((v) => v.vaultAddr),
-  "confirmed",
-);
-for (let i = 0; i < vaultTargets.length; i++) {
-  const v = vaultTargets[i];
-  const onChain = existingVaults[i] ? parseAssetVault(existingVaults[i]) : null;
+for (const v of vaultTargets) {
+  const { asset, assetId, vault: onChain } = await findAsset(rpc, { ...v.asset, programId, epoch });
   const differences = onChain ? vaultDifferences(v, onChain) : [];
   if (onChain && differences.length === 0) continue;
   if (onChain && vaultDifferences(NEUTRAL_CONFIG, onChain).length > 0) {
@@ -305,8 +286,9 @@ for (let i = 0; i < vaultTargets.length; i++) {
     continue;
   }
   try {
-    const r = await sendLegacy([registerVaultIx(v)], [], 250_000);
-    report.transactions.push({ step: `0x02 RegisterAssetVault (${v.label})`, vault: v.vaultAddr, ...r });
+    const r = await sendLegacy([registerVaultIx({ ...v, asset })], [], 250_000);
+    const vault = assetVaultPda(programId, epoch, assetId).address;
+    report.transactions.push({ step: `0x02 RegisterAssetVault (${v.label})`, vault, ...r });
   } catch (err) {
     if (!onChain) throw err;
     console.error(
