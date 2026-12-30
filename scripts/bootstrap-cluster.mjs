@@ -11,6 +11,8 @@
  *   5. `0x02` for wrapped SOL and any `--register-mint <mint>` flags, and for a vault that a stranger registered without its limits
  *   6. Relayer USDC ATA (idempotent) for Gateway fee settlement
  *
+ * After it, run `scripts/live-cluster-e2e.mjs --open-shards` once: only a spend opens an `ImtShard`, so this script cannot.
+ *
  * Flags: `--cluster <devnet|mainnet>`, `--epoch <n>`, `--timelock-slots <n>`, `--ckpt-interval-slots <n>`,
  * `--register-mint <mint>` (repeatable).
  *

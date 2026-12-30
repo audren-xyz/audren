@@ -18,6 +18,9 @@
  *  12. Everything this run still holds goes back to the payer, also when a step failed: open swaps, notes, the Card, SOL of the
  *      made-up people, and the rent of proof accounts left open
  *
+ * `--open-shards`, once for a new pool, is not a test: it opens every `ImtShard` nobody has used yet by paying itself, so
+ * that nobody's payment has to carry the rent of one (0.00824 SOL each, 0.53 SOL for all 64).
+ *
  * All keys of a run are derived from the payer's key and a run id. The command that does step 12 alone for that run is
  * printed first.
  *
@@ -140,6 +143,7 @@ const rpcUrl = isMainnet ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_
 const payerPath = process.env.AUDREN_KEYPAIR_PATH;
 const gatewayUrl = argVal("--gateway-url", "");
 const onlyJupiterSwap = hasFlag("--only-jupiter-swap");
+const openShardsOnly = hasFlag("--open-shards");
 const withJupiterSwap = onlyJupiterSwap || hasFlag("--with-jupiter-swap");
 const withDirectory = !isMainnet || hasFlag("--with-directory");
 const returnFundsOnly = hasFlag("--return-funds");
@@ -216,12 +220,16 @@ const PROOF_NONCES = Array.from({ length: 32 }, (_, i) => u64Of(`proof ${i}`));
 let proofsUploaded = 0;
 
 async function uploadProof(proofBytes) {
-  assert.ok(proofsUploaded < PROOF_NONCES.length, "This run used up its proof nonces");
-  const nonce = PROOF_NONCES[proofsUploaded++];
-  for (let offset = 0; offset < proofBytes.length; offset += PROOF_CHUNK_BYTES) {
+  // A settlement closes its buffer, so a long run can use the nonces again.
+  const nonce = PROOF_NONCES[proofsUploaded++ % PROOF_NONCES.length];
+  const write = (offset) => {
     const chunk = proofBytes.subarray(offset, offset + PROOF_CHUNK_BYTES);
-    await send([ixWriteProofChunk({ programId, authority: payer.publicKey, nonce, offset, totalLen: proofBytes.length, chunk })], 120_000);
-  }
+    return send([ixWriteProofChunk({ programId, authority: payer.publicKey, nonce, offset, totalLen: proofBytes.length, chunk })], 120_000);
+  };
+  // The program opens the buffer 10,240 bytes at a time. Once it has its full size, chunks can land in any order.
+  const offsets = Array.from({ length: Math.ceil(proofBytes.length / PROOF_CHUNK_BYTES) }, (_, i) => i * PROOF_CHUNK_BYTES);
+  for (const offset of offsets.splice(0, 1 + Math.floor(proofBytes.length / 10_000))) await write(offset);
+  await Promise.all(offsets.map(write));
   return { nonce, address: proofBufPda(programId, payer.publicKey, nonce).address };
 }
 
@@ -489,6 +497,38 @@ async function endSwap(swap, ledger, route) {
   );
 }
 
+/**
+ * Opens every `ImtShard` nobody has used yet. A spend opens the shard its nullifier falls into, so Alice passes one small
+ * note on to herself and picks each new note for a shard that is still missing.
+ */
+async function openShards(ledger) {
+  const amount = 1_000_000n; // The least the SOL vault takes.
+  const missing = () => ledger.imt.shards.flatMap((shard, i) => (shard.claimed() === 0 ? [i] : []));
+  const total = missing().length;
+  if (total === 0) return console.log("[INFO] Every shard is open");
+  /** A new note of Alice whose spend opens a missing shard other than `taken`, if one is left. */
+  const sealAt = (seq, taken) => {
+    const wanted = missing().filter((shard) => shard !== taken);
+    for (;;) {
+      const seal = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, amount, sol.id);
+      if (wanted.length === 0 || wanted.includes(imtShardOf(digestToBytes(hashNullifier(alice.nk, seal.rho, seq))))) return seal;
+    }
+  };
+  const holds = (cm) => (l) => l.leaves.some((leaf) => digestEqual(leaf, cm));
+  let seal = sealAt(ledger.pool.nextSeq);
+  await send([depositIx({ wallet: alice, asset: sol, amount, seal, seq: ledger.pool.nextSeq, ledger }).instruction]);
+  ledger = await syncLedger(ledger.pool.nextSeq + 1, 0, holds(seal.cm));
+  while (missing().length > 0) {
+    const note = alice.recoverFromLedger(ledger).unspent.find((n) => digestEqual(n.cm, seal.cm));
+    const shard = imtShardOf(note.nullifierBytes);
+    seal = sealAt(ledger.pool.nextSeq, shard);
+    const { sig } = await privateSpend({ wallet: alice, note, asset: sol, ledger, change: { ...seal, amount } });
+    ledger = await syncLedger(ledger.pool.nextSeq + 1, ledger.pool.nfCount + 1, holds(seal.cm));
+    console.log(`[INFO] ${total - missing().length} of ${total}: shard ${shard} is open (${sig})`);
+  }
+  record("Every shard is open", "listed above", `${total} opened by this run`);
+}
+
 const openSwaps = (notes) => discoverOpenDefiEscrows(notes, rpc, { programId, epoch, mode: "gma" });
 
 /**
@@ -602,6 +642,10 @@ if (gw) {
 /** The note and pool state the holdings proof of step 11 is about. */
 let before = null;
 let bobNotes = [];
+if (openShardsOnly) {
+  await openShards(ledger);
+  process.exit((await returnFunds()) ? 0 : 1);
+}
 if (!onlyJupiterSwap) {
   // -------------------------------------------------------------------------
   // 2. Receiving keys
