@@ -1161,7 +1161,10 @@ test("A prover file that differs from the one the SDK knows is never run, on the
     await assert.rejects(AudrenWasmProver.fromUrl(`https://app.example${name}`), name);
     assert.equal((await inWorker(`https://app.example${name}`)).type, "init_error", name);
   }
-  assert.equal(compiled.mock.callCount(), 0);
+  // Node 22 compiles a small module of its own for `fetch`.
+  const provers = () => compiled.mock.calls.filter(({ arguments: [bytes] }) => bytes.byteLength > genuine.length / 2).length;
+  assert.equal(provers(), 0);
   assert.ok(await AudrenWasmProver.fromBytes(genuine));
   assert.equal((await inWorker("https://app.example/genuine.wasm")).type, "ready");
+  assert.equal(provers(), 2);
 });
