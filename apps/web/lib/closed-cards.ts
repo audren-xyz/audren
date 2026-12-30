@@ -1,6 +1,7 @@
 import { ASSET_KIND, CARD_TOMBSTONE_SIZE, base58Encode, pubkeyBytes, type SolanaRpcClient } from "@audren-xyz/sdk";
 import type { CardIdentity } from "./card-keys";
 import { isValidBase58Pubkey } from "./gateway-settings";
+import { readStoredList, writeStoredList, type ListStore } from "./stored-list";
 
 /**
  * The seed finds an open Card through the hint in its account. A closed one keeps no hint, and SOL that reaches it later
@@ -15,11 +16,6 @@ export interface ClosedCardSol {
   lamports: bigint;
 }
 
-interface RecordStore {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
 interface CardScope {
   cluster: "mainnet-beta" | "devnet";
   programId: string;
@@ -28,7 +24,7 @@ interface CardScope {
 /** Returning less than this costs about as much in network fees as it brings back. */
 const MIN_RETURN_LAMPORTS = 10_000n;
 
-const recordKey = (cluster: string) => `known_cards:${cluster}`;
+export const knownCardsKey = (cluster: string): string => `known_cards:${cluster}`;
 const isUint = (value: unknown): value is string => typeof value === "string" && /^\d{1,20}$/.test(value);
 const isAddress = (value: unknown): value is string => typeof value === "string" && isValidBase58Pubkey(value);
 
@@ -60,31 +56,24 @@ export function exportKnownCards(cards: readonly KnownCard[]): Record<string, un
   }));
 }
 
-export function loadKnownCards(store: RecordStore | null, scope: CardScope): KnownCard[] {
-  try {
-    return readCards(JSON.parse(store?.getItem(recordKey(scope.cluster)) ?? "[]"), scope);
-  } catch {
-    return [];
-  }
-}
+/** Whether a stored entry is a Card. The terms it is read with do not matter for that. */
+export const isKnownCardEntry = (value: unknown): value is Record<string, unknown> =>
+  readCards([value], { cluster: "mainnet-beta", programId: "" }).length === 1;
+
+export const loadKnownCards = (store: ListStore | null, scope: CardScope): KnownCard[] =>
+  store ? readCards(readStoredList(store, knownCardsKey(scope.cluster), isKnownCardEntry).items, scope) : [];
 
 /** Adds Cards to the list. `stored` is false when this browser did not keep them. */
-export function rememberCards(store: RecordStore | null, scope: CardScope, cards: readonly KnownCard[]): { cards: KnownCard[]; stored: boolean } {
+export function rememberCards(store: ListStore | null, scope: CardScope, cards: readonly KnownCard[]): { cards: KnownCard[]; stored: boolean } {
   const known = loadKnownCards(store, scope);
   const added = cards.filter((c) => !known.some((k) => k.address === c.address));
   if (added.length === 0) return { cards: known, stored: true };
   const all = [...known, ...added];
-  const serialized = JSON.stringify(exportKnownCards(all));
-  try {
-    store?.setItem(recordKey(scope.cluster), serialized);
-    return { cards: all, stored: store?.getItem(recordKey(scope.cluster)) === serialized };
-  } catch {
-    return { cards: all, stored: false };
-  }
+  return { cards: all, stored: store !== null && writeStoredList(store, knownCardsKey(scope.cluster), isKnownCardEntry, exportKnownCards(all)) };
 }
 
 /** Adds the Cards of a backup to the list. Returns whether this browser kept them. */
-export const restoreKnownCards = (store: RecordStore | null, scope: CardScope, raw: unknown): boolean =>
+export const restoreKnownCards = (store: ListStore | null, scope: CardScope, raw: unknown): boolean =>
   rememberCards(store, scope, readCards(raw, scope)).stored;
 
 /** Which of these Cards are closed and hold SOL that can be brought back. */

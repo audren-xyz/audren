@@ -5,17 +5,16 @@ import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
 const {
   InDoubtBlockError,
-  OutcomeUnknownError,
   PaymentNotCompletedError,
   RecordNotStoredError,
   UNRESOLVED_CHECK_MS,
+  announceOutcome,
   applyLedgerSnapshot,
   attemptCannotLand,
   SPENT_NOTE_ONLY_CAVEAT,
   createSelfPayGate,
   settleSelfPaidSpend,
   createSessionRecordStore,
-  describeUnknownOutcome,
   discardInDoubtSpends,
   findUnjudgeableSpends,
   guardMessageIsCurrent,
@@ -24,6 +23,10 @@ const {
   liveRecordIds,
   loadInDoubtSpends,
   loadInDoubtTaps,
+  loadOutcomes,
+  markFollowUpDone,
+  markNewsRead,
+  paymentNotices,
   reconcileInDoubtSpends,
   reconcileInDoubtTaps,
   recordScope,
@@ -36,7 +39,7 @@ const {
   sendSpendThroughGateway,
   sendTapThroughGateway,
   spendIntentKey,
-  storedConfirmation,
+  unreadNewsIds,
   watchUnresolvedPayments,
 } = await loadLib("settlement");
 const { WalletGateway } = await loadLib("gateway-fee");
@@ -125,6 +128,12 @@ function spend(over = {}) {
 }
 const toBobFromB = { nullifiersHex: [NF_B], intentKey: PAY_BOB, recipientIds: ["bob"] };
 
+const newsOf = (h) => paymentNotices(h.storage, SCOPE).news.map((n) => n.text);
+const openOf = (h) => paymentNotices(h.storage, SCOPE).open.map((n) => n.text);
+/** The user reads every notice. */
+const readNews = (h) => markNewsRead(h.deps, loadOutcomes(h.storage, SCOPE).map((o) => o.id));
+const staysOpen = async (payment) => assert.equal((await payment).outcome, "open");
+
 const attemptOf = (over = {}) => ({
   nullifiersHex: [NF_A],
   outputCommitmentsHex: [OUT_1],
@@ -154,7 +163,7 @@ const tap = (leafIdx, over = {}) => ({
 test("A gateway that reports confirmed without landing the payment is not believed", async () => {
   const h = harness();
   const res = await relayAndSettleSpend(h.deps, spend());
-  assert.equal(res.outcome, "unconfirmed");
+  assert.equal(res.outcome, "open");
   assert.ok(h.elapsed() >= 43_000 && h.elapsed() <= 45_000, "Solana is polled for about 45 s");
   const [record] = loadInDoubtSpends(h.storage, SCOPE);
   assert.equal(record.attempts[0].standing, "accepted");
@@ -180,7 +189,7 @@ test("A payment counts as landed only when its own outputs are on chain", async 
 
 test("A spent note whose outputs belong to an earlier attempt is reported as that earlier payment, not as this one", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ label: "First attempt", send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ label: "First attempt", send: refused })));
   // The gateway kept the first proof and lands it while the retry is in flight.
   const retry = await relayAndSettleSpend(
     h.deps,
@@ -195,34 +204,131 @@ test("A spent note whose outputs belong to an earlier attempt is reported as tha
       },
     }),
   );
-  assert.deepEqual(retry, { outcome: "earlier_landed", earlierLabel: "First attempt" });
+  assert.deepEqual(retry, { id: `spend:${NF_A}`, outcome: "earlier_landed", earlierLabel: "First attempt" });
   assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 0);
 });
 
-test("A payment reported as failed that has landed stops the next send once and says which payment it was", async () => {
+test("A payment that landed after it was reported as failed stops the next one until the user has read it, in any tab", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ label: "Payment to Alice", send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ label: "Payment to Alice", send: refused })));
+  assert.match(openOf(h)[0], /^It is not known yet whether your payment to Alice went through\./);
   h.chain.spent.add(NF_A);
   h.chain.outputs.add(OUT_1);
   let sent = 0;
-  const next = spend({ ...toBobFromB, outputCommitmentsHex: [OUT_2], send: async (handOff) => (await handOff.leaving(), sent++, { status: "confirmed", signatures: [] }) });
-  await assert.rejects(relayAndSettleSpend(h.deps, next), (e) => {
-    assert.equal(e.reason, "resolved_earlier");
-    assert.match(e.message, /^The new payment was not sent\. .*Payment to Alice\) did land on Solana/);
-    return true;
-  });
+  const again = (nf, out) => spend({ nullifiersHex: [nf], outputCommitmentsHex: [out], send: async (handOff) => (await handOff.leaving(), sent++, { status: "confirmed", signatures: [] }) });
+
+  // The background check of one page settles the record. That page goes away before anybody read what it found.
+  await reconcileInDoubtSpends(h.deps, null, { background: true });
+  assert.equal(liveRecordIds(h.storage, SCOPE).size, 0);
+  // A page opened later, or another tab, sees the news and lets nothing out before it is read, however often it is tried.
+  const later = { ...harness(h.storage).deps, readEvidence: h.deps.readEvidence };
+  for (const attempt of [1, 2, 3]) {
+    await assert.rejects(relayAndSettleSpend(later, again(NF_B, OUT_2)), (e) => {
+      assert.equal(e.reason, "unread_news", `attempt ${attempt}`);
+      assert.deepEqual(e.refersTo, [`spend:${NF_A}`]);
+      return /^The new payment was not sent, because there is news about an earlier one\./.test(e.message);
+    });
+    await assert.rejects(guardNewTap(later, { cardPda: CARD, recipientIds: ["merchant"] }), (e) => e.reason === "unread_news");
+  }
   assert.equal(sent, 0);
-  assert.equal((await relayAndSettleSpend(h.deps, next)).outcome, "unconfirmed", "after the notice the user may send again");
+  assert.deepEqual(newsOf(h), ["Payment to Alice went through: Solana shows it. Do not send it again."]);
+
+  await markNewsRead(later, [`spend:${NF_A}`]);
+  assert.deepEqual(loadOutcomes(h.storage, SCOPE), [], "read, and nothing left to do: the record is complete");
+  assert.equal((await relayAndSettleSpend(later, again(NF_B, OUT_2))).outcome, "open", "the user knows, and may pay again");
 });
 
-test("A spent note with none of the recorded outputs on chain was spent by a foreign transaction", async () => {
+test("News that appears while a new payment is being proved stops it before it leaves", async () => {
   const h = harness();
+  const tellFirst = async (handOff, ...args) => {
+    await announceOutcome(h.deps, { id: `spend:${NF_C}`, state: "landed", news: { text: "x went through.", stopsNext: true }, todo: [] });
+    await handOff.leaving(...args);
+    assert.fail("the payment left");
+  };
+  await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: tellFirst })), (e) => e.reason === "unread_news");
+  const card = tapHarness();
+  h.deps = card.deps;
+  await assert.rejects(relayAndSettleTap(card.deps, pay({ send: (handOff) => tellFirst(handOff, { leafIdx: 4, expirySlot: 600n }) })), (e) => e.reason === "unread_news");
+  assert.equal(liveRecordIds(card.storage, SCOPE).size, 0);
+});
+
+test("Every record ends in one of four states, and the user is told each time, once", async () => {
+  const ends = {
+    landed: [(c) => { c.spent.add(NF_A); c.outputs.add(OUT_1); }, /went through: Solana shows it\. Do not send it again\.$/, true],
+    expired: [(c) => { c.asOfSlot = 701n; }, /did not go through and can no longer land\. Nothing was paid and the funds have not moved, so you can try again\. What was reported when it was sent: Gateway reported: HTTP 500$/, false],
+    failed: [(c) => { c.spent.add(NF_A); }, /did not go through\. Its funds were spent by a transaction this browser did not make/, true],
+    unknown: [(c) => { c.spent.add(NF_A); }, /Solana shows these funds were spent\. .*check that the destination received it\.$/, true, []],
+  };
+  for (const [state, [happen, text, stopsNext, outputCommitmentsHex = [OUT_1]]] of Object.entries(ends)) {
+    const h = harness();
+    await staysOpen(relayAndSettleSpend(h.deps, spend({ outputCommitmentsHex, send: refused })));
+    assert.equal(openOf(h).length, 1);
+    happen(h.chain);
+    await reconcileInDoubtSpends(h.deps, null);
+    const [outcome] = loadOutcomes(h.storage, SCOPE);
+    assert.equal(outcome.state, state);
+    assert.match(outcome.news.text, text);
+    assert.deepEqual([newsOf(h).length, openOf(h).length], [1, 0], state);
+    assert.equal(unreadNewsIds(h.storage, SCOPE).size, stopsNext ? 1 : 0);
+    if (stopsNext) await assert.rejects(guardNewSpend(h.deps, toBobFromB), (e) => e.reason === "unread_news", state);
+    else await assert.doesNotReject(guardNewSpend(h.deps, toBobFromB), "nothing was paid, so nothing can be paid twice");
+    await readNews(h);
+    await reconcileInDoubtSpends(h.deps, null);
+    assert.deepEqual([newsOf(h), openOf(h)], [[], []], "told once");
+  }
+});
+
+test("A record stays when its outcome cannot be stored", async () => {
+  const h = harness();
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
+  const set = h.storage.setItem.bind(h.storage);
+  h.storage.setItem = (key, value) => {
+    if (key.includes("outcomes")) throw new Error("QuotaExceededError");
+    set(key, value);
+  };
   h.chain.spent.add(NF_A);
-  let caught;
-  await relayAndSettleSpend(h.deps, spend()).catch((e) => (caught = e));
-  assert.ok(caught instanceof OutcomeUnknownError);
-  assert.match(caught.message, /did not land/);
-  assert.match(caught.message, /a transaction this browser did not create/);
+  h.chain.outputs.add(OUT_1);
+  await reconcileInDoubtSpends(h.deps, null);
+  assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 1, "nothing is forgotten before the user can be told");
+  h.storage.setItem = set;
+  await reconcileInDoubtSpends(h.deps, null);
+  assert.match(newsOf(h)[0], /went through/);
+});
+
+test("A payment that is sent again takes back the news that its first try had expired", async () => {
+  const h = harness();
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
+  h.chain.asOfSlot = 701n;
+  await reconcileInDoubtSpends(h.deps, null);
+  assert.match(newsOf(h)[0], /can no longer land/);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ validUntilSlot: 1_400n, outputCommitmentsHex: [OUT_2] })));
+  assert.deepEqual(newsOf(h), []);
+  assert.match(openOf(h)[0], /^Private payment of 5 USDC is on its way/);
+});
+
+test("What follows from a payment is stored with it and says for each proof whether it landed", async () => {
+  const contact = (n) => ({ kind: "contact", contact: { peerOwnerPkHex: n } });
+  const h = harness();
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused, followUps: [contact("first")] })));
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused, outputCommitmentsHex: [OUT_2], followUps: [contact("second")] })));
+  h.chain.spent.add(NF_A);
+  h.chain.outputs.add(OUT_2);
+  await reconcileInDoubtSpends(h.deps, null);
+  const [outcome] = loadOutcomes(h.storage, SCOPE);
+  assert.deepEqual(outcome.todo.map((t) => [t.followUp.contact.peerOwnerPkHex, t.landed]), [["first", false], ["second", true]]);
+  await readNews(h);
+  assert.equal(loadOutcomes(h.storage, SCOPE).length, 1, "read, but not done");
+  for (const task of outcome.todo) await markFollowUpDone(h.deps, outcome.id, task);
+  assert.deepEqual(loadOutcomes(h.storage, SCOPE), []);
+
+  // A self-paid payment that stopped halfway can never land, so what was prepared for it can be cleared.
+  const stopped = harness();
+  await assert.rejects(relayAndSettleSpend(stopped.deps, spend({ viaGateway: false, signerBound: true, send: refused, followUps: [contact("x")] })), PaymentNotCompletedError);
+  assert.deepEqual(loadOutcomes(stopped.storage, SCOPE).map((o) => [o.state, o.news, o.todo[0].landed]), [["failed", undefined, false]]);
+  // One whose spent note says nothing about who spent it is not taken as either.
+  const unknown = harness();
+  await relayAndSettleSpend(unknown.deps, spend({ outputCommitmentsHex: [], followUps: [contact("x")], send: async (handOff) => { await handOff.leaving(); unknown.chain.spent.add(NF_A); return { status: "confirmed", signatures: [] }; } }));
+  assert.equal(loadOutcomes(unknown.storage, SCOPE)[0].todo[0].landed, null);
 });
 
 test("A payment that creates no note of its own completes with a caveat, and is recorded as confirmed by the spent note only", async () => {
@@ -241,24 +347,22 @@ test("A payment that creates no note of its own completes with a caveat, and is 
     }),
   );
   // The wallet shows it as completed, with one plain line; it is not an ordinary landing.
-  assert.equal(res.outcome, "unattributable");
-  assert.equal(res.confirmedBy, "spent_note_only");
-  assert.equal(res.caveat, SPENT_NOTE_ONLY_CAVEAT);
-  assert.equal(
-    res.caveat,
-    "Solana shows these funds were spent. A payment that leaves no private change cannot be told apart from another spend of the same funds, so if this seed is also open on another device, check that the destination received it.",
-  );
-  // What may be stored about it says so, and carries no signature a gateway supplied.
-  assert.deepEqual(storedConfirmation(res), { confirmedBy: "spent_note_only" });
+  assert.deepEqual(res, { id: `spend:${NF_A}`, outcome: "unattributable", reportedSignatures: ["gateway-reported-signature"] });
+  const caveat =
+    "Solana shows these funds were spent. A payment that leaves no private change cannot be told apart from another spend of the same funds, so if this seed is also open on another device, check that the destination received it.";
+  assert.equal(SPENT_NOTE_ONLY_CAVEAT, caveat);
+  assert.deepEqual(newsOf(h), [`Withdrawal of 5 USDC: ${caveat}`]);
   assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 0, "the record is settled like any other");
+  const confirmationOf = (at) => loadOutcomes(at.storage, SCOPE)[0].confirmation;
+  assert.equal(confirmationOf(h), undefined, "nothing on chain names this payment");
 
   // A payment whose own note is on chain is recorded as that; a gateway's signature is still not kept.
   const withNote = harness();
-  const landed = await relayAndSettleSpend(
+  await relayAndSettleSpend(
     withNote.deps,
     spend({ send: async (handOff) => { await handOff.leaving(); withNote.chain.spent.add(NF_A); withNote.chain.outputs.add(OUT_1); return { status: "confirmed", signatures: ["gateway-reported-signature"] }; } }),
   );
-  assert.deepEqual(storedConfirmation(landed), { confirmedBy: "own_outputs" });
+  assert.deepEqual(confirmationOf(withNote), { confirmedBy: "own_outputs" });
   // The wallet's own broadcast whose signature its RPC confirmed is a plain landing, with its own signature.
   const own = harness();
   const selfPaid = await relayAndSettleSpend(
@@ -275,37 +379,16 @@ test("A payment that creates no note of its own completes with a caveat, and is 
     }),
   );
   assert.equal(selfPaid.outcome, "landed");
-  assert.equal("caveat" in selfPaid, false);
-  assert.deepEqual(storedConfirmation(selfPaid), { confirmedBy: "own_transaction", txSignature: "own-settling-signature" });
-  assert.equal(storedConfirmation(await relayAndSettleSpend(harness().deps, spend())), null, "a payment Solana does not show yet has nothing to record");
+  assert.deepEqual(confirmationOf(own), { confirmedBy: "own_transaction", txSignature: "own-settling-signature" });
 
-  // A gateway that answered with an error, and then the note is spent: completed, and said with what was reported.
+  // A gateway that answered with an error, and then the note is spent: the same outcome and the same one sentence.
   const failed = harness();
   const afterError = await relayAndSettleSpend(
     failed.deps,
     spend({ label: "Withdrawal of 5 USDC", outputCommitmentsHex: [], send: async (handOff) => { await handOff.leaving(); failed.chain.spent.add(NF_A); throw new Error("HTTP 500"); } }),
   );
-  assert.equal(afterError.outcome, "unattributable");
-  assert.match(afterError.caveat, /^Withdrawal of 5 USDC was reported as not completed, but Solana shows these funds were spent\./);
-  assert.deepEqual(afterError.reportedSignatures, []);
-
-  // In the background: the user is told what Solana shows, and after a reported failure also that the funds
-  // did move all the same. Neither is announced as a landing.
-  const quiet = harness();
-  saveInDoubtSpends(quiet.storage, SCOPE, [entryOf({ attempts: [attemptOf({ outputCommitmentsHex: [], standing: "accepted" })] })]);
-  quiet.chain.spent.add(NF_A);
-  const expected = await reconcileInDoubtSpends(quiet.deps, null);
-  assert.equal(expected.announcements.length, 1);
-  assert.match(expected.announcements[0], /^x: Solana shows these funds were spent\. .*check that the destination received it\.$/);
-  assert.equal(expected.remaining, 0);
-  const bg = harness();
-  saveInDoubtSpends(bg.storage, SCOPE, [entryOf({ attempts: [attemptOf({ outputCommitmentsHex: [], label: "Withdrawal of 5 USDC" })] })]);
-  bg.chain.spent.add(NF_A);
-  const seen = await reconcileInDoubtSpends(bg.deps, null);
-  assert.equal(seen.announcements.length, 1);
-  assert.match(seen.announcements[0], /was reported as not completed, but Solana shows these funds were spent/);
-  assert.match(seen.announcements[0], /check that the destination received it before paying again/);
-  assert.equal(/did land/.test(seen.announcements[0]), false);
+  assert.deepEqual(afterError, { id: `spend:${NF_A}`, outcome: "unattributable", reportedSignatures: [] });
+  assert.deepEqual(newsOf(failed), newsOf(h));
 
   // A note-creating attempt that is not on chain next to a note-less one: still not attributable.
   const mixed = entryOf({ attempts: [attemptOf(), attemptOf({ outputCommitmentsHex: [] })] });
@@ -322,11 +405,10 @@ test("A payment from two notes is not taken as made when only one of them is spe
     view: { asOfSlot: 101n },
   });
   const res = await relayAndSettleSpend(h.deps, spend(withdrawal));
-  assert.equal(res.outcome, "unconfirmed");
-  const settled = await applyLedgerSnapshot(h.deps, { nfCount: 9, hasNullifier: (nf) => nf === NF_A, outputsSince: () => new Set() });
-  assert.equal(settled.remaining, 0);
-  assert.equal(settled.announcements.length, 1);
-  assert.equal(/left your Vault|did land|these funds were spent\. A payment/.test(settled.announcements[0]), false);
+  assert.equal(res.outcome, "open");
+  await applyLedgerSnapshot(h.deps, { nfCount: 9, hasNullifier: (nf) => nf === NF_A, outputsSince: () => new Set() });
+  assert.equal(liveRecordIds(h.storage, SCOPE).size, 0);
+  assert.match(newsOf(h)[0], /^Withdrawal of 5 USDC did not go through\. Its funds were spent by a transaction this browser did not make/);
 
   const both = harness();
   both.chain.spent.add(NF_A).add(NF_B);
@@ -364,8 +446,8 @@ test("A payment recorded while the guard was still reading stops the new one, wh
 
 test("A repeat adds what it knows about the recipient to the record it joins", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ recipientIds: ["alice"], send: refused })), OutcomeUnknownError);
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ recipientIds: ["alice", "alice-address"], outputCommitmentsHex: [OUT_2], send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ recipientIds: ["alice"], send: refused })));
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ recipientIds: ["alice", "alice-address"], outputCommitmentsHex: [OUT_2], send: refused })));
   const [record] = loadInDoubtSpends(h.storage, SCOPE);
   assert.deepEqual([record.recipientIds, record.attempts.length], [["alice", "alice-address"], 2]);
   await assert.rejects(guardNewTap(h.deps, { cardPda: CARD, recipientIds: ["alice-address"] }), (e) => e.reason === "same_recipient");
@@ -373,7 +455,7 @@ test("A repeat adds what it knows about the recipient to the record it joins", a
 
 test("A note that is still unresolved can be reused only for the same payment", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
   let relayed = 0;
   const toBob = spend({ intentKey: PAY_BOB, recipientIds: ["bob"], outputCommitmentsHex: [OUT_2], send: async (handOff) => (await handOff.leaving(), relayed++, { status: "confirmed", signatures: [] }) });
   await assert.rejects(relayAndSettleSpend(h.deps, toBob), (e) => {
@@ -385,13 +467,13 @@ test("A note that is still unresolved can be reused only for the same payment", 
   assert.equal(relayed, 0, "the different payment never left the browser");
 
   const sameAgain = await relayAndSettleSpend(h.deps, spend({ outputCommitmentsHex: [OUT_2] }));
-  assert.equal(sameAgain.outcome, "unconfirmed", "the same payment may be repeated on the same note");
+  assert.equal(sameAgain.outcome, "open", "the same payment may be repeated on the same note");
   assert.equal(loadInDoubtSpends(h.storage, SCOPE)[0].attempts.length, 2);
 });
 
 test("While a proof can still land, a spend from other funds is refused", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
   await assert.rejects(guardNewSpend(h.deps, { nullifiersHex: [NF_B], intentKey: PAY_ALICE, recipientIds: ["alice"] }), (e) => e.reason === "may_still_land");
 
   const otherWallet = { ...h.deps, scope: recordScope("mainnet-beta", "wallet-b") };
@@ -402,7 +484,7 @@ test("While a proof can still land, a spend from other funds is refused", async 
 
 test("A payment from two notes ties up both of them", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ nullifiersHex: [NF_A, NF_B], send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ nullifiersHex: [NF_A, NF_B], send: refused })));
   // The second note alone, for another payment: both proofs could settle.
   await assert.rejects(guardNewSpend(h.deps, { nullifiersHex: [NF_B], intentKey: PAY_BOB, recipientIds: ["bob"] }), (e) => e.reason === "may_still_land");
   await assert.rejects(guardNewSpend(h.deps, { nullifiersHex: [NF_B, NF_C], intentKey: PAY_ALICE, recipientIds: ["alice"] }), InDoubtBlockError);
@@ -418,23 +500,25 @@ test("A repeat that pairs a note of the first attempt with another one is settle
   const repeat = (send) => spend({ label: "Repeat", nullifiersHex: [NF_C, NF_A], outputCommitmentsHex: [OUT_2], send });
   const during = async (change) => {
     const h = harness();
-    await assert.rejects(relayAndSettleSpend(h.deps, first()), OutcomeUnknownError);
+    await staysOpen(relayAndSettleSpend(h.deps, first()));
     let recorded;
     const outcome = await relayAndSettleSpend(h.deps, repeat(async (handOff) => {
       await handOff.leaving();
       recorded = loadInDoubtSpends(h.storage, SCOPE);
       change(h.chain);
       return { status: "submitted", signatures: [] };
-    })).then((res) => res, (err) => err);
+    }));
     assert.deepEqual(recorded.map((e) => [e.nfHex, e.attempts.map((a) => a.label)]), [[NF_A, ["First attempt", "Repeat"]]]);
-    return { outcome, left: loadInDoubtSpends(h.storage, SCOPE).length };
+    return { outcome, news: newsOf(h), left: loadInDoubtSpends(h.storage, SCOPE).length };
   };
   const firstLands = await during((c) => { c.spent.add(NF_A).add(NF_B); c.outputs.add(OUT_1); });
-  assert.deepEqual(firstLands, { outcome: { outcome: "earlier_landed", earlierLabel: "First attempt" }, left: 0 });
+  assert.deepEqual(firstLands.outcome, { id: `spend:${NF_A}`, outcome: "earlier_landed", earlierLabel: "First attempt" });
+  assert.equal(firstLands.left, 0);
   const repeatLands = await during((c) => { c.spent.add(NF_C).add(NF_A); c.outputs.add(OUT_2); });
   assert.deepEqual([repeatLands.outcome.outcome, repeatLands.left], ["landed", 0]);
   const neither = await during((c) => { c.asOfSlot = 701n; });
-  assert.match(neither.outcome.message, /Nothing was paid/);
+  assert.equal(neither.outcome.outcome, "not_paid");
+  assert.match(neither.news[0], /^Repeat did not go through and can no longer land\. Nothing was paid/);
   assert.equal(neither.left, 0);
 });
 
@@ -450,7 +534,7 @@ test("Expiry is judged from the slot of the same read that says not spent", asyn
   assert.equal(resolveSpend(entry, { spent: true, outputsOnChain: null }, { asOfSlot: 701n }).state, "spent_unattributed");
 
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
   h.chain.asOfSlot = 700n;
   await assert.rejects(guardNewSpend(h.deps, toBobFromB), InDoubtBlockError);
   h.chain.asOfSlot = 701n;
@@ -485,16 +569,16 @@ test("A transaction's expiry ends a proof only when nobody but the wallet's own 
 
   const h = harness();
   h.chain.blockHeight = 4_990n;
-  await assert.rejects(relayAndSettleSpend(h.deps, selfPaid(true)), (e) => e instanceof OutcomeUnknownError && /until its transaction expires/.test(e.message));
+  await staysOpen(relayAndSettleSpend(h.deps, selfPaid(true)));
   assert.equal(loadInDoubtSpends(h.storage, SCOPE)[0].attempts[0].lastValidBlockHeight, "5000");
   h.chain.blockHeight = 5_000n;
-  await assert.rejects(guardNewSpend(h.deps, toBobFromB), InDoubtBlockError);
+  await assert.rejects(guardNewSpend(h.deps, toBobFromB), /until its transaction expires/);
   h.chain.blockHeight = 5_001n;
   await assert.doesNotReject(guardNewSpend(h.deps, toBobFromB), "well before the proof's own slot 1,900");
 
   const unbound = harness();
   unbound.chain.blockHeight = 4_990n;
-  await assert.rejects(relayAndSettleSpend(unbound.deps, selfPaid(false)), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(unbound.deps, selfPaid(false)));
   unbound.chain.blockHeight = 5_001n;
   await assert.rejects(guardNewSpend(unbound.deps, toBobFromB), (e) => e.reason === "may_still_land", "an unbound proof can be replayed by anyone");
   unbound.chain.asOfSlot = 1_901n;
@@ -504,7 +588,7 @@ test("A transaction's expiry ends a proof only when nobody but the wallet's own 
 test("The record is stored before the first proof byte is published, and the settling transaction is recorded before it is sent", async () => {
   const h = harness();
   const seen = [];
-  await assert.rejects(
+  await staysOpen(
     relayAndSettleSpend(
       h.deps,
       spend({
@@ -522,7 +606,6 @@ test("The record is stored before the first proof byte is published, and the set
         },
       }),
     ),
-    OutcomeUnknownError,
   );
   assert.deepEqual(seen, [0, true, undefined, "5000"]);
 });
@@ -546,9 +629,7 @@ test("A self-paid payment that stops after publishing proof bytes is an unfinish
   ).catch((e) => (caught = e));
   assert.ok(caught instanceof PaymentNotCompletedError);
   assert.equal(caught.cause, stale);
-  assert.match(caught.message, /^Private payment of 5 USDC was not completed\. Part of its proof was published on Solana/);
-  assert.match(caught.message, /only this wallet could finish the payment/);
-  assert.match(caught.message, /nothing was paid/);
+  assert.match(caught.message, /^Private payment of 5 USDC was not made\. It stopped before its last step, so nothing was paid and nothing can be paid from it later\./);
   assert.match(caught.message, /older state than this wallet already saw/);
   assert.equal(/nothing was sent/i.test(caught.message), false);
   // The wallet's signer never signs the settling transaction, so the proof cannot land and other payments are free.
@@ -557,7 +638,7 @@ test("A self-paid payment that stops after publishing proof bytes is an unfinish
 
   // The same failure with a proof a gateway holds leaves the outcome open and the record in place.
   const gw = harness();
-  await assert.rejects(relayAndSettleSpend(gw.deps, spend({ send: async (handOff) => { await handOff.leaving(); throw stale; } })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(gw.deps, spend({ send: async (handOff) => { await handOff.leaving(); throw stale; } })));
   assert.equal(loadInDoubtSpends(gw.storage, SCOPE).length, 1);
 });
 
@@ -569,19 +650,19 @@ test("A self-paid payment the wallet's own RPC confirmed has landed, whether or 
   };
   const h = harness();
   const res = await relayAndSettleSpend(h.deps, spend({ viaGateway: false, signerBound: true, outputCommitmentsHex: [], send: confirmed }));
-  assert.deepEqual(res, { outcome: "landed", confirmedBy: "own_transaction", reportedSignatures: ["own-signature"] });
+  assert.deepEqual(res, { id: `spend:${NF_A}`, outcome: "landed", confirmedBy: "own_transaction", reportedSignatures: ["own-signature"] });
   assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 0);
 
   // A flow that returns without having signed a settling transaction has confirmed nothing.
   const unsigned = harness();
   const notSettled = await relayAndSettleSpend(unsigned.deps, spend({ viaGateway: false, signerBound: true, send: accepted }));
-  assert.equal(notSettled.outcome, "unconfirmed");
+  assert.equal(notSettled.outcome, "open");
   assert.equal(loadInDoubtSpends(unsigned.storage, SCOPE).length, 1);
 
   // The note is spent by this transaction, so an earlier attempt for the same payment is settled with it and
-  // is not announced afterwards as a payment that failed.
+  // is not told afterwards as a payment that failed.
   const retry = harness();
-  await assert.rejects(relayAndSettleSpend(retry.deps, spend({ label: "First attempt", send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(retry.deps, spend({ label: "First attempt", send: refused })));
   const second = await relayAndSettleSpend(
     retry.deps,
     spend({
@@ -599,7 +680,7 @@ test("A self-paid payment the wallet's own RPC confirmed has landed, whether or 
   );
   assert.equal(second.outcome, "landed");
   assert.deepEqual(loadInDoubtSpends(retry.storage, SCOPE), []);
-  assert.deepEqual((await reconcileInDoubtSpends(retry.deps, null)).announcements, []);
+  assert.deepEqual(newsOf(retry), ["Second attempt went through: Solana shows it. Do not send it again."]);
 });
 
 test("A settling transaction refused over a stale witness is replaced until the proof expires", async () => {
@@ -701,7 +782,7 @@ test("On the self-paid route the payment is recorded before its first proof uplo
   };
   const bound = { viaGateway: false, signerBound: true };
   h.chain.blockHeight = 4_990n;
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ ...bound, send: selfPay(2) })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ ...bound, send: selfPay(2) })));
   assert.deepEqual(log, ["upload 1 with 1 record(s)", "upload 2 with 1 record(s)", "sign with height 5000", "height still 5000"]);
 
   // A proof that travels inside the settling transaction is recorded before that transaction is signed.
@@ -746,7 +827,7 @@ test("An RPC answer that cannot be used is never a verdict and never a raw error
   const h = harness();
   h.chain.unavailable = true;
   const res = await relayAndSettleSpend(h.deps, spend());
-  assert.equal(res.outcome, "unconfirmed", "an unreadable chain is 'not seen yet', not landed and not failed");
+  assert.equal(res.outcome, "open", "an unreadable chain is 'not seen yet', not landed and not failed");
 
   let caught;
   await guardNewSpend(h.deps, toBobFromB).catch((e) => (caught = e));
@@ -759,22 +840,19 @@ test("An RPC answer that cannot be used is never a verdict and never a raw error
 });
 
 test("A wait is stated in minutes only when the read gave a slot to count from", async () => {
-  const noSlot = describeUnknownOutcome("Private payment of 5 USDC", "Gateway reported: HTTP 500", { kind: "slot", slot: 700n }, {});
-  assert.match(noSlot, /it can still land for a few minutes \(until Solana slot 700\)/);
-  assert.equal(/about \d/.test(noSlot), false);
-  const withSlot = describeUnknownOutcome("Private payment of 5 USDC", "", { kind: "slot", slot: 700n }, { asOfSlot: 100n });
-  assert.match(withSlot, /about 2 minutes \(until Solana slot 700\)/);
-  const byHeight = describeUnknownOutcome("Private payment of 5 USDC", "", { kind: "block_height", height: 5_000n }, { asOfSlot: 100n, blockHeight: 4_700n });
-  assert.match(byHeight, /about 1 minute \(until its transaction expires\)/);
-  assert.match(describeUnknownOutcome("x", "", { kind: "block_height", height: 5_000n }, {}), /a minute or two \(until its transaction expires\)/);
-
-  // End to end: the gateway refuses and no read during the wait returns a slot.
-  const h = harness();
-  h.chain.asOfSlot = undefined;
-  let caught;
-  await relayAndSettleSpend(h.deps, spend({ send: refused })).catch((e) => (caught = e));
-  assert.match(caught.message, /a few minutes/);
-  assert.equal(/\d{4,} minutes/.test(caught.message), false);
+  const blockedBy = async (change, over = {}) => {
+    const h = harness();
+    await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused, ...over })));
+    change(h.chain);
+    return guardNewSpend(h.deps, toBobFromB).then(() => assert.fail("not blocked"), (e) => e.message);
+  };
+  const noSlot = await blockedBy((c) => { c.asOfSlot = undefined; });
+  assert.match(noSlot, /You can send again in a few minutes \(until Solana slot 700\)/);
+  assert.equal(/about \d|\d{4,} minutes/.test(noSlot), false);
+  assert.match(await blockedBy(() => {}), /in about 2 minutes \(until Solana slot 700\)/);
+  const ownTransaction = { viaGateway: false, signerBound: true, send: async (handOff) => { await handOff.leaving(); await handOff.settling({ lastValidBlockHeight: 5_000n }); throw new Error("timed out"); } };
+  assert.match(await blockedBy((c) => { c.blockHeight = 4_700n; }, ownTransaction), /in about 1 minute \(until its transaction expires\)/);
+  assert.match(await blockedBy(() => {}, ownTransaction), /in a minute or two \(until its transaction expires\)/);
 });
 
 test("Nothing leaves the browser when the record cannot be stored", async () => {
@@ -799,7 +877,7 @@ test("Nothing leaves the browser when the record cannot be stored", async () => 
 
   const session = createSessionRecordStore();
   const h3 = harness(session);
-  assert.equal((await relayAndSettleSpend(h3.deps, spend())).outcome, "unconfirmed", "a wallet without browser storage records in its tab");
+  assert.equal((await relayAndSettleSpend(h3.deps, spend())).outcome, "open", "a wallet without browser storage records in its tab");
   assert.equal(loadInDoubtSpends(session, SCOPE).length, 1);
 });
 
@@ -819,11 +897,8 @@ test("Whether a proof left the browser is decided by the hand-off, not by the ki
   await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: async () => { throw new Error("wallet declined funding"); } })), /wallet declined funding/);
   assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 0, "an error before the hand-off leaves no record");
 
-  await assert.rejects(
-    relayAndSettleSpend(h.deps, spend({ send: async (handOff) => { await handOff.leaving(); throw new RangeError("after hand-off"); } })),
-    OutcomeUnknownError,
-    "any error after the hand-off is an unknown outcome, whatever its type",
-  );
+  // Any error after the hand-off leaves the outcome open, whatever its type.
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: async (handOff) => { await handOff.leaving(); throw new RangeError("after hand-off"); } })));
   assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 1);
 });
 
@@ -841,9 +916,9 @@ test("A slow check does not erase a record that was written while it waited for 
   const retried = entryOf({ attempts: [attemptOf({ label: "First attempt" }), attemptOf({ label: "Second attempt", validUntilSlot: "900", outputCommitmentsHex: [OUT_2], createdAtMs: 5 })] });
   saveInDoubtSpends(h.storage, SCOPE, [retried]);
   release();
-  const res = await background;
+  await background;
   assert.deepEqual(loadInDoubtSpends(h.storage, SCOPE), [retried], "the record with the live second proof is still there");
-  assert.equal(res.remaining, 1);
+  assert.deepEqual(newsOf(h), [], "and nobody is told that it expired");
   // And it still guards: a different payment from other funds is refused while the second proof can land.
   await assert.rejects(guardNewSpend(h.deps, toBobFromB), (e) => e.reason === "may_still_land");
 });
@@ -878,7 +953,7 @@ test("A payment recorded by another tab after the guard ran stops the hand-off",
   assert.equal(relayed, 0);
   const unrelated = harness();
   const res = await relayAndSettleSpend(unrelated.deps, spend({ send: async (handOff) => { saveInDoubtTaps(unrelated.storage, SCOPE, [tap(4)]); await handOff.leaving(); return { status: "confirmed", signatures: [] }; } }));
-  assert.equal(res.outcome, "unconfirmed");
+  assert.equal(res.outcome, "open");
 });
 
 test("A payment that landed is reported as landed even when another reader removed its record first", async () => {
@@ -900,7 +975,7 @@ test("A payment that landed is reported as landed even when another reader remov
 
   // An earlier attempt landed and its record was removed the same way: this attempt says so, instead of timing out.
   const retry = harness();
-  await assert.rejects(relayAndSettleSpend(retry.deps, spend({ label: "First attempt", send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(retry.deps, spend({ label: "First attempt", send: refused })));
   const second = await relayAndSettleSpend(
     retry.deps,
     spend({
@@ -915,7 +990,7 @@ test("A payment that landed is reported as landed even when another reader remov
       },
     }),
   );
-  assert.deepEqual(second, { outcome: "earlier_landed", earlierLabel: "First attempt" });
+  assert.deepEqual(second, { id: `spend:${NF_A}`, outcome: "earlier_landed", earlierLabel: "First attempt" });
 });
 
 test("A full ledger settles recorded notes and keeps tail reads short", async () => {
@@ -923,13 +998,13 @@ test("A full ledger settles recorded notes and keeps tail reads short", async ()
   const h = harness(storage);
   const mk = (nfHex, outs) => entryOf({ nfHex, attempts: [attemptOf({ outputCommitmentsHex: outs, label: `pay ${nfHex.slice(0, 2)}` })] });
   saveInDoubtSpends(storage, SCOPE, [mk(NF_A, [OUT_1]), mk(NF_B, [OUT_2])]);
-  const res = await applyLedgerSnapshot(h.deps, {
+  await applyLedgerSnapshot(h.deps, {
     nfCount: 500,
     hasNullifier: (nf) => nf === NF_A,
     outputsSince: (since, wanted) => new Set(wanted.filter((w) => w === OUT_1 && since === 40)),
   });
-  assert.equal(res.announcements.length, 1);
-  assert.match(res.announcements[0], /pay aa/);
+  assert.match(newsOf(h)[0], /^pay aa went through/);
+  assert.equal(newsOf(h).length, 1);
   const [left] = loadInDoubtSpends(storage, SCOPE);
   assert.equal(left.nfHex, NF_B);
   assert.equal(left.sinceNfCount, 500, "the unspent note's tail read now starts at the ledger's counter");
@@ -949,6 +1024,7 @@ test("Records made beyond what the pool now shows are found, and are discarded o
 
   await discardInDoubtSpends(h.deps, stuck.map((e) => e.nfHex));
   assert.deepEqual(loadInDoubtSpends(h.storage, SCOPE), [judgeable]);
+  assert.deepEqual(newsOf(h), [], "the user asked for it, so there is nothing to tell");
 });
 
 // ----------------------------------------------------------------------------- One guard over vault payments and Card taps
@@ -1014,17 +1090,14 @@ test("A Card account the node does not show is unknown, not closed, and its reco
 
   const h = harness(); // no card listed: a node that lags behind returns no account
   saveInDoubtTaps(h.storage, SCOPE, [tap(4)]);
-  const res = await reconcileInDoubtTaps(h.deps);
-  assert.deepEqual(res.announcements, []);
-  assert.equal(res.remaining, 1);
+  await reconcileInDoubtTaps(h.deps);
+  assert.deepEqual([newsOf(h).length, openOf(h).length], [0, 1]);
   await assert.rejects(guardNewTap(h.deps, { cardPda: CARD, recipientIds: ["x"] }), (e) => e.reason === "may_still_land");
 
   h.chain.asOfSlot = 601n;
-  const late = await reconcileInDoubtTaps(h.deps);
-  assert.equal(late.remaining, 0);
-  assert.match(late.announcements[0], /could not read this Card's counter/);
-  assert.match(late.announcements[0], /cannot tell whether the payment landed/);
-  assert.equal(/Nothing was paid|did not land/.test(late.announcements[0]), false);
+  await reconcileInDoubtTaps(h.deps);
+  assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 0);
+  assert.match(newsOf(h)[0], /^It is not known whether your Card payment #5 went through: it can no longer land, but the wallet could not read this Card/);
 });
 
 test("One unresolved tap per card: a skipped or closed-over tap is reported, never called landed", async () => {
@@ -1039,24 +1112,26 @@ test("One unresolved tap per card: a skipped or closed-over tap is reported, nev
   assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 2);
 
   h.cards.set(CARD, { state: "open", nextTap: 9, asOfSlot: 500n });
-  await assert.rejects(guardNewTap(h.deps, again), (e) => {
-    assert.equal(e.reason, "resolved_earlier");
-    assert.match(e.message, /cannot tell whether it landed/);
-    assert.equal(/did land/.test(e.message), false);
-    return true;
-  });
-  assert.deepEqual(loadInDoubtTaps(h.storage, SCOPE), [other], "reported once, then forgotten");
+  await assert.rejects(guardNewTap(h.deps, again), (e) => e.reason === "unread_news");
+  assert.match(newsOf(h)[0], /^It is not known whether your Card payment #5 went through: a later payment from this Card came first/);
+  assert.deepEqual(loadInDoubtTaps(h.storage, SCOPE), [other]);
+  await readNews(h);
 
   saveInDoubtTaps(h.storage, SCOPE, [tap(4)]);
   h.cards.set(CARD, { state: "closed", asOfSlot: 500n });
-  await assert.rejects(guardNewTap(h.deps, again), /Card was closed/);
+  await assert.rejects(guardNewTap(h.deps, again), (e) => e.reason === "unread_news");
+  assert.match(newsOf(h)[0], /the Card was closed before Solana showed this payment/);
+  await readNews(h);
   saveInDoubtTaps(h.storage, SCOPE, [tap(4)]);
   h.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 500n });
-  await assert.rejects(guardNewTap(h.deps, again), /did land on Solana/);
+  await assert.rejects(guardNewTap(h.deps, again), (e) => e.reason === "unread_news");
+  assert.deepEqual(newsOf(h), ["Card payment #5 went through: Solana shows it. Do not send it again."]);
+  await readNews(h);
   saveInDoubtTaps(h.storage, SCOPE, [tap(4)]);
   h.cards.set(CARD, { state: "open", nextTap: 4, asOfSlot: 601n });
-  await assert.doesNotReject(guardNewTap(h.deps, again));
+  await assert.doesNotReject(guardNewTap(h.deps, again), "an expired tap paid nobody");
   assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 0);
+  assert.match(newsOf(h)[0], /^Card payment #5 did not go through and can no longer land\./);
 });
 
 const pay = (over = {}) => ({
@@ -1080,7 +1155,7 @@ function tapHarness(storage) {
 
 test("A card tap is settled from the card's counter, with the fee gate and the record before the hand-off", async () => {
   const h = tapHarness();
-  assert.equal((await relayAndSettleTap(h.deps, pay())).outcome, "unconfirmed", "a gateway's 'confirmed' alone settles nothing");
+  assert.equal((await relayAndSettleTap(h.deps, pay())).outcome, "open", "a gateway's 'confirmed' alone settles nothing");
   const [record] = loadInDoubtTaps(h.storage, SCOPE);
   assert.equal(record.standing, "accepted");
   assert.deepEqual(record.recipientIds, ["merchant"]);
@@ -1091,7 +1166,11 @@ test("A card tap is settled from the card's counter, with the fee gate and the r
   const direct = tapHarness();
   const sent = await relayAndSettleTap(direct.deps, pay({ viaGateway: false, send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); direct.cards.set(CARD, new Error("RPC down")); return { status: "confirmed", signatures: ["own"] }; } }));
   assert.deepEqual([sent.outcome, sent.confirmedBy, sent.reportedSignatures], ["landed", "own_transaction", ["own"]]);
+  assert.deepEqual([openOf(direct), newsOf(direct)], [[], []], "the user was told that it landed");
   await assert.rejects(relayAndSettleTap(direct.deps, pay({ viaGateway: false })), (e) => e.reason === "may_still_land");
+  direct.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 200n });
+  await reconcileInDoubtTaps(direct.deps);
+  assert.deepEqual([newsOf(direct), liveRecordIds(direct.storage, SCOPE).size], [[], 0], "and is not told again when the counter is read");
 
   const landed = tapHarness();
   const res = await relayAndSettleTap(landed.deps, pay({ send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); landed.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 101n }); throw new Error("HTTP 500"); } }));
@@ -1103,10 +1182,9 @@ test("A card tap is settled from the card's counter, with the fee gate and the r
   assert.deepEqual([await confirmed(false), await confirmed(true)], ["own_transaction", "card_counter"], "what a gateway confirms rests on the counter");
 
   const skipped = tapHarness();
-  await assert.rejects(
-    relayAndSettleTap(skipped.deps, pay({ send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); skipped.cards.set(CARD, { state: "open", nextTap: 8, asOfSlot: 101n }); return { status: "confirmed", signatures: [] }; } })),
-    (e) => e instanceof OutcomeUnknownError && /cannot tell whether it landed/.test(e.message),
-  );
+  const jumped = await relayAndSettleTap(skipped.deps, pay({ send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); skipped.cards.set(CARD, { state: "open", nextTap: 8, asOfSlot: 101n }); return { status: "confirmed", signatures: [] }; } }));
+  assert.equal(jumped.outcome, "not_paid");
+  assert.match(newsOf(skipped)[0], /^It is not known whether your Card payment of 1 SOL went through/);
 
   let signed = 0;
   const gated = tapHarness();
@@ -1125,11 +1203,8 @@ test("A card tap is settled from the card's counter, with the fee gate and the r
 
   const lagging = tapHarness();
   lagging.cards.delete(CARD);
-  await assert.rejects(
-    relayAndSettleTap(lagging.deps, pay({ send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); throw new Error("HTTP 500"); } })),
-    (e) => e instanceof OutcomeUnknownError && /outcome not known yet/.test(e.message),
-    "a node that does not show the Card yet decides nothing",
-  );
+  // A node that does not show the Card yet decides nothing.
+  await staysOpen(relayAndSettleTap(lagging.deps, pay({ send: async (handOff) => { await handOff.leaving({ leafIdx: 4, expirySlot: 600n }); throw new Error("HTTP 500"); } })));
   assert.equal(loadInDoubtTaps(lagging.storage, SCOPE).length, 1);
 });
 
@@ -1157,7 +1232,7 @@ test("A proof reaches the gateway only after its record is stored", async () => 
   const h = harness();
   const gw = gatewayDouble(h.storage, { status: "confirmed", signatures: [] });
   const res = await relayAndSettleSpend(h.deps, spend({ send: sendSpendThroughGateway(gw.gateway, async () => body) }));
-  assert.equal(res.outcome, "unconfirmed");
+  assert.equal(res.outcome, "open");
   assert.equal(gw.requests.length, 1);
   assert.equal(gw.requests[0].path, "/v1/relay/vault");
   assert.equal(gw.requests[0].spendRecords, 1, "the record was in storage when the request was made");
@@ -1223,7 +1298,7 @@ test("A Card tap reaches the gateway only after it is signed and its record is s
     return { leafIdx: 4, expirySlot: 600n, body: { operationId: "cardpay-1", instructionBase64: "AA==", accounts: [{ pubkey: CARD, isSigner: false, isWritable: true }], computeUnitLimit: 1 } };
   };
   const res = await relayAndSettleTap(h.deps, pay({ send: sendTapThroughGateway(gw.gateway, sign) }));
-  assert.equal(res.outcome, "unconfirmed");
+  assert.equal(res.outcome, "open");
   assert.deepEqual(order, ["signed with 0 record(s)"]);
   assert.equal(gw.requests.length, 1);
   assert.equal(gw.requests[0].path, "/v1/relay/card");
@@ -1233,50 +1308,55 @@ test("A Card tap reaches the gateway only after it is signed and its record is s
 
 // ----------------------------------------------------------------------------- Messages that follow the records
 
+/** Whether the message a guard showed still holds for what is stored now. */
+const isCurrent = (h, shown, read) => guardMessageIsCurrent(shown, liveRecordIds(h.storage, SCOPE), unreadNewsIds(h.storage, SCOPE), read);
+
 test("A guard message stops applying the moment the record it names is resolved or expired", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ label: "Payment to Alice", send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ label: "Payment to Alice", send: refused })));
   let shown;
   await guardNewSpend(h.deps, { nullifiersHex: [NF_A], intentKey: PAY_BOB, recipientIds: ["bob"] }).catch((e) => (shown = e));
   assert.equal(shown.reason, "different_payment");
   assert.deepEqual(shown.refersTo, [`spend:${NF_A}`]);
-  assert.equal(guardMessageIsCurrent(shown, liveRecordIds(h.storage, SCOPE)), true, "true while the earlier payment can still land");
+  assert.equal(isCurrent(h, shown), true, "true while the earlier payment can still land");
 
-  // The earlier payment lands; the background check announces it and the guard message no longer applies.
+  // The earlier payment lands; the background check stores that and the guard message no longer applies.
   h.chain.spent.add(NF_A);
   h.chain.outputs.add(OUT_1);
-  const res = await reconcileInDoubtSpends(h.deps, null);
-  assert.equal(res.announcements.length, 1);
-  assert.equal(guardMessageIsCurrent(shown, liveRecordIds(h.storage, SCOPE)), false, "it must not stay next to the announcement");
+  await reconcileInDoubtSpends(h.deps, null);
+  assert.equal(newsOf(h).length, 1);
+  assert.equal(isCurrent(h, shown), false, "it must not stay next to the news");
 
   const other = harness();
-  await assert.rejects(relayAndSettleSpend(other.deps, spend({ send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(other.deps, spend({ send: refused })));
   let blocked;
   await guardNewSpend(other.deps, toBobFromB).catch((e) => (blocked = e));
   assert.equal(blocked.reason, "may_still_land");
-  assert.equal(guardMessageIsCurrent(blocked, liveRecordIds(other.storage, SCOPE)), true);
+  assert.equal(isCurrent(other, blocked), true);
   other.chain.asOfSlot = 701n;
   await reconcileInDoubtSpends(other.deps, null);
-  assert.equal(guardMessageIsCurrent(blocked, liveRecordIds(other.storage, SCOPE)), false, "an expired record also retires its message");
+  assert.equal(isCurrent(other, blocked), false, "an expired record also retires its message");
 });
 
-test("An announcement stays, and a 'could not read Solana' message goes once a read succeeds", async () => {
+test("A message about unread news stays until that is read, and a 'could not read Solana' message goes once a read succeeds", async () => {
   const h = harness();
-  await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
   h.chain.unavailable = true;
   let unreadable;
   await guardNewSpend(h.deps, toBobFromB).catch((e) => (unreadable = e));
   assert.equal(unreadable.reason, "evidence_unavailable");
-  assert.equal(guardMessageIsCurrent(unreadable, liveRecordIds(h.storage, SCOPE), false), true);
-  assert.equal(guardMessageIsCurrent(unreadable, liveRecordIds(h.storage, SCOPE), true), false);
+  assert.equal(isCurrent(h, unreadable, false), true);
+  assert.equal(isCurrent(h, unreadable, true), false);
 
   h.chain.unavailable = false;
   h.chain.spent.add(NF_A);
   h.chain.outputs.add(OUT_1);
-  let announced;
-  await guardNewSpend(h.deps, toBobFromB).catch((e) => (announced = e));
-  assert.equal(announced.reason, "resolved_earlier");
-  assert.equal(guardMessageIsCurrent(announced, liveRecordIds(h.storage, SCOPE)), true, "the announcement itself is not retired by the records being gone");
+  let stopped;
+  await guardNewSpend(h.deps, toBobFromB).catch((e) => (stopped = e));
+  assert.equal(stopped.reason, "unread_news");
+  assert.equal(isCurrent(h, stopped), true, "the record is gone, the news is not");
+  await readNews(h);
+  assert.equal(isCurrent(h, stopped), false);
 });
 
 test("Recorded taps are brought up to date in the background, and their guard message retires with them", async () => {
@@ -1286,19 +1366,17 @@ test("Recorded taps are brought up to date in the background, and their guard me
   let blocked;
   await guardNewTap(h.deps, { cardPda: CARD, recipientIds: ["someone-new"] }).catch((e) => (blocked = e));
   assert.deepEqual(blocked.refersTo, [`tap:${CARD}:4`]);
-  assert.equal(guardMessageIsCurrent(blocked, liveRecordIds(h.storage, SCOPE)), true);
+  assert.equal(isCurrent(h, blocked), true);
 
   h.cards.set(CARD, new Error("rpc down"));
-  const unreadable = await reconcileInDoubtTaps(h.deps);
-  assert.deepEqual(unreadable, { announcements: [], remaining: 1, changed: false }, "a card that cannot be read leaves its record in place");
+  assert.deepEqual(await reconcileInDoubtTaps(h.deps), {});
+  assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 1, "a card that cannot be read leaves its record in place");
 
   h.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 510n });
-  const landed = await reconcileInDoubtTaps(h.deps);
-  assert.equal(landed.changed, true);
-  assert.equal(landed.remaining, 0);
-  assert.equal(landed.asOfSlot, 510n);
-  assert.match(landed.announcements[0], /did land on Solana/);
-  assert.equal(guardMessageIsCurrent(blocked, liveRecordIds(h.storage, SCOPE)), false);
+  assert.deepEqual(await reconcileInDoubtTaps(h.deps), { asOfSlot: 510n });
+  assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 0);
+  assert.match(newsOf(h)[0], /^Card payment #5 went through/);
+  assert.equal(isCurrent(h, blocked), false);
 });
 
 /** Timers under the test's control: `tick()` runs what is due after one check interval. */
@@ -1329,17 +1407,14 @@ test("The wallet keeps checking an unresolved Card tap and an unresolved vault p
 
   await c.tick();
   assert.equal(found.length, 1);
-  assert.deepEqual(found[0].announcements, [], "nothing has changed yet");
-  assert.equal(found[0].changed, false);
+  assert.deepEqual(newsOf(h), [], "nothing has changed yet");
   assert.deepEqual(found[0].slots, [100n, 300n]);
   assert.equal(c.pending.size, 1, "both are still unresolved, so another check is scheduled");
 
-  // The tap lands: the user learns it, whatever they last saw, and balances are refreshed.
+  // The tap lands: the user learns it, whatever they last saw.
   h.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 310n });
   await c.tick();
-  assert.equal(found[1].changed, true);
-  assert.equal(found[1].announcements.length, 1);
-  assert.match(found[1].announcements[0], /Card payment #5.* did land on Solana/);
+  assert.deepEqual(newsOf(h), ["Card payment #5 went through: Solana shows it. Do not send it again."]);
   assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 0);
   assert.equal(c.pending.size, 1, "the vault payment is still unresolved");
 
@@ -1360,12 +1435,12 @@ test("The wallet keeps checking an unresolved Card tap and an unresolved vault p
   assert.equal(found.length, 3, "nothing was reported for the failed check");
   assert.equal(c.pending.size, 1, "and the next check is scheduled");
 
-  // The vault payment lands after it was reported as failed: that is announced, and the watch ends.
+  // The vault payment lands after it was reported as failed: that is told, and the watch ends.
   h.chain.unavailable = false;
   h.chain.spent.add(NF_A);
   h.chain.outputs.add(OUT_1);
   await c.tick();
-  assert.match(found[3].announcements[0], /Payment to Alice\) did land on Solana/);
+  assert.match(newsOf(h)[1], /^Payment to Alice went through/);
   assert.equal(found[3].evidenceRead, true);
   assert.equal(found[3].needsFullLedger, false);
   assert.equal(c.pending.size, 0, "nothing is left to check");
@@ -1397,6 +1472,7 @@ test("A watch with nothing to check schedules nothing, and a stopped watch reads
   assert.equal(reports, 0);
   assert.equal(c.pending.size, 0);
   assert.equal(loadInDoubtTaps(h.storage, SCOPE).length, 0, "the check that was in flight still settled the record it read");
+  assert.match(newsOf(h)[0], /went through/, "and what it found is kept for the user, although nobody listened any more");
 });
 
 test("A note seen spent without its outputs is left for a full ledger to attribute, and is never called a foreign spend on that read", async () => {
@@ -1407,28 +1483,24 @@ test("A note seen spent without its outputs is left for a full ledger to attribu
   });
   const h = harness();
   h.deps.readEvidence = skewed(h);
-  let caught;
-  await relayAndSettleSpend(
+  await staysOpen(relayAndSettleSpend(
     h.deps,
     spend({ label: "Payment to Alice", send: async (handOff) => { await handOff.leaving(); h.chain.spent.add(NF_A); throw new Error("HTTP 500"); } }),
-  ).catch((e) => (caught = e));
-  assert.ok(caught instanceof OutcomeUnknownError);
-  assert.match(caught.message, /Solana shows these funds as spent, and the wallet is checking whether by this payment/);
-  assert.equal(/did not land|did land|not create/.test(caught.message), false);
+  ));
+  assert.deepEqual(newsOf(h), []);
   assert.ok(h.elapsed() <= 6_000, "the wait ends after a few reads instead of running its full window");
   assert.equal(loadInDoubtSpends(h.storage, SCOPE).length, 1, "the record stays until the note is attributed");
 
   // The background check keeps the record, asks for a full ledger sync, and keeps other payments waiting.
   const bg = await reconcileInDoubtSpends(h.deps, null);
-  assert.deepEqual(bg.announcements, []);
   assert.equal(bg.needsFullLedger, true);
-  assert.equal(bg.remaining, 1);
+  assert.deepEqual([newsOf(h).length, loadInDoubtSpends(h.storage, SCOPE).length], [0, 1]);
   await assert.rejects(guardNewSpend(h.deps, toBobFromB), (e) => e.reason === "evidence_unavailable");
 
   // The full ledger shows the payment's own output: it did land, after it had been reported as failed.
-  const settled = await applyLedgerSnapshot(h.deps, { nfCount: 9, hasNullifier: (nf) => nf === NF_A, outputsSince: () => new Set([OUT_1]) });
-  assert.match(settled.announcements[0], /Payment to Alice\) did land on Solana/);
-  assert.equal(settled.remaining, 0);
+  await applyLedgerSnapshot(h.deps, { nfCount: 9, hasNullifier: (nf) => nf === NF_A, outputsSince: () => new Set([OUT_1]) });
+  assert.match(newsOf(h)[0], /^Payment to Alice went through/);
+  assert.equal(liveRecordIds(h.storage, SCOPE).size, 0);
 });
 
 test("Every update of the records runs inside the record lock", async () => {
@@ -1461,14 +1533,14 @@ test("Every update of the records runs inside the record lock", async () => {
 
   // A vault payment through every stage: hand-off, settling step, standing, expiry by the background check.
   h.chain.blockHeight = 4_990n;
-  await assert.rejects(
+  await staysOpen(
     relayAndSettleSpend(h.deps, spend({ viaGateway: false, signerBound: true, send: async (handOff) => { await handOff.leaving(); await handOff.settling({ lastValidBlockHeight: 5_000n }); throw new Error("dropped"); } })),
-    OutcomeUnknownError,
   );
   h.chain.blockHeight = 5_001n;
   await reconcileInDoubtSpends(h.deps, null);
   // A landed gateway payment, a full-ledger pass, an explicit discard, and a Card tap from hand-off to landing.
   await relayAndSettleSpend(h.deps, spend({ send: async (handOff) => { await handOff.leaving(); h.chain.spent.add(NF_A); h.chain.outputs.add(OUT_1); return { status: "confirmed", signatures: [] }; } }));
+  await readNews(h);
   await relayAndSettleSpend(h.deps, spend({ ...toBobFromB, outputCommitmentsHex: [OUT_2] }));
   await applyLedgerSnapshot(h.deps, { nfCount: 500, hasNullifier: () => false, outputsSince: () => new Set() });
   await discardInDoubtSpends(h.deps, [NF_B]);
@@ -1493,14 +1565,15 @@ test("Every update of the records runs inside the record lock", async () => {
   assert.equal(relayed, 0);
 });
 
-test("A background check or a ledger sync says nothing about a payment this page is still settling", async () => {
+test("A background check or a ledger sync leaves a payment alone that this page is still settling", async () => {
   // A relay can take longer than one check interval, so the check often sees the payment land first.
   const h = harness();
   const c = watchClock();
-  const found = [];
+  const left = [];
   const landed = async (handOff) => {
     await handOff.leaving();
-    const stop = watchUnresolvedPayments(h.deps, (f) => found.push(f), c.timers);
+    assert.deepEqual(openOf(h), [], "the page shows its own progress");
+    const stop = watchUnresolvedPayments(h.deps, () => left.push(loadInDoubtSpends(h.storage, SCOPE).length), c.timers);
     h.chain.spent.add(NF_A);
     h.chain.outputs.add(OUT_1);
     await c.tick();
@@ -1508,25 +1581,24 @@ test("A background check or a ledger sync says nothing about a payment this page
     return { status: "confirmed", signatures: ["sig"] };
   };
   assert.equal((await relayAndSettleSpend(h.deps, spend({ send: landed }))).outcome, "landed");
-  assert.deepEqual(found.map((f) => [f.announcements, f.changed]), [[[], false]], "the record is left to the payment");
+  assert.deepEqual(left, [1], "the record is left to the payment");
 
   const synced = harness();
-  let snapshot;
   const viaSync = async (handOff) => {
     await handOff.leaving();
     synced.chain.spent.add(NF_A);
     synced.chain.outputs.add(OUT_1);
-    snapshot = await applyLedgerSnapshot(synced.deps, { nfCount: 9, hasNullifier: () => true, outputsSince: () => new Set([OUT_1]) });
+    await applyLedgerSnapshot(synced.deps, { nfCount: 9, hasNullifier: () => true, outputsSince: () => new Set([OUT_1]) });
+    assert.equal(loadInDoubtSpends(synced.storage, SCOPE).length, 1);
     return { status: "confirmed", signatures: [] };
   };
   assert.equal((await relayAndSettleSpend(synced.deps, spend({ send: viaSync }))).outcome, "landed");
-  assert.deepEqual(snapshot.announcements, []);
 
   const card = harness();
-  const cardFound = [];
+  const cardLeft = [];
   const tapLands = async (handOff) => {
     await handOff.leaving({ leafIdx: 4, expirySlot: 600n });
-    const stop = watchUnresolvedPayments(card.deps, (f) => cardFound.push(f), c.timers);
+    const stop = watchUnresolvedPayments(card.deps, () => cardLeft.push(loadInDoubtTaps(card.storage, SCOPE).length), c.timers);
     card.cards.set(CARD, { state: "open", nextTap: 5, asOfSlot: 300n });
     await c.tick();
     stop();
@@ -1536,16 +1608,15 @@ test("A background check or a ledger sync says nothing about a payment this page
     assertFeeAllowed: () => {}, cardPda: CARD, recipientIds: ["merchant"], label: "Card payment", viaGateway: true, send: tapLands, describeFailure: String,
   });
   assert.equal(tapped.outcome, "landed");
-  assert.deepEqual(cardFound.map((f) => f.announcements), [[]]);
+  assert.deepEqual(cardLeft, [1]);
 
-  // Once the call has ended with "outcome not known", news about that payment is announced again.
+  // Once the call has ended without an answer, the check settles that payment.
   const later = harness();
-  await assert.rejects(relayAndSettleSpend(later.deps, spend({ label: "Payment to Alice", send: refused })), OutcomeUnknownError);
+  await staysOpen(relayAndSettleSpend(later.deps, spend({ label: "Payment to Alice", send: refused })));
   later.chain.spent.add(NF_A);
   later.chain.outputs.add(OUT_1);
-  const news = await reconcileInDoubtSpends(later.deps, null, { background: true });
-  assert.match(news.announcements[0], /Payment to Alice\) did land on Solana/);
-  assert.doesNotMatch(news.announcements[0], /new payment/, "no new payment was being made");
+  await reconcileInDoubtSpends(later.deps, null, { background: true });
+  assert.match(newsOf(later)[0], /^Payment to Alice went through/);
 });
 
 test("A payment that ends without an answer is still reported, whatever was learned while it was being settled", async () => {
@@ -1564,36 +1635,23 @@ test("A payment that ends without an answer is still reported, whatever was lear
 
   for (const answer of ["error", "confirmed"]) {
     const h = harness();
-    await assert.rejects(relayAndSettleSpend(h.deps, spend({ send: refused })), OutcomeUnknownError);
+    await staysOpen(relayAndSettleSpend(h.deps, spend({ send: refused })));
     let during;
     const retry = relayAndSettleSpend(h.deps, spend({
       outputCommitmentsHex: [OUT_2],
       send: async (handOff) => {
         await handOff.leaving();
-        during = await spentByAnotherDevice(h);
+        await spentByAnotherDevice(h);
+        during = [newsOf(h).length, loadInDoubtSpends(h.storage, SCOPE).length];
         if (answer === "error") throw new Error("HTTP 409");
         return { status: "confirmed", signatures: ["sig"] };
       },
     }));
-    if (answer === "error") await assert.rejects(retry, OutcomeUnknownError);
-    else assert.equal((await retry).outcome, "unconfirmed");
-    assert.deepEqual([during.announcements, during.remaining], [[], 1], "the sync leaves the record to the payment");
-    const after = await sync(h);
-    assert.equal(after.announcements.length, 1, `after "${answer}" the user is told what became of the payment`);
-    assert.match(after.announcements[0], /did not land/);
-    assert.equal(after.remaining, 0);
+    await staysOpen(retry);
+    assert.deepEqual(during, [0, 1], "the sync leaves the record to the payment");
+    await sync(h);
+    assert.equal(newsOf(h).length, 1, `after "${answer}" the user is told what became of the payment`);
+    assert.match(newsOf(h)[0], /did not go through\. Its funds were spent by a transaction this browser did not make/);
+    assert.equal(liveRecordIds(h.storage, SCOPE).size, 0);
   }
-
-  // Another tab may settle and remove the record; it told its own user, so this page still reports it.
-  const tab = harness();
-  const unanswered = relayAndSettleSpend(tab.deps, spend({
-    send: async (handOff) => {
-      await handOff.leaving();
-      await spentByAnotherDevice(tab);
-      await discardInDoubtSpends(tab.deps, [NF_A]);
-      return { status: "confirmed", signatures: [] };
-    },
-  }));
-  assert.equal((await unanswered).outcome, "unconfirmed");
-  assert.match((await sync(tab)).announcements[0], /did not land/);
 });

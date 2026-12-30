@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ASSET_KIND, CARD_ACCOUNT_SIZE, CARD_TOMBSTONE_SIZE, PqSpendingCard, ixCardSweepClosed } from "@audren-xyz/sdk";
-import { loadLib } from "./helpers/load-lib.mjs";
+import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
 const { exportKnownCards, loadKnownCards, rememberCards, restoreKnownCards, solOnClosedCards } = await loadLib("closed-cards");
 const { deriveCardMeta } = await loadLib("card-keys");
@@ -69,10 +68,19 @@ test("Only SOL above what Solana keeps for a closed Card of this program is offe
 });
 
 test("The wallet writes a Card down before it opens it and at every listing, and puts the list into the backup", () => {
-  const wallet = readFileSync(new URL("../components/DemoExperience.tsx", import.meta.url), "utf8");
+  const wallet = readSource("components/DemoExperience.tsx");
   const record = wallet.slice(wallet.indexOf("async function recordNewCard("), wallet.indexOf("async function handleInitSpendingCard("));
   assert.match(record, /rememberCards\(walletStore\(\), \{ cluster, programId: AUDREN\.programId \}, \[\{ \.\.\.card, address \}\]\)/);
   assert.match(wallet, /rememberCards\(walletStore\(\), \{ cluster: reqCluster, programId: AUDREN\.programId \}, cardRes\.active\)/);
   assert.match(wallet, /knownCardsByCluster: \{\s*"mainnet-beta": exportKnownCards\(/);
-  assert.match(wallet, /restoreKnownCards\(storage, \{ cluster: c, programId: AUDREN\.programId \}, keptCards\?\.\[c\]\)/);
+  assert.match(wallet, /restoreKnownCards\(records, \{ cluster: c, programId: AUDREN\.programId \}, keptCards\?\.\[c\]\)/);
+});
+
+test("A search that failed leaves the Cards already listed where they are, and says that it failed", () => {
+  const source = readSource("components/DemoExperience.tsx");
+  const from = source.indexOf("void discoverSpendingCards(");
+  const search = source.slice(from, source.indexOf("} else {", from));
+  const steps = ["if (!cardRes.searched) return setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);", "setDiscoveredActiveCards(cardRes.active);", "setClosedCards("].map((step) => search.indexOf(step));
+  assert.ok(steps.every((at, i) => at > 0 && (i === 0 || at > steps[i - 1])), `steps out of order: ${steps}`);
+  assert.doesNotMatch(search, /setDiscoveredActiveCards\(\[\]\)/);
 });

@@ -98,6 +98,7 @@ const {
   readCardTapFloor,
   readWalletRestoreGeneration,
   removePendingDefiTicket,
+  removePendingDefiTicketLocked,
   reserveCardTapFloor,
   reserveNextBearerLinkIndexLocked,
   resolveMergeFeeQuote,
@@ -2034,7 +2035,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, durable Claim
     });
   }
   assert.equal(loadBearerLinks(storage).length, 25);
-  assert.throws(() => persistBearerLinksStrict(brokenStorage, []), /durably save Claim Link/i);
+  assert.throws(() => persistBearerLinksStrict(brokenStorage, loadBearerLinks(storage)), /could not save the claim link: site storage is full or blocked/);
   const merged = mergeRestoredBearerLinks(storage, [
     {
       link: "https://audren.xyz/demo/?cluster=devnet#claim=audb1restored",
@@ -2077,7 +2078,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, durable Claim
     srcSymbol: "USDC",
     dstSymbol: "WSOL",
   });
-  assert.throws(() => upsertPendingDefiTicket(failingStorage, mkTkt("mainnet-beta", "TktFail")), /durably save DeFi/i);
+  assert.throws(() => upsertPendingDefiTicket(failingStorage, mkTkt("mainnet-beta", "TktFail")), /could not save the record that returns the funds of a failed swap/);
   const partialRestore = mergeRestoredBearerLinks(failingStorage, [
     { link: "audb1test", amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta", createdAtMs: 1 },
   ]);
@@ -2088,7 +2089,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, durable Claim
   upsertPendingDefiTicket(storage, mkTkt("mainnet-beta", "TktB"));
   upsertPendingDefiTicket(storage, mkTkt("devnet", "TktC"));
   assert.equal(loadPendingDefiTickets(storage).length, 3);
-  removePendingDefiTicket(storage, "mainnet-beta", "TktA");
+  removePendingDefiTicket(storage, { cluster: "mainnet-beta", ticketAddress: "TktA" });
   const rem = loadPendingDefiTickets(storage);
   assert.equal(rem.length, 2);
   assert.deepEqual(rem.map((r) => r.ticketAddress).sort(), ["TktB", "TktC"]);
@@ -2179,7 +2180,7 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, durable Claim
   upsertPendingDefiTicket(storage, openTkt);
   assert.throws(
     () => upsertPendingDefiTicket(storage, { ...mkTkt("mainnet-beta", "TktRace"), dstMint: USDC_MINT, status: "prepared" }),
-    /already active/i,
+    /already open/,
   );
   // Updating an already-open ticket to open with same mints still succeeds cleanly
   upsertPendingDefiTicket(storage, { ...openTkt, status: "open" });
@@ -2563,23 +2564,32 @@ test("A Card pays only in the browser that opened it, until its seed is restored
   assert.ok(withNewAta.combinedWireBytes > 1_232, `SPL with a new token account: ${withNewAta.combinedWireBytes} > 1232`);
 });
 
-test("A failed swap discards only its own preparation, preserving a newer or confirmed ticket", async () => {
+test("The record of a swap is replaced only while its escrow is not open, and only its own attempt can remove it", async () => {
   const { memoryStorage } = await import("./helpers/load-lib.mjs");
   const storage = memoryStorage();
   const ticket = {
-    cluster: "devnet", ticketAddress: "ticket-A", status: "prepared",
+    cluster: "devnet", ticketAddress: "ticket-A", status: "prepared", nf1Hex: "11".repeat(32), defiNonceHex: "aa".repeat(12),
     srcMint: "source", dstMint: "destination", expirySlot: "600", createdAtMs: 1,
   };
-  const discard = () => removePendingDefiTicket(storage, "devnet", "ticket-A", ticket);
+  const later = { ...ticket, defiNonceHex: "bb".repeat(12), createdAtMs: 2 };
+  // The first attempt can no longer land (the guard let the second one pass), so its record does not stand in the way.
   upsertPendingDefiTicket(storage, ticket);
-  assert.deepEqual(discard(), []);
-  const later = { ...ticket, createdAtMs: 2 };
-  upsertPendingDefiTicket(storage, later);
-  assert.deepEqual(discard(), [later]);
-  const live = { ...ticket, status: "open" };
+  assert.deepEqual(upsertPendingDefiTicket(storage, later), [later]);
+  assert.deepEqual(removePendingDefiTicket(storage, ticket), [later], "the end of the first attempt leaves the second alone");
+  const live = { ...later, status: "open" };
   upsertPendingDefiTicket(storage, live);
-  assert.deepEqual(discard(), [live]);
+  assert.throws(() => upsertPendingDefiTicket(storage, ticket), /already open\. Its notice at the top of the wallet lets you cancel it/);
   assert.deepEqual(loadPendingDefiTickets(storage), [live]);
+  assert.deepEqual(removePendingDefiTicket(storage, later), []);
+
+  // Two tabs can find the same end. Only the one that removes the record tells it.
+  upsertPendingDefiTicket(storage, live);
+  let told = 0;
+  await Promise.all([1, 2].map(() => removePendingDefiTicketLocked(storage, live, async () => void told++)));
+  assert.equal(told, 1);
+  upsertPendingDefiTicket(storage, live);
+  await assert.rejects(removePendingDefiTicketLocked(storage, live, async () => { throw new Error("full"); }));
+  assert.deepEqual(loadPendingDefiTickets(storage), [live], "what could not be told stays");
 });
 
 test("A merge quotes only two notes and one output, separately from the unfinished payment", async () => {

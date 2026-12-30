@@ -14,7 +14,6 @@ import {
   type WasmSpendResult,
 } from "@audren-xyz/sdk";
 import type { DiscoveredAsset } from "@/lib/asset-discovery";
-import { keepOutgoingRecords, type OutgoingRecordOrigin } from "@/lib/outgoing-records";
 import { AUDREN } from "@/lib/protocol";
 import type { SignMessage } from "@/lib/receiving-keys";
 
@@ -61,63 +60,6 @@ export function buildAuditorVerifyUrl(txViewKey: string, cluster: ClusterId): st
   const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
   const clusterParam = cluster === "devnet" ? "&cluster=devnet" : "";
   return `${origin}/demo/?mode=permissions&view=verify${clusterParam}#verify=${txViewKey}`;
-}
-
-export interface SavedOutgoingReceiptRecord extends OutgoingRecordOrigin {
-  walletOwnerPkHex: string;
-  cluster: ClusterId;
-  symbol: string;
-  decimals: number;
-  direction: "sent" | "deposit";
-}
-
-const OUTGOING_RECEIPTS_KEY_PREFIX = "audren_outgoing_receipts:";
-
-export function loadOutgoingReceipts(storage: Storage | null, cluster: ClusterId, walletOwnerPkHex?: string): SavedOutgoingReceiptRecord[] {
-  if (!storage) return [];
-  try {
-    const raw = storage.getItem(`${OUTGOING_RECEIPTS_KEY_PREFIX}${cluster}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (r: unknown): r is SavedOutgoingReceiptRecord =>
-        Boolean(
-          r &&
-            typeof r === "object" &&
-            typeof (r as SavedOutgoingReceiptRecord).id === "string" &&
-            typeof (r as SavedOutgoingReceiptRecord).walletOwnerPkHex === "string" &&
-            (r as SavedOutgoingReceiptRecord).receipt &&
-            typeof (r as SavedOutgoingReceiptRecord).receipt.commitmentHex === "string" &&
-            (!walletOwnerPkHex || (r as SavedOutgoingReceiptRecord).walletOwnerPkHex === walletOwnerPkHex),
-        ),
-    );
-  } catch {
-    return [];
-  }
-}
-
-/** Stores the records of sent payments, as many as `keepOutgoingRecords` keeps. */
-export function saveOutgoingReceipts(
-  storage: Storage | null,
-  cluster: ClusterId,
-  records: SavedOutgoingReceiptRecord[],
-): { persisted: boolean; saved: SavedOutgoingReceiptRecord[]; leftOut: number; error?: string } {
-  const { kept: merged, leftOut } = keepOutgoingRecords(records);
-  if (!storage) {
-    return { persisted: false, saved: merged, leftOut, error: "Browser storage is unavailable." };
-  }
-  try {
-    storage.setItem(`${OUTGOING_RECEIPTS_KEY_PREFIX}${cluster}`, JSON.stringify(merged));
-    return { persisted: true, saved: merged, leftOut };
-  } catch (err) {
-    return {
-      persisted: false,
-      saved: merged,
-      leftOut,
-      error: err instanceof Error ? err.message : "Browser storage quota exceeded.",
-    };
-  }
 }
 
 export function parseSeedHex(hex: string): Uint8Array {

@@ -62,9 +62,9 @@ import {
   sortAssetsForDisplay,
   yieldToPaint,
   type ClusterId,
-  type SavedOutgoingReceiptRecord,
   type VaultReadStatus,
 } from "./demo-types";
+import type { SavedOutgoingReceiptRecord } from "@/lib/outgoing-records";
 import { AuditorVerifierPanel, ShareTxAuditPanel, useShareDraft } from "./DemoDisclosureViews";
 
 export type PermissionsSubView = "share" | "verify" | "balance";
@@ -120,7 +120,7 @@ export function DemoPermissionsView(props: {
   auditorAutoVerifyNonce: number;
   onInspectInVerifier: (payload: string) => void;
   onAddCustomMint: (mint: string, onReady: (key: string) => void) => Promise<boolean>;
-  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string; leftOut: number };
+  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; leftOut: number };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
 }) {

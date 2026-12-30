@@ -54,7 +54,7 @@ test("A Card load names the amount that arrived as its own transaction records i
   assert.match(cardLoadMessage({ sent: 100n, isToken2022: true, arrived: 90n }, format).detail, /took 10 T/);
   assert.deepEqual(amounts(cardLoadMessage({ sent: 100n, isToken2022: false, arrived: null }, format).title), ["100 T"], "SOL and SPL arrive in full");
 
-  assert.match(handler("handleFundCardPrivately"), /readArrivedAmount\(rpc, \{ signatures: sigs, owner: ctx\.cPda, mint: activeCardAsset\.mint, sent: amt \}\)/);
+  assert.match(handler("handleFundCardPrivately"), /readArrivedAmount\(rpc, \{ signatures: paid\.sigs, owner: ctx\.cPda, mint: activeCardAsset\.mint, sent: amt \}\)/);
   assert.match(handler("handleFundCardPrivately"), /cardLoadMessage\(\{ sent: amt, isToken2022, arrived \}/);
   assert.doesNotMatch(wallet, /Loaded est\./);
 });

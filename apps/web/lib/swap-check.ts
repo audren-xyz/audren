@@ -1,4 +1,5 @@
-import { SYSTEM_PROGRAM_ID, computeToken2022TransferFee, deriveDefiEphemeral, digestEqual, type AudrenWallet, type RecoveredNote } from "@audren-xyz/sdk";
+import { SYSTEM_PROGRAM_ID, computeToken2022TransferFee, deriveDefiEphemeral, digestEqual, formatTokenAmount, type AudrenWallet, type RecoveredNote } from "@audren-xyz/sdk";
+import type { PendingDefiTicketRecord } from "./withdrawal-plan";
 
 /** Prices move: after this long a swap quote is fetched again before the user commits to it. */
 export const SWAP_QUOTE_TTL_MS = 60_000;
@@ -88,6 +89,12 @@ export function routeCredit(
   return netOfFee(route.quote.minOut, fee) < agreedMinimum ? null : netOfFee(route.testedOutAmount, fee);
 }
 
+/** How a swap ended, and how much came into the Vault with it. */
+export interface SwapResult {
+  outcome: "completed" | "returned";
+  amount: bigint;
+}
+
 /**
  * What a swap left in the Vault: its output, its returned input, or null while the wallet has found neither. A completed
  * swap can return unused input as well. The program writes one of these two notes in the moment it closes the escrow.
@@ -95,22 +102,49 @@ export function routeCredit(
 export function swapResult(
   wallet: Pick<AudrenWallet, "spendSk" | "defiViewKey">,
   defiNonce: Uint8Array,
-  notes: readonly Pick<RecoveredNote, "rho">[],
-): "completed" | "returned" | null {
+  notes: readonly Pick<RecoveredNote, "rho" | "amount">[],
+): SwapResult | null {
   const { dstRho, refundRho } = deriveDefiEphemeral(wallet.spendSk, wallet.defiViewKey, defiNonce);
-  if (notes.some((n) => digestEqual(n.rho, dstRho))) return "completed";
-  return notes.some((n) => digestEqual(n.rho, refundRho)) ? "returned" : null;
+  const output = notes.find((n) => digestEqual(n.rho, dstRho));
+  if (output) return { outcome: "completed", amount: output.amount };
+  const refund = notes.find((n) => digestEqual(n.rho, refundRho));
+  return refund ? { outcome: "returned", amount: refund.amount } : null;
 }
 
-/** Reads the notes until they show how a swap ended. Null when they do not within about half a minute. */
+/**
+ * Reads the notes until they show how a swap ended, for about half a minute. "open": the last read showed no result.
+ * "unread": Solana could not be read, which says nothing about the swap.
+ */
 export async function awaitSwapResult(
-  read: () => Promise<ReturnType<typeof swapResult>>,
+  read: () => Promise<SwapResult | null>,
   { tries = 10, waitMs = 3_000 } = {},
-): Promise<ReturnType<typeof swapResult>> {
+): Promise<SwapResult | "open" | "unread"> {
   for (let left = tries; ; left--) {
-    // An RPC that fails or lags behind says nothing about the swap.
-    const result = await read().catch(() => null);
-    if (result !== null || left <= 1) return result;
+    const result = await read().catch(() => "unread" as const);
+    if (result !== null && result !== "unread") return result;
+    if (left <= 1) return result ?? "open";
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 }
+
+/** The notice about a swap that has not ended. `unsettled`: it is not known yet whether the payment that opens its escrow landed. */
+export function swapNoticeText(swap: Pick<PendingDefiTicketRecord, "status" | "failure">, unsettled: boolean): string {
+  const failure = swap.failure ? ` What stopped it: ${swap.failure}` : "";
+  if (swap.status === "open") {
+    return `holds the funds of this swap. Cancel it to get them back into your Vault now. If you leave it open, an Audren gateway returns the funds after the swap expires.${failure}`;
+  }
+  if (unsettled) return "is not on Solana yet. The wallet keeps checking. If the swap never opens, its funds have not moved.";
+  return `took the funds of this swap, but Solana does not show it open right now. The wallet keeps checking how it ended. Do not swap again until then.${failure}`;
+}
+
+/** What to tell the owner of a swap whose escrow is closed. `result` is what the Vault shows, `decimals` those of the token paid in. */
+export function closedSwapText(swap: { srcSymbol: string; dstSymbol: string }, result: SwapResult | null, decimals: number | undefined): string {
+  const name = `Your ${swap.srcSymbol} → ${swap.dstSymbol} swap`;
+  if (result?.outcome === "completed") return `${name} completed. The ${swap.dstSymbol} is in your Vault.`;
+  if (result) return `${name} did not go through. ${returnedText(swap.srcSymbol, result.amount, decimals)}`;
+  return `${name} is closed. Your balance shows the ${swap.dstSymbol} if it completed, or your ${swap.srcSymbol} if not.`;
+}
+
+/** What came back. A token that takes a fee on every transfer took it on the way into the swap and back, so that is less than was paid in. */
+export const returnedText = (symbol: string, amount: bigint, decimals: number | undefined): string =>
+  decimals === undefined ? `Your ${symbol} is back in your Vault.` : `${formatTokenAmount(amount, decimals)} ${symbol} came back to your Vault.`;

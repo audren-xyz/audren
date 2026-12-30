@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CARD_ACCOUNT_SIZE, CARD_TOMBSTONE_SIZE, MAGIC, parseCardState } from "@audren-xyz/sdk";
+import { CARD_ACCOUNT_SIZE, CARD_TOMBSTONE_SIZE, MAGIC, base58Decode } from "@audren-xyz/sdk";
 import { loadLib } from "./helpers/load-lib.mjs";
 
-const { cardForLoad, CARD_LOAD_PREPARATION_SLOTS } = await loadLib("card-safety");
+const { cardForLoad, readOpenCard, tokenCardBalance, CARD_LOAD_PREPARATION_SLOTS } = await loadLib("card-safety");
 const { firstSolPaymentRefusal } = await loadLib("withdrawal-plan");
+const SYSTEM = "11111111111111111111111111111111";
 const PID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 
 /** A CardAccount as the program lays it out: inactivity_slots at 208, reclaim_after_slot at 216. */
@@ -34,12 +35,32 @@ test("SOL is never loaded onto a Card that is closed or that anyone may close be
 
   const tombstone = new Uint8Array(CARD_TOMBSTONE_SIZE);
   tombstone.set(new TextEncoder().encode(MAGIC.CARD_CLOSED));
-  for (const isNativeSol of [true, false]) {
-    for (const info of [null, { owner: PID, data: tombstone }, { ...card(), owner: "11111111111111111111111111111111" }]) {
-      assert.match(load(info, 0n, isNativeSol).refusal, /closed on Solana/);
-    }
-  }
+  for (const isNativeSol of [true, false]) assert.match(load({ owner: PID, data: tombstone }, 0n, isNativeSol).refusal, /closed on Solana.*Your Vault balance is unchanged/);
   assert.ok(CARD_LOAD_PREPARATION_SLOTS > 0n);
+});
+
+test("A Card is called closed only when Solana shows it closed, and its balance is a number only when that was read", () => {
+  // A closed Card leaves a small account behind for good, so no account, or a wrong one, is an RPC that did not answer.
+  for (const info of [null, { ...card(), owner: SYSTEM }, { owner: PID, data: new Uint8Array(3) }]) {
+    const { card: none, refusal } = readOpenCard(info, PID);
+    assert.equal(none, null);
+    assert.match(refusal, /could not be read from Solana\. The funds on it are safe\. Try again/);
+    assert.doesNotMatch(refusal, /closed/);
+  }
+
+  const [mint, address, tokenProgram] = [PID, "So11111111111111111111111111111111111111112", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"];
+  const tokens = (holder = address, of = mint) => {
+    const data = new Uint8Array(165);
+    data.set(base58Decode(of), 0);
+    data.set(base58Decode(holder), 32);
+    new DataView(data.buffer).setBigUint64(64, 700n, true);
+    return { owner: tokenProgram, data };
+  };
+  const balance = (account) => tokenCardBalance(account, { address, mint, tokenProgram });
+  assert.equal(balance(tokens()), 700n);
+  for (const account of [null, tokens(mint), tokens(address, address), { ...tokens(), owner: PID }, { owner: tokenProgram, data: new Uint8Array(20) }]) {
+    assert.throws(() => balance(account), /could not be read from Solana, so it is not known\. The funds on it are safe/);
+  }
 });
 
 test("SOL is not paid out to an account of the Audren program, such as a closed Card", () => {

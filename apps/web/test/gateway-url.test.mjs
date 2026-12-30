@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AudrenGatewayClient, GatewayClientError, HttpBoundsError, SolanaRpcClient, SolanaRpcHttpError } from "@audren-xyz/sdk";
-import { loadLib } from "./helpers/load-lib.mjs";
+import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
-const { GatewayMismatchError, checkGatewayUrl, gatewayReported, explainOperationError, linkedGatewayPrompt, resolveActiveGateway } =
+const { GatewayMismatchError, checkGatewayUrl, gatewayReported, explainOperationError, hasFinalText, linkedGatewayPrompt, resolveActiveGateway } =
   await loadLib("gateway-url");
-const { OutcomeUnknownError } = await loadLib("settlement");
+const { InDoubtBlockError, PaymentNotCompletedError } = await loadLib("settlement");
 
 test("Gateway address rule: https anywhere, http only on this machine, no credentials", () => {
   const ok = checkGatewayUrl("  https://Gateway.Example.com/relay/  ");
@@ -53,8 +53,10 @@ test("A gateway's error text is never interpreted as a Solana program error", ()
   assert.equal(fromGateway, "The gateway answered with an error (HTTP 400). Gateway reported: Custom(7109) error 7109 0x1bc5");
   assert.equal(/already spent/.test(fromGateway), false);
 
-  const quoted = "Outcome not known. Gateway reported: error 7109 Custom(7109) (HTTP 500).";
-  assert.equal(explainOperationError(new OutcomeUnknownError(quoted)), quoted, "a message that quotes a gateway is shown as written");
+  const quoted = "Gateway reported: error 7109 Custom(7109) (HTTP 500).";
+  for (const error of [new PaymentNotCompletedError("Withdrawal of 5 USDC", quoted), new InDoubtBlockError(quoted, "may_still_land", [])]) {
+    assert.equal(explainOperationError(error), error.message, "a message that quotes a gateway is shown as written");
+  }
   assert.equal(explainOperationError(new GatewayMismatchError("Gateway reported: cluster 0x1bc5")), "Gateway reported: cluster 0x1bc5");
 
   const otherService = explainOperationError(new HttpBoundsError("timeout", "Jupiter did not answer within 15000 ms"));
@@ -180,4 +182,19 @@ test("An unsupported fee token points to another route without repeating operato
   assert.match(message, /SOL with Direct Self-Pay/);
   assert.doesNotMatch(message, /422|MINT_RATES_JSON/);
   assert.match(explainOperationError(new GatewayClientError(422, "OTHER", "other")), /HTTP 422/);
+});
+
+test("A payment that stopped before it left says so after the reason, and never after it was settled", () => {
+  const wallet = readSource("components/DemoExperience.tsx");
+  const report = wallet.slice(wallet.indexOf("function reportOperationError("), wallet.indexOf("async function readPlausibleSlot("));
+  assert.match(report, /action && !hasFinalText\(e\) && !spendSettled\.current \? `\$\{explainOperationError\(e\)\} \$\{relayActionUndone\(action\)\}`/);
+  assert.match(wallet, /if \(operationBusy && operationStartedAt\.current === null\) spendSettled\.current = false;/);
+  // Whatever fails once the answer about the payment is there is not about the payment.
+  for (const call of ["relayAndSettleTap(", "const settled = await relayAndSettleSpend("]) {
+    const from = wallet.indexOf(call, wallet.indexOf("async function submitVaultSpend("));
+    assert.match(wallet.slice(from, from + 6_500), /^[\s\S]*?\n      \}\);\n      spendSettled\.current = true;\n/, call);
+  }
+  for (const [name, final] of [["PaymentNotCompletedError", true], ["InDoubtBlockError", true], ["Error", false]]) {
+    assert.equal(hasFinalText(Object.assign(new Error("x"), { name })), final, name);
+  }
 });

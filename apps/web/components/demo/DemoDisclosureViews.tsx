@@ -67,7 +67,7 @@ import { contactSalts, loadContactSalts } from "@/lib/contact-channels";
 import { claimedText, disclosureParty, viewingKeyCautions, type DisclosureParty } from "@/lib/disclosure-check";
 import { explainOperationError } from "@/lib/gateway-url";
 import { networkStatement } from "@/lib/network-label";
-import { MAX_OUTGOING_RECEIPTS, outgoingFromScan, recipientCouldHaveMade, unfinishedScanNote } from "@/lib/outgoing-records";
+import { MAX_OUTGOING_RECEIPTS, outgoingFromScan, recipientCouldHaveMade, unfinishedScanNote, type SavedOutgoingReceiptRecord } from "@/lib/outgoing-records";
 import { RECEIPT_LINK_NOTE, payerReference } from "@/lib/receipt-scope";
 import { solscanAccountUrl, solscanTxUrl } from "@/lib/explorer";
 import { AUDREN } from "@/lib/protocol";
@@ -78,7 +78,6 @@ import {
   loadVerifiedProver,
   randomBytes,
   type ClusterId,
-  type SavedOutgoingReceiptRecord,
   type VaultReadStatus,
 } from "./demo-types";
 
@@ -158,7 +157,7 @@ export function ShareTxAuditPanel(props: {
   outgoingReceipts: readonly SavedOutgoingReceiptRecord[];
   contactBook: ContactChannelBook;
   discoveredAssets: readonly DiscoveredAsset[];
-  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string; leftOut: number };
+  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; leftOut: number };
   onInspectInVerifier: (payload: string) => void;
 }) {
   const {
@@ -418,7 +417,7 @@ export function ShareTxAuditPanel(props: {
       if (discovered.length > 0) {
         const persistRes = onSaveRecoveredOutgoing(discovered);
         const persistWarn = !persistRes.persisted
-          ? ` Warning: browser storage blocked saving (${persistRes.error ?? "storage unavailable"}) — export or copy keys now.`
+          ? " This browser could not save them: site storage is full or blocked. Export or copy the keys now."
           : "";
         const leftOutWarn = persistRes.leftOut > 0
           ? ` This browser keeps ${MAX_OUTGOING_RECEIPTS} payment records, so ${persistRes.leftOut === 1 ? "one older payment is" : `${persistRes.leftOut} older payments are`} not in the list.`

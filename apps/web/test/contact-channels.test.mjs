@@ -3,7 +3,7 @@ import test from "node:test";
 import { AudrenWallet, CH_DIR_INIT_TO_RESP, ContactChannelBook, ImtClient, MAX_CHANNEL_ROTATIONS, MEMO_FLAG, bytesToHex, deriveNativeSolAssetId, digestToBytes, encodeCompactAddress, encodeFullAddress, generateEd25519Signer, pubkeyBytes, sealSelfBackupRandom, sendFirstContact } from "@audren-xyz/sdk";
 import { loadLib, memoryStorage, readSource } from "./helpers/load-lib.mjs";
 
-const { addContactSalts, contactNotSavedNote, contactSalts, firstContactMails, loadContactSalts, usableChannel } = await loadLib("contact-channels");
+const { addContactSalts, contactSalts, firstContactMails, loadContactSalts, loadContacts, restoreContacts, addContact, usableChannel } = await loadLib("contact-channels");
 const [sender, recipient] = [1, 2].map((b) => AudrenWallet.fromSeed(new Uint8Array(32).fill(b)));
 const scope = { cluster: "devnet", programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt", epoch: 0 };
 const SOL = deriveNativeSolAssetId();
@@ -195,14 +195,21 @@ test("The fee preview counts what the payment will do, also for an address that 
   assert.match(src, /recipient, resolved: resolvedRecipient, book: contactBook/);
 });
 
-test("An unsaved contact is said to come back from the seed only when it does", () => {
-  const lost = contactNotSavedNote({ contactSaved: false, channelKept: false });
-  assert.match(lost, /your seed cannot restore it\. The payment is complete and your funds are safe\. After a reload the next payment to them is a first contact again/);
-  assert.equal(contactNotSavedNote({ contactSaved: true, channelKept: false }), lost, "the list of contacts does not bring the channel back");
-  assert.match(contactNotSavedNote({ contactSaved: false, channelKept: true }), /payment is complete, and the wallet finds the encrypted channel again/);
-  assert.equal(contactNotSavedNote({ contactSaved: true, channelKept: true }), "");
-  // The change note carries the salt; a payment without change leaves it to this browser, and the note says if that failed.
+test("A contact is added to the ones that are there, and a backup never sets one back", () => {
+  const store = memoryStorage();
+  const contactOf = (byte, over = {}) => ({ peerOwnerPkHex: byte.repeat(32), chKeyHex: "cc".repeat(32), rotEpoch: 0, createdAtMs: 1, lastUsedAtMs: 1, ...over });
+  assert.ok(addContact(store, "devnet", contactOf("aa", { label: "Alice" })));
+  assert.ok(addContact(store, "devnet", contactOf("bb")));
+  assert.ok(addContact(store, "devnet", contactOf("aa", { rotEpoch: 4, createdAtMs: 9 })));
+  const saved = () => loadContacts(store, "devnet").toJSON().map((c) => [c.peerOwnerPkHex.slice(0, 2), c.rotEpoch, c.label]).sort();
+  assert.deepEqual(saved(), [["aa", 4, "Alice"], ["bb", 0, undefined]], "the name the user gave stays");
+  assert.ok(restoreContacts(store, "devnet", [contactOf("aa", { rotEpoch: 1 }), contactOf("dd", { rotEpoch: 2 }), { peerOwnerPkHex: "x" }, null]));
+  assert.deepEqual(saved(), [["aa", 4, "Alice"], ["bb", 0, undefined], ["dd", 2, undefined]]);
+  assert.deepEqual(loadContacts(store, "mainnet-beta").toJSON(), []);
+});
+
+test("The salt of a first contact is kept by its change note, or stored with the payment", () => {
   const wallet = readSource("components/DemoExperience.tsx");
   assert.match(wallet, /sealSelfBackupRandom\(wallet\.selfBackupKey, wallet\.ownerPk, chgAmt, activeAsset\.assetId, contactSalt\)/);
-  assert.match(wallet, /!contactSalt \|\| hasChg \|\| addContactSalts\(getRecordStore\(\), \{ cluster, walletId \}, \[bytesToHex\(contactSalt\)\]\)/);
+  assert.match(wallet, /kind: "contact", contact, \.\.\.\(contactSalt && !hasChg \? \{ saltHex: bytesToHex\(contactSalt\) \} : \{\}\)/);
 });

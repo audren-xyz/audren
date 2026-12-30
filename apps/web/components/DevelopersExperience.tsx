@@ -415,7 +415,7 @@ export function DevelopersExperience() {
                   <tr>
                     <td className={s.tableLead}>Shareable Claim Links (<code>audb1…</code>)</td>
                     <td>
-                      <code>createSenderBearerClaimLink</code> · <code>sealBearerFundingMemo</code> ·{" "}
+                      <code>reserveSenderBearerClaimLink</code> · <code>sealBearerFundingMemo</code> ·{" "}
                       <code>inspectBearerClaimLink</code> · <code>scanSenderBearerLinks</code>
                     </td>
                     <td><code>0x04</code> / <code>0x14</code> (<code>55 B</code> memo)</td>

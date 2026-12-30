@@ -53,6 +53,11 @@ export interface SealedStorage extends Storage {
   /** True when the backing store holds something under `name`'s key, whether or not it opens. */
   hasEntry(name: string): boolean;
   /**
+   * What the backing store holds under `name`'s key, still sealed. `null` once the vault was sealed again under another
+   * key: nothing opens here then, and that is no damage.
+   */
+  rawEntry(name: string): string | null;
+  /**
    * False once the vault was sealed again under another key (a passphrase change or a reset, in this tab
    * or another): what this object writes from then on is read by nobody.
    */
@@ -112,6 +117,12 @@ function open(key: Uint8Array, aad: string, sealed: string): Uint8Array | null {
   );
 }
 
+/** The parts of a sealed entry, `v1.<name>.<value>`, or null for anything else. */
+function sealedParts(raw: string | null): string[] | null {
+  const parts = raw?.split(".") ?? [];
+  return parts.length === 3 && parts[0] === "v1" ? parts : null;
+}
+
 /**
  * Builds the sealed view over `backing`.
  *
@@ -139,8 +150,8 @@ export function createSealedStorage(backing: BackingStorage, storageKey32: Uint8
     if (nameCache.has(storedKey)) return nameCache.get(storedKey) ?? null;
     let name: string | null = null;
     const raw = backing.getItem(storedKey);
-    const parts = raw ? raw.split(".") : [];
-    if (parts.length === 3 && parts[0] === "v1") {
+    const parts = sealedParts(raw);
+    if (parts) {
       const opened = open(encKey, `name|${storedKey}`, parts[1]);
       const candidate = opened ? new TextDecoder().decode(opened) : null;
       // A name is only accepted at the stored key derived from it.
@@ -172,8 +183,8 @@ export function createSealedStorage(backing: BackingStorage, storageKey32: Uint8
       const storedKey = storedKeyFor(name);
       const raw = backing.getItem(storedKey);
       if (raw === null) return null;
-      const parts = raw.split(".");
-      if (parts.length !== 3 || parts[0] !== "v1") return null;
+      const parts = sealedParts(raw);
+      if (!parts) return null;
       const opened = open(encKey, `value|${storedKey}`, parts[2]);
       return opened ? new TextDecoder().decode(opened) : null;
     },
@@ -194,12 +205,14 @@ export function createSealedStorage(backing: BackingStorage, storageKey32: Uint8
     },
     storedKeyFor,
     hasEntry: (name: string): boolean => backing.getItem(storedKeyFor(name)) !== null,
+    rawEntry: (name: string): string | null => (api.isCurrent() ? backing.getItem(storedKeyFor(name)) : null),
     isCurrent: (): boolean => api.getItem(LOCK_POLICY_ENTRY) !== null,
     foreignEntries(): string[] {
       const out: string[] = [];
       for (let i = 0; i < backing.length; i++) {
         const k = backing.key(i);
-        if (k && k.startsWith(SEALED_ENTRY_PREFIX) && nameOf(k) === null) out.push(k);
+        // An entry that is not even in the sealed form is damaged, not foreign: it stays for `rawEntry`.
+        if (k && k.startsWith(SEALED_ENTRY_PREFIX) && nameOf(k) === null && sealedParts(backing.getItem(k))) out.push(k);
       }
       return out;
     },

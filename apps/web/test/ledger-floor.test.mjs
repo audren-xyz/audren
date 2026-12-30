@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MAGIC, MASP_POOL_SIZE, POOL_CFG_AUTH_VERSION_OFF, POOL_CFG_AUTH_VERSION_V1, POOL_CFG_CLUSTER_ID_OFF, POOL_CONFIG_SIZE, clusterId, maspPoolPda, poolConfigPda } from "@audren-xyz/sdk";
+import { MAGIC, MASP_POOL_SIZE, maspPoolPda, poolConfigPda } from "@audren-xyz/sdk";
+import { poolConfigData } from "./helpers/accounts.mjs";
 import { loadLib, memoryStorage } from "./helpers/load-lib.mjs";
 
 const { StaleLedgerError, loadLedgerFloor, raiseLedgerFloor, resetLedgerFloor, syncLedgerAboveFloor } = await loadLib("ledger-floor");
@@ -17,20 +18,11 @@ function poolAccount({ nextSeq, nfCount, epoch = 0 }) {
   return d;
 }
 
-function configAccount(epoch = 0) {
-  const d = new Uint8Array(POOL_CONFIG_SIZE);
-  d.set(new TextEncoder().encode(MAGIC.CFG), 0);
-  new DataView(d.buffer).setUint32(8, epoch, true);
-  d[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
-  d.set(clusterId("devnet"), POOL_CFG_CLUSTER_ID_OFF);
-  return d;
-}
-
 /** RPC double serving one pool state (and nothing else), the way a lagging node would. */
 function rpcServing(pool) {
   const accounts = new Map([
     [maspPoolPda(PID, 0).address, pool],
-    [poolConfigPda(PID, 0).address, configAccount()],
+    [poolConfigPda(PID, 0).address, poolConfigData("devnet")],
   ]);
   return {
     getAccountInfo: async (k) => (accounts.has(k) ? { owner: PID, lamports: 1n, executable: false, data: accounts.get(k) } : null),

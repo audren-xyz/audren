@@ -184,6 +184,7 @@ import {
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
+  PENDING_DEFI_TICKETS_KEY,
   SAVED_BEARER_LINKS_KEY,
   canReuseWithdrawalPreview,
   computeDirectSelfPayFundingLamports,
@@ -268,6 +269,7 @@ import {
   GatewayMismatchError,
   checkGatewayUrl,
   explainOperationError,
+  hasFinalText,
   gatewayReported,
   linkedGatewayPrompt,
   resolveActiveGateway,
@@ -276,16 +278,20 @@ import { NetworkRpcClient } from "@/lib/network-check";
 import { readDirectoryState, shortAddressWorks, signDirectoryEntry, type DirectoryState } from "@/lib/receiving-keys";
 import { runCardDemoTap, type CardDemoResult, type DemoCard } from "@/lib/card-demo";
 import { cardIdentityKey, cardName, deriveCardMeta, describesCard, shownCard, type CardIdentity, type DerivedCardMeta } from "@/lib/card-keys";
-import { CARD_LOAD_PREPARATION_SLOTS, cardForLoad } from "@/lib/card-safety";
+import { CARD_LOAD_PREPARATION_SLOTS, cardForLoad, readOpenCard, tokenCardBalance } from "@/lib/card-safety";
 import { exportKnownCards, loadKnownCards, rememberCards, restoreKnownCards, solOnClosedCards, type ClosedCardSol, type KnownCard } from "@/lib/closed-cards";
 import { cardLoadMessage, readArrivedAmount, shieldMessage, withdrawalMessage } from "@/lib/arrived-amount";
 import { accountSwitchRefusal, CARD_CHANGED, isReviewedCard, isReviewedNote, scopeOf, type ReviewedCard } from "@/lib/operation-scope";
 import { handOutRefusal, restoredSeedMessage, unsavedSeedRefusal } from "@/lib/seed-gate";
 import { PASSPHRASE_LIMIT_NOTE } from "@/lib/sealed-storage";
 import { networkStatement } from "@/lib/network-label";
-import { SwapRouteFailure, awaitSwapResult, planFailure, priceImpactText, routeCredit, swapDestinationRefusal, swapQuoteExpired, swapResult, swapRouteRequest } from "@/lib/swap-check";
+import { SwapRouteFailure, awaitSwapResult, closedSwapText, planFailure, priceImpactText, returnedText, routeCredit, swapDestinationRefusal, swapQuoteExpired, swapNoticeText, swapResult, swapRouteRequest, type SwapResult } from "@/lib/swap-check";
 import { shieldNote } from "@/lib/shield-note";
-import { addContactSalts, contactNotSavedNote, contactSalts, firstContactMails, loadContactSalts, usableChannel, type ResolvedRecipient } from "@/lib/contact-channels";
+import { addContactSalts, contactSalts, contactsKey, firstContactMails, loadContactSalts, loadContacts, restoreContacts, usableChannel, type ResolvedRecipient } from "@/lib/contact-channels";
+import { claimLinkText, lookInLedger, readClaimLink, watchClaimLink, type ClaimLinkLook } from "@/lib/claim-link-check";
+import { damagedListNotices, dismissDamagedList } from "@/lib/damaged-lists";
+import { forgottenClaimLinks, runFollowUps, type FollowUp } from "@/lib/follow-ups";
+import { loadOutgoingReceipts, outgoingReceiptsKey, saveOutgoingReceipts, type SavedOutgoingReceiptRecord } from "@/lib/outgoing-records";
 import {
   FeeApprovalSlot,
   GatewayFeeBlockedError,
@@ -301,7 +307,8 @@ import { currentVaultRead, nextVaultRead, type VaultRead } from "@/lib/vault-rea
 import { continueVaultScan, markLookedUp, readVaultNotes, spentVaultNotes, unfinishedScanHint, SWAP_LOOKUP_RETRIES, SWAP_LOOKUP_RETRY_MS, swapLookupNotices, vaultScanNotices, type VaultNotes } from "@/lib/vault-scan";
 import { STALE_LEDGER_EXPLANATION, StaleLedgerError, resetLedgerFloor, syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { MIN_VAULT_PASSPHRASE_LENGTH, VAULT_PASSPHRASE_KDF } from "@/lib/sealed-storage";
-import { walletEntryName, walletScopedStorage, type WalletStorage } from "@/lib/wallet-scope";
+import type { ListStore } from "@/lib/stored-list";
+import { walletEntryName, walletRecordStore, walletScopedStorage, type WalletStorage } from "@/lib/wallet-scope";
 import { isCompletePayment, scheduleFeePreview } from "@/lib/fee-preview";
 import { hasOriginWebLocks, holdLock, runExclusive, runIfFree } from "@/lib/named-lock";
 
@@ -311,9 +318,9 @@ function monotonicNowMs(): number {
 import { confirmSentTransaction, replaceCardInTwoSteps, sendSignedWalletTransaction, signatureFromSignedWire, wireUsesBlockhash } from "@/lib/tx-signature";
 import {
   InDoubtBlockError,
-  OutcomeUnknownError,
   PaymentNotCompletedError,
-  RecordNotStoredError,
+  SPENT_NOTE_ONLY_CAVEAT,
+  announceOutcome,
   applyLedgerSnapshot,
   createSelfPayGate,
   settleSelfPaidSpend,
@@ -324,16 +331,21 @@ import {
   guardMessageIsCurrent,
   guardNewSpend,
   liveRecordIds,
+  markNewsRead,
+  paymentNotices,
   readCardView,
   readSpendEvidence,
   recordHex,
+  recordLists,
   recordScope,
   relayAndSettleSpend,
   relayAndSettleTap,
   sendSpendThroughGateway,
   sendTapThroughGateway,
   spendIntentKey,
-  storedConfirmation,
+  spendRecordId,
+  swapRecordId,
+  unreadNewsIds,
   watchUnresolvedPayments,
   type EvidenceRpc,
   type InDoubtSpend,
@@ -363,22 +375,18 @@ import {
   getInjectedWallet,
   isDisplayableBalance,
   isValidSolanaPubkey,
-  loadOutgoingReceipts,
   parseSeedHex,
   proveSpendInWorkerOrMain,
   randomBytes,
-  saveOutgoingReceipts,
   sortAssetsForDisplay,
   type AppMode,
   type ClusterId,
-  type SavedOutgoingReceiptRecord,
   type SubmissionMode,
   type WalletTab,
 } from "@/components/demo/demo-types";
 import { DemoPermissionsView, type PermissionsSubView } from "@/components/demo/DemoPermissionsView";
 import { DemoSandboxView } from "@/components/demo/DemoSandboxView";
 
-const contactsStorageKeyForCluster = (c: ClusterId) => `audren_contacts:${c}`;
 const quoteMintForAsset = (asset: { isNativeSol?: boolean; mint: string }) =>
   asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
 /** Slots without a payment after which anyone may close a Card, which pays its funds to its reclaim account: about a day. */
@@ -502,13 +510,6 @@ const NO_WARNINGS: string[] = [];
 /** How often the wallet looks whether the funds of an expired swap are back. */
 const EXPIRED_SWAP_LOOK_MS = 45_000;
 
-/** What to tell the owner of a swap whose escrow is closed. `result` is what the notes in the Vault show. */
-function closedSwapNotice(t: PendingDefiTicketRecord, result: ReturnType<typeof swapResult>): string {
-  if (result === "completed") return `Your ${t.srcSymbol} → ${t.dstSymbol} swap completed. The ${t.dstSymbol} is in your Vault.`;
-  if (result === "returned") return `Your ${t.srcSymbol} → ${t.dstSymbol} swap did not go through. Your ${t.srcSymbol} is back in your Vault.`;
-  return `Your ${t.srcSymbol} → ${t.dstSymbol} swap is closed. Your balance shows the ${t.dstSymbol} if it completed, or your ${t.srcSymbol} if not.`;
-}
-
 /** Takes a claim link out of the address bar: any, or only `link`. Whoever sees such a link can claim its funds. */
 function clearClaimFragment(link?: string): void {
   if (link !== undefined && !holdsClaimLink(window.location.hash, link)) return;
@@ -529,20 +530,46 @@ const VALIDITY_SLOTS = { gatewayProof: 1_200n, selfPaidProof: 1_800n, cardTap: 6
 /** How long Solana keeps a verified 2-note proof ready to settle, unless the proof itself expires first. */
 const PROOF_STATE_TTL_SLOTS = 600n;
 
-/** What `submitVaultSpend` reports back to the form that started the payment. */
-interface VaultSpendResult {
+/** What the wallet shows about its own payments. */
+interface PaymentNotices {
+  /** Ids of every payment that is still open. */
+  live: string[];
+  /** Those of them no page is settling right now. */
+  open: Array<{ id: string; text: string }>;
+  /** How others ended, until the user has read it. */
+  news: Array<{ id: string; text: string }>;
+}
+const NOTICE_STYLE: React.CSSProperties = {
+  padding: "12px 16px",
+  borderRadius: 6,
+  border: "1.5px solid #c97a16",
+  background: "rgba(201, 122, 22, 0.08)",
+  display: "flex",
+  flexWrap: "wrap",
+  justifyContent: "space-between",
+  alignItems: "center",
+  gap: 10,
+  fontSize: 13,
+};
+
+const NO_NOTICES: PaymentNotices = { live: [], open: [], news: [] };
+
+/** A payment Solana shows as made, for the form that started it. */
+interface PaidSpend {
+  /** Id of its stored outcome (see `showPaid`). */
+  id: string;
   sigs: string[];
   reportedSigs: string[];
-  txConfirmed: boolean;
-  viaGateway: boolean;
-  /** Set when the same payment landed through an earlier proof for the same funds. */
-  earlierLanded: string | null;
-  /** What the confirmation rests on once the payment is settled (see `SpendConfirmation`); `null` until then. */
-  confirmedBy: SpendConfirmation | null;
-  /** The line to show with a payment confirmed only by its note being spent; `null` otherwise. */
-  caveat: string | null;
-  /** The settling transaction's signature, when the wallet computed it for a transaction it signed itself. */
-  ownSignature: string | null;
+  /** False when Solana shows only that the notes were spent (`SPENT_NOTE_ONLY_CAVEAT`). */
+  proven: boolean;
+  confirmedBy: SpendConfirmation;
+}
+
+/** What `submitVaultSpend` reports back. Without `paid` the user was already told, by a notice or a message. */
+interface VaultSpendResult {
+  paid: PaidSpend | null;
+  /** Whether what the form asked for is on its way or done, so that the form starts over. */
+  sent: boolean;
 }
 
 const PAYMENT_RUNS_ELSEWHERE = "This payment is still running in another tab. What it does not use goes back to the wallet that paid it when it ends.";
@@ -570,8 +597,9 @@ interface SelfPayStep {
 const UNDO_TRIES = 3;
 
 /** Where a wallet's unresolved proofs and taps are recorded, and how Solana is read for them. */
-function buildSettlementDeps(rpc: EvidenceRpc, cluster: ClusterId, walletId: string): SettlementDeps {
+function buildSettlementDeps(rpc: EvidenceRpc, cluster: ClusterId, walletId: string, onChange: () => void): SettlementDeps {
   return {
+    onChange,
     storage: getRecordStore(),
     scope: recordScope(cluster, walletId),
     readEvidence: (entries) => readSpendEvidence(rpc, entries, { programId: AUDREN.programId, epoch: 0 }),
@@ -753,6 +781,19 @@ function relayActionLabel(action: RelayAction): string {
   }
 }
 
+const CARDS_NOT_LOOKED_UP = "Your Cards could not be looked up on Solana, so Cards can be missing here or show an old balance. The funds on them are safe.";
+
+/** What did not happen when an action stopped before anything left the browser. */
+function relayActionUndone(action: RelayAction): string {
+  switch (action.kind) {
+    case "send": return action.opts?.selfConsolidate ? "The notes were not combined." : action.opts?.bearerMode ? "No claim link was made." : "The payment was not sent.";
+    case "claim": return "Nothing was claimed.";
+    case "cardFund": return "The Card was not loaded.";
+    case "cardPay": return "The payment was not sent.";
+    case "exit": return "Nothing was withdrawn.";
+  }
+}
+
 function labelForMint(assets: readonly DiscoveredAsset[], mint: string): string {
   const found = assets.find((a) => !a.isNativeSol && a.mint === mint);
   return found ? tokenLabel(found) : shortMintLabel(mint);
@@ -831,8 +872,6 @@ export function DemoExperience() {
   }
   // One fee above the wallet's policy that the user chose to pay, for one action. Memory only.
   const feeApprovals = useRef(new FeeApprovalSlot());
-  // Bumped whenever a proof may have been recorded as unresolved, to start the background check.
-  const [inDoubtTick, setInDoubtTick] = useState(0);
   const [staleLedgerSeen, setStaleLedgerSeen] = useState(false);
   const [vaultPassphraseInput, setVaultPassphraseInput] = useState("");
   const [vaultPassphraseCurrent, setVaultPassphraseCurrent] = useState("");
@@ -840,8 +879,6 @@ export function DemoExperience() {
   const [vaultPassphraseOn, setVaultPassphraseOn] = useState(false);
   const [vaultPassphraseBusy, setVaultPassphraseBusy] = useState(false);
   const [feeBlock, setFeeBlock] = useState<{ error: GatewayFeeBlockedError; action: RelayAction } | null>(null);
-  // Set when Solana shows a payment that was earlier reported as not completed.
-  const [settlementNotice, setSettlementNotice] = useState<string | null>(null);
   // Recorded payments whose reference point lies beyond what the pool now shows: no read can settle them.
   const [unjudgeable, setUnjudgeable] = useState<InDoubtSpend[]>([]);
   const [syncSlow, setSyncSlow] = useState(false);
@@ -910,7 +947,6 @@ export function DemoExperience() {
   // The seed this tab loaded from storage, to notice when another tab stores a different one.
   const loadedSeedRef = useRef<string | null>(null);
   // Set by a backup restore that could only place a wallet's records in memory (no vault to store them in).
-  const memoryRestoreRef = useRef("");
   const loadedWalletRef = useRef("");
   const [assetSnapshot, setAssetSnapshot] = useState<AssetSnapshot>({ cluster, owner: null, assets: [] });
   const balancesPending = assetSnapshot.owner !== connectedPubkey;
@@ -1006,6 +1042,8 @@ export function DemoExperience() {
   const walletDraftRevision = useRef(0);
   /** The count when the running operation started, `null` while none runs. */
   const operationStartedAt = useRef<number | null>(null);
+  /** Whether the running operation has its answer about a payment: a later error is not about that payment. */
+  const spendSettled = useRef(false);
   /** Whether the page shows something else by now than what the running operation was started for. */
   const pageMovedOn = () => operationStartedAt.current !== null && operationStartedAt.current !== walletDraftRevision.current;
   function showDraftError(message: string) {
@@ -1013,6 +1051,12 @@ export function DemoExperience() {
     draftNotice.current = text;
     setOpError(text);
   }
+  /** Counts the operations that ended in a notice, to bring the notices into view. */
+  const [noticesToShow, setNoticesToShow] = useState(0);
+  const noticesArea = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (noticesToShow > 0) noticesArea.current?.scrollIntoView({ block: "center" });
+  }, [noticesToShow]);
   const [opSuccess, setOpSuccess] = useState<{
     title: string;
     /** Signatures Solana shows as landed (read through the wallet's RPC, or broadcast by the wallet itself). */
@@ -1083,7 +1127,6 @@ export function DemoExperience() {
     setOpSuccess(null);
     setFeeBlock(null);
     feeApprovals.current = new FeeApprovalSlot();
-    setSettlementNotice(null);
     setUnjudgeable([]);
   }, [mintAdditions]);
 
@@ -1415,6 +1458,8 @@ export function DemoExperience() {
     () => currentVaultRead(vaultRead, cluster, walletId), [vaultRead, cluster, walletId],
   );
   const walletStore = useCallback((): WalletStorage | null => walletStorageFor(walletId), [walletId]);
+  /** This wallet's records also while no vault is open: they are then kept as long as this tab. */
+  const walletRecords = useCallback((): ListStore => walletRecordStore(getRecordStore(), walletId), [walletId]);
 
   // Everything below belongs to a scope (see `lib/operation-scope.ts`). It disappears when the person moves to
   // another network, seed, Solana account, Card or claim link, and an answer that comes in after that is dropped.
@@ -1445,14 +1490,16 @@ export function DemoExperience() {
   const [closedCardSol, setClosedCardSol] = useScopedState<ClosedCardSol[]>(accountScope, NO_CLOSED_CARD_SOL);
   const validClaim = useMemo(() => extractBearerLinkFromUrl(claimLinkInput)?.link, [claimLinkInput]);
   const claimScope = scopeOf(seedScope, validClaim);
-  const [claimInspection, setClaimInspection] = useScopedState<BearerClaimLinkInspection | null>(claimScope, null);
-  const [claimInspectError, setClaimInspectError] = useScopedState<string | null>(claimScope, null);
+  const [claimLook, setClaimLook] = useScopedState<ClaimLinkLook | null>(claimScope, null);
+  /** Counts what happened that calls for another look at the link: a claim, or a payment that ended. */
+  const [claimLookAttempt, setClaimLookAttempt] = useState(0);
+  const claimInspection = claimLook?.state === "claimable" ? claimLook.inspection : null;
   const [claimFeePreview, setClaimFeePreview] = useScopedState<SendFeePreviewRecord | null>(claimScope, null);
   const [claimFeePreviewStatus, setClaimFeePreviewStatus] = useScopedState<"idle" | "loading" | "ready" | "missing_mint" | "error">(claimScope, "idle");
   const [claimFeePreviewError, setClaimFeePreviewError] = useScopedState<string | null>(claimScope, null);
   const claimFieldError = claimLinkInput.trim() && !validClaim
     ? "Paste the complete audb1… code or the full Claim Link, including everything after #."
-    : claimInspectError;
+    : null;
   /**
    * Whether this wallet and network are still the ones on the page. Saved lists (links, receipts, swaps) that a
    * callback read for its own wallet are shown only then. They are stored under their own wallet either way.
@@ -1471,6 +1518,84 @@ export function DemoExperience() {
     if (isActiveWallet()) setOutgoingReceipts(receipts);
   };
 
+  /** What is stored about payments that are still open, and about those that ended and were not read yet. */
+  const [notices, setNotices] = useScopedState<PaymentNotices>(seedScope, NO_NOTICES);
+  const listStores = useCallback(
+    () => ({ cluster, walletId, shared: getRecordStore(), own: walletRecords() }),
+    [cluster, walletId, walletRecords],
+  );
+  const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<AudrenLedgerState | null | undefined>) | null>(null);
+  const liveBeforeRef = useRef<{ scope: string; ids: readonly string[] }>({ scope: "", ids: [] });
+  // The guard message currently on screen, with the records it is about. It is removed the moment one of those
+  // records is resolved or the news it points to was read, so it never contradicts a notice.
+  const networkName = cluster === "devnet" ? "Devnet" : "Mainnet";
+  const guardShownRef = useRef<{ text: string; reason: InDoubtBlockError["reason"]; refersTo: readonly string[] } | null>(null);
+  const dropResolvedGuardMessage = useCallback(
+    (evidenceReadSucceeded: boolean) => {
+      const shown = guardShownRef.current;
+      if (!shown || !walletId) return;
+      const scope = recordScope(cluster, walletId);
+      if (guardMessageIsCurrent(shown, liveRecordIds(getRecordStore(), scope), unreadNewsIds(getRecordStore(), scope), evidenceReadSucceeded)) return;
+      guardShownRef.current = null;
+      setOpError((current) => (current === shown.text ? null : current));
+    },
+    [cluster, walletId],
+  );
+  /**
+   * Shows what the records say now. Runs after every change of them, in this tab or another. `inRefresh`: a refresh
+   * that is running made the change, so the balance it is about to show has it already.
+   */
+  const readNotices = useCallback((inRefresh = false) => {
+    if (!walletId) return;
+    const scope = recordScope(cluster, walletId);
+    const found = paymentNotices(getRecordStore(), scope);
+    const live = [...liveRecordIds(getRecordStore(), scope)];
+    const next = { live, open: found.open, news: [...found.news, ...damagedListNotices(listStores())] };
+    setNotices((shown) => (JSON.stringify(shown) === JSON.stringify(next) ? shown : next));
+    dropResolvedGuardMessage(false);
+    const before = liveBeforeRef.current;
+    liveBeforeRef.current = { scope, ids: live };
+    // A payment that ended changed the balance, and what follows from it is still to be done. An operation that runs
+    // in this tab refreshes at its own end.
+    const ended = before.scope === scope && before.ids.some((id) => !live.includes(id));
+    if (ended && !inRefresh && operationStartedAt.current === null) {
+      void syncAllRef.current?.({ force: true });
+      setClaimLookAttempt((n) => n + 1);
+    }
+  }, [cluster, walletId, listStores, setNotices, dropResolvedGuardMessage]);
+  const settlementDeps = useCallback(
+    () => buildSettlementDeps(rpc, cluster, walletId, () => readNotices()),
+    [rpc, cluster, walletId, readNotices],
+  );
+  function dismissNotice(id: string) {
+    dismissDamagedList(listStores(), id);
+    void markNewsRead(settlementDeps(), [id]).catch((e) => setOpError(explainOperationError(e)));
+  }
+
+  /** Shows the lists of this wallet as they are stored now: claim links, open swaps, contacts, receipts. */
+  const readLists = useCallback(() => {
+    if (!isActiveWallet()) return;
+    const own = walletRecords();
+    setSavedBearerLinks(loadBearerLinks(own));
+    setPendingDefiTickets(loadPendingDefiTickets(own));
+    setContactBook(loadContacts(own, cluster));
+    setOutgoingReceipts(loadOutgoingReceipts(own, cluster));
+  }, [cluster, isActiveWallet, walletRecords]);
+
+  /** Ends the record of a swap whose escrow is closed and stores how it ended, for the user to read. */
+  const endSwap = useCallback(
+    (ticket: PendingDefiTicketRecord, result: SwapResult | null, srcDecimals: number | undefined) =>
+      removePendingDefiTicketLocked(walletRecords(), ticket, () =>
+        announceOutcome(settlementDeps(), {
+          id: swapRecordId(ticket.ticketAddress),
+          state: result === null ? "unknown" : result.outcome === "completed" ? "landed" : "failed",
+          news: { text: closedSwapText(ticket, result, srcDecimals), stopsNext: result?.outcome !== "returned" },
+          todo: [],
+        }),
+      ),
+    [walletRecords, settlementDeps],
+  );
+
   // Records that belong to one wallet (contact channels, Card counters, claim links, receipts, pending swaps)
   // are loaded for the wallet that is active and replaced when another seed is restored, so nothing of the
   // previous wallet stays in memory or is ever used for the new one. Contact channels also belong to one network.
@@ -1479,46 +1604,28 @@ export function DemoExperience() {
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
-      const walletChanged = loadedWalletRef.current !== walletId;
       loadedWalletRef.current = walletId;
-      const storage = walletStorageFor(walletId);
-      if (!storage) {
-        const restoredInMemory = memoryRestoreRef.current === walletId;
-        memoryRestoreRef.current = "";
-        if (restoredInMemory) return;
-        if (walletChanged) {
-          setSavedBearerLinks([]);
-          setPendingDefiTickets([]);
-        }
-        setContactBook(new ContactChannelBook());
-        setOutgoingReceipts([]);
-        return;
-      }
-      setSavedBearerLinks(loadBearerLinks(storage));
-      setPendingDefiTickets(loadPendingDefiTickets(storage));
-      try {
-        const raw = storage.getItem(contactsStorageKeyForCluster(cluster));
-        setContactBook(raw ? ContactChannelBook.fromJSON(JSON.parse(raw)) : new ContactChannelBook());
-      } catch {
-        setContactBook(new ContactChannelBook());
-      }
-      setOutgoingReceipts(loadOutgoingReceipts(storage, cluster));
+      readLists();
+      readNotices();
     });
     return () => {
       active = false;
     };
-  }, [hydrated, mode, cluster, vaultStorageStatus, walletId]);
+  }, [hydrated, mode, cluster, vaultStorageStatus, walletId, readLists, readNotices]);
 
-  // Saved Claim Links follow changes made in other tabs, so archiving in one tab never clobbers another tab's link.
+  // What another tab stores is shown here as well: a payment that ended, a notice that was read, a new link or contact.
   useEffect(() => {
     if (!walletId) return;
-    return watchVaultEntry({
-      mode,
-      target: typeof window === "undefined" ? null : window,
-      name: walletEntryName(walletId, SAVED_BEARER_LINKS_KEY),
-      onChange: () => setSavedBearerLinks(loadBearerLinks(walletStorageFor(walletId))),
-    });
-  }, [mode, walletId]);
+    const follow = (name: string, onChange: () => void) =>
+      watchVaultEntry({ mode, target: typeof window === "undefined" ? null : window, name, onChange });
+    const stops = [
+      ...recordLists(recordScope(cluster, walletId)).map((list) => follow(list.key, () => readNotices())),
+      ...[SAVED_BEARER_LINKS_KEY, PENDING_DEFI_TICKETS_KEY, contactsKey(cluster), outgoingReceiptsKey(cluster)].map((name) =>
+        follow(walletEntryName(walletId, name), readLists),
+      ),
+    ];
+    return () => stops.forEach((stop) => stop());
+  }, [mode, cluster, walletId, readLists, readNotices]);
 
   // Only an address that passed `checkGatewayUrl` reaches the client; the guard keeps a render alive regardless.
   const gatewayClient = useMemo(() => {
@@ -1621,9 +1728,11 @@ export function DemoExperience() {
   const shownCardKey = shownIdentity ? cardIdentityKey(shownIdentity) : "";
   // The listing describes the same Card with new objects after every refresh; only `shownCardKey` says that it is another one.
   const shownIdentityRef = useRef(shownIdentity);
+  const shownCardExistsRef = useRef(false);
   useLayoutEffect(() => {
     shownIdentityRef.current = shownIdentity;
-  }, [shownIdentity]);
+    shownCardExistsRef.current = existingCard !== null;
+  }, [shownIdentity, existingCard]);
   const cardTitle = existingCard ? cardName(existingCard.cardNumber) : "New Card";
   const cardInfoScope = scopeOf(accountScope, shownCardKey, seedRestoreNonce);
   const [cardLookupError, setCardLookupError] = useScopedState<string | null>(cardInfoScope, null);
@@ -1694,6 +1803,7 @@ export function DemoExperience() {
     sendInvRef, linkAmount, linkInvRef, claimLinkInput, cardPayRecipient, cardPayAmount, cardFundAmount, exitRecipient, exitAmount,
     defiSubView, swapAmount, swapVenue, swapSlippageBps, swapOutAssetKey]);
   useLayoutEffect(() => {
+    if (operationBusy && operationStartedAt.current === null) spendSettled.current = false;
     operationStartedAt.current = operationBusy ? (operationStartedAt.current ?? walletDraftRevision.current) : null;
   }, [operationBusy]);
   const sendReference = checkReference(sendInvRef);
@@ -1737,23 +1847,9 @@ export function DemoExperience() {
   // Silent Auto-Sync: syncs Epoch 0 MASP ledger via pure gMA AND discovers ALL connected-wallet assets!
   // Deferred on Auditor Verifier (`mode === "permissions" && permissionsSubView === "verify"`) unless explicitly forced
   // so standalone auditors opening `#verify=audtx1…` never trigger an unnecessary full-pool sync!
-  // The guard message currently on screen, with the records it is about. It is removed the moment one of those
-  // records is resolved or expired, so it never stands next to an announcement that contradicts it.
-  const guardShownRef = useRef<{ text: string; reason: InDoubtBlockError["reason"]; refersTo: readonly string[] } | null>(null);
   // The temporary signer of the self-paid payment being prepared or sent in this tab, if any.
   const openBurnerRef = useRef<DirectBurnerSession | null>(null);
   const directFlowRunningRef = useRef(false);
-  const dropResolvedGuardMessage = useCallback(
-    (evidenceReadSucceeded: boolean) => {
-      const shown = guardShownRef.current;
-      if (!shown || !walletId) return;
-      if (guardMessageIsCurrent(shown, liveRecordIds(getRecordStore(), recordScope(cluster, walletId)), evidenceReadSucceeded)) return;
-      guardShownRef.current = null;
-      setOpError((current) => (current === shown.text ? null : current));
-    },
-    [cluster, walletId],
-  );
-
   // A fresh payment or proof check can find insufficient funds. Show the balances that led to that decision.
   const publishVaultRead = useCallback((state: AudrenLedgerState, recovered: VaultNotes, syncedAt = Date.now()) => {
     if (!isActiveWallet()) return;
@@ -1767,7 +1863,6 @@ export function DemoExperience() {
   const [failedSwapLookups, setFailedSwapLookups] = useScopedState<number>(seedScope, 0);
   /** The spent notes of this Vault whose open swaps were looked up. A new wallet object starts its scan again. */
   const swapLookups = useRef<{ wallet: AudrenWallet | null; spent: Set<string> }>({ wallet: null, spent: new Set() });
-  const syncAllRef = useRef<((opts?: { force?: boolean }) => Promise<AudrenLedgerState | null | undefined>) | null>(null);
   // Finish a long search for repeat payments step by step, so that the page stays usable meanwhile.
   useEffect(() => {
     if (!wallet || !ledger || !vaultScan || vaultScan.complete) return;
@@ -1793,8 +1888,6 @@ export function DemoExperience() {
     [rpc, cluster],
   );
   const staleRetryRef = useRef<{ attempts: number; timer: number | null }>({ attempts: 0, timer: null });
-  /** Swaps this session has seen holding funds in their escrow. */
-  const openSwapsSeenRef = useRef(new Set<string>());
   /** Expired swaps whose escrow was seen closed. A ledger read after that has the note their funds came back in. */
   const closedSwapsRef = useRef(new Set<string>());
   /** Tokens deposited from this page. Their vault exists, also while the pool listing does not show it yet. */
@@ -1876,6 +1969,29 @@ export function DemoExperience() {
             return null;
           }),
         ]);
+        const refreshDeps: SettlementDeps = { ...settlementDeps(), onChange: () => readNotices(true) };
+        if (walletId) {
+          // What a payment's outcome calls for does not depend on whether this refresh is still the latest.
+          // Settle recorded proofs this full ledger already answers (which proof spent a note). Expiry is judged only
+          // by the tail read's own slot.
+          if (syncedLedger) {
+            await applyLedgerSnapshot(refreshDeps, {
+              nfCount: syncedLedger.pool.nfCount,
+              hasNullifier: (nfHex) => syncedLedger.imt.contains(hexToBytes(nfHex)),
+              outputsSince: (sinceNextSeq, commitmentsHex) => {
+                const wanted = new Set(commitmentsHex);
+                const found = new Set<string>();
+                for (let pos = sinceNextSeq; pos < syncedLedger.leaves.length && found.size < wanted.size; pos++) {
+                  const hex = recordHex(digestToBytes(syncedLedger.leaves[pos]));
+                  if (wanted.has(hex)) found.add(hex);
+                }
+                return found;
+              },
+            });
+          }
+          await runFollowUps(refreshDeps, { cluster: reqCluster, walletId, records: walletRecords(), ledger: syncedLedger });
+          readLists();
+        }
         if (!assets || superseded()) return null;
         const finalAssets = assets;
         setAssetSnapshot({ cluster: reqCluster, owner: effectivePubkey, assets: finalAssets });
@@ -1888,30 +2004,7 @@ export function DemoExperience() {
               allVaultNotes: [], recoveredNotes: [], scan: null, lastSyncedAt: Date.now() });
           }
           setStaleLedgerSeen(false);
-          // Settle recorded proofs this full ledger already answers (which proof spent a note), and say so when
-          // one landed after it was reported as not completed. Expiry is judged only by the tail read's own slot.
-          if (walletId) {
-            const settledNow = await applyLedgerSnapshot(
-              buildSettlementDeps(rpc, reqCluster, walletId),
-              {
-                nfCount: syncedLedger.pool.nfCount,
-                hasNullifier: (nfHex) => syncedLedger.imt.contains(hexToBytes(nfHex)),
-                outputsSince: (sinceNextSeq, commitmentsHex) => {
-                  const wanted = new Set(commitmentsHex);
-                  const found = new Set<string>();
-                  for (let pos = sinceNextSeq; pos < syncedLedger.leaves.length && found.size < wanted.size; pos++) {
-                    const hex = recordHex(digestToBytes(syncedLedger.leaves[pos]));
-                    if (wanted.has(hex)) found.add(hex);
-                  }
-                  return found;
-                },
-              },
-            );
-            if (superseded()) return null;
-            if (settledNow.announcements.length > 0) setSettlementNotice(settledNow.announcements.join(" "));
-            setUnjudgeable(findUnjudgeableSpends({ storage: getRecordStore(), scope: recordScope(reqCluster, walletId) }, syncedLedger.pool));
-            dropResolvedGuardMessage(false);
-          }
+          if (walletId) setUnjudgeable(findUnjudgeableSpends({ storage: getRecordStore(), scope: recordScope(reqCluster, walletId) }, syncedLedger.pool));
           if (wallet) {
             let rec: VaultNotes;
             try {
@@ -1929,7 +2022,9 @@ export function DemoExperience() {
                 programId: AUDREN.programId,
                 spentNullifiers: syncedLedger.imt,
               });
-              if (scannedLinks.links.length > 0) {
+              // A link that was reserved for a payment no record knows any more was never funded.
+              const forgotten = forgottenClaimLinks(settlementDeps(), loadBearerLinks(walletRecords()), { cluster: reqCluster, nowMs: currentTimestampMs() });
+              if (scannedLinks.links.length > 0 || forgotten.size > 0) {
                 const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
                 const clusterQs = reqCluster === "devnet" ? "?cluster=devnet&tab=links" : "?tab=links";
                 const walletOwnerPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
@@ -1948,9 +2043,9 @@ export function DemoExperience() {
                   };
                 });
                 const mergedAuto = await mutateBearerLinksLocked(
-                  walletStore(),
+                  walletRecords(),
                   (existing) => {
-                    const out = [...existing];
+                    const out = existing.filter((item) => !forgotten.has(item.link));
                     for (const recItem of autoRecs) {
                       const idx = out.findIndex((r) => r.link === recItem.link);
                       if (idx >= 0) {
@@ -1983,17 +2078,15 @@ export function DemoExperience() {
           void discoverSpendingCards(wallet.masterSeed, rpc, { programId: AUDREN.programId, cluster: reqCluster })
             .then((cardRes) => {
               if (superseded()) return;
-              setDiscoveredActiveCards(cardRes.active);
+              // A search that failed says nothing about the Cards: those already listed stay.
+              if (!cardRes.searched) return setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);
               setCardDiscoveryWarnings(cardRes.warnings);
+              setDiscoveredActiveCards(cardRes.active);
               const { cards } = rememberCards(walletStore(), { cluster: reqCluster, programId: AUDREN.programId }, cardRes.active);
               setClosedCards(cards.filter((known) => !cardRes.active.some((open) => open.address === known.address)));
             })
-            .catch((err) => {
-              if (!superseded()) {
-                setCardDiscoveryWarnings([
-                  `Automatic Spending Card discovery did not finish: ${explainOperationError(err)} Refresh to look again.`,
-                ]);
-              }
+            .catch(() => {
+              if (!superseded()) setCardDiscoveryWarnings([CARDS_NOT_LOOKED_UP]);
             });
         } else {
           setDiscoveredActiveCards([]);
@@ -2031,7 +2124,7 @@ export function DemoExperience() {
         }
 
         // Check every pending DeFi ticket: the ones this wallet stored, plus the ones found on chain from its spent nullifiers.
-        const allTickets = loadPendingDefiTickets(walletStore());
+        const allTickets = loadPendingDefiTickets(walletRecords());
         const clusterTickets = allTickets.filter((t) => t.cluster === reqCluster);
         // The scan may have come further since this refresh read the ledger, so the notes are taken from it again.
         const notesNow = wallet && syncedLedger ? readVaultNotes(wallet, syncedLedger).notes : [];
@@ -2056,40 +2149,43 @@ export function DemoExperience() {
               )
             : Promise.resolve({ ok: true as const, list: [] }),
         ]);
-        const openTicketAddrs = new Set(openEscrows.list.map((e) => e.ticketAddress));
         const onchainDiscoveredEscrows = openEscrows.list;
         if (superseded()) return;
         setFailedSwapLookups((failed) => (openEscrows.ok ? 0 : failed + 1));
         const liveSlot = BigInt(liveSlotNum);
         const surviving: PendingDefiTicketRecord[] = [];
-        const closed: string[] = [];
+        const unsettled = liveRecordIds(getRecordStore(), recordScope(reqCluster, walletId));
+        const decimalsOf = (ticket: PendingDefiTicketRecord) => finalAssets.find((a) => a.mint === ticket.srcMint)?.decimals;
         let readAgain = false;
         const seenTicketAddrs = new Set<string>();
         for (const ticket of clusterTickets) {
           // The note a swap leaves proves that it is closed, whatever the listing says.
           const result = wallet ? swapResult(wallet, hexToBytes(ticket.defiNonceHex), notesNow) : null;
           if (result) {
-            await removePendingDefiTicketLocked(walletStore(), ticket.cluster, ticket.ticketAddress);
+            await endSwap(ticket, result, decimalsOf(ticket));
             if (superseded()) return;
-            closed.push(closedSwapNotice(ticket, result));
             continue;
           }
-          const listed = openTicketAddrs.has(ticket.ticketAddress);
-          if (listed) openSwapsSeenRef.current.add(ticket.ticketAddress);
-          if (!listed && openEscrows.ok && liveSlot > BigInt(ticket.expirySlot)) {
-            const held = ticket.status !== "prepared" || openSwapsSeenRef.current.has(ticket.ticketAddress);
-            if (!held || (syncedLedger && closedBefore.has(ticket.ticketAddress))) {
-              await removePendingDefiTicketLocked(walletStore(), ticket.cluster, ticket.ticketAddress);
+          const listed = onchainDiscoveredEscrows.find((e) => e.ticketAddress === ticket.ticketAddress);
+          // While the payment that opens the escrow is unsettled, nothing is known about the swap. One that never
+          // opened loses its record with that payment, so whatever is left here did open.
+          if (!listed && openEscrows.ok && !unsettled.has(spendRecordId(ticket.nf1Hex)) && liveSlot > BigInt(ticket.expirySlot)) {
+            if (syncedLedger && closedBefore.has(ticket.ticketAddress)) {
+              await endSwap(ticket, null, undefined);
               if (superseded()) return;
-              if (held) closed.push(closedSwapNotice(ticket, null));
               continue;
             }
             // Closed, but the balance read above may be from before that: it is read once more first.
             closedSwapsRef.current.add(ticket.ticketAddress);
             readAgain = syncedLedger !== null;
           }
-          // A swap is called open only when this refresh saw its ticket.
-          surviving.push({ ...ticket, status: listed ? "open" : ticket.status === "open" ? "submitted" : ticket.status });
+          // A swap is called open only when this refresh saw its ticket. Of two attempts with the same note the ticket
+          // on Solana says which one opened it.
+          const now: PendingDefiTicketRecord = listed
+            ? { ...ticket, status: "open", defiNonceHex: bytesToHex(listed.ticket.defiNonce) }
+            : { ...ticket, status: ticket.status === "open" ? "submitted" : ticket.status };
+          if (now.status !== ticket.status || now.defiNonceHex !== ticket.defiNonceHex) await upsertPendingDefiTicketLocked(walletRecords(), now).catch(() => {});
+          surviving.push(now);
           seenTicketAddrs.add(ticket.ticketAddress);
         }
         // Merge any open or expired DefiTicket found on chain from the seed alone.
@@ -2125,19 +2221,16 @@ export function DemoExperience() {
           };
           surviving.push(recTkt);
           seenTicketAddrs.add(recTkt.ticketAddress);
-          void upsertPendingDefiTicketLocked(walletStore(), recTkt).catch(() => {});
+          void upsertPendingDefiTicketLocked(walletRecords(), recTkt).catch(() => {});
         }
         setPendingDefiTickets(surviving);
-        if (closed.length > 0) {
-          setSettlementNotice(closed.join(" "));
-        }
         if (readAgain) window.setTimeout(() => void syncAllRef.current?.({ force: true }), 0);
         return syncedLedger;
       } finally {
         if (seq === syncSeqRef.current) setSyncing(false);
       }
     },
-    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, mintAdditions, wallet, walletId, walletStore, publishVaultRead, syncLedger, dropResolvedGuardMessage, slotClock,
+    [modeResolved, mode, permissionsSubView, balancePreview, rpc, cluster, connectedPubkey, mintAdditions, wallet, walletId, walletStore, walletRecords, readLists, readNotices, settlementDeps, endSwap, publishVaultRead, syncLedger, slotClock,
       isActiveWallet, setCardDiscoveryWarnings, setClosedCards, setDiscoveredActiveCards, setFailedSwapLookups, setPendingBurner, setDirectoryState],
   );
   // An RPC server that is busy usually answers a little later. One that refuses this list never does.
@@ -2147,19 +2240,18 @@ export function DemoExperience() {
     return () => window.clearTimeout(timer);
   }, [syncing, failedSwapLookups]);
 
-  // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read, and refreshes
-  // balances once when something changes. Nothing is scheduled after this effect is torn down.
+  // While a proof is unresolved the wallet keeps asking Solana about it with the short tail read. How it ended is
+  // stored, which `readNotices` then shows. Nothing is scheduled after this effect is torn down.
+  const livePayments = notices.live.join(" ");
   useEffect(() => {
-    if (!walletId || mode === "sandbox" || vaultStorageStatus === "opening") return;
-    // `inDoubtTick` restarts the watch whenever a payment (vault or Card) has just been handed off.
-    return watchUnresolvedPayments(buildSettlementDeps(rpc, cluster, walletId), (found) => {
+    if (!livePayments || !walletId || mode === "sandbox" || vaultStorageStatus === "opening") return;
+    return watchUnresolvedPayments(settlementDeps(), (found) => {
       for (const slot of found.slots) slotClock.observe(Number(slot));
-      if (found.announcements.length > 0) setSettlementNotice(found.announcements.join(" "));
       dropResolvedGuardMessage(found.evidenceRead);
-      // A full sync refreshes balances after a change, and is what attributes a spent note the short read could not.
-      if (found.changed || found.needsFullLedger) void syncAllRef.current?.({ force: true });
+      // Only a full sync can attribute a spent note the short read could not.
+      if (found.needsFullLedger) void syncAllRef.current?.({ force: true });
     });
-  }, [walletId, cluster, mode, rpc, inDoubtTick, vaultStorageStatus, dropResolvedGuardMessage, slotClock]);
+  }, [livePayments, walletId, mode, vaultStorageStatus, settlementDeps, dropResolvedGuardMessage, slotClock]);
   /** Whether the escrows of these swaps are closed, from the pool-wide listing: no request names a ticket of this wallet. */
   const findClosedSwaps = useCallback(
     async (tickets: readonly PendingDefiTicketRecord[]): Promise<PendingDefiTicketRecord[]> => {
@@ -2275,6 +2367,8 @@ export function DemoExperience() {
         readCardRent(),
       ]);
       if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
+      // A closed Card leaves a small account behind for good. No account for a Card that was open is no answer.
+      if (!cInfo && shownCardExistsRef.current) throw new Error("The RPC did not return it. The funds on it are safe.");
       let status: "active" | "closed" | "uninitialized" = "uninitialized";
       let chainTap = 0;
       if (cInfo && cInfo.owner === AUDREN.programId) {
@@ -2303,15 +2397,16 @@ export function DemoExperience() {
       if (isSol && cInfo) {
         if (cardRent === null && exists) throw new Error("Could not check the SOL reserved for Card rent. Refresh to see the spendable balance.");
         balance = exists && cardRent !== null && cInfo.lamports > cardRent ? cInfo.lamports - cardRent : 0n;
-      } else if (!isSol && balInfo && balInfo.data.length >= 72) {
-        balance = new DataView(balInfo.data.buffer, balInfo.data.byteOffset, balInfo.data.byteLength).getBigUint64(64, true);
+      } else if (!isSol && exists) {
+        balance = tokenCardBalance(balInfo, { address: cPda, mint: String(shown.terms.mintKey),
+          tokenProgram: shown.terms.assetKind === ASSET_KIND.TOKEN_2022 ? TOKEN_2022_PROGRAM_ID : SPL_TOKEN_PROGRAM_ID });
       }
 
       setCardLookupError(null);
       setCardLiveInfo({ address: cPda, configHash: bytesToHex(meta.configHash), reclaimDest, account: connectedPubkey, status, rent: cardRent, retainedRent, exists, balance, nextTap, tapEligibility });
       setDiscoveredActiveCards((prev) =>
         prev.flatMap((c) =>
-          c.address !== cPda ? [c] : exists ? [{ ...c, balance, nextTap, remainingTaps: tapEligibility.remainingTaps }] : [],
+          c.address !== cPda ? [c] : exists ? [{ ...c, balance, nextTap, remainingTaps: tapEligibility.remainingTaps }] : status === "closed" ? [] : [c],
         ),
       );
     } catch (e) {
@@ -2397,26 +2492,21 @@ export function DemoExperience() {
     };
   }, [quotingCard, tapCredit?.error, gatewayClient, activeGatewayUrl, activeCardAsset, cardAddress, payInput.amount, rpc]));
 
-  // Inspect incoming or pasted audb1… claim link whenever ledger or claimLinkInput updates
+  // An incoming or pasted claim link is read from Solana at once, and again until it can be claimed or was claimed.
   useEffect(() => {
-    if (!validClaim || !ledger) {
-      queueMicrotask(() => {
-        setClaimInspection(null);
-        setClaimInspectError(null);
-      });
-      return;
-    }
+    if (!validClaim || mode === "sandbox") return;
+    return watchClaimLink({ link: validClaim, readLedger: syncLedger, describeFailure: explainOperationError, onLook: setClaimLook });
+  }, [validClaim, mode, syncLedger, claimLookAttempt, setClaimLook]);
+  useEffect(() => {
+    if (!validClaim || !ledger) return;
+    let active = true;
     queueMicrotask(() => {
-      try {
-        const res = inspectBearerClaimLink(validClaim, ledger);
-        setClaimInspection(res);
-        setClaimInspectError(null);
-      } catch (e) {
-        setClaimInspection(null);
-        setClaimInspectError(e instanceof Error ? e.message : "Invalid claim link.");
-      }
+      if (active) setClaimLook((shown) => lookInLedger(shown, validClaim, ledger));
     });
-  }, [validClaim, ledger, setClaimInspection, setClaimInspectError]);
+    return () => {
+      active = false;
+    };
+  }, [validClaim, ledger, setClaimLook]);
 
   // An incoming link only needs a fee quote while the user is looking at it.
   useEffect(() => {
@@ -2426,9 +2516,7 @@ export function DemoExperience() {
       walletTab !== "links" ||
       !gatewayClient ||
       !activeGatewayUrl ||
-      !claimInspection ||
-      claimInspection.status !== "claimable" ||
-      claimInspection.unspentNotes.length === 0
+      !claimInspection
     ) {
       queueMicrotask(() => {
         if (!cancelled) {
@@ -2755,9 +2843,10 @@ export function DemoExperience() {
     }
     if (e instanceof StaleLedgerError || (e instanceof PaymentNotCompletedError && e.cause instanceof StaleLedgerError)) setStaleLedgerSeen(true);
     guardShownRef.current = e instanceof InDoubtBlockError ? { text: e.message, reason: e.reason, refersTo: e.refersTo } : null;
-    setOpError(explainOperationError(e));
-    // After an unresolved or newly settled payment the balances shown may be out of date.
-    if (e instanceof OutcomeUnknownError || e instanceof InDoubtBlockError || e instanceof PaymentNotCompletedError) void refreshWallet({ force: true });
+    // Until a payment is settled, only errors that name their own outcome come after it left the browser.
+    setOpError(action && !hasFinalText(e) && !spendSettled.current ? `${explainOperationError(e)} ${relayActionUndone(action)}` : explainOperationError(e));
+    // After an earlier or a stopped payment the balances shown may be out of date.
+    if (e instanceof InDoubtBlockError || e instanceof PaymentNotCompletedError) void refreshWallet({ force: true });
   }
 
   /**
@@ -2772,10 +2861,6 @@ export function DemoExperience() {
   /** Expiry the wallet puts on every spend proof (see `VALIDITY_SLOTS`). */
   async function proofValidUntilSlot(): Promise<bigint> {
     return (await readPlausibleSlot()) + (gatewayClient ? VALIDITY_SLOTS.gatewayProof : VALIDITY_SLOTS.selfPaidProof);
-  }
-
-  function settlementDeps(): SettlementDeps {
-    return buildSettlementDeps(rpc, cluster, walletId);
   }
 
   /**
@@ -2885,21 +2970,26 @@ export function DemoExperience() {
     return viaGateway ? { sigs: [], reportedSigs: unique } : { sigs: unique, reportedSigs: [] };
   }
 
-  /** The same payment went through by an earlier proof for the same funds; this attempt's own outputs do not exist. */
-  async function reportEarlierAttemptLanded(earlierLabel: string): Promise<void> {
-    setOpSuccess({
-      title: "This payment landed through an earlier attempt",
-      signatures: [],
-      detail: describeEarlierAttemptLanded(earlierLabel),
-    });
-    await refreshWallet({ force: true });
+  /** Shows a payment that went through. With that its stored news is read, in every tab. */
+  function showPaid(id: string, result: NonNullable<typeof opSuccess>) {
+    // On the page of another wallet it would say nothing true. The news stays for when this one is opened again.
+    if (!isActiveWallet()) return;
+    setOpSuccess(result);
+    void markNewsRead(settlementDeps(), [id]).catch(() => {});
   }
 
-  /** Text for a spend that left the browser but that Solana does not show yet. */
-  function awaitingChainDetail(viaGateway: boolean, what: string): string {
-    return viaGateway
-      ? `The gateway accepted the ${what}, but Solana does not show it yet. The wallet keeps checking; do not send it again.`
-      : `Your transaction for the ${what} was broadcast, but the wallet could not yet read the result from Solana. The wallet keeps checking; do not send it again.`;
+  function showEarlierLanded(settled: { id: string; earlierLabel: string }) {
+    showPaid(settled.id, {
+      title: "This payment landed through an earlier attempt",
+      signatures: [],
+      detail: describeEarlierAttemptLanded(settled.earlierLabel),
+    });
+  }
+
+  /** The operation ended in a notice, which is shown above the balances. */
+  async function pointToNotices(): Promise<void> {
+    setNoticesToShow((n) => n + 1);
+    await refreshWallet({ force: true });
   }
 
   async function signAndSendWithExtension(
@@ -3376,6 +3466,8 @@ export function DemoExperience() {
     label: string;
     /** Identity of the payment (see `spendIntentKey`): only the same payment may reuse a note that is still unresolved. */
     intentKey: string;
+    /** What has to be done once it is known how the payment ended. */
+    followUps?: FollowUp[];
   }): Promise<VaultSpendResult> {
     // A custom route without a usable gateway never falls through to another route.
     assertSubmissionRouteReady();
@@ -3388,47 +3480,50 @@ export function DemoExperience() {
     const settle = async (
       send: (handOff: SpendHandOff) => Promise<{ status: string; signatures: string[] }>,
     ): Promise<VaultSpendResult> => {
-      try {
-        const settled = await relayAndSettleSpend(settlementDeps(), {
-          assertFeeAllowed: () => {
-            if (viaGateway) {
-              requireFeeAllowed({ feeAtomic: p.relayerFee, feeMint: p.feeMint, asset: p.feeAsset, amountAtomic: p.intendedAmount });
-            } else if (p.relayerFee !== 0n) {
-              throw new Error("A relay fee can only be paid through a gateway.");
-            }
-          },
-          nullifiersHex: (p.nf2 ? [p.nf1, p.nf2] : [p.nf1]).map(recordHex),
-          intentKey: p.intentKey,
-          recipientIds: p.recipientIds,
-          signerBound: !viaGateway,
-          outputCommitmentsHex: [p.cmChg, p.cmBob].flatMap((cm) => (cm ? [recordHex(digestToBytes(cm))] : [])),
-          sinceNfCount: p.freshLedger.pool.nfCount,
-          sinceNextSeq: p.freshLedger.pool.nextSeq,
-          validUntilSlot: p.validUntilSlot,
-          label: p.label,
-          viaGateway,
-          send: async (handOff) => {
-            await p.beforeSubmit?.();
-            return send(handOff);
-          },
-          describeFailure: explainOperationError,
-        });
-        if (settled.outcome === "earlier_landed") {
-          return { sigs: [], reportedSigs: [], txConfirmed: false, viaGateway, earlierLanded: settled.earlierLabel, confirmedBy: null, caveat: null, ownSignature: null };
-        }
-        const stored = storedConfirmation(settled);
-        return {
-          ...attributeSignatures(viaGateway, settled.reportedSignatures),
-          txConfirmed: settled.outcome === "landed",
-          viaGateway,
-          earlierLanded: null,
-          confirmedBy: stored?.confirmedBy ?? null,
-          caveat: settled.outcome === "unattributable" ? settled.caveat : null,
-          ownSignature: stored?.txSignature ?? null,
-        };
-      } finally {
-        setInDoubtTick((n) => n + 1);
+      const settled = await relayAndSettleSpend(settlementDeps(), {
+        assertFeeAllowed: () => {
+          if (viaGateway) {
+            requireFeeAllowed({ feeAtomic: p.relayerFee, feeMint: p.feeMint, asset: p.feeAsset, amountAtomic: p.intendedAmount });
+          } else if (p.relayerFee !== 0n) {
+            throw new Error("A relay fee can only be paid through a gateway.");
+          }
+        },
+        nullifiersHex: (p.nf2 ? [p.nf1, p.nf2] : [p.nf1]).map(recordHex),
+        intentKey: p.intentKey,
+        recipientIds: p.recipientIds,
+        signerBound: !viaGateway,
+        outputCommitmentsHex: [p.cmChg, p.cmBob].flatMap((cm) => (cm ? [recordHex(digestToBytes(cm))] : [])),
+        sinceNfCount: p.freshLedger.pool.nfCount,
+        sinceNextSeq: p.freshLedger.pool.nextSeq,
+        validUntilSlot: p.validUntilSlot,
+        label: p.label,
+        viaGateway,
+        followUps: p.followUps,
+        send: async (handOff) => {
+          await p.beforeSubmit?.();
+          return send(handOff);
+        },
+        describeFailure: explainOperationError,
+      });
+      spendSettled.current = true;
+      if (settled.outcome === "open" || settled.outcome === "not_paid") {
+        await pointToNotices();
+        return { paid: null, sent: settled.outcome === "open" && settled.accepted };
       }
+      if (settled.outcome === "earlier_landed") {
+        showEarlierLanded(settled);
+        await refreshWallet({ force: true });
+        return { paid: null, sent: true };
+      }
+      return {
+        paid: {
+          id: settled.id,
+          ...attributeSignatures(viaGateway, settled.reportedSignatures),
+          proven: settled.outcome === "landed",
+          confirmedBy: settled.outcome === "landed" ? settled.confirmedBy : "spent_note_only",
+        },
+        sent: true,
+      };
     };
     const is2In = p.suiteId === SUITE_2IN_UNION;
     const useCheckpoint = Boolean(
@@ -4025,27 +4120,15 @@ export function DemoExperience() {
     }
     try {
       const walletPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
-      const storage = walletStore();
+      const storage = walletRecords();
       const walletReceiptsAllClusters = [
         ...loadOutgoingReceipts(storage, "mainnet-beta", walletPkHex),
         ...loadOutgoingReceipts(storage, "devnet", walletPkHex),
       ];
-      const contactsByCluster: Record<ClusterId, ReturnType<ContactChannelBook["toJSON"]>> = {
-        "mainnet-beta": [],
-        devnet: [],
+      const contactsByCluster = {
+        "mainnet-beta": loadContacts(storage, "mainnet-beta").toJSON(),
+        devnet: loadContacts(storage, "devnet").toJSON(),
       };
-      for (const c of ["mainnet-beta", "devnet"] as const) {
-        if (c === cluster) {
-          contactsByCluster[c] = contactBook.toJSON();
-        } else {
-          try {
-            const raw = storage?.getItem(contactsStorageKeyForCluster(c));
-            contactsByCluster[c] = raw ? ContactChannelBook.fromJSON(JSON.parse(raw)).toJSON() : [];
-          } catch {
-            contactsByCluster[c] = [];
-          }
-        }
-      }
       const env = await encryptVaultBackup(
         {
           seedHex,
@@ -4053,7 +4136,7 @@ export function DemoExperience() {
           contacts: [],
           pendingOps: [],
           history: [],
-          cardNextTap: exportCardTapFloors(storage),
+          cardNextTap: exportCardTapFloors(walletStore()),
           permissionsState: {
             contactsByCluster,
             // Salts of first contacts whose payment left no change note, which the seed alone cannot find.
@@ -4066,7 +4149,7 @@ export function DemoExperience() {
               "mainnet-beta": exportKnownCards(loadKnownCards(storage, { cluster: "mainnet-beta", programId: AUDREN.programId })),
               devnet: exportKnownCards(loadKnownCards(storage, { cluster: "devnet", programId: AUDREN.programId })),
             },
-            bearerLinks: mergeBearerLinkLists(loadBearerLinks(storage), savedBearerLinks),
+            bearerLinks: loadBearerLinks(storage),
             outgoingReceipts: walletReceiptsAllClusters,
           },
           createdAtMs: currentTimestampMs(),
@@ -4134,19 +4217,12 @@ export function DemoExperience() {
         },
       );
 
-      // With no vault the records only reach memory. For another wallet the load effect is told to keep them;
-      // for the wallet already active it does not run, and nothing must outlive the next network switch.
-      if (!storage && !sameSeed) memoryRestoreRef.current = restoredWalletId;
+      // With no vault the records are kept as long as this tab.
+      const records = walletRecordStore(getRecordStore(), restoredWalletId);
       resetWalletScopedState();
       setSeedHex(cleanHex);
       if (sameSeed) setSeedRestoreNonce((n) => n + 1);
       setSeedPersisted(persistedSeed);
-      if (!sameSeed) {
-        // These lists still hold the replaced wallet's entries, and the backup may bring none of its own.
-        setSavedBearerLinks([]);
-        setOutgoingReceipts([]);
-      }
-
       const restoredItems: string[] = ["seed"];
 
       // Restore contacts strictly scoped by cluster so Devnet channels never cross into Mainnet
@@ -4156,21 +4232,8 @@ export function DemoExperience() {
       for (const c of ["mainnet-beta", "devnet"] as const) {
         const list = contactsPlan.byCluster[c];
         if (!list) continue;
-        const book = ContactChannelBook.fromJSON(list as Parameters<typeof ContactChannelBook.fromJSON>[0]);
-        if (c === cluster) setContactBook(book);
         if (list.length > 0) contactsRestoredAny = true;
-        try {
-          const serialized = JSON.stringify(book.toJSON());
-          storage?.setItem(contactsStorageKeyForCluster(c), serialized);
-          if (!storage || storage.getItem(contactsStorageKeyForCluster(c)) !== serialized) {
-            contactsPersistFailed = true;
-          }
-        } catch {
-          contactsPersistFailed = true;
-        }
-      }
-      if (!contactsPlan.byCluster[cluster]) {
-        setContactBook(new ContactChannelBook());
+        if (!restoreContacts(records, c, list) || !storage) contactsPersistFailed = true;
       }
       const keptSalts = (payload.permissionsState as { contactSaltsByCluster?: Record<string, unknown> } | undefined)?.contactSaltsByCluster;
       for (const c of ["mainnet-beta", "devnet"] as const) {
@@ -4191,7 +4254,7 @@ export function DemoExperience() {
       }
       const keptCards = (payload.permissionsState as { knownCardsByCluster?: Record<string, unknown> } | undefined)?.knownCardsByCluster;
       for (const c of ["mainnet-beta", "devnet"] as const) {
-        if (!restoreKnownCards(storage, { cluster: c, programId: AUDREN.programId }, keptCards?.[c])) {
+        if (!restoreKnownCards(records, { cluster: c, programId: AUDREN.programId }, keptCards?.[c])) {
           warnings.push("browser storage blocked saving the list of your closed Cards");
           break;
         }
@@ -4200,9 +4263,8 @@ export function DemoExperience() {
         | { bearerLinks?: SavedBearerLinkRecord[]; outgoingReceipts?: SavedOutgoingReceiptRecord[] }
         | undefined;
       if (Array.isArray(backupPermState?.bearerLinks) && backupPermState.bearerLinks.length > 0) {
-        const mergedLinks = await mergeRestoredBearerLinksLocked(storage, backupPermState.bearerLinks);
-        setSavedBearerLinks(mergedLinks.links);
-        if (mergedLinks.persisted) {
+        const mergedLinks = await mergeRestoredBearerLinksLocked(records, backupPermState.bearerLinks);
+        if (mergedLinks.persisted && storage) {
           restoredItems.push("Claim Links");
         } else {
           warnings.push(`browser storage blocked saving restored Claim Links (${mergedLinks.error ?? "storage unavailable"})`);
@@ -4215,18 +4277,19 @@ export function DemoExperience() {
             (r) => r && r.cluster === targetCluster,
           );
           if (incomingForCluster.length > 0) {
-            const existingOut = loadOutgoingReceipts(storage, targetCluster);
-            const saveRes = saveOutgoingReceipts(storage, targetCluster, [...existingOut, ...incomingForCluster]);
-            if (!saveRes.persisted) receiptsPersistFailed = true;
+            const existingOut = loadOutgoingReceipts(records, targetCluster);
+            const saveRes = saveOutgoingReceipts(records, targetCluster, [...existingOut, ...incomingForCluster]);
+            if (!saveRes.persisted || !storage) receiptsPersistFailed = true;
           }
         }
-        setOutgoingReceipts(loadOutgoingReceipts(storage, cluster));
         if (receiptsPersistFailed) {
           warnings.push("browser storage blocked saving restored outgoing receipts");
         } else {
           restoredItems.push("outgoing receipts");
         }
       }
+      // The lists of another wallet are read when it becomes the active one.
+      if (sameSeed) readLists();
       clearRestoreChoice();
       setBackupPassword("");
       setImportSeedInput("");
@@ -4477,9 +4540,8 @@ export function DemoExperience() {
             direction: "deposit",
             createdAtMs: currentTimestampMs(),
           };
-          const merged = [...loadOutgoingReceipts(walletStore(), cluster), nextRec];
-          const res = saveOutgoingReceipts(walletStore(), cluster, merged);
-          receiptSaved = res.persisted;
+          const res = saveOutgoingReceipts(walletRecords(), cluster, [...loadOutgoingReceipts(walletRecords(), cluster), nextRec]);
+          receiptSaved = res.persisted && getVaultStorage() !== null;
           showOutgoingReceipts(res.saved);
         }
       }
@@ -4792,7 +4854,7 @@ export function DemoExperience() {
           },
         });
         bobOwnerPk = reserved.payload.wallet.ownerPk;
-        bearerLinkCreated = reserved.payload.link;
+        bearerLinkCreated = reserved.record.link;
         bearerWalletObj = reserved.payload.wallet;
         savedBearerRec = reserved.record;
         showBearerLinks(reserved.links);
@@ -4806,7 +4868,7 @@ export function DemoExperience() {
       let bobNote: { rho: DigestKb; cm: DigestKb };
       let bobCh55: { viewTag: Uint8Array; memo55: Uint8Array } | undefined;
       let bobXwing: Uint8Array | undefined;
-      let nextChannelToSave: ContactChannel | null = null;
+      let contactChannel: ContactChannel | null = null;
       /** The salt of a first contact. With it the seed finds the encrypted channel again. */
       let contactSalt: Uint8Array | undefined;
       if (bearerWalletObj) {
@@ -4822,7 +4884,7 @@ export function DemoExperience() {
         const pay = existingCh.sealPaymentRandom(CH_DIR_INIT_TO_RESP, targetAmt, activeAsset.assetId, invRefBytes);
         bobNote = pay;
         bobCh55 = { viewTag: pay.viewTag, memo55: pay.memo55 };
-        nextChannelToSave = existingCh;
+        contactChannel = existingCh;
       } else {
         const first = sendFirstContact({
           senderSeed: wallet.masterSeed,
@@ -4836,7 +4898,7 @@ export function DemoExperience() {
         });
         bobNote = first;
         bobXwing = first.mail1166;
-        nextChannelToSave = first.channel;
+        contactChannel = first.channel;
         contactSalt = first.salt;
       }
       const { rho: bobRho, cm: cmBob } = bobNote;
@@ -4845,9 +4907,42 @@ export function DemoExperience() {
       const chgRho = chgSb?.rho;
       const cmChg = chgSb?.cm;
       const sb55 = chgSb ? { viewTag: chgSb.viewTag, backup55: chgSb.backup55 } : undefined;
-      // Without change there is no note of ours that could keep the salt, so this browser does.
-      const channelKept =
-        !contactSalt || hasChg || addContactSalts(getRecordStore(), { cluster, walletId }, [bytesToHex(contactSalt)]);
+      // What the payment leaves behind once it is on Solana. Stored with it, so it does not depend on this page.
+      const followUps: FollowUp[] = [];
+      if (savedBearerRec) followUps.push({ kind: "claim_link", link: savedBearerRec });
+      if (contactChannel) {
+        const contact = new ContactChannelBook().saveChannel(contactChannel, { address: rawRecip });
+        // Without change there is no note of ours that could keep the salt, so this browser does.
+        followUps.push({ kind: "contact", contact, ...(contactSalt && !hasChg ? { saltHex: bytesToHex(contactSalt) } : {}) });
+      }
+      const receiptCommitment = isThirdParty && !opts?.bearerMode ? bytesToHex(digestToBytes(cmBob)) : null;
+      if (receiptCommitment) {
+        followUps.push({
+          kind: "receipt",
+          record: {
+            id: `sent:${receiptCommitment}`,
+            walletOwnerPkHex: bytesToHex(digestToBytes(wallet.ownerPk)),
+            cluster,
+            // The position is filled in when the payment is found in the pool.
+            receipt: createPaymentReceipt({
+              cluster,
+              programId: AUDREN.programId,
+              epoch: freshLedger.epoch,
+              globalPos: 0,
+              ownerPk: bobOwnerPk,
+              rho: bobRho,
+              amount: targetAmt,
+              asset: assetRef(activeAsset),
+              invRef: invRefBytes,
+            }),
+            symbol: tokenLabel(activeAsset),
+            decimals: activeAsset.decimals,
+            recipientLabel: rawRecip,
+            direction: "sent",
+            createdAtMs: currentTimestampMs(),
+          },
+        });
+      }
 
       let spendFlags = SPEND_FLAGS.HAS_BOB;
       if (hasChg) spendFlags |= SPEND_FLAGS.HAS_CHG;
@@ -4914,9 +5009,7 @@ export function DemoExperience() {
         pubAsset: relayerFee > 0n ? activeAsset.assetId : [0, 0],
       });
 
-      // Bearer Claim Link was already strictly reserved & persisted before proving; now begin broadcast.
-      broadcastAttempted = true;
-      const { sigs, reportedSigs, txConfirmed, viaGateway, earlierLanded, confirmedBy, ownSignature } = await submitVaultSpend({
+      const { paid, sent } = await submitVaultSpend({
         intentKey: sendIntentKey,
         intendedAmount: targetAmt,
         feeAsset: sendFeeAsset,
@@ -4943,154 +5036,57 @@ export function DemoExperience() {
         boundRelayer: submitter.boundRelayer,
         directBurner: submitter.directBurner,
         recipientIds: sendRecipientIds,
+        followUps,
         validUntilSlot,
         quoteId,
         gatewayLabel: bearerLinkCreated ? "Funding Claim Link through Gateway…" : opts?.selfConsolidate ? "Combining notes through Gateway…" : "Submitting private payment through Gateway…",
         directLabel: bearerLinkCreated ? "Funding the Claim Link from your own SOL…" : "Sending the payment with your own SOL for the network fees…",
       });
 
-      if (earlierLanded !== null) {
-        // The link reserved for this attempt was never funded; the one the earlier attempt funded is found from the seed.
-        if (savedBearerRec) {
-          const unfunded = savedBearerRec.link;
-          const res = await mutateBearerLinksLocked(walletStore(), (fresh) => fresh.filter((item) => item.link !== unfunded), { strict: false });
-          showBearerLinks(res.links);
-        }
-        await reportEarlierAttemptLanded(earlierLanded);
-        return;
-      }
-      const paymentResult = {
-        title: txConfirmed
-          ? bearerLinkCreated
-            ? `Claim link funded (${formatBalance(targetAmt, activeAsset.decimals)} ${tokenLabel(activeAsset)})`
-            : opts?.selfConsolidate
-              ? `Shielded notes combined (${formatBalance(targetAmt, activeAsset.decimals)} ${tokenLabel(activeAsset)})`
-              : `Private payment sent (${formatBalance(targetAmt, activeAsset.decimals)} ${tokenLabel(activeAsset)})`
-          : bearerLinkCreated
-            ? `Claim link funding submitted — awaiting on-chain confirmation`
-            : opts?.selfConsolidate ? "Combining notes — awaiting on-chain confirmation" : "Private payment submitted — awaiting on-chain confirmation",
-        signatures: sigs,
-        reportedSignatures: reportedSigs,
-        claimLinkUrl: txConfirmed && bearerLinkCreated ? (savedBearerRec?.link ?? undefined) : undefined,
-      };
-      if (txConfirmed) {
-        confirmedSend = paymentResult;
-        setOpSuccess(paymentResult);
-        setOpBusy("Refreshing your private balance…");
-      }
-      if (savedBearerRec) {
-        const finalizedRec: SavedBearerLinkRecord = {
-          ...savedBearerRec,
-          status: txConfirmed ? "outstanding" : "pending",
-        };
-        try {
-          showBearerLinks(await upsertBearerLinkStrictLocked(walletStore(), finalizedRec));
-        } catch {
-          // Already persisted before broadcast
-        }
-      }
-
-      let contactSaveWarning = "";
-      if (nextChannelToSave && txConfirmed) {
-        contactBook.saveChannel(nextChannelToSave, { address: rawRecip });
-        const s = walletStore();
-        let contactSaved = false;
-        try {
-          s?.setItem(contactsStorageKeyForCluster(cluster), JSON.stringify(contactBook.toJSON()));
-          contactSaved = Boolean(s);
-        } catch {
-          // Said in the note below.
-        }
-        contactSaveWarning = contactNotSavedNote({ contactSaved, channelKept });
-      }
-      if (opts?.bearerMode) {
+      // From here on the stored record looks after the link.
+      savedBearerRec = null;
+      if (sent && opts?.bearerMode) {
         setLinkAmount("");
         setLinkInvRef("");
-      } else if (!opts?.selfConsolidate) {
+      } else if (sent && !opts?.selfConsolidate) {
         setSendAmount("");
         setSendInvRef("");
       }
-      const postLedger =
-        (await refreshWallet({ force: true })) ??
-        (txConfirmed
-          ? await syncLedger({ verifyTouchedShards: false }).catch(() => null)
-          : null);
-      let sentTxViewKey: string | undefined;
-      if (txConfirmed && postLedger && isThirdParty && !opts?.bearerMode) {
-        const bobPos = postLedger.leaves.findIndex((cm) => digestEqual(cm, cmBob));
-        if (bobPos >= 0) {
-          const receipt = createPaymentReceipt({
-            cluster,
-            programId: AUDREN.programId,
-            epoch: postLedger.epoch,
-            globalPos: bobPos,
-            ownerPk: bobOwnerPk,
-            rho: bobRho,
-            amount: targetAmt,
-            asset: assetRef(activeAsset),
-            invRef: invRefBytes,
-            // Only a signature this wallet computed for its own transaction is kept (`storedConfirmation`).
-            txSignature: ownSignature ?? undefined,
-          });
-          sentTxViewKey = encodeTxViewKey({ ...receipt, txSignature: undefined });
-          const nextRec: SavedOutgoingReceiptRecord = {
-            id: `sent:${postLedger.epoch}:${bobPos}:${receipt.commitmentHex}`,
-            walletOwnerPkHex: bytesToHex(digestToBytes(wallet.ownerPk)),
-            cluster,
-            receipt,
-            symbol: tokenLabel(activeAsset),
-            decimals: activeAsset.decimals,
-            recipientLabel: rawRecip,
-            direction: "sent",
-            createdAtMs: currentTimestampMs(),
-            ...(confirmedBy ? { confirmedBy } : {}),
-          };
-          const merged = [...loadOutgoingReceipts(walletStore(), cluster), nextRec];
-          const res = saveOutgoingReceipts(walletStore(), cluster, merged);
-          showOutgoingReceipts(res.saved);
-          if (!res.persisted) contactSaveWarning += " Copy the payment key below before leaving. This browser couldn’t save the receipt.";
-        }
-      }
+      if (!paid) return;
+      const amountText = `${formatBalance(targetAmt, activeAsset.decimals)} ${tokenLabel(activeAsset)}`;
+      const paymentResult = {
+        title: bearerLinkCreated ? `Claim link funded (${amountText})` : opts?.selfConsolidate ? `Shielded notes combined (${amountText})` : `Private payment sent (${amountText})`,
+        signatures: paid.sigs,
+        reportedSignatures: paid.reportedSigs,
+        claimLinkUrl: bearerLinkCreated ?? undefined,
+      };
+      confirmedSend = paymentResult;
+      showPaid(paid.id, paymentResult);
+      setOpBusy("Refreshing your private balance…");
+      // The refresh finds the payment in the pool and files the receipt.
+      await refreshWallet({ force: true });
+      const saved = receiptCommitment ? loadOutgoingReceipts(walletRecords(), cluster).find((rec) => rec.receipt.commitmentHex === receiptCommitment) : undefined;
+      if (!isActiveWallet()) return;
       setOpSuccess({
         ...paymentResult,
-        detail: txConfirmed
-          ? `Proved locally in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B).${contactSaveWarning}`
-          : awaitingChainDetail(viaGateway, opts?.selfConsolidate ? "note merge" : "payment"),
-        txViewKey: sentTxViewKey,
+        detail:
+          `Proved locally in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B).` +
+          (saved && !getVaultStorage() ? " This browser does not store receipts, so copy the payment key below before you leave." : ""),
+        txViewKey: saved ? encodeTxViewKey({ ...saved.receipt, txSignature: undefined }) : undefined,
       });
     } catch (e) {
       if (confirmedSend) {
         setOpSuccess({
           ...confirmedSend,
-          detail: "Payment confirmed. The local update did not finish. Refresh your Vault before making another payment.",
+          detail: "The payment is complete. Your balance could not be refreshed yet: refresh it before you make another payment.",
         });
         return;
       }
       if (savedBearerRec) {
-        const dropLink = savedBearerRec.link;
-        const neverSent =
-          !broadcastAttempted ||
-          e instanceof GatewayFeeBlockedError ||
-          e instanceof InDoubtBlockError ||
-          e instanceof RecordNotStoredError ||
-          // The payment stopped before its settling transaction and can never be completed: the link stays unfunded.
-          e instanceof PaymentNotCompletedError ||
-          Boolean((e as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected);
-        if (neverSent) {
-          const res = await mutateBearerLinksLocked(
-            walletStore(),
-            (fresh) => fresh.filter((item) => item.link !== dropLink),
-            { strict: false },
-          );
-          showBearerLinks(res.links);
-        } else {
-          try {
-            // Keep ambiguous post-broadcast records as "pending" so concurrent tabs do not reuse an index that may still confirm.
-            showBearerLinks(await upsertBearerLinkStrictLocked(walletStore(), { ...savedBearerRec, status: "pending" }));
-          } catch {
-            // ignore
-          }
-        }
+        // The payment never left, or can never be finished, so the link reserved for it stays unfunded.
+        const unfunded = savedBearerRec.link;
+        const res = await mutateBearerLinksLocked(walletRecords(), (fresh) => fresh.filter((item) => item.link !== unfunded), { strict: false });
+        showBearerLinks(res.links);
       }
       reportOperationError(e, { kind: "send", opts });
     } finally {
@@ -5100,7 +5096,7 @@ export function DemoExperience() {
   }
 
   async function handleClaimBearerLink() {
-    if (!wallet || !claimInspection || claimInspection.link !== validClaim || claimInspection.status !== "claimable") return;
+    if (!wallet || !claimInspection) return;
     const unsavedSeed = unsavedSeedRefusal(seedState, "claiming funds into this Vault");
     if (unsavedSeed) return setOpError(unsavedSeed);
     setOpBusy("Syncing pool state for claim…");
@@ -5111,16 +5107,17 @@ export function DemoExperience() {
       assertSubmissionRouteReady();
       const freshLedger = await syncLedger();
       publishVaultRead(freshLedger, readVaultNotes(wallet, freshLedger));
-      const freshInsp = inspectBearerClaimLink(claimInspection.link, freshLedger);
-      if (freshInsp.status !== "claimable" || freshInsp.unspentNotes.length === 0) {
-        setClaimInspection(freshInsp);
-        throw new WalletDraftError("This claim link has already been claimed or has no unspent funds.");
+      const freshLook = readClaimLink(claimInspection.link, freshLedger);
+      const freshInsp = freshLook.inspection;
+      if (freshLook.state !== "claimable") {
+        setClaimLook(freshLook);
+        throw new WalletDraftError(`${claimLinkText(freshLook, claimLinkInput, networkName)} Nothing was sent.`);
       }
 
       const note = freshInsp.unspentNotes[0];
       if (!isReviewedNote(claimInspection.unspentNotes[0], note)) {
         // A link can hold several notes. When the one on display is gone, the next one is shown before it is claimed.
-        setClaimInspection(freshInsp);
+        setClaimLook(freshLook);
         setClaimFeePreview(null);
         throw new WalletDraftError("This link no longer holds the funds it showed, and nothing was sent. It holds the amount now shown. Press Claim again to claim that.");
       }
@@ -5263,7 +5260,7 @@ export function DemoExperience() {
         pubAsset: relayerFee > 0n ? note.assetId : [0, 0],
       });
 
-      const { sigs, reportedSigs, txConfirmed, viaGateway, earlierLanded } = await submitVaultSpend({
+      const { paid } = await submitVaultSpend({
         intentKey: claimIntentKey,
         intendedAmount: receiveAmt,
         feeAsset: claimFeeAsset,
@@ -5292,54 +5289,38 @@ export function DemoExperience() {
         directLabel: "Claiming funds via Direct Self-Pay…",
       });
 
-      if (earlierLanded !== null) {
-        await reportEarlierAttemptLanded(earlierLanded);
-        return;
-      }
+      // Until Solana shows the claim the user keeps the link.
+      if (!paid) return;
       const amtText = matchedAsset
         ? `${formatBalance(receiveAmt, matchedAsset.decimals)} ${tokenLabel(matchedAsset)}`
         : `${receiveAmt.toString()} base units`;
       const remainingAfterThis = freshInsp.unspentNotes.length - 1;
 
-      // The link is marked claimed, and the claim input and URL fragment are cleared, only when Solana shows the
-      // claim's nullifier (`txConfirmed`). Until then the user keeps the link.
-      if (txConfirmed) {
-        const freshSaved = loadBearerLinks(walletStore());
-        const matchedSaved = freshSaved.find((item) => item.link.includes(freshInsp.link));
-        if (matchedSaved && remainingAfterThis === 0) {
-          try {
-            showBearerLinks(await upsertBearerLinkStrictLocked(walletStore(), { ...matchedSaved, status: "claimed" }));
-          } catch {
-            // ignore
-          }
-        }
-        if (remainingAfterThis === 0) {
-          // Another link may have been opened while this one was claimed. That one stays.
-          setClaimLinkInput((shown) => (holdsClaimLink(shown, freshInsp.link) ? "" : shown));
-          clearClaimFragment(freshInsp.link);
-        }
-        setOpSuccess({
-          title: `Claimed ${amtText} into your private Vault`,
-          signatures: sigs,
-          detail:
-            remainingAfterThis > 0
-              ? `Funds are now shielded under your recovery seed. ${remainingAfterThis} more note(s) remain on that Claim Link. Claim it again to collect them.`
-              : "Funds are now shielded under your recovery seed.",
-        });
-      } else {
-        // Pending confirmation: retain link input & URL fragment so user never loses track!
-        setOpSuccess({
-          title: `Claim submitted (${amtText}) — awaiting on-chain confirmation`,
-          signatures: sigs,
-          reportedSignatures: reportedSigs,
-          detail: `${awaitingChainDetail(viaGateway, "claim")} Keep this claim link until your Vault balance updates.`,
-        });
+      if (remainingAfterThis === 0) {
+        await mutateBearerLinksLocked(
+          walletRecords(),
+          (links) => links.map((item) => (item.link.includes(freshInsp.link) ? { ...item, status: "claimed" } : item)),
+          { strict: false },
+        ).then((res) => showBearerLinks(res.links));
+        // Another link may have been opened while this one was claimed. That one stays.
+        setClaimLinkInput((shown) => (holdsClaimLink(shown, freshInsp.link) ? "" : shown));
+        clearClaimFragment(freshInsp.link);
       }
+      showPaid(paid.id, {
+        title: `Claimed ${amtText} into your private Vault`,
+        signatures: paid.sigs,
+        reportedSignatures: paid.reportedSigs,
+        detail:
+          remainingAfterThis > 0
+            ? `Funds are now shielded under your recovery seed. ${remainingAfterThis} more note(s) remain on that Claim Link. Claim it again to collect them.`
+            : "Funds are now shielded under your recovery seed.",
+      });
       setOpBusy("Refreshing balances…");
       await refreshWallet();
     } catch (e) {
       reportOperationError(e, { kind: "claim" });
     } finally {
+      setClaimLookAttempt((n) => n + 1);
       await discardUnusedDirectBurner();
       setOpBusy(null);
     }
@@ -5642,7 +5623,7 @@ export function DemoExperience() {
         pubTotal: amt + relayerFee,
         pubAsset: activeCardAsset.assetId,
       });
-      const { sigs, reportedSigs, txConfirmed, viaGateway, earlierLanded, confirmedBy, caveat } = await submitVaultSpend({
+      const { paid, sent } = await submitVaultSpend({
         intentKey: loadIntentKey,
         intendedAmount: amt,
         feeAsset: cardFeeAsset,
@@ -5673,30 +5654,19 @@ export function DemoExperience() {
         gatewayLabel: "Relaying private Card funding through Gateway…",
         directLabel: "Funding Spending Card via Direct Self-Pay…",
       });
-      if (earlierLanded !== null) {
-        await Promise.all([reportEarlierAttemptLanded(earlierLanded), refreshShownCard()]);
-        return;
-      }
+      if (sent) setCardFundAmount("");
+      if (!paid) return void (await refreshShownCard());
       const isToken2022 = Boolean(!ctx.isSol && activeCardAsset.isToken2022);
-      const arrived = txConfirmed && isToken2022
-        ? await readArrivedAmount(rpc, { signatures: sigs, owner: ctx.cPda, mint: activeCardAsset.mint, sent: amt })
+      const arrived = paid.proven && isToken2022
+        ? await readArrivedAmount(rpc, { signatures: paid.sigs, owner: ctx.cPda, mint: activeCardAsset.mint, sent: amt })
         : null;
       const loaded = cardLoadMessage({ sent: amt, isToken2022, arrived }, (atomic) => `${formatBalance(atomic, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}`);
-      setCardFundAmount("");
-      setOpSuccess({
-        confirmedBy: confirmedBy ?? undefined,
-        title: txConfirmed
-          ? loaded.title
-          : caveat !== null
-            ? `${formatBalance(sel.totalSelected, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} left your Vault`
-            : `Card funding submitted — awaiting on-chain confirmation`,
-        signatures: sigs,
-        reportedSignatures: reportedSigs,
-        detail: caveat !== null
-          ? `${caveat} The Card's balance shows what it holds now.`
-          : txConfirmed
-          ? loaded.detail
-          : awaitingChainDetail(viaGateway, "Card load"),
+      showPaid(paid.id, {
+        confirmedBy: paid.confirmedBy,
+        title: paid.proven ? loaded.title : `${formatBalance(sel.totalSelected, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)} left your Vault`,
+        signatures: paid.sigs,
+        reportedSignatures: paid.reportedSigs,
+        detail: paid.proven ? loaded.detail : `${SPENT_NOTE_ONLY_CAVEAT} The Card's balance shows what it holds now.`,
       });
       setOpBusy("Refreshing balances…");
       await Promise.all([refreshWallet(), refreshShownCard()]);
@@ -5731,23 +5701,20 @@ export function DemoExperience() {
 
       // Refresh live on-chain CardAccount + balance + recipient state and enforce exclusive local provenance
       // BEFORE funding any temporary direct-self-pay signer or signing a one-time WOTS+ leaf!
-      const [liveCardAcc, liveBalInfo, liveCardRent, liveRecipInfo, emptyWalletMinimum] = await Promise.all([
+      const [liveCardAcc, liveTokens, liveCardRent, liveRecipInfo, emptyWalletMinimum] = await Promise.all([
         rpc.getAccountInfo(ctx.cPda, "confirmed"),
-        ctx.isSol ? rpc.getBalance(ctx.cPda, "confirmed") : rpc.getAccountInfo(ctx.cAta, "confirmed"),
+        ctx.isSol ? null : rpc.getAccountInfo(ctx.cAta, "confirmed"),
         ctx.isSol ? rpc.getMinimumBalanceForRentExemption(CARD_ACCOUNT_SIZE) : Promise.resolve(0n),
         rpc.getAccountInfo(recipientDest, "confirmed"),
         ctx.isSol ? rpc.getMinimumBalanceForRentExemption(0) : Promise.resolve(0n),
         verifyCardCredit(activeCardAsset, amt, "Pay from Card"),
       ]);
-      if (!liveCardAcc || liveCardAcc.owner !== AUDREN.programId || liveCardAcc.data.length !== CARD_ACCOUNT_SIZE) {
+      const readCard = readOpenCard(liveCardAcc, AUDREN.programId);
+      if (!readCard.card || !liveCardAcc) {
         await refreshShownCard();
-        throw new Error("Spending Card is closed or missing on-chain.");
+        throw new WalletDraftError(`${readCard.refusal} Nothing was sent and no tap was used.`);
       }
-      const liveParsed = parseCardState(liveCardAcc.data);
-      if (liveParsed.tombstone) {
-        await refreshShownCard();
-        throw new Error("Spending Card was permanently closed on-chain.");
-      }
+      const liveParsed = readCard.card;
       if (!describesCard(liveParsed, ctx.meta)) {
         throw new Error("On-chain Spending Card signing key does not match this wallet — refused to sign.");
       }
@@ -5763,12 +5730,9 @@ export function DemoExperience() {
             "This Card is reclaim-only in this browser. Reclaim remaining funds and open a fresh Card.",
         );
       }
-      let liveCardBalance = 0n;
-      if (ctx.isSol && typeof liveBalInfo === "bigint") {
-        liveCardBalance = liveBalInfo > liveCardRent ? liveBalInfo - liveCardRent : 0n;
-      } else if (!ctx.isSol && liveBalInfo && typeof liveBalInfo !== "bigint" && liveBalInfo.data.length >= 72) {
-        liveCardBalance = new DataView(liveBalInfo.data.buffer, liveBalInfo.data.byteOffset, liveBalInfo.data.byteLength).getBigUint64(64, true);
-      }
+      const liveCardBalance = ctx.isSol
+        ? liveCardAcc.lamports > liveCardRent ? liveCardAcc.lamports - liveCardRent : 0n
+        : tokenCardBalance(liveTokens, { address: ctx.cPda, mint: activeCardAsset.mint, tokenProgram: activeCardAsset.tokenProgram });
       const refusal = ctx.isSol
         ? firstSolPaymentRefusal({
             lamports: amt, recipientExists: liveRecipInfo !== null, minimum: emptyWalletMinimum,
@@ -6011,35 +5975,31 @@ export function DemoExperience() {
           return { status: "confirmed", signatures };
         },
       });
-      const usedLeafIdx = settled.leafIdx;
+      spendSettled.current = true;
+      if (settled.outcome !== "landed") {
+        if (settled.outcome === "open" && settled.accepted) setCardPayAmount("");
+        await Promise.all([pointToNotices(), refreshShownCard()]);
+        return;
+      }
       const tapAmount = `${formatBalance(amt, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}`;
       const { sigs, reportedSigs } = attributeSignatures(viaGateway, settled.reportedSignatures);
+      const ownTransaction = settled.confirmedBy === "own_transaction";
       setCardPayAmount("");
-      setOpSuccess({
-        title:
-          settled.outcome !== "landed"
-            ? `Card payment #${usedLeafIdx + 1} submitted — awaiting on-chain confirmation`
-            : settled.confirmedBy === "own_transaction"
-              ? `Card payment #${usedLeafIdx + 1} sent (${tapAmount})`
-              : `Card tap #${usedLeafIdx + 1} was used (${tapAmount})`,
+      showPaid(settled.id, {
+        title: ownTransaction ? `Card payment #${settled.leafIdx + 1} sent (${tapAmount})` : `Card tap #${settled.leafIdx + 1} was used (${tapAmount})`,
         signatures: sigs,
         reportedSignatures: reportedSigs,
-        detail:
-          settled.outcome !== "landed"
-            ? awaitingChainDetail(viaGateway, "Card payment")
-            : settled.confirmedBy === "own_transaction"
-              ? tapCredit
-                ? `Estimated recipient credit after the issuer fee is ${formatBalance(tapCredit.net, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}.`
-                : "Settled in a single Solana transaction with zero pool ledger growth."
-              : TAP_COUNTER_ONLY_CAVEAT,
+        detail: !ownTransaction
+          ? TAP_COUNTER_ONLY_CAVEAT
+          : tapCredit
+            ? `Estimated recipient credit after the issuer fee is ${formatBalance(tapCredit.net, activeCardAsset.decimals)} ${tokenLabel(activeCardAsset)}.`
+            : "Settled in a single Solana transaction with zero pool ledger growth.",
       });
       setOpBusy("Refreshing balances…");
       await Promise.all([refreshWallet({ force: true }), refreshShownCard()]);
     } catch (e) {
       reportOperationError(e, { kind: "cardPay" });
     } finally {
-      // A tap that is still unresolved is followed up by the background check, which this starts.
-      setInDoubtTick((n) => n + 1);
       setOpBusy(null);
     }
   }
@@ -6567,11 +6527,10 @@ export function DemoExperience() {
       }
 
       const router = buildWebSwapRouter(swapProviders, swapQuote.provider === "bloxroute");
-      const netEscrowIn = swapQuote.inAmount > swapQuote.inT22Fee ? swapQuote.inAmount - swapQuote.inT22Fee : 0n;
       // The planner tries the route out on Solana's current state. That test names neither this swap's escrow nor the wallet.
       setOpBusy("Trying out the swap route on Solana…");
       const planned = await router.planPrivateSwap({
-        ...swapRouteRequest(activeAsset, dstAsset, netEscrowIn, swapQuote.slippageBps),
+        ...swapRouteRequest(activeAsset, dstAsset, swapQuote.inAmount, swapQuote.slippageBps),
         epoch: 0,
         nf1,
         escrowSalt,
@@ -6700,7 +6659,6 @@ export function DemoExperience() {
         createdAtMs: currentTimestampMs(),
         status: "prepared",
       };
-      let ticketRecorded = false;
 
       // Run BOTH 0x0D OpenDefiEscrow AND 0x0E SettleDefiEscrow (V1 0x81, 1.4M CU, up to 4,096 B!) in one burner session!
       const extraInitNeeded = (hasChg && !openLpInfo) || (Boolean(sb55) && !openMpInfo);
@@ -6721,9 +6679,7 @@ export function DemoExperience() {
           session: swapBurner,
           onProofPublish: () => handOff.leaving(),
           onSettlementBroadcast: async (tx) => {
-            const tickets = await upsertPendingDefiTicketLocked(walletStore(), tktRec);
-            ticketRecorded = true;
-            showDefiTickets(tickets);
+            showDefiTickets(await upsertPendingDefiTicketLocked(walletStore(), tktRec));
             await handOff.settling(tx);
           },
           proofBytes: proved.proofBytes,
@@ -6835,75 +6791,65 @@ export function DemoExperience() {
         });
       // Opening the escrow spends the note, so it goes through the same record, guard and settlement as every
       // other spend. The swap inside the escrow is a second step: it can fail after the note is already spent.
-      let opened;
-      try {
-        opened = await relayAndSettleSpend(settlementDeps(), {
-          assertFeeAllowed: () => {},
-          nullifiersHex: [recordHex(proved.nf1)],
-          intentKey: swapIntentKey,
-          recipientIds: [],
-          outputCommitmentsHex: cmChg ? [recordHex(digestToBytes(cmChg))] : [],
-          sinceNfCount: freshLedger.pool.nfCount,
-          sinceNextSeq: freshLedger.pool.nextSeq,
-          validUntilSlot: expirySlot,
-          // The note and its change show that the funds went into the escrow, never that the swap completed.
-          label: `Transfer of ${swapAmountLabel} into a swap escrow`,
-          viaGateway: false,
-          signerBound: true,
-          describeFailure: explainOperationError,
-          send: async (handOff) => {
-            try {
-              sigs = await runSwap(handOff);
-            } catch (err) {
-              swapFailure = err;
-              throw err;
-            }
-            return { status: "confirmed", signatures: sigs };
-          },
-        });
-      } catch (err) {
-        // Only remove this attempt after a definitive non-settlement. A failed
-        // approval, funding or upload has not written a ticket at all.
-        if (ticketRecorded && err instanceof PaymentNotCompletedError) {
-          showDefiTickets(await removePendingDefiTicketLocked(walletStore(), tktRec.cluster, tktRec.ticketAddress, tktRec));
-        }
-        throw err;
-      } finally {
-        setInDoubtTick((n) => n + 1);
-      }
+      const opened = await relayAndSettleSpend(settlementDeps(), {
+        assertFeeAllowed: () => {},
+        nullifiersHex: [recordHex(proved.nf1)],
+        intentKey: swapIntentKey,
+        recipientIds: [],
+        outputCommitmentsHex: cmChg ? [recordHex(digestToBytes(cmChg))] : [],
+        sinceNfCount: freshLedger.pool.nfCount,
+        sinceNextSeq: freshLedger.pool.nextSeq,
+        validUntilSlot: expirySlot,
+        // The note and its change show that the funds went into the escrow, never that the swap completed.
+        label: `Transfer of ${swapAmountLabel} into a swap escrow`,
+        viaGateway: false,
+        signerBound: true,
+        followUps: [{ kind: "swap", cluster, ticketAddress: tktRec.ticketAddress, defiNonceHex: tktRec.defiNonceHex }],
+        describeFailure: explainOperationError,
+        send: async (handOff) => {
+          try {
+            sigs = await runSwap(handOff);
+          } catch (err) {
+            swapFailure = err;
+            throw err;
+          }
+          return { status: "confirmed", signatures: sigs };
+        },
+      });
+      setSwapQuote(null);
       if (opened.outcome === "earlier_landed") {
-        await reportEarlierAttemptLanded(opened.earlierLabel);
+        showEarlierLanded(opened);
+        await refreshWallet({ force: true });
         return;
       }
+      // Whether the escrow opened is not known yet, or it can never open. The notice says which.
+      if (opened.outcome === "open" || opened.outcome === "not_paid") return void (await pointToNotices());
       if (swapFailure !== null || opened.outcome !== "landed") {
         // The step that failed may have landed all the same. The note the swap left says how it ended.
         setOpBusy("Checking on Solana how the swap ended…");
         const result = await awaitSwapResult(async () => swapResult(wallet, defiNonce, readVaultNotes(wallet, await syncLedger()).notes));
-        if (result !== "completed") {
-          setSwapQuote(null);
-          if (result === "returned") {
-            showDefiTickets(await removePendingDefiTicketLocked(walletStore(), tktRec.cluster, tktRec.ticketAddress));
-            await refreshWallet({ force: true });
-            const next = await requoteWithout(swapQuote.provider);
-            setOpError(
-              `The swap through ${venueLabel(swapQuote.provider, swapProviders)} did not go through, which happens when the price moves or a pool runs low. The wallet cancelled it. Your ${swapAmountLabel} are back in your Vault. ${next}`,
-            );
-            return;
-          }
-          const reason = swapFailure !== null ? ` (${explainOperationError(swapFailure).replace(/\.$/, "")})` : "";
+        if (result === "open" || result === "unread") {
+          // The swap keeps its notice, which offers to cancel it.
+          const failure = swapFailure === null ? undefined : explainOperationError(swapFailure);
+          await upsertPendingDefiTicketLocked(walletRecords(), { ...tktRec, status: opened.outcome === "landed" ? "open" : "submitted", failure }).then(showDefiTickets, () => {});
+          return void (await pointToNotices());
+        }
+        await endSwap(tktRec, result, activeAsset.decimals);
+        if (result.outcome === "returned") {
           await refreshWallet({ force: true });
-          throw new OutcomeUnknownError(
-            opened.outcome === "unattributable"
-              ? // A whole-note swap leaves no change, so until its result shows up nothing tells that its escrow took the funds.
-                `${swapLabel}: Solana shows these funds were spent, but the wallet could not read whether this swap opened or completed${reason}. Do not swap again until your balance has refreshed: it shows either the swapped amount or a pending swap, which you can cancel. If this seed is also open on another device, the funds may have been spent there.`
-              : `${swapLabel}: the swap has not completed, and the wallet could not cancel it yet${reason}. Your funds are in its escrow. Choose Cancel swap in the notice about this swap to get them back now. If you do nothing, an Audren gateway returns them after the swap expires, in about ${slotsToMinutes(VALIDITY_SLOTS.swapTicket)} minutes.`,
+          const next = await requoteWithout(swapQuote.provider);
+          // Shown in the place of the notice about it.
+          if (!isActiveWallet()) return;
+          void markNewsRead(settlementDeps(), [swapRecordId(tktRec.ticketAddress)]).catch(() => {});
+          setOpError(
+            `The swap through ${venueLabel(swapQuote.provider, swapProviders)} did not go through, which happens when the price moves or a pool runs low. The wallet cancelled it. ${returnedText(tokenLabel(activeAsset), result.amount, activeAsset.decimals)} ${next}`,
           );
+          return;
         }
       }
-      showDefiTickets(await removePendingDefiTicketLocked(walletStore(), tktRec.cluster, tktRec.ticketAddress));
-      setSwapQuote(null);
+      showDefiTickets(await removePendingDefiTicketLocked(walletRecords(), tktRec));
       setSwapAmount("");
-      setOpSuccess({
+      showPaid(swapRecordId(tktRec.ticketAddress), {
         title: `Private DeFi Swap settled (${tokenLabel(activeAsset)} → ${tokenLabel(dstAsset)})`,
         signatures: sigs,
         detail: `The output is a new private note in your Vault. Your recovery seed restores it.`,
@@ -6981,22 +6927,25 @@ export function DemoExperience() {
     setOpError(null);
     setOpSuccess(null);
     try {
-      const live = await syncLedger();
-      // The pool-wide listing, so that no request names this swap.
+      // The pool-wide listing, so that no request names this swap. The ledger is read after it, so that it has what a
+      // closed swap left.
       const [open] = await discoverOpenDefiEscrows([hexToBytes(swap.nf1Hex)], rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" });
+      const live = await syncLedger();
       if (!open) {
+        if (liveRecordIds(getRecordStore(), recordScope(cluster, walletId)).has(spendRecordId(swap.nf1Hex))) {
+          return showDraftError(`Solana does not show this ${swap.srcSymbol} → ${swap.dstSymbol} swap open yet, so there is nothing to cancel. The wallet keeps checking and tells you how it ended.`);
+        }
         const result = swapResult(wallet, hexToBytes(swap.defiNonceHex), readVaultNotes(wallet, live).notes);
-        await refreshWallet({ force: true });
-        if (!result) setSettlementNotice(`Solana shows no open escrow for this ${swap.srcSymbol} → ${swap.dstSymbol} swap, so there is nothing to cancel. Your balance is up to date.`);
-        return;
+        await endSwap(swap, result, assetsWithShielded.find((a) => a.mint === swap.srcMint)?.decimals);
+        return void (await pointToNotices());
       }
       const cancelKey = wallet.ticketCancelKey(open.ticket);
       if (!cancelKey) throw new Error("This swap was opened with another seed, so this Vault cannot cancel it. Open the Vault that started it.");
       const ixs = await cancelSwapInstructions(connectedPubkey, swap, { escrowSalt: open.ticket.escrowSalt, cancelKey }, live);
       setOpBusy("Approve the cancellation in your wallet…");
       const sig = await signAndSendWithExtension(ixs);
-      showDefiTickets(await removePendingDefiTicketLocked(walletStore(), swap.cluster, swap.ticketAddress));
-      setOpSuccess({
+      showDefiTickets(await removePendingDefiTicketLocked(walletRecords(), swap));
+      showPaid(swapRecordId(swap.ticketAddress), {
         title: `Swap cancelled. Your ${swap.srcSymbol} is back in your Vault`,
         signatures: [sig],
         detail: "The funds came back as a private note.",
@@ -7258,7 +7207,7 @@ export function DemoExperience() {
         pubAsset: activeAsset.assetId,
       });
 
-      const { sigs, reportedSigs, txConfirmed, viaGateway, earlierLanded, confirmedBy, caveat } = await submitVaultSpend({
+      const { paid, sent } = await submitVaultSpend({
         intentKey: exitIntentKey,
         intendedAmount: plan.pubOut,
         feeAsset: exitFeeAsset,
@@ -7295,29 +7244,20 @@ export function DemoExperience() {
         directLabel: "Sending the withdrawal with your own SOL for the network fees…",
       });
 
-      if (earlierLanded !== null) {
-        await reportEarlierAttemptLanded(earlierLanded);
-        return;
-      }
-      setExitAmount("");
+      if (sent) setExitAmount("");
+      if (!paid) return;
       const withdrew = withdrawalMessage({ sent: plan.pubOut, expected: plan.recipientNet }, (atomic) => `${formatBalance(atomic, activeAsset.decimals)} ${tokenLabel(activeAsset)}`);
-      setOpSuccess({
-        confirmedBy: confirmedBy ?? undefined,
+      showPaid(paid.id, {
+        confirmedBy: paid.confirmedBy,
         // Of a withdrawal of whole notes Solana shows that the notes were spent, not that this withdrawal spent them.
-        title: txConfirmed
-          ? withdrew.title
-          : caveat !== null
-            ? `${formatBalance(plan.selectedTotal, activeAsset.decimals)} ${tokenLabel(activeAsset)} left your Vault`
-            : `Withdrawal submitted — awaiting on-chain confirmation`,
-        signatures: sigs,
-        reportedSignatures: reportedSigs,
-        detail: caveat !== null
-          ? caveat
-          : txConfirmed
+        title: paid.proven ? withdrew.title : `${formatBalance(plan.selectedTotal, activeAsset.decimals)} ${tokenLabel(activeAsset)} left your Vault`,
+        signatures: paid.sigs,
+        reportedSignatures: paid.reportedSigs,
+        detail: paid.proven
           ? `${hasChg
             ? `${formatBalance(plan.privateChange, activeAsset.decimals)} ${tokenLabel(activeAsset)} of private change went back to your Vault.`
             : "Public exit confirmed (zero private change)."}${withdrew.pending}`
-          : awaitingChainDetail(viaGateway, "withdrawal"),
+          : SPENT_NOTE_ONLY_CAVEAT,
       });
       setOpBusy("Refreshing balances…");
       await refreshWallet();
@@ -7644,7 +7584,10 @@ export function DemoExperience() {
     : !cardAccess.canSpend ? "Check the Card status before approving this fee."
     : feeBlock.action.kind === "cardPay" ? tapError
     : !vaultBalanceReady ? "Refresh the Vault balance before approving this fee." : loadError;
-  const claimNote = claimInspection?.status === "claimable" ? claimInspection.unspentNotes[0] : null;
+  // A payment that another notice is about, a swap or a record that can no longer be judged, is not listed twice.
+  const toldElsewhere = new Set([...unjudgeable, ...pendingDefiTickets.map((t) => ({ nfHex: t.nf1Hex }))].map((r) => spendRecordId(r.nfHex)));
+  const openNotices = notices.open.filter((n) => !toldElsewhere.has(n.id));
+  const claimNote = claimInspection?.unspentNotes[0] ?? null;
   const activeClaimFeePreview = claimFeePreviewStatus === "ready" && claimNote && claimFeePreview &&
     claimFeePreview.gatewayUrl === activeGatewayUrl && claimFeePreview.notesKey === formatWithdrawalNotesKey([claimNote])
     ? claimFeePreview : null;
@@ -8013,13 +7956,12 @@ export function DemoExperience() {
                 style={{ fontSize: 12, padding: "6px 11px" }}
                 disabled={Boolean(opBusy)}
                 onClick={() => {
-                  void discardInDoubtSpends(buildSettlementDeps(rpc, cluster, walletId), unjudgeable.map((e) => e.nfHex)).then(
+                  void discardInDoubtSpends(settlementDeps(), unjudgeable.map((e) => e.nfHex)).then(
                     () => {
                       if (!isActiveWallet()) return;
                       setUnjudgeable([]);
                       guardShownRef.current = null;
                       setOpError(null);
-                      setInDoubtTick((n) => n + 1);
                     },
                     (e) => setOpError(explainOperationError(e)),
                   );
@@ -8168,10 +8110,9 @@ export function DemoExperience() {
                   initialSample={searchParams.get("sample")}
                   onAddCustomMint={handleAddCustomMint}
                   onSaveRecoveredOutgoing={(recs) => {
-                    const merged = [...loadOutgoingReceipts(walletStore(), cluster), ...recs];
-                    const res = saveOutgoingReceipts(walletStore(), cluster, merged);
+                    const res = saveOutgoingReceipts(walletRecords(), cluster, [...loadOutgoingReceipts(walletRecords(), cluster), ...recs]);
                     showOutgoingReceipts(res.saved);
-                    return { persisted: res.persisted, error: res.error, leftOut: res.leftOut };
+                    return { persisted: res.persisted && getVaultStorage() !== null, leftOut: res.leftOut };
                   }}
                   onSwitchCluster={setCluster}
                 />
@@ -8256,49 +8197,54 @@ export function DemoExperience() {
                 </div>
               )}
 
-              {/* Pending DeFi Ticket Recovery Banners (supports multiple outstanding tickets) */}
-              {clusterPendingDefiTickets.map((tkt) => (
-                <div
-                  key={tkt.ticketAddress}
-                  role="alert"
-                  style={{
-                    padding: "12px 16px",
-                    borderRadius: 6,
-                    border: "1.5px solid #c97a16",
-                    background: "rgba(201, 122, 22, 0.08)",
-                    display: "flex",
-                    flexWrap: "wrap",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 10,
-                    fontSize: 13,
-                  }}
-                >
-                  <div>
-                    <strong>Pending swap ({tkt.srcSymbol} → {tkt.dstSymbol}):</strong>{" "}
-                    Escrow{" "}
-                    <CopyableId
-                      value={tkt.ticketAddress}
-                      display={shortMintLabel(tkt.ticketAddress)}
-                      href={solscanAccountUrl(tkt.ticketAddress, cluster) ?? undefined}
-                      copyLabel="Copy DeFi escrow ticket address"
-                    />{" "}
-                    {tkt.status === "open"
-                      ? "holds the funds of this swap. Cancel it to get them back into your Vault now."
-                      : "has not been confirmed open. Check your balance before you swap again."}{" "}
-                    If you leave it open, an Audren gateway returns the funds after the swap expires.
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    style={{ fontSize: 12, padding: "7px 12px" }}
-                    onClick={() => (connectedPubkey ? void handleCancelSwap(tkt) : void handleConnectWallet())}
-                    disabled={Boolean(opBusy)}
-                  >
-                    {connectedPubkey ? "Cancel swap" : "Connect wallet to cancel"}
-                  </button>
+              {/* How earlier payments ended, and which ones are still open. The same in every tab and after a reload. */}
+              {notices.news.length + openNotices.length + clusterPendingDefiTickets.length > 0 && (
+                <div ref={noticesArea} style={{ display: "grid", gap: 10 }}>
+                  {notices.news.map(({ id, text }) => (
+                    <div key={id} role="alert" style={NOTICE_STYLE}>
+                      <div style={{ flex: "1 1 320px" }}>{text}</div>
+                      <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={() => dismissNotice(id)}>
+                        Dismiss
+                      </button>
+                    </div>
+                  ))}
+                  {openNotices.map(({ id, text }) => (
+                    <div key={id} role="status" style={NOTICE_STYLE}>
+                      {text}
+                    </div>
+                  ))}
+
+                  {/* Pending DeFi Ticket Recovery Banners (supports multiple outstanding tickets) */}
+                  {clusterPendingDefiTickets.map((tkt) => (
+                    <div
+                      key={tkt.ticketAddress}
+                      role="alert"
+                      style={NOTICE_STYLE}
+                    >
+                      <div>
+                        <strong>Pending swap ({tkt.srcSymbol} → {tkt.dstSymbol}):</strong>{" "}
+                        Escrow{" "}
+                        <CopyableId
+                          value={tkt.ticketAddress}
+                          display={shortMintLabel(tkt.ticketAddress)}
+                          href={solscanAccountUrl(tkt.ticketAddress, cluster) ?? undefined}
+                          copyLabel="Copy DeFi escrow ticket address"
+                        />{" "}
+                        {swapNoticeText(tkt, notices.live.includes(spendRecordId(tkt.nf1Hex)))}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ fontSize: 12, padding: "7px 12px" }}
+                        onClick={() => (connectedPubkey ? void handleCancelSwap(tkt) : void handleConnectWallet())}
+                        disabled={Boolean(opBusy)}
+                      >
+                        {connectedPubkey ? "Cancel swap" : "Connect wallet to cancel"}
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
 
               {/* Incoming Bearer Claim Link Banner (auto-opened on #claim= URL when not already on Claim Links tab) */}
               {validClaim && walletTab !== "links" && (
@@ -8318,11 +8264,7 @@ export function DemoExperience() {
                 >
                   <div>
                     <strong>Private claim link detected:</strong>{" "}
-                    {claimInspectError ? (
-                      <span style={{ color: "var(--vermilion)" }}>{claimInspectError}</span>
-                    ) : !claimInspection ? (
-                      <span>Inspecting on-chain pool state…</span>
-                    ) : claimInspection.status === "claimable" && claimInspection.unspentNotes.length > 0 ? (
+                    {claimInspection ? (
                       (() => {
                         const n = claimInspection.unspentNotes[0];
                         const match = noteAssets.get(n.assetId);
@@ -8348,7 +8290,7 @@ export function DemoExperience() {
                         );
                       })()
                     ) : (
-                      <span>Already claimed or empty on {cluster === "devnet" ? "Devnet" : "Mainnet"}.</span>
+                      <span>{claimLinkText(claimLook, claimLinkInput, networkName)}</span>
                     )}
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
@@ -8449,30 +8391,6 @@ export function DemoExperience() {
                 </div>
               )}
 
-              {/* Solana shows a payment that was earlier reported as not completed. */}
-              {settlementNotice && (
-                <div
-                  role="alert"
-                  style={{
-                    padding: "12px 16px",
-                    borderRadius: 6,
-                    border: "1.5px solid #c97a16",
-                    background: "rgba(201, 122, 22, 0.08)",
-                    display: "flex",
-                    flexWrap: "wrap",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 10,
-                    fontSize: 13,
-                  }}
-                >
-                  <div>{settlementNotice}</div>
-                  <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={() => setSettlementNotice(null)}>
-                    Dismiss
-                  </button>
-                </div>
-              )}
-
               {/* Pending Direct Self-Pay Burner Recovery Banner (strictly gated on active cluster!) */}
               {pendingBurner && pendingBurner.cluster === cluster && (
                 <div
@@ -8497,8 +8415,11 @@ export function DemoExperience() {
                       href={solscanAccountUrl(pendingBurner.pubkey, cluster) ?? undefined}
                       copyLabel="Copy temporary signer address"
                     />
-                    {pendingBurner.held ? ` holds ${formatBalance(pendingBurner.held.lamports, 9)} SOL` : ""}
-                    {pendingBurner.held?.buffer || pendingBurner.held?.proofState ? " + open temporary buffer rent" : ""}. What it holds goes back to{" "}
+                    {[
+                      pendingBurner.held && pendingBurner.held.lamports > 0n && ` holds ${formatBalance(pendingBurner.held.lamports, 9)} SOL`,
+                      (pendingBurner.held?.buffer || pendingBurner.held?.proofState) && " has an open proof account whose rent is refundable",
+                    ].filter(Boolean).join(" and")}
+                    {". What it holds goes back to "}
                     {shortMintLabel(pendingBurner.owner)}, the wallet that paid it.
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
@@ -9511,12 +9432,9 @@ export function DemoExperience() {
                           style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                         />
                         <FieldError name="claimLinkInput" error={claimFieldError} />
-                        {validClaim && !claimFieldError && !claimInspection && (
-                          <span role="status">{syncError ? "Refresh your Vault to inspect this link." : "Checking this link…"}</span>
-                        )}
-                        {claimInspection && claimInspection.link === validClaim && (
-                          <div style={{ padding: "9px 11px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--sheet)", fontSize: 12, lineHeight: 1.5 }}>
-                            {claimInspection.status === "claimable" && claimInspection.unspentNotes.length > 0 ? (
+                        {validClaim && (
+                          <div role="status" style={{ padding: "9px 11px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--sheet)", fontSize: 12, lineHeight: 1.5 }}>
+                            {claimInspection ? (
                               (() => {
                                 const first = claimInspection.unspentNotes[0];
                                 const match = noteAssets.get(first.assetId);
@@ -9554,11 +9472,6 @@ export function DemoExperience() {
                                         " · Loading Gateway fee quote…"
                                       )}
                                     </div>
-                                    {claimLinkInput.includes("cluster=devnet") && cluster !== "devnet" && (
-                                      <div style={{ color: "var(--vermilion)", marginTop: 4 }}>
-                                        This link URL specifies Devnet — switch network to Devnet above if the balance is missing on Mainnet.
-                                      </div>
-                                    )}
                                     {claimInspection.unspentNotes.length > 1 && (
                                       <div style={{ color: "var(--muted)", marginTop: 3 }}>
                                         All {claimInspection.unspentNotes.length} notes on this link can be claimed sequentially.
@@ -9568,14 +9481,7 @@ export function DemoExperience() {
                                 );
                               })()
                             ) : (
-                              <span style={{ color: "var(--muted)" }}>
-                                Already claimed or unfunded on {cluster === "devnet" ? "Devnet" : "Mainnet"}
-                                {claimLinkInput.includes("cluster=devnet") && cluster !== "devnet"
-                                  ? " (this link URL specifies Devnet — switch network to Devnet above)."
-                                  : !claimLinkInput.includes("cluster=devnet") && cluster === "devnet" && claimLinkInput.includes("http")
-                                    ? " (if this link was created on Mainnet, switch network to Mainnet above)."
-                                    : "."}
-                              </span>
+                              <span style={{ color: "var(--muted)" }}>{claimLinkText(claimLook, claimLinkInput, networkName)}</span>
                             )}
                           </div>
                         )}
@@ -9586,7 +9492,7 @@ export function DemoExperience() {
                             Boolean(opBusy) ||
                             !ledger ||
                             Boolean(syncError) ||
-                            claimInspection?.status !== "claimable" || claimInspection.link !== validClaim ||
+                            !claimInspection ||
                             !canSubmit(activeClaimFeePreview) || claimConsumed ||
                             keysRefusal !== null
                           }
@@ -9644,7 +9550,7 @@ export function DemoExperience() {
                                       };
                                     });
                                     const merged = await mutateBearerLinksLocked(
-                                      walletStore(),
+                                      walletRecords(),
                                       (existing) => {
                                         const out = [...existing];
                                         for (const recItem of scannedRecs) {
@@ -9665,8 +9571,8 @@ export function DemoExperience() {
                                     );
                                     showBearerLinks(merged.links);
                                     const notes: string[] = [];
-                                    if (!merged.persisted && scannedRecs.length > 0) {
-                                      notes.push("Browser storage is blocked — links are shown in memory for this session.");
+                                    if (scannedRecs.length > 0 && !(merged.persisted && getVaultStorage())) {
+                                      notes.push("This browser could not store them, so they are shown only until you close this page.");
                                     }
                                     setOpSuccess({
                                       title: discoveredLinks.length > 0 ? "Seed Claim Link scan complete" : "No outbound Claim Links found",
@@ -9708,20 +9614,16 @@ export function DemoExperience() {
                         </div>
                       ) : (
                         clusterSavedBearerLinks.map((item) => {
-                          const liveInsp = ledger ? (() => { try { return inspectBearerClaimLink(item.link, ledger); } catch { return null; } })() : null;
+                          const live = ledger ? (() => { try { return readClaimLink(item.link, ledger).state; } catch { return null; } })() : null;
                           const displayStatus =
-                            liveInsp?.status === "claimable"
-                              ? "Outstanding"
-                              : item.status === "claimed"
-                                ? "Claimed"
-                                : item.status === "pending"
-                                  ? "Pending"
-                                  : liveInsp
-                                    ? "Claimed / Empty"
-                                    : "Awaiting sync";
-                          const isStillClaimable = liveInsp?.status === "claimable";
+                            live === "claimable" ? "Outstanding"
+                              : live === "claimed" || item.status === "claimed" ? "Claimed"
+                              : item.status === "pending" ? "Waiting for its payment"
+                              : live ? "Not seen on Solana yet"
+                              : "Not checked yet";
+                          const isStillClaimable = live === "claimable";
                           const isFunded = isStillClaimable || claimLinkIsFunded(item);
-                          const needsArchiveConfirm = isStillClaimable || item.status === "pending" || !liveInsp;
+                          const needsArchiveConfirm = live !== "claimed" && item.status !== "claimed";
                           return (
                             <div key={item.link} style={{ padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5 }}>
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -9766,7 +9668,7 @@ export function DemoExperience() {
                                       style={{ fontSize: 12, padding: "6px 10px" }}
                                       onClick={() => {
                                         void mutateBearerLinksLocked(
-                                          walletStore(),
+                                          walletRecords(),
                                           (fresh) =>
                                             fresh.map((x) => (x.link === item.link ? { ...x, archived: true } : x)),
                                           { strict: false, fallbackLinks: savedBearerLinks },
@@ -9792,7 +9694,7 @@ export function DemoExperience() {
                                         setConfirmRemoveLink(item.link);
                                       } else {
                                         void mutateBearerLinksLocked(
-                                          walletStore(),
+                                          walletRecords(),
                                           (fresh) =>
                                             fresh.map((x) => (x.link === item.link ? { ...x, archived: true } : x)),
                                           { strict: false, fallbackLinks: savedBearerLinks },
@@ -9825,7 +9727,7 @@ export function DemoExperience() {
                                     style={{ fontSize: 11.5, padding: "4px 8px" }}
                                     onClick={() => {
                                       void mutateBearerLinksLocked(
-                                        walletStore(),
+                                        walletRecords(),
                                         (fresh) =>
                                           fresh.map((x) => (x.link === item.link ? { ...x, archived: false } : x)),
                                         { strict: false, fallbackLinks: savedBearerLinks },
@@ -9885,7 +9787,7 @@ export function DemoExperience() {
                             if (!matchedAsset && !c.isNativeSol) {
                               return (
                                 <div key={c.address} style={{ display: "grid", gap: 6, minWidth: 0, fontSize: 12.5 }}>
-                                  <strong>{cardName(c.cardNumber)} · {formatBalance(c.balance, dec)} {sym}</strong>
+                                  <strong>{cardName(c.cardNumber)} · {c.balance === undefined ? "Balance could not be read" : `${formatBalance(c.balance, dec)} ${sym}`}</strong>
                                   <CopyableId value={c.mint} display={sym} prefix="Token mint" copyLabel="Copy token mint" />
                                   <span>To manage this Card, check the mint on Solana and add it to Your assets.</span>
                                   <MintField name={`cardMint-${c.address}`} knownMint={c.mint} disabled={Boolean(opBusy)}
@@ -9919,7 +9821,7 @@ export function DemoExperience() {
                                 <span>{cardName(c.cardNumber)}</span>
                                 <span>·</span>
                                 <span>
-                                  {formatBalance(c.balance, dec)} {sym}
+                                  {c.balance === undefined ? `${sym} balance could not be read` : `${formatBalance(c.balance, dec)} ${sym}`}
                                 </span>
                                 <span style={{ opacity: 0.78 }}>
                                   {evaluateCardTapEligibility({ storage: walletStore(), cardAddress: c.address, chainNextTap: c.nextTap }).exclusive
@@ -9972,7 +9874,7 @@ export function DemoExperience() {
                           style={{ fontSize: 11.5, padding: "4px 9px" }}
                           onClick={() => void syncAll({ force: true })}
                         >
-                          Retry discovery
+                          Look again
                         </button>
                       </div>
                     )}

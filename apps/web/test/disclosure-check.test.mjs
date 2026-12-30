@@ -20,6 +20,7 @@ import {
   STEALTH_DIR_SIZE,
   assetVaultPda,
   bytesToHex,
+  clusterId,
   createPaymentReceipt,
   createSelectiveDisclosureBundle,
   decodeFvk,
@@ -32,6 +33,7 @@ import {
   generateEd25519Signer,
   hashNoteU64,
   leafPagePda,
+  poolConfigPda,
   proveFvk,
   pubkeyBytes,
   recoverOutgoingContactChannel,
@@ -41,6 +43,7 @@ import {
   verifyAudrenDisclosure,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
+import { poolConfigData } from "./helpers/accounts.mjs";
 import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
 const { claimedText, disclosureParty, viewingKeyCautions } = await loadLib("disclosure-check");
@@ -55,7 +58,7 @@ const SOLANA = signer.publicKey;
 const [company, other] = [11, 12].map((b) => AudrenWallet.fromSeed(new Uint8Array(32).fill(b)));
 const fvkText = new Map([[company, await proveFvk(prover, company.identity)], [other, await proveFvk(prover, other.identity)]]);
 const pk = (w) => bytesToHex(digestToBytes(w.ownerPk));
-const emptyLedger = () => ({ epoch: 0, leaves: [], memos: [], mails: [], imt: new ImtClient() });
+const emptyLedger = () => ({ epoch: 0, leaves: [], memos: [], mails: [], imt: new ImtClient(), config: { clusterId: clusterId("devnet") } });
 const noRpc = { getAccountInfo: async () => assert.fail("nothing has to be looked up") };
 const downRpc = { getAccountInfo: async () => { throw new Error("https://rpc.example/secret"); } };
 
@@ -90,7 +93,7 @@ function paidTo(...wallets) {
   new DataView(vault.buffer).setUint32(12, SOL[0], true);
   new DataView(vault.buffer).setUint32(16, SOL[1], true);
   vault[21] = NATIVE_SOL_ASSET.decimals;
-  return { receipts, accounts: [[leafPagePda(PID, 0, 0).address, page], [assetVaultPda(PID, 0, SOL).address, vault]] };
+  return { receipts, accounts: [[poolConfigPda(PID, 0).address, poolConfigData("devnet")], [leafPagePda(PID, 0, 0).address, page], [assetVaultPda(PID, 0, SOL).address, vault]] };
 }
 
 /** What the page does with a disclosure: the SDK checks it, and the app says whose it is. */
@@ -224,7 +227,7 @@ test("A check that stopped early says so in words for a reader", async () => {
   const ledger = { ...emptyLedger(), leaves, memos, mails: [{ globalPos: 0, mail: mail.mail1166 }] };
   const rpc = { getMultipleAccounts: async (keys) => keys.map(() => null), getAccountInfo: async () => null };
   for (const kind of ["ivk", "fvk"]) {
-    const cautions = viewingKeyCautions(await verifyAudrenDisclosure(keyOf(company, kind), rpc, { prover, ledger, maxChannelChecks: 1 }));
+    const cautions = viewingKeyCautions(await verifyAudrenDisclosure(keyOf(company, kind), rpc, { prover, ledger, cluster: "devnet", maxChannelChecks: 1 }));
     assert.ok(cautions.some((c) => /Do not treat the list as complete/.test(c)), kind);
     for (const caution of cautions) assert.doesNotMatch(caution, /maxChannelChecks|wallet object|\bnk\b/, "no terms of the SDK's calls");
   }

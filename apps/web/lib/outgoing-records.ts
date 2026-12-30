@@ -1,4 +1,5 @@
 import type { DecryptedNote, PaymentReceiptEnvelope, RecoveredOutgoingContactChannel } from "@audren-xyz/sdk";
+import { readStoredList, writeStoredList, type ListStore } from "./stored-list";
 
 /** The parts of a saved outgoing payment that say where the record comes from. */
 export interface OutgoingRecordOrigin {
@@ -80,4 +81,34 @@ export function keepOutgoingRecords<T extends OutgoingRecordOrigin & { walletOwn
     .slice(0, MAX_OUTGOING_RECEIPTS)
     .sort((a, b) => b.createdAtMs - a.createdAtMs || b.receipt.globalPos - a.receipt.globalPos);
   return { kept, leftOut: byPayment.size - kept.length };
+}
+
+export interface SavedOutgoingReceiptRecord extends OutgoingRecordOrigin {
+  walletOwnerPkHex: string;
+  cluster: "mainnet-beta" | "devnet";
+  symbol: string;
+  decimals: number;
+  direction: "sent" | "deposit";
+}
+
+export const outgoingReceiptsKey = (cluster: string): string => `audren_outgoing_receipts:${cluster}`;
+
+export function isOutgoingReceipt(value: unknown): value is SavedOutgoingReceiptRecord {
+  const r = value as SavedOutgoingReceiptRecord | null;
+  return Boolean(r && typeof r === "object" && typeof r.id === "string" && typeof r.walletOwnerPkHex === "string" && typeof r.receipt?.commitmentHex === "string");
+}
+
+export function loadOutgoingReceipts(store: ListStore, cluster: string, walletOwnerPkHex?: string): SavedOutgoingReceiptRecord[] {
+  const { items } = readStoredList(store, outgoingReceiptsKey(cluster), isOutgoingReceipt);
+  return walletOwnerPkHex ? items.filter((r) => r.walletOwnerPkHex === walletOwnerPkHex) : items;
+}
+
+/** Stores the records of sent payments, as many as `keepOutgoingRecords` keeps. */
+export function saveOutgoingReceipts(
+  store: ListStore,
+  cluster: string,
+  records: readonly SavedOutgoingReceiptRecord[],
+): { persisted: boolean; saved: SavedOutgoingReceiptRecord[]; leftOut: number } {
+  const { kept, leftOut } = keepOutgoingRecords(records);
+  return { persisted: writeStoredList(store, outgoingReceiptsKey(cluster), isOutgoingReceipt, kept), saved: kept, leftOut };
 }

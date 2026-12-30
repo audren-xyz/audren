@@ -13,7 +13,8 @@ import {
   type SealedVault,
   type VaultInput,
 } from "./sealed-storage";
-import { createSessionRecordStore, type StorageLike } from "./settlement";
+import { createSessionRecordStore } from "./settlement";
+import type { ListStore } from "./stored-list";
 import { runExclusive } from "./named-lock";
 
 /**
@@ -179,12 +180,13 @@ export function getVaultStorage(): SealedStorage | null {
 }
 
 const sessionRecords = createSessionRecordStore();
-const currentRecords = (): StorageLike => getVaultStorage() ?? sessionRecords;
+const currentRecords = (): ListStore => getVaultStorage() ?? sessionRecords;
 /** Delegates every call to the storage that is current at that moment, so a holder never keeps a replaced one. */
-const liveRecords: StorageLike = {
+const liveRecords: ListStore = {
   getItem: (key) => currentRecords().getItem(key),
   setItem: (key, value) => currentRecords().setItem(key, value),
   removeItem: (key) => currentRecords().removeItem(key),
+  rawEntry: (key) => (getVaultStorage() ? getVaultStorage()!.rawEntry(key) : sessionRecords.getItem(key)),
 };
 
 /**
@@ -192,7 +194,7 @@ const liveRecords: StorageLike = {
  * when it is open, otherwise a store that lives as long as this tab (the same lifetime as an in-memory
  * seed). The returned object can be held: each call reaches whichever storage is current then.
  */
-export function getRecordStore(): StorageLike {
+export function getRecordStore(): ListStore {
   return liveRecords;
 }
 
@@ -200,7 +202,7 @@ export function getRecordStore(): StorageLike {
 class VaultReplacedError extends Error {
   constructor() {
     super(
-      "Nothing was sent. This wallet's stored data was replaced in another tab (its passphrase lock was changed, or it was reset), so this tab can no longer record what it sends. Reload this page and try again.",
+      "This wallet's stored data was replaced in another tab: its passphrase lock was changed, or it was reset. This tab can no longer record what it sends, so it stopped here. Reload this page.",
     );
     this.name = "VaultReplacedError";
   }

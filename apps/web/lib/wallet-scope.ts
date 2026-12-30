@@ -7,6 +7,8 @@
  * the first seed is restored again. Record names still carry the network where they are network-specific.
  */
 
+import type { ListStore } from "./stored-list";
+
 interface ScopeBase {
   readonly length: number;
   key(index: number): string | null;
@@ -17,6 +19,7 @@ interface ScopeBase {
   storedKeyFor?(name: string): string;
   /** Present on sealed vault storage: true when ciphertext exists on disk even if unreadable. */
   hasEntry?(name: string): boolean;
+  rawEntry?(name: string): string | null;
 }
 
 export interface WalletStorage extends Storage {
@@ -24,6 +27,8 @@ export interface WalletStorage extends Storage {
   storedKeyFor(name: string): string;
   /** True when a backing-store entry exists for this wallet's `name` (distinguishes absent vs unreadable). */
   hasEntry(name: string): boolean;
+  /** What the backing store holds for this wallet's `name`, also when it does not open. */
+  rawEntry(name: string): string | null;
 }
 
 const WALLET_SCOPE_PREFIX = "audren_wallet_v2:";
@@ -34,6 +39,20 @@ const WALLET_ID = /^[0-9a-f]{64}$/;
 export function walletEntryName(walletId: string, name: string): string {
   if (!WALLET_ID.test(walletId)) throw new RangeError("wallet id must be the owner key in lowercase hex");
   return `${WALLET_SCOPE_PREFIX}${walletId}:${name}`;
+}
+
+/**
+ * One wallet's entries of a store that is always there: the sealed vault while it is open, else the memory of this tab.
+ * The names are those of `walletScopedStorage`.
+ */
+export function walletRecordStore(base: ListStore, walletId: string): ListStore {
+  const prefix = walletEntryName(walletId, "");
+  return {
+    getItem: (name) => base.getItem(prefix + name),
+    setItem: (name, value) => base.setItem(prefix + name, value),
+    removeItem: (name) => base.removeItem(prefix + name),
+    rawEntry: (name) => (base.rawEntry ? base.rawEntry(prefix + name) : base.getItem(prefix + name)),
+  };
 }
 
 /** The view of `base` that holds only the records of the wallet `walletId` (its owner key, lowercase hex). */
@@ -60,6 +79,7 @@ export function walletScopedStorage(base: ScopeBase, walletId: string): WalletSt
     },
     storedKeyFor: (name: string): string => (base.storedKeyFor ? base.storedKeyFor(prefix + name) : prefix + name),
     hasEntry: (name: string): boolean => (base.hasEntry ? base.hasEntry(prefix + name) : base.getItem(prefix + name) !== null),
+    rawEntry: (name: string): string | null => (base.rawEntry ? base.rawEntry(prefix + name) : base.getItem(prefix + name)),
   };
   return api as WalletStorage;
 }

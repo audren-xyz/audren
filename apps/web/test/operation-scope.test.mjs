@@ -104,9 +104,9 @@ test("Everything the wallet shows about an account, Card or link is kept with it
   const scopes = {
     accountScope: ["directoryState", "directoryReview", "discoveredActiveCards", "cardChoice", "cardDiscoveryWarnings", "closedCards", "closedCardSol"],
     walletScope: ["resolvedRecipient", "sendRecipient", "sendInvRef", "linkInvRef"],
-    seedScope: ["pendingBurner"],
+    seedScope: ["pendingBurner", "notices"],
     cardInfoScope: ["cardLiveInfo", "cardLookupError"],
-    claimScope: ["claimInspection", "claimInspectError", "claimFeePreview", "claimFeePreviewStatus", "claimFeePreviewError"],
+    claimScope: ["claimLook", "claimFeePreview", "claimFeePreviewStatus", "claimFeePreviewError"],
     assetScope: ["depositAmount", "sendAmount", "linkAmount", "swapAmount", "swapOutAssetKey", "exitAmount"],
     cardScope: ["cardFundAmount", "cardPayAmount", "cardPayRecipient"],
   };
@@ -129,7 +129,7 @@ test("Everything the wallet shows about an account, Card or link is kept with it
 });
 
 test("A refresh that was overtaken while it cleaned up writes nothing to the page", () => {
-  assert.match(wallet, /await removePendingDefiTicketLocked\(walletStore\(\), ticket\.cluster, ticket\.ticketAddress\);\s*if \(superseded\(\)\) return;/);
+  assert.match(wallet, /await endSwap\(ticket, result, decimalsOf\(ticket\)\);\s*if \(superseded\(\)\) return;/);
 });
 
 test("A live balance proof is shown only for the wallet that made it", () => {

@@ -20,6 +20,7 @@ import {
 } from "@audren-xyz/sdk";
 import { NoteQuotes, largestTwoNotes, largestTwoTotal, notesOfAsset, quotePayment, refusesThisKind, selectionOf, totalOf, type CountNewShards, type QuotedNotes } from "./note-quotes";
 import { hasOriginWebLocks, runExclusive } from "./named-lock";
+import { readStoredList, writeStoredList, type ListStore } from "./stored-list";
 
 type ResolvedWithdrawalRoute =
   | "full_exit"
@@ -1053,7 +1054,7 @@ export const SAVED_BEARER_LINKS_KEY = "audren_claim_links";
 export function walletRestoreGenLockName(walletId: string): string {
   return `audren-wallet-restore-gen:${walletId}`;
 }
-const PENDING_DEFI_TICKETS_KEY = "audren_open_swaps";
+export const PENDING_DEFI_TICKETS_KEY = "audren_open_swaps";
 
 /**
  * Computes exact Direct Self-Pay temporary burner funding in lamports from the live Solana
@@ -1627,36 +1628,24 @@ export interface SavedBearerLinkRecord {
 /** Until its payment is on Solana a link is worth nothing, and a payment that never leaves frees it for reuse, so it is not shown. */
 export const claimLinkIsFunded = (record: Pick<SavedBearerLinkRecord, "status">): boolean => record.status !== "pending";
 
-export function loadBearerLinks(storage: Storage | null): SavedBearerLinkRecord[] {
-  if (!storage) return [];
-  try {
-    const raw = storage.getItem(SAVED_BEARER_LINKS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SavedBearerLinkRecord[]) : [];
-  } catch {
-    return [];
-  }
+export function isSavedBearerLink(value: unknown): value is SavedBearerLinkRecord {
+  const r = value as SavedBearerLinkRecord | null;
+  return Boolean(r && typeof r === "object" && typeof r.link === "string" && r.link.length > 0 && typeof r.cluster === "string");
 }
+
+export const loadBearerLinks = (storage: ListStore | null): SavedBearerLinkRecord[] =>
+  storage ? readStoredList(storage, SAVED_BEARER_LINKS_KEY, isSavedBearerLink).items : [];
 
 /**
  * Persists ALL saved bearer links without silent truncation or silent storage-error swallowing.
  * Throws if browser storage rejects the write so unredeemed bearer seeds can never be lost silently.
  */
-export function persistBearerLinksStrict(storage: Storage | null, links: readonly SavedBearerLinkRecord[]): void {
+export function persistBearerLinksStrict(storage: ListStore | null, links: readonly SavedBearerLinkRecord[]): void {
   if (!storage) {
     throw new Error("Browser storage is unavailable — cannot safely save your Claim Link before broadcasting. Enable storage or export a backup first.");
   }
-  const serialized = JSON.stringify(links);
-  try {
-    storage.setItem(SAVED_BEARER_LINKS_KEY, serialized);
-    if (storage.getItem(SAVED_BEARER_LINKS_KEY) !== serialized) {
-      throw new Error("read-back verification failed");
-    }
-  } catch (err) {
-    throw new Error(
-      `Could not durably save Claim Link before broadcasting (${err instanceof Error ? err.message : String(err)}). Clear space or export a backup before creating more links.`,
-    );
+  if (!writeStoredList(storage, SAVED_BEARER_LINKS_KEY, isSavedBearerLink, links)) {
+    throw new Error("This browser could not save the claim link: site storage is full or blocked. Free up storage for this site, or export a backup, before you create more links.");
   }
 }
 
@@ -1679,7 +1668,7 @@ export function mergeBearerLinkLists(
 }
 
 export async function mutateBearerLinksLocked(
-  storage: Storage | null,
+  storage: ListStore | null,
   mutator: (current: SavedBearerLinkRecord[]) => SavedBearerLinkRecord[],
   opts?: { strict?: boolean; fallbackLinks?: readonly SavedBearerLinkRecord[] },
 ): Promise<{ links: SavedBearerLinkRecord[]; persisted: boolean; error?: string }> {
@@ -1701,7 +1690,7 @@ export async function mutateBearerLinksLocked(
 }
 
 export async function upsertBearerLinkStrictLocked(
-  storage: Storage | null,
+  storage: ListStore | null,
   record: SavedBearerLinkRecord,
 ): Promise<SavedBearerLinkRecord[]> {
   const res = await mutateBearerLinksLocked(storage, (existing) => {
@@ -1720,7 +1709,7 @@ export async function upsertBearerLinkStrictLocked(
  * removed from the list, which frees its index; one whose outcome is unknown stays and keeps it.
  */
 export async function reserveNextBearerLinkIndexLocked<T>(
-  storage: Storage | null,
+  storage: ListStore | null,
   opts: {
     cluster: "mainnet-beta" | "devnet";
     walletOwnerPkHex: string;
@@ -1757,14 +1746,14 @@ export async function reserveNextBearerLinkIndexLocked<T>(
 }
 
 export async function mergeRestoredBearerLinksLocked(
-  storage: Storage | null,
+  storage: ListStore | null,
   restored: readonly SavedBearerLinkRecord[] | undefined,
 ): Promise<{ links: SavedBearerLinkRecord[]; persisted: boolean; error?: string }> {
   return await runExclusive(BEARER_LINKS_LOCK, () => mergeRestoredBearerLinks(storage, restored));
 }
 
 export function mergeRestoredBearerLinks(
-  storage: Storage | null,
+  storage: ListStore | null,
   restored: readonly SavedBearerLinkRecord[] | undefined,
 ): { links: SavedBearerLinkRecord[]; persisted: boolean; error?: string } {
   const current = loadBearerLinks(storage);
@@ -1804,111 +1793,61 @@ export interface PendingDefiTicketRecord {
   dstSymbol: string;
   createdAtMs?: number;
   status?: "prepared" | "submitted" | "open";
+  /** What stopped the swap after its escrow opened, for the notice about it. */
+  failure?: string;
 }
 
-export function loadPendingDefiTickets(storage: Storage | null): PendingDefiTicketRecord[] {
-  if (!storage) return [];
-  const list: PendingDefiTicketRecord[] = [];
-  const seen = new Set<string>();
-  const add = (rec: PendingDefiTicketRecord | null | undefined) => {
-    if (!rec || !rec.ticketAddress || !rec.cluster) return;
-    const k = `${rec.cluster}:${rec.ticketAddress}`;
-    if (seen.has(k)) return;
-    seen.add(k);
-    list.push(rec);
-  };
-  try {
-    const raw = storage.getItem(PENDING_DEFI_TICKETS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) for (const r of parsed) add(r as PendingDefiTicketRecord);
-    }
-  } catch {
-    // ignore corrupt entry
-  }
-  return list;
+export function isPendingDefiTicket(value: unknown): value is PendingDefiTicketRecord {
+  const r = value as PendingDefiTicketRecord | null;
+  return Boolean(r && typeof r === "object" && r.ticketAddress && r.cluster && /^[0-9a-f]{64}$/.test(r.nf1Hex) && /^[0-9a-f]{24}$/.test(r.defiNonceHex) && /^\d+$/.test(r.expirySlot));
 }
 
-function savePendingDefiTicketsStrict(storage: Storage | null, list: readonly PendingDefiTicketRecord[]): void {
-  if (!storage) {
-    throw new Error("Browser storage is unavailable — cannot safely save DeFi escrow recovery record before broadcasting.");
-  }
-  try {
-    if (list.length === 0) {
-      storage.removeItem(PENDING_DEFI_TICKETS_KEY);
-    } else {
-      const serialized = JSON.stringify(list);
-      storage.setItem(PENDING_DEFI_TICKETS_KEY, serialized);
-      if (storage.getItem(PENDING_DEFI_TICKETS_KEY) !== serialized) {
-        throw new Error("read-back verification failed");
-      }
-    }
-  } catch (err) {
-    throw new Error(
-      `Could not durably save DeFi escrow recovery journal (${err instanceof Error ? err.message : String(err)}). Enable storage before swapping.`,
-    );
-  }
-}
+export const loadPendingDefiTickets = (storage: ListStore | null): PendingDefiTicketRecord[] =>
+  storage ? readStoredList(storage, PENDING_DEFI_TICKETS_KEY, isPendingDefiTicket).items : [];
 
-export function upsertPendingDefiTicket(
-  storage: Storage | null,
-  record: PendingDefiTicketRecord,
-): PendingDefiTicketRecord[] {
+const sameTicket = (a: Pick<PendingDefiTicketRecord, "cluster" | "ticketAddress">, b: typeof a): boolean =>
+  a.cluster === b.cluster && a.ticketAddress === b.ticketAddress;
+
+/**
+ * Saves the record of a swap, in place of an earlier one for the same note. A note opens one escrow at most, so an
+ * earlier swap that is not open can no longer hold anything once the guard let this one pass.
+ */
+export function upsertPendingDefiTicket(storage: ListStore | null, record: PendingDefiTicketRecord): PendingDefiTicketRecord[] {
   const existing = loadPendingDefiTickets(storage);
-  const k = `${record.cluster}:${record.ticketAddress}`;
-  const prior = existing.find((r) => `${r.cluster}:${r.ticketAddress}` === k);
-  if (
-    prior &&
-    record.status === "prepared" &&
-    (prior.status === "open" || prior.dstMint !== record.dstMint || prior.srcMint !== record.srcMint)
-  ) {
-    throw new Error(
-      "Another swap escrow ticket is already active for this note — settle or refund it before starting a new swap.",
-    );
+  if (record.status === "prepared" && existing.some((r) => sameTicket(r, record) && r.status === "open")) {
+    throw new Error("A swap of the same funds is already open. Its notice at the top of the wallet lets you cancel it.");
   }
-  const filtered = existing.filter((r) => `${r.cluster}:${r.ticketAddress}` !== k);
-  const next = [record, ...filtered];
-  savePendingDefiTicketsStrict(storage, next);
+  const next = [record, ...existing.filter((r) => !sameTicket(r, record))];
+  if (!storage || !writeStoredList(storage, PENDING_DEFI_TICKETS_KEY, isPendingDefiTicket, next)) {
+    throw new Error("This browser could not save the record that returns the funds of a failed swap: site storage is full or blocked. Free up storage for this site before you swap.");
+  }
   return next;
 }
 
+/** Removes the record of a swap; with `defiNonceHex` only when it is still the record of that attempt. */
 export function removePendingDefiTicket(
-  storage: Storage | null,
-  cluster: "mainnet-beta" | "devnet",
-  ticketAddress: string,
-  preparedBy?: PendingDefiTicketRecord,
+  storage: ListStore | null,
+  ticket: Pick<PendingDefiTicketRecord, "cluster" | "ticketAddress"> & { defiNonceHex?: string },
 ): PendingDefiTicketRecord[] {
   const existing = loadPendingDefiTickets(storage);
-  if (preparedBy) {
-    // Another tab or a sync may already have established that the escrow is
-    // open. A failed preparation must never erase that recovery record.
-    const current = existing.find((r) => r.cluster === cluster && r.ticketAddress === ticketAddress);
-    if (current?.status !== "prepared" || current.createdAtMs !== preparedBy.createdAtMs ||
-        current.expirySlot !== preparedBy.expirySlot || current.dstMint !== preparedBy.dstMint) return existing;
-  }
-  const next = existing.filter((r) => !(r.cluster === cluster && r.ticketAddress === ticketAddress));
-  try {
-    savePendingDefiTicketsStrict(storage, next);
-  } catch {
-    // Best effort on removal
-  }
+  const next = existing.filter((r) => !sameTicket(r, ticket) || (ticket.defiNonceHex !== undefined && r.defiNonceHex !== ticket.defiNonceHex));
+  if (storage && next.length !== existing.length) writeStoredList(storage, PENDING_DEFI_TICKETS_KEY, isPendingDefiTicket, next);
   return next;
 }
 
-export async function upsertPendingDefiTicketLocked(
-  storage: Storage | null,
-  record: PendingDefiTicketRecord,
-): Promise<PendingDefiTicketRecord[]> {
-  return await runExclusive(DEFI_TICKETS_LOCK, () => upsertPendingDefiTicket(storage, record));
-}
+export const upsertPendingDefiTicketLocked = (storage: ListStore | null, record: PendingDefiTicketRecord): Promise<PendingDefiTicketRecord[]> =>
+  runExclusive(DEFI_TICKETS_LOCK, () => upsertPendingDefiTicket(storage, record));
 
-export async function removePendingDefiTicketLocked(
-  storage: Storage | null,
-  cluster: "mainnet-beta" | "devnet",
-  ticketAddress: string,
-  preparedBy?: PendingDefiTicketRecord,
-): Promise<PendingDefiTicketRecord[]> {
-  return await runExclusive(DEFI_TICKETS_LOCK, () =>
-    removePendingDefiTicket(storage, cluster, ticketAddress, preparedBy),
-  );
-}
+/**
+ * Removes the record of a swap. `before` runs first, under the same lock and only when the record is still there, so
+ * that one tab alone tells how the swap ended.
+ */
+export const removePendingDefiTicketLocked = (
+  storage: ListStore | null,
+  ticket: Parameters<typeof removePendingDefiTicket>[1],
+  before?: () => Promise<unknown>,
+): Promise<PendingDefiTicketRecord[]> =>
+  runExclusive(DEFI_TICKETS_LOCK, async () => {
+    if (before && loadPendingDefiTickets(storage).some((r) => sameTicket(r, ticket))) await before();
+    return removePendingDefiTicket(storage, ticket);
+  });

@@ -8,6 +8,7 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   SolanaRpcClient,
+  TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
   assetVaultPda,
@@ -26,12 +27,12 @@ import worker from "../dist/test-lib/worker/index.js";
 import { assetVaultData } from "./helpers/accounts.mjs";
 import { loadLib, readSource } from "./helpers/load-lib.mjs";
 
-const { SwapRouteFailure, awaitSwapResult, planFailure, priceImpactText, routeCredit, swapDestinationRefusal, swapQuoteExpired, swapResult, swapRouteRequest } = await loadLib("swap-check");
+const { SwapRouteFailure, awaitSwapResult, closedSwapText, planFailure, priceImpactText, routeCredit, swapDestinationRefusal, swapNoticeText, swapQuoteExpired, swapResult, swapRouteRequest } = await loadLib("swap-check");
 const key = (fill) => base58Encode(new Uint8Array(32).fill(fill));
 const NO_FEE = { bps: 0, max: 0n };
 const nf1 = new Uint8Array(32).fill(77);
 const escrowSalt = new Uint8Array(32).fill(78);
-const [WSOL_ID, USDC_ID] = [deriveAssetId(WSOL_MINT, 9, 0), deriveAssetId(USDC_MINT, 6, 0)];
+const USDC_ID = deriveAssetId(USDC_MINT, 6, 0);
 
 test("A swap quote older than a minute is not acted on", () => {
   const at = 1_000_000;
@@ -65,37 +66,63 @@ test("A route whose own minimum is below the agreed one is refused, with the out
 test("The note a swap leaves says whether it completed or came back, and only this swap's own note counts", () => {
   const wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(3));
   const [swap, other] = [1, 2].map(() => deriveDefiEphemeralRandom(wallet.spendSk, wallet.defiViewKey));
-  const of = (...rhos) => swapResult(wallet, swap.defiNonce, rhos.map((rho) => ({ rho })));
+  const of = (...rhos) => swapResult(wallet, swap.defiNonce, rhos.map((rho, i) => ({ rho, amount: BigInt(i + 5) })));
   assert.equal(of(), null);
   assert.equal(of(other.dstRho, other.refundRho), null);
-  assert.equal(of(other.dstRho, swap.refundRho), "returned");
-  assert.equal(of(swap.dstRho), "completed");
-  assert.equal(of(swap.refundRho, swap.dstRho), "completed", "a completed swap can return unused input as well");
+  assert.deepEqual(of(other.dstRho, swap.refundRho), { outcome: "returned", amount: 6n });
+  assert.deepEqual(of(swap.dstRho), { outcome: "completed", amount: 5n });
+  assert.deepEqual(of(swap.refundRho, swap.dstRho), { outcome: "completed", amount: 6n }, "a completed swap can return unused input as well");
   // After a reload the seed and the nonce on the ticket give the same cancel key again.
   const reopened = AudrenWallet.fromSeed(new Uint8Array(32).fill(3));
   assert.deepEqual(deriveTicketCancelKey(reopened.spendSk, swap.defiNonce), swap.cancelKey);
 });
 
 test("How a swap ended is read again until a note shows it, and an RPC that fails is no answer", async () => {
-  const answers = [new Error("offline"), null, "returned", "completed"];
+  const back = { outcome: "returned", amount: 990n };
+  const answers = [new Error("offline"), null, back];
   let reads = 0;
   const read = async () => {
     const answer = answers[reads++];
     if (answer instanceof Error) throw answer;
     return answer;
   };
-  assert.equal(await awaitSwapResult(read, { waitMs: 0 }), "returned");
+  assert.equal(await awaitSwapResult(read, { waitMs: 0 }), back);
   assert.equal(reads, 3);
   reads = 0;
-  assert.equal(await awaitSwapResult(async () => (reads++, null), { tries: 4, waitMs: 0 }), null, "unknown stays unknown");
+  assert.equal(await awaitSwapResult(async () => (reads++, null), { tries: 4, waitMs: 0 }), "open", "Solana was read, and no note shows an end");
   assert.equal(reads, 4);
+  assert.equal(await awaitSwapResult(async () => { throw new Error("offline"); }, { tries: 2, waitMs: 0 }), "unread", "no answer says nothing about the swap");
 });
 
-/** Solana behind this site's own RPC proxy. Collects every body the upstream gets. */
-function proxiedSolana({ paysOut, attester } = {}) {
-  const standIn = vaultAuthPda(DEFAULT_PROGRAM_ID, 0, WSOL_ID).address;
+test("What came back from a swap is named as it arrived, not as it was sent", () => {
+  const swap = { srcSymbol: "FEE", dstSymbol: "USDC" };
+  // 100 FEE went in. The token took 1 % on the way into the escrow and again on the way back.
+  assert.equal(closedSwapText(swap, { outcome: "returned", amount: 98_010_000n }, 6), "Your FEE → USDC swap did not go through. 98.01 FEE came back to your Vault.");
+  assert.equal(closedSwapText(swap, { outcome: "completed", amount: 5n }, 6), "Your FEE → USDC swap completed. The USDC is in your Vault.");
+  assert.match(closedSwapText(swap, { outcome: "returned", amount: 98_010_000n }, undefined), /Your FEE is back in your Vault\.$/, "without the decimals no amount is made up");
+  assert.match(closedSwapText(swap, null, 6), /is closed\. Your balance shows the USDC if it completed, or your FEE if not\.$/);
+  const handler = readSource("components/DemoExperience.tsx").match(/async function handleExecutePrivateSwap[\s\S]*?\n  \}\n/)[0];
+  assert.match(handler, /returnedText\(tokenLabel\(activeAsset\), result\.amount, activeAsset\.decimals\)/);
+});
+
+test("The notice about a swap says its escrow holds the funds only when Solana showed it open", () => {
+  assert.match(swapNoticeText({ status: "open" }, false), /^holds the funds of this swap\. Cancel it/);
+  for (const status of ["prepared", "submitted"]) {
+    for (const unsettled of [true, false]) assert.doesNotMatch(swapNoticeText({ status }, unsettled), /holds the funds/);
+    assert.match(swapNoticeText({ status }, true), /If the swap never opens, its funds have not moved\.$/);
+  }
+  assert.match(swapNoticeText({ status: "open", failure: "The price moved." }, false), /What stopped it: The price moved\.$/);
+});
+
+const WSOL = { mint: WSOL_MINT, decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID, isToken2022: false, feeBps: 0 };
+
+/** Solana behind this site's own RPC proxy, for swaps from `from` to USDC. Collects every body the upstream gets. */
+function proxiedSolana({ paysOut, attester, from = WSOL } = {}) {
+  const fromId = deriveAssetId(from.mint, from.decimals, 0);
+  const standIn = vaultAuthPda(DEFAULT_PROGRAM_ID, 0, fromId).address;
   const out = associatedTokenAddress(standIn, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address;
   const leader = key(21);
+  const input = associatedTokenAddress(standIn, from.mint, from.tokenProgram).address;
   const token = (mint, amount) => {
     const data = new Uint8Array(165);
     data.set(base58Decode(mint), 0);
@@ -103,19 +130,28 @@ function proxiedSolana({ paysOut, attester } = {}) {
     new DataView(data.buffer).setBigUint64(64, amount, true);
     return data;
   };
-  const mint = (decimals) => {
-    const data = new Uint8Array(82);
+  const mint = (decimals, feeBps = 0) => {
+    const data = new Uint8Array(feeBps ? 278 : 82);
     data[44] = decimals;
     data[45] = 1;
+    if (feeBps) {
+      // The TransferFeeConfig extension with one fee for every epoch.
+      const view = new DataView(data.buffer);
+      data[165] = 1;
+      view.setUint16(166, 1, true);
+      view.setUint16(168, 108, true);
+      for (const at of [170 + 80, 170 + 98]) view.setBigUint64(at, 1_000_000n, true);
+      for (const at of [170 + 88, 170 + 106]) view.setUint16(at, feeBps, true);
+    }
     return data;
   };
   const wire = (owner, data, lamports = 1) => ({ owner, lamports, executable: false, rentEpoch: 0, space: data.length, data: [Buffer.from(data).toString("base64"), "base64"] });
   const accounts = new Map([
-    [assetVaultPda(DEFAULT_PROGRAM_ID, 0, WSOL_ID).address, wire(DEFAULT_PROGRAM_ID, assetVaultData({ mint: WSOL_MINT, decimals: 9 }))],
+    [assetVaultPda(DEFAULT_PROGRAM_ID, 0, fromId).address, wire(DEFAULT_PROGRAM_ID, assetVaultData(from))],
     [assetVaultPda(DEFAULT_PROGRAM_ID, 0, USDC_ID).address, wire(DEFAULT_PROGRAM_ID, assetVaultData({ mint: USDC_MINT, attester }))],
-    [vaultAtaPda(DEFAULT_PROGRAM_ID, 0, WSOL_ID).address, wire(SPL_TOKEN_PROGRAM_ID, token(WSOL_MINT, 10_000n))],
+    [vaultAtaPda(DEFAULT_PROGRAM_ID, 0, fromId).address, wire(from.tokenProgram, token(from.mint, 10_000n))],
     [out, wire(SPL_TOKEN_PROGRAM_ID, token(USDC_MINT, 7n))],
-    [WSOL_MINT, wire(SPL_TOKEN_PROGRAM_ID, mint(9))],
+    [from.mint, wire(from.tokenProgram, mint(from.decimals, from.feeBps))],
     [USDC_MINT, wire(SPL_TOKEN_PROGRAM_ID, mint(6))],
     [leader, wire(SYSTEM_PROGRAM_ID, new Uint8Array(0), 1e9)],
   ]);
@@ -131,7 +167,7 @@ function proxiedSolana({ paysOut, attester } = {}) {
       getEpochInfo: () => ({ epoch: 5, absoluteSlot: 100, slotIndex: 0, slotsInEpoch: 432_000 }),
       getMultipleAccounts: () => ({ context, value: body.params[0].map((k) => accounts.get(k) ?? null) }),
       getAccountInfo: () => ({ context, value: accounts.get(body.params[0]) ?? null }),
-      simulateTransaction: () => ({ context, value: { err: null, logs: [], accounts: [wire(SPL_TOKEN_PROGRAM_ID, token(USDC_MINT, 7n + paysOut))] } }),
+      simulateTransaction: () => ({ context, value: { err: null, logs: [], accounts: body.params[1].accounts.addresses.map((a) => (a === input ? wire(from.tokenProgram, token(from.mint, 0n)) : wire(SPL_TOKEN_PROGRAM_ID, token(USDC_MINT, 7n + paysOut)))) } }),
     }[body.method]();
     return Response.json({ jsonrpc: "2.0", id: body.id, result });
   };
@@ -157,17 +193,24 @@ test("The quote on display and the route that is executed are asked for with the
   assert.deepEqual([request.inputMint, request.outputMint, request.amount, request.slippageBps, request.useSharedAccounts], [WSOL_MINT, USDC_MINT, 1_000n, 100, true]);
   assert.equal(swapRouteRequest(token(WSOL_MINT), token(USDC_MINT, true), 1n, 1).useSharedAccounts, false);
 
-  asked.length = 0;
   const router = () => new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { fetch: async () => new Response("", { status: 503 }), customAdapters: [adapter] });
-  await router().quote({ ...request, provider: "honest", userAuthority: key(4) });
-  await router().planPrivateSwap({ ...request, provider: "honest", epoch: 0, nf1, escrowSalt, rpc: proxiedSolana({ paysOut: 995n }).rpc });
   const limits = ({ maxAccounts, onlyDirectRoutes, amount, slippageBps, inputMint, outputMint }) => ({ maxAccounts, onlyDirectRoutes, amount, slippageBps, inputMint, outputMint });
-  assert.equal(asked.length, 2);
-  assert.ok(asked.every((req) => !req.onlyDirectRoutes), "routes through other tokens are welcome");
-  assert.deepEqual(limits(asked[0]), limits(asked[1]));
+  // A token that keeps 10 % of every transfer: 900 of 1,000 reach the escrow, so that is what a route is priced for.
+  const feeToken = { mint: key(31), decimals: 9, tokenProgram: TOKEN_2022_PROGRAM_ID, isToken2022: true, feeBps: 1_000 };
+  for (const [from, net] of [[WSOL, 1_000n], [feeToken, 900n]]) {
+    asked.length = 0;
+    const to = token(USDC_MINT);
+    await router().quote({ ...swapRouteRequest(from, to, net, 100), provider: "honest", userAuthority: key(4) });
+    await router().planPrivateSwap({ ...swapRouteRequest(from, to, 1_000n, 100), provider: "honest", epoch: 0, nf1, escrowSalt, rpc: proxiedSolana({ paysOut: 995n, from }).rpc });
+    assert.equal(asked.length, 2);
+    assert.ok(asked.every((req) => !req.onlyDirectRoutes), "routes through other tokens are welcome");
+    assert.deepEqual(limits(asked[0]), limits(asked[1]));
+    assert.equal(asked[1].amount, net);
+  }
 
   const source = readSource("components/DemoExperience.tsx");
-  assert.equal(source.match(/\.\.\.swapRouteRequest\(activeAsset, dstAsset, netEscrowIn, /g)?.length, 2);
+  assert.match(source, /router\.quote\(\{\s+\.\.\.swapRouteRequest\(activeAsset, dstAsset, netEscrowIn, /, "a quote is for what reaches the escrow");
+  assert.match(source, /planPrivateSwap\(\{\s+\.\.\.swapRouteRequest\(activeAsset, dstAsset, swapQuote\.inAmount, /, "the plan takes the fee off itself");
   assert.doesNotMatch(source, /maxAccounts:|onlyDirectRoutes|requireNoIntermediateEscrowAtas/, "the limits live in one place");
 });
 
@@ -216,10 +259,10 @@ const adapter = {
   },
   async swapInstructions(req) {
     const routerIxData = new TextEncoder().encode("honest");
-    const ata = (mint) => ({ pubkey: associatedTokenAddress(req.userAuthority, mint, SPL_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true });
-    const remainingAccounts = [{ pubkey: req.userAuthority, isSigner: false, isWritable: false }, ata(WSOL_MINT), ata(USDC_MINT)];
+    const ata = (mint, tokenProgram) => ({ pubkey: associatedTokenAddress(req.userAuthority, mint, tokenProgram).address, isSigner: false, isWritable: true });
+    const remainingAccounts = [{ pubkey: req.userAuthority, isSigner: false, isWritable: false }, ata(req.quote.inputMint, req.inputTokenProgram), ata(USDC_MINT, req.outputTokenProgram)];
     return {
-      venue: "honest", routerProgramId: JUPITER_V6_PROGRAM_ID, inputMint: WSOL_MINT, outputMint: USDC_MINT, amountIn: req.quote.inAmount,
+      venue: "honest", routerProgramId: JUPITER_V6_PROGRAM_ID, inputMint: req.quote.inputMint, outputMint: USDC_MINT, amountIn: req.quote.inAmount,
       minOut: req.quote.minOut, quotedOutAmount: 1_000n, effectiveMinOut: req.quote.minOut - (req.outFeeAtomic ?? 0n), priceImpactPct: "0",
       routerIxData, remainingAccounts, excludedDexes: [], setupInstructions: [], addressLookupTableAddresses: [], intermediateEscrowAtas: [],
       ...hashRouterSpec(routerIxData, remainingAccounts),

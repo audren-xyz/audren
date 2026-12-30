@@ -104,7 +104,6 @@ export class GatewayMismatchError extends Error {
 const FINAL_TEXT_ERRORS: ReadonlySet<string> = new Set([
   "GatewayMismatchError",
   "GatewayFeeBlockedError",
-  "OutcomeUnknownError",
   "InDoubtBlockError",
   "RecordNotStoredError",
   "PaymentNotCompletedError",
@@ -115,6 +114,9 @@ const FINAL_TEXT_ERRORS: ReadonlySet<string> = new Set([
   "ViewingKeyError",
   "WrongNetworkError",
 ]);
+
+/** Whether an error already says in full what happened to the payment it stopped. */
+export const hasFinalText = (err: unknown): boolean => err instanceof Error && FINAL_TEXT_ERRORS.has(err.name);
 
 const LEDGER_MOVED_ON = "Other payments changed the ledger first, so Solana refused this transaction. Nothing was spent. Try again.";
 
@@ -138,7 +140,7 @@ function explainGatewayAnswer(err: GatewayClientError): string {
   if (err.status === 422 && err.code === "UNPRICED_MINT") {
     return "This gateway says it cannot accept fees in this token. Choose another gateway or pay in SOL with Direct Self-Pay.";
   }
-  if (gatewayLedgerMoved(err)) return "The gateway could not settle this, because other payments kept changing the ledger first. Try again.";
+  if (gatewayLedgerMoved(err)) return "The gateway could not settle this, because other payments kept changing the ledger first.";
   const ownWords = err.gatewayMessage ?? "";
   const base = `The gateway answered with an error (HTTP ${err.status}).`;
   return sanitizeRemoteText(ownWords, 240) ? `${base} ${gatewayReported(ownWords)}` : base;
@@ -181,7 +183,7 @@ export function explainOperationError(err: unknown): string {
   if (err instanceof GatewayClientError) return explainGatewayAnswer(err);
   if (err instanceof HttpBoundsError) return explainUnusableAnswer(err);
   if (err instanceof SolanaRpcHttpError) return explainRpcHttpError(err);
-  if (err instanceof Error && FINAL_TEXT_ERRORS.has(err.name)) return err.message;
+  if (err instanceof Error && hasFinalText(err)) return err.message;
   const raw = err instanceof Error ? err.message : String(err);
   if (/^Solana RPC sendTransaction error \(-32(?:002|602)\):.*\b(?:expired blockhash|blockhash not found|blockhash expired)\b/i.test(raw)) {
     return "The transaction's Solana blockhash expired before broadcast (~45–60 s).";

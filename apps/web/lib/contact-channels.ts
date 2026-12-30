@@ -1,4 +1,5 @@
 import {
+  ContactChannelBook,
   INV_REF_LEN,
   bytesToHex,
   decodeFullAddress,
@@ -9,21 +10,17 @@ import {
   type AudrenLedgerState,
   type AudrenWallet,
   type ContactChannel,
-  type ContactChannelBook,
   type DigestKb,
   type RecoveredNote,
+  type SavedContactChannel,
 } from "@audren-xyz/sdk";
+import { readStoredList, writeStoredList, type ListStore } from "./stored-list";
 
 /**
  * A first contact is sealed with a random salt, and the wallet needs that salt to find the channel again. It is kept in
  * the change note of the payment, where the seed finds it. A payment without change has no such note, so this browser
  * keeps its salt, and a backup file carries it.
  */
-interface RecordStore {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
 interface ContactScope {
   cluster: string;
   /** The sending wallet's owner key, hex. */
@@ -34,46 +31,54 @@ const CONTACT_SALTS_KEY = "audren_contact_salts_v2:";
 const MAX_CONTACT_SALTS = 1_000;
 const SALT_HEX = new RegExp(`^[0-9a-f]{${2 * INV_REF_LEN}}$`);
 
-const recordKey = (scope: ContactScope) => `${CONTACT_SALTS_KEY}${scope.cluster}:${scope.walletId}`;
+export const contactSaltsKey = (scope: ContactScope): string => `${CONTACT_SALTS_KEY}${scope.cluster}:${scope.walletId}`;
+export const isContactSalt = (value: unknown): value is string => typeof value === "string" && SALT_HEX.test(value);
 
-/** The salts this browser keeps for a wallet on one network, hex; entries that are not salts are left out. */
-export function loadContactSalts(store: RecordStore, scope: ContactScope): string[] {
-  try {
-    const raw: unknown = JSON.parse(store.getItem(recordKey(scope)) ?? "[]");
-    return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string" && SALT_HEX.test(s)) : [];
-  } catch {
-    return [];
-  }
-}
+/** The salts this browser keeps for a wallet on one network, hex. */
+export const loadContactSalts = (store: ListStore, scope: ContactScope): string[] =>
+  readStoredList(store, contactSaltsKey(scope), isContactSalt).items;
 
 /** Adds salts to the ones already there. Returns whether all of them are stored. */
-export function addContactSalts(store: RecordStore, scope: ContactScope, incoming: unknown): boolean {
-  const valid = Array.isArray(incoming) ? incoming.filter((s): s is string => typeof s === "string" && SALT_HEX.test(s)) : [];
+export function addContactSalts(store: ListStore, scope: ContactScope, incoming: unknown): boolean {
+  const valid = Array.isArray(incoming) ? incoming.filter(isContactSalt) : [];
   if (valid.length === 0) return true;
-  const serialized = JSON.stringify([...new Set([...loadContactSalts(store, scope), ...valid])].slice(-MAX_CONTACT_SALTS));
-  try {
-    store.setItem(recordKey(scope), serialized);
-    return store.getItem(recordKey(scope)) === serialized;
-  } catch {
-    return false;
-  }
+  const all = [...new Set([...loadContactSalts(store, scope), ...valid])].slice(-MAX_CONTACT_SALTS);
+  return writeStoredList(store, contactSaltsKey(scope), isContactSalt, all);
+}
+
+export const contactsKey = (cluster: string): string => `audren_contacts:${cluster}`;
+const KEY_HEX = /^[0-9a-f]{64}$/i;
+
+export function isSavedContact(value: unknown): value is SavedContactChannel {
+  const c = value as SavedContactChannel | null;
+  return Boolean(c && typeof c === "object" && KEY_HEX.test(c.peerOwnerPkHex) && KEY_HEX.test(c.chKeyHex) && Number.isSafeInteger(c.rotEpoch));
+}
+
+/** The contacts this browser keeps for one network. `store` holds the records of one wallet. */
+export const loadContacts = (store: ListStore, cluster: string): ContactChannelBook =>
+  new ContactChannelBook(readStoredList(store, contactsKey(cluster), isSavedContact).items);
+
+export const saveContacts = (store: ListStore, cluster: string, book: ContactChannelBook): boolean =>
+  writeStoredList(store, contactsKey(cluster), isSavedContact, book.toJSON());
+
+/** Adds a contact to the ones already there, or replaces its channel. Returns whether it is stored. */
+export function addContact(store: ListStore, cluster: string, contact: SavedContactChannel): boolean {
+  const others = loadContacts(store, cluster).toJSON();
+  const known = others.find((c) => c.peerOwnerPkHex === contact.peerOwnerPkHex);
+  const next = { ...known, ...contact, label: contact.label ?? known?.label, createdAtMs: known?.createdAtMs ?? contact.createdAtMs };
+  return saveContacts(store, cluster, new ContactChannelBook([...others.filter((c) => c !== known), next]));
+}
+
+/** Adds the contacts of a backup. One this browser already has stays as it is: it may be further along. */
+export function restoreContacts(store: ListStore, cluster: string, backup: readonly unknown[]): boolean {
+  const known = loadContacts(store, cluster).toJSON();
+  const added = backup.filter(isSavedContact).filter((b) => !known.some((c) => c.peerOwnerPkHex === b.peerOwnerPkHex));
+  return added.length === 0 || saveContacts(store, cluster, new ContactChannelBook([...known, ...added]));
 }
 
 /** Every salt this wallet may have opened a channel with: those in its own change notes, and those kept by this browser. */
 export function contactSalts(notes: readonly Pick<RecoveredNote, "source" | "invRef">[], kept: readonly string[]): Uint8Array[] {
   return [...notes.filter((n) => n.source === "self_backup").map((n) => n.invRef), ...kept.map((s) => hexToBytes(s))];
-}
-
-/**
- * What to add to a confirmed payment when this browser did not store its contact. `channelKept` says whether the
- * encrypted channel can be found again after a reload: from the change note, or from the salt this browser stored. The
- * payment itself does not depend on it.
- */
-export function contactNotSavedNote(p: { contactSaved: boolean; channelKept: boolean }): string {
-  if (!p.channelKept) {
-    return " This browser could not store the encrypted channel to this recipient, and your seed cannot restore it. The payment is complete and your funds are safe. After a reload the next payment to them is a first contact again, which can cost a higher fee.";
-  }
-  return p.contactSaved ? "" : " This browser could not store this contact. The payment is complete, and the wallet finds the encrypted channel again.";
 }
 
 /**
