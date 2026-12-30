@@ -3,13 +3,13 @@
 
 Enforces:
 1. Byte-for-byte deterministic reproduction of `idl/audren.codama.json` and `idl/audren.anchor.json`
-2. Parity of the SDK's `constants.ts` with `crates/audren-core/src/lib.rs`: error codes, `audren_*` seeds, `AUDR*`
+2. Parity of the SDK's `constants.ts` with `crates/audren-core/src/lib.rs`: error codes, `audren2_*` seeds, `AUDR*`
    magics, program ID, excluded Jupiter DEXes, and every integer constant the two files both name
 3. ZERO elliptic-curve pairing/SNARK crates (`ark-bls12-381`, `ark-bn254`, `ark-groth16`, `groth16-solana`,
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
 5. Byte-identical `audren_prover.wasm` mirrors across `target/`, `packages/sdk/wasm/`, and `apps/web/public/wasm/`
-6. Version `1.3.0` in the workspace, program and web manifests and `idl/security.json`; SDK version 1.x
+6. One version, `EXPECTED_VERSION`, in the workspace, program, web, SDK and mobile manifests and `idl/security.json`
 7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `APEX`, `APX8`, `v8.3`, `LMS_H10`, etc.)
 """
 
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TS_CONSTANTS = ROOT / "packages" / "sdk" / "src" / "constants.ts"
-EXPECTED_VERSION = "1.3.0"
+EXPECTED_VERSION = "2.0.0"
 EXPECTED_VERIFY_BASE_IMAGE = (
     "solanafoundation/solana-verifiable-build@sha256:"
     "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
@@ -77,7 +77,7 @@ MIN_PROGRAM_ACCOUNTS: dict[str, int] = {
     "writeProofChunk": 3,
     "closeProofBuf": 2,
     "initLeafPage": 3,
-    "initSpendingCard": 3,
+    "initSpendingCard": 4,
     "openDefiEscrow": 17,
     "settleDefiEscrow": 18,
     "cardPay": 3,
@@ -88,6 +88,7 @@ MIN_PROGRAM_ACCOUNTS: dict[str, int] = {
     "finishResumableSpend": 9,
     "closeProofState": 2,
     "pinCheckpoint": 3,
+    "foldNullifiers": 1,
 }
 
 
@@ -168,8 +169,8 @@ def ts_object(src: str, name: str, value: str) -> list[tuple[str, str]]:
 def check_idl_parity(gen) -> list[str]:
     errs: list[str] = []
     canonical_pid, ixs, ecodes, seeds, magics, rust_jup_dexes, consts = gen.parse_core_ssot()
-    if len(ixs) != 22:
-        errs.append(f"Expected 22 instructions (0x01..=0x16), found {len(ixs)}")
+    if len(ixs) != 23:
+        errs.append(f"Expected 23 instructions (0x01..=0x17), found {len(ixs)}")
     for idx, (name, tag) in enumerate(ixs, start=1):
         if tag != idx:
             errs.append(f"Instruction tag non-contiguous: {name} = 0x{tag:02x} != 0x{idx:02x}")
@@ -216,16 +217,6 @@ def check_idl_parity(gen) -> list[str]:
                 f"IDL instruction {ix['name']} declares {len(ix['accounts'])} accounts, "
                 f"below on-chain program minimum {min_req}"
             )
-    # Variant-specific checks for 0x07 / 0x08 (legacy 10 B / 4-acc init + versioned 11 B / 3-acc mode=1 catch-up) & PoolConfig[176..256]
-    for ix_name, chain_field in (("initCiphertextPage", "ct_chain_head"), ("initCompactMemoPage", "memo_chain_head")):
-        a_ix = next(i for i in anchor_obj["instructions"] if i["name"] == ix_name)
-        c_ix = next(i for i in codama_obj["program"]["instructions"] if i["name"] == ix_name)
-        if len(a_ix["accounts"]) != 4 or [a["name"] for a in a_ix["args"]] != ["epoch", "pageId", "bump"]:
-            errs.append(f"Legacy 10 B / 4-account schema drifted for {ix_name}")
-        for label, doc_list in (("Anchor", a_ix["docs"]), ("Codama", c_ix["docs"])):
-            doc_str = " ".join(doc_list)
-            if "mode:u8=1" not in doc_str or chain_field not in doc_str:
-                errs.append(f"{label} IDL {ix_name} missing 11 B mode=1 catch-up documentation ({chain_field})")
     for label, doc_list in (
         ("Anchor", next(t["docs"] for t in anchor_obj["types"] if t["name"] == "PoolConfig")),
         ("Codama", next(a["docs"] for a in codama_obj["program"]["accounts"] if a["name"] == "poolConfig")),
@@ -255,6 +246,10 @@ def check_idl_parity(gen) -> list[str]:
     ts_jup_dexes = re.findall(r'"([^"]+)"', m_jup.group(1)) if m_jup else []
     if ts_jup_dexes != rust_jup_dexes:
         errs.append(f"JUPITER_CPI_EXCLUDED_DEXES drifted: ts={ts_jup_dexes} != rust={rust_jup_dexes}")
+    sizes = {a["name"]: a["size"] for a in codama_obj["program"]["accounts"]}
+    for name, size in {"poolConfig": 288, "imtShard": 3072, "stealthDir": 1360, "cardAccount": 304, "defiTicket": 544}.items():
+        if sizes.get(name) != size:
+            errs.append(f"{name} is {sizes.get(name)} B, expected {size} B: a size change breaks every account on chain")
     ts_consts = gen.parse_int_consts(ts_src, r"export const ([A-Z0-9_]+)\s*(?::[^=;]+)?=\s*([^;]+);")
     if "PROTOCOL_VERSION" not in ts_consts:
         errs.append("Missing PROTOCOL_VERSION in packages/sdk/src/constants.ts")
@@ -266,7 +261,7 @@ def check_idl_parity(gen) -> list[str]:
     ts_cu = {k: int(v.replace("_", "")) for k, v in ts_object(ts_src, "CU_LIMITS", r"([0-9_]+)")}
     for rust_name, ts_name in (
         ("CU_LIMIT_REGISTER_STEALTH_DIR", "REGISTER_STEALTH_DIR"),
-        ("CU_LIMIT_HISTORY_CATCH_UP", "HISTORY_CATCH_UP"),
+        ("CU_LIMIT_FOLD_NULLIFIERS", "FOLD_NULLIFIERS"),
         ("CU_LIMIT_CARD_SWAP_BASE", "CARD_SWAP_BASE"),
         ("CU_LIMIT_CARD_SWAP_RESHLD", "CARD_SWAP_RESHLD"),
     ):
@@ -421,8 +416,8 @@ def check_wasm_mirrors_and_versions() -> list[str]:
                 errs.append(f"{lock.relative_to(ROOT)} names {name} {version}, expected {EXPECTED_VERSION}")
 
     sdk_version = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text(encoding="utf-8")).get("version")
-    if not str(sdk_version).startswith("1."):
-        errs.append(f"packages/sdk/package.json version {sdk_version} must be 1.x")
+    if sdk_version != EXPECTED_VERSION:
+        errs.append(f"packages/sdk/package.json version {sdk_version} != {EXPECTED_VERSION}")
     else:
         sdk_doc_files = [
             ROOT / "README.md",
@@ -460,7 +455,7 @@ def check_wasm_mirrors_and_versions() -> list[str]:
         errs.append("Missing spec/test-vectors.json (audren-test-vectors/v1)")
     else:
         vj = json.loads(vec_path.read_text(encoding="utf-8"))
-        if vj.get("schema") != "audren-test-vectors/v1" or vj.get("protocol_version") != 1:
+        if vj.get("schema") != "audren-test-vectors/v1" or vj.get("protocol_version") != 2:
             errs.append(f"Unexpected test-vectors schema: {vj.get('schema')} v{vj.get('protocol_version')}")
 
     return errs

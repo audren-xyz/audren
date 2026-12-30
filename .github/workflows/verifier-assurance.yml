@@ -52,11 +52,11 @@ jobs:
       - name: Check-disabling mutation testing on audren-stark-core & program FIPS 203 verifier checks
         run: |
           set -euo pipefail
-          python3 scripts/mutate-verifier.py --target stark-core --test-filter "verifier_error_code_40_matrix internal_verifier_helper_error_codes_and_invariants" --timeout-sec 90
+          python3 scripts/mutate-verifier.py --target stark-core --test-filter "verifier_error_code_40_matrix internal_verifier_helper_error_codes_and_invariants test_imt" --timeout-sec 90
           python3 scripts/mutate-verifier.py --target program-unit --timeout-sec 90
 
-  verifiable-elf-continuity:
-    name: Verifiable Docker ELF Live-State Continuity Suite
+  verifiable-elf:
+    name: Verifiable Docker ELF LiteSVM Suites
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -77,8 +77,8 @@ jobs:
               CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
               CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-cpi-caller/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
               chmod 644 /build/program/target/deploy/audren.so /build/target/deploy/*.so" \
-            2>&1 | tee /tmp/verifiable-continuity.log
-          if grep -q "Stack offset of" /tmp/verifiable-continuity.log; then
+            2>&1 | tee /tmp/verifiable-build.log
+          if grep -q "Stack offset of" /tmp/verifiable-build.log; then
             echo "::error::sBPFv3 4 KiB stack-frame overflow warning detected"
             exit 1
           fi
@@ -111,12 +111,12 @@ jobs:
           }
           pathlib.Path("program/target/deploy/audren.verifiable.json").write_text(json.dumps(meta, indent=2) + "\n")
           PY
-      - name: Run manifest-verified LiteSVM live-state continuity (from the pinned v1.0.0 and v1.2.0 ELFs) & cross-SDK suites
-        run: ./scripts/upgrade-program.sh continuity
+      - name: Run both LiteSVM suites against that ELF
+        run: ./scripts/upgrade-program.sh test-elf
       - uses: actions/upload-artifact@v4
         with:
-          name: audren-continuity-receipt-${{ github.sha }}
+          name: audren-tested-elf-${{ github.sha }}
           path: |
             program/target/deploy/audren.verifiable.json
-            program/target/deploy/audren.continuity.json
+            program/target/deploy/audren.tested.json
           retention-days: 90

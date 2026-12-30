@@ -8,7 +8,7 @@ Repeatable operator runbook for building deterministic Docker sBPFv3 artifacts, 
 |---|---|
 | `scripts/build-sbf.py` | Local sBPFv3 compiler wrapper (`--arch v3`, platform-tools `v1.57`, stack-overflow gate) and `--check-elf <path>` ELF64 header/hash verifier. |
 | `scripts/upgrade-program.sh` | Complete repeatable operator script for Docker verifiable builds (`solana-verify`), cluster upgrades, Program Metadata (`@solana-program/program-metadata@0.11.0`), OtterSec remote attestation (`verify.osec.io`), read-only compliance audits, and GitHub Releases. |
-| `scripts/bootstrap-cluster.mjs` | Idempotent Epoch 0 cluster initializer (`0x01 InitMaspEpoch`, `0x0B`/`0x08`/`0x07` initial pages, `0x02 RegisterAssetVault` for Native SOL, USDC, and custom mints). A new epoch and its guarded vaults are created in one transaction, so nobody can register them first. If a stranger registered a vault first, it applies the limits to it or stops with an error. A vault that the authority configured differently is only reported. |
+| `scripts/bootstrap-cluster.mjs` | Idempotent Epoch 0 cluster initializer (`0x01 InitMaspEpoch` with the cluster's genesis hash, `0x0B`/`0x08`/`0x07` initial pages, `0x02 RegisterAssetVault` for Native SOL, USDC, wrapped SOL, and custom mints). A new epoch and its guarded vaults are created in one transaction, so nobody can register them first. If a stranger registered a vault first, it applies the limits to it or stops with an error. A vault that the authority configured differently is only reported. |
 | `scripts/live-cluster-e2e.mjs` | Live Devnet/Mainnet end-to-end transaction verification suite (`0x03`, `0x16 PinCheckpoint`, `0x04` `SUITE_1IN_UNION` + `1,166 B` X-Wing + `55 B` Contact Channel + `inv_ref` + FVK/IVK watch-only check, `0x13`/`0x14` 2-stage resumable `SUITE_2IN_UNION` 2-in merge, WOTS+ Spending Card `0x0C`/`0x0F`/`0x11`, optional live Jupiter `0x0D`/`0x0E`, and Mode 3 Permission verification). It returns everything it moved when it ends; after a run that was cut off, `--return-funds <run id>` (the command is printed at the start) returns the rest and exits `1` while anything is left. |
 | `scripts/build-mobile-sdks.sh` | Generates Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) UniFFI bindings from `audren-ffi`. |
 | `scripts/mutate-verifier.py` | Check-disabling verifier mutation harness run by `Verifier Assurance` CI against `audren-verifier` (`docs/VERIFIER_ASSURANCE.md`). |
@@ -53,15 +53,15 @@ git commit                                   # the program change
 git commit --amend -a --no-edit
 git push origin main
 ```
-Wait for BOTH **Audren CI** (`.github/workflows/ci.yml`, all 4 jobs) AND **Verifier Assurance** (`.github/workflows/verifier-assurance.yml`: nightly Miri, check-disabling mutations, fuzz, and verifiable-ELF continuity) to finish `success` on `COMMIT_1`.
+Wait for BOTH **Audren CI** (`.github/workflows/ci.yml`, all 4 jobs) AND **Verifier Assurance** (`.github/workflows/verifier-assurance.yml`: nightly Miri, check-disabling mutations, fuzz, and both LiteSVM suites on the verifiable ELF) to finish `success` on `COMMIT_1`.
 
-### Step 2 — Deterministic Docker Build (`build-verifiable`) & Live-State Continuity Receipt
+### Step 2 — Deterministic Docker Build (`build-verifiable`) & Test Receipt (`test-elf`)
 ```bash
 COMMIT_1="$(git rev-parse HEAD)"
 ./scripts/upgrade-program.sh build-verifiable
-./scripts/upgrade-program.sh continuity
+./scripts/upgrade-program.sh test-elf
 ```
-Run `build-verifiable` again for the pushed commit: the manifest it writes names the commit that is deployed and attested, and its hashes must equal the ones just pinned. It clones committed `HEAD` into a clean temp checkout, builds `program/target/deploy/audren.so` inside the pinned `solanafoundation/solana-verifiable-build` container, validates the sBPFv3 ELF64 header, embedded `.security.txt`, and zero-curve gate, and writes `program/target/deploy/audren.verifiable.json`. `continuity` then runs both LiteSVM suites, complete, against that ELF. Two of the tests upgrade in place from accounts that the released v1.0.0 and v1.2.0 programs created (it downloads those ELFs and checks their pinned hashes). It builds the mock programs in `tests/` first if they are missing. Only after both have passed does it write `program/target/deploy/audren.continuity.json`, bound to that exact manifest and commit; `devnet` and `mainnet` refuse to deploy without it.
+Run `build-verifiable` again for the pushed commit: the manifest it writes names the commit that is deployed and attested, and its hashes must equal the ones just pinned. It clones committed `HEAD` into a clean temp checkout, builds `program/target/deploy/audren.so` inside the pinned `solanafoundation/solana-verifiable-build` container, validates the sBPFv3 ELF64 header, embedded `.security.txt`, and zero-curve gate, and writes `program/target/deploy/audren.verifiable.json`. `test-elf` then runs both LiteSVM suites, complete, against that ELF. It builds the mock programs in `tests/` first if they are missing. Only after both have passed does it write `program/target/deploy/audren.tested.json`, bound to that exact manifest and commit; `devnet` and `mainnet` refuse to deploy without it.
 
 ### Step 3 — Deploy Devnet First & Smoke-Test
 ```bash

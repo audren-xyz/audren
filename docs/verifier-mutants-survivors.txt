@@ -16,3 +16,6 @@ crates/audren-stark-core/src/gkr.rs disable 8304 #2
 
 # redundant: defense-in-depth early fail-fast in `verify_mode3_permission` before computing `domain_ctx`; immediately enforced identically (`Err(8305)`) by `validate_public_inputs` inside `verify_audren_proof`.
 crates/audren-stark-core/src/gkr.rs disable 8305 #3
+
+# redundant: a tree has one node per position, so a witness that leads to the current root also passes through the stored frontier; without this early check the same witness fails with the same code at the root comparison below it.
+crates/audren-stark-core/src/wallet.rs disable IMT_BAD_WITNESS #5

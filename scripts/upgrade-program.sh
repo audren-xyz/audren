@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/upgrade-program.sh build-verifiable [--commit <sha>]
-#   ./scripts/upgrade-program.sh continuity
+#   ./scripts/upgrade-program.sh test-elf
 #   ./scripts/upgrade-program.sh devnet [--commit <sha>]
 #   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
 #   ./scripts/upgrade-program.sh metadata <devnet|mainnet> [--commit <sha>]
@@ -27,9 +27,7 @@ set -euo pipefail
 #   AUDREN_SUBMIT_REMOTE=1     Also submit devnet builds to verify.osec.io; without it `verify devnet --wait` has nothing to wait for
 #   AUDREN_WAIT_VERIFY=0       Do not wait for verify.osec.io after a mainnet deploy (default: 1)
 #   AUDREN_VERIFY_POLL_ATTEMPTS Number of 15 s polls of verify.osec.io before giving up (default: 60)
-#   AUDREN_BASELINE_V1_0_0_ELF, AUDREN_BASELINE_V1_2_0_ELF
-#                              Local copies of those released ELFs for `continuity` (default: downloaded; their hashes are pinned)
-#   AUDREN_CONTINUITY_RECEIPT  Path to continuity test receipt JSON (default: program/target/deploy/audren.continuity.json)
+#   AUDREN_TEST_RECEIPT        Path of the receipt that `test-elf` writes (default: program/target/deploy/audren.tested.json)
 #
 # NEVER commit operator keypairs, private RPC URLs, or secrets to git!
 
@@ -54,10 +52,6 @@ PROGRAM_METADATA_PKG="@solana-program/program-metadata@0.11.0"
 REPO_OWNER_NAME="audren-xyz/audren"
 REPO_URL="https://github.com/${REPO_OWNER_NAME}"
 PROGRAM_LIB_NAME="audren"
-# Released ELFs whose accounts must still work after an upgrade: the first release, and the one that v1.3.0 replaced.
-# The next program change starts from v1.3.0: move the second pin (and its test in litesvm_e2e.rs) to it then.
-BASELINE_V1_0_0_SHA256="395c541bfcc6556c253b2e90ff8e7535f0597230593d820b617b0e44618b5f99"
-BASELINE_V1_2_0_SHA256="1e792b05eb2631929ab161bf1b61c1baa24b13d7a77c0b3e06dfa5e92eea8dd0"
 PROGRAM_WORKSPACE_PATH="program"
 
 PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt}"
@@ -67,7 +61,7 @@ PRIORITY_FEE="${AUDREN_PRIORITY_FEE:-100000}"
 
 VERIFIABLE_SO_PATH="$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.so"
 VERIFIABLE_META_PATH="$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.verifiable.json"
-CONTINUITY_RECEIPT_PATH="${AUDREN_CONTINUITY_RECEIPT:-$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.continuity.json}"
+TEST_RECEIPT_PATH="${AUDREN_TEST_RECEIPT:-$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.tested.json}"
 LOCAL_SO_PATH="$ROOT/target/deploy/${PROGRAM_LIB_NAME}.so"
 IDL_PATH="$ROOT/idl/audren.codama.json"
 ANCHOR_IDL_PATH="$ROOT/idl/audren.anchor.json"
@@ -86,7 +80,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   ./scripts/upgrade-program.sh build-verifiable [--commit <sha>]
-  ./scripts/upgrade-program.sh continuity
+  ./scripts/upgrade-program.sh test-elf
   ./scripts/upgrade-program.sh devnet [--commit <sha>]
   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
   ./scripts/upgrade-program.sh metadata <devnet|mainnet> [--commit <sha>]
@@ -367,34 +361,14 @@ print(
 PY
 }
 
-# Prints the path of a released ELF: the given local copy or a download, refused unless it has the pinned hash.
-baseline_elf() {
-  local version="$1" sha256="$2" path="$3" dir="$4"
-  if [[ -z "$path" ]]; then
-    path="$dir/audren-${version}.so"
-    curl -fsSL "${REPO_URL}/releases/download/${version}/audren.so" -o "$path" || return 1
-  fi
-  if [[ "$(sha256_file "$path")" != "$sha256" ]]; then
-    echo "Error: $path is not the released ${version} ELF (expected SHA-256 ${sha256})." >&2
-    return 1
-  fi
-  echo "$path"
-}
-
-# Runs both LiteSVM suites, complete, against the verifiable ELF. The upgrade tests in the first one start from accounts that
-# the released v1.0.0 and v1.2.0 programs created. The receipt that a deploy requires is written here, after both suites have
-# passed, and nowhere else.
-run_continuity() {
+# Runs both LiteSVM suites, complete, against the verifiable ELF. The receipt that a deploy requires is written here, after
+# both suites have passed, and nowhere else.
+test_elf() {
   if [[ ! -f "$VERIFIABLE_SO_PATH" || ! -f "$VERIFIABLE_META_PATH" ]]; then
     echo "Error: no verifiable ELF to test ($VERIFIABLE_SO_PATH). Run ./scripts/upgrade-program.sh build-verifiable first." >&2
     exit 1
   fi
-  rm -f "$CONTINUITY_RECEIPT_PATH"
-  local tmp_dir v1_0_0 v1_2_0
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/audren-baseline-XXXXXX")"
-  _CLEANUP_PATHS+=("$tmp_dir")
-  v1_0_0="$(baseline_elf v1.0.0 "$BASELINE_V1_0_0_SHA256" "${AUDREN_BASELINE_V1_0_0_ELF:-}" "$tmp_dir")"
-  v1_2_0="$(baseline_elf v1.2.0 "$BASELINE_V1_2_0_SHA256" "${AUDREN_BASELINE_V1_2_0_ELF:-}" "$tmp_dir")"
+  rm -f "$TEST_RECEIPT_PATH"
 
   # The suites also load three mock programs, which are not part of the verifiable build.
   local mock
@@ -405,22 +379,20 @@ run_continuity() {
   done
 
   export AUDREN_VERIFIABLE_ELF="$VERIFIABLE_SO_PATH" AUDREN_VERIFIABLE_MANIFEST="$VERIFIABLE_META_PATH"
-  export AUDREN_BASELINE_V1_0_0_ELF="$v1_0_0" AUDREN_BASELINE_V1_2_0_ELF="$v1_2_0"
   cargo test --locked -p audren-client --release --test litesvm_e2e -- --nocapture
   cargo test --locked -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 
-  python3 - "$VERIFIABLE_META_PATH" "$VERIFIABLE_SO_PATH" "$CONTINUITY_RECEIPT_PATH" "$BASELINE_V1_0_0_SHA256,$BASELINE_V1_2_0_SHA256" <<'PY'
+  python3 - "$VERIFIABLE_META_PATH" "$VERIFIABLE_SO_PATH" "$TEST_RECEIPT_PATH" <<'PY'
 import hashlib, json, pathlib, sys
-meta_path, so_path, receipt_path, baselines = sys.argv[1:]
+meta_path, so_path, receipt_path = sys.argv[1:]
 meta = json.loads(pathlib.Path(meta_path).read_text(encoding="utf-8"))
 elf = pathlib.Path(so_path).read_bytes()
 if hashlib.sha256(elf).hexdigest() != meta["elf_sha256"]:
-    sys.exit("Error: the verifiable ELF changed while it was being tested. Run continuity again.")
+    sys.exit("Error: the verifiable ELF changed while it was being tested. Run test-elf again.")
 receipt = {k: meta[k] for k in ("head_commit", "elf_bytes", "elf_sha256", "executable_hash")}
-receipt["upgrade_baselines_sha256"] = baselines.split(",")
 receipt["suites"] = {"litesvm_e2e": "passed", "cross_sdk_litesvm": "passed"}
 pathlib.Path(receipt_path).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-print(f"Both suites passed on {meta['elf_sha256'][:16]}..., including upgrades from v1.0.0 and v1.2.0. Wrote {receipt_path}")
+print(f"Both suites passed on {meta['elf_sha256'][:16]}... Wrote {receipt_path}")
 PY
 }
 
@@ -489,29 +461,28 @@ verify_release_assurance() {
   actual_exec="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
   actual_bytes="$(wc -c < "$VERIFIABLE_SO_PATH" | tr -d '[:space:]')"
 
-  # 1. Require local or CI continuity receipt bound to this exact commit and ELF digests
-  if [[ ! -f "$CONTINUITY_RECEIPT_PATH" ]]; then
-    echo "Error: missing continuity receipt ($CONTINUITY_RECEIPT_PATH) proving live-state upgrade continuity on this exact verifiable ELF." >&2
-    echo "Run ./scripts/upgrade-program.sh continuity first." >&2
+  # 1. Require the receipt of `test-elf`, from here or from CI, for this exact commit and ELF
+  if [[ ! -f "$TEST_RECEIPT_PATH" ]]; then
+    echo "Error: no test receipt ($TEST_RECEIPT_PATH) for this verifiable ELF." >&2
+    echo "Run ./scripts/upgrade-program.sh test-elf first." >&2
     exit 1
   fi
-  python3 - "$CONTINUITY_RECEIPT_PATH" "$commit" "$actual_bytes" "$actual_sha" "$actual_exec" "$BASELINE_V1_0_0_SHA256,$BASELINE_V1_2_0_SHA256" <<'PY'
+  python3 - "$TEST_RECEIPT_PATH" "$commit" "$actual_bytes" "$actual_sha" "$actual_exec" <<'PY'
 import json, pathlib, sys
-receipt_path, commit, exp_bytes, exp_sha, exp_exec, exp_baselines = sys.argv[1:]
+receipt_path, commit, exp_bytes, exp_sha, exp_exec = sys.argv[1:]
 d = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
 for k, exp in [
     ("head_commit", commit),
     ("elf_bytes", int(exp_bytes)),
     ("elf_sha256", exp_sha),
     ("executable_hash", exp_exec),
-    ("upgrade_baselines_sha256", exp_baselines.split(",")),
 ]:
     if d.get(k) != exp:
-        sys.exit(f"Error: continuity receipt mismatch for {k}: got={d.get(k)!r} != expected={exp!r}")
+        sys.exit(f"Error: test receipt mismatch for {k}: got={d.get(k)!r} != expected={exp!r}")
 for suite in ("litesvm_e2e", "cross_sdk_litesvm"):
     if d.get("suites", {}).get(suite) != "passed":
-        sys.exit(f"Error: continuity receipt missing passed suite '{suite}': {d.get('suites')}")
-print(f"Verified continuity receipt for {commit[:12]} (litesvm_e2e + cross_sdk_litesvm passed on {exp_sha[:16]}...)")
+        sys.exit(f"Error: test receipt missing passed suite '{suite}': {d.get('suites')}")
+print(f"Verified test receipt for {commit[:12]} (litesvm_e2e + cross_sdk_litesvm passed on {exp_sha[:16]}...)")
 PY
 
   # 2. Require green GitHub Actions verifier-assurance.yml and ci.yml runs for this exact commit
@@ -1110,8 +1081,8 @@ case "$CMD" in
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"
     build_verifiable "$COMMIT_ARG"
     ;;
-  continuity)
-    run_continuity
+  test-elf)
+    test_elf
     ;;
   devnet|mainnet)
     COMMIT_ARG="$(resolve_commit "${COMMIT_ARG:-HEAD}")"

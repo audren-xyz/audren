@@ -43,13 +43,14 @@ PROGRAM_FUNCTIONS = {
         "ix_deposit_masp",
         "ix_register_stealth_dir",
         "ix_init_ciphertext_page",
-        "ix_catch_up_ciphertext_page",
         "ix_init_compact_memo_page",
-        "ix_catch_up_compact_memo_page",
         "ix_init_leaf_page",
         "validate_xwing_pk_onchain",
     ],
     "program/src/helpers.rs": [
+        "check_imt_shard",
+        "claim_nullifier_imt",
+        "ix_fold_nullifiers",
         "validate_pool_config_history",
         "append_compact_memo",
         "append_defi_dyn_memo",
@@ -94,7 +95,7 @@ def discover_mutants(target: str) -> list[Mutant]:
     for rel in files:
         path = ROOT / rel
         lines = strip_test_tail(path.read_text(encoding="utf-8").splitlines())
-        in_card_pq = (rel != "crates/audren-stark-core/src/wallet.rs")
+        in_onchain_part = (rel != "crates/audren-stark-core/src/wallet.rs")
         in_prover_mod = False
         current_fn = None
         if rel in functions:
@@ -107,11 +108,12 @@ def discover_mutants(target: str) -> list[Mutant]:
         for i, line in enumerate(lines):
             stripped = line.strip()
             if rel == "crates/audren-stark-core/src/wallet.rs":
-                if stripped.startswith("pub mod card_pq"):
-                    in_card_pq = True
-                if stripped.startswith("pub struct PqSpendingCard"):
-                    in_card_pq = False
-                if not in_card_pq:
+                # Only what the program runs: the nullifier shard and the Card signature check, not their client halves.
+                if stripped.startswith(("pub mod imt", "pub mod card_pq")):
+                    in_onchain_part = True
+                if stripped.startswith(("pub struct ImtLeaf", "pub struct PqSpendingCard")):
+                    in_onchain_part = False
+                if not in_onchain_part:
                     continue
             if rel == "crates/audren-stark-core/src/gkr.rs":
                 if stripped.startswith("pub mod prover"):

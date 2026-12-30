@@ -1,6 +1,6 @@
-# Audren Verifier Assurance & Cryptographic Testing Register (`v1.3.0`)
+# Audren Verifier Assurance & Cryptographic Testing Register (`v2.0.0`)
 
-This document records the verifier error-code completeness matrix, the static `unsafe` inventory, date-pinned nightly Miri execution, check-disabling verifier mutation testing, bounded zero-panic fuzzing, and verifiable-ELF live-state upgrade continuity gates for **Audren `v1.2.0`**.
+This document records the verifier error-code completeness matrix, the static `unsafe` inventory, date-pinned nightly Miri execution, check-disabling verifier mutation testing, bounded zero-panic fuzzing, and the tests that the deployed ELF itself must pass, for **Audren `v2.0.0`**.
 
 All gates described below run automatically in [`.github/workflows/verifier-assurance.yml`](../.github/workflows/verifier-assurance.yml) (on push to `main`, daily cron, and `workflow_dispatch`) alongside [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
@@ -57,13 +57,13 @@ cargo +nightly-2026-04-07 miri test -p audren-stark-core --features prover,walle
 ```bash
 python3 scripts/mutate-verifier.py \
   --target stark-core \
-  --test-filter "verifier_error_code_40_matrix internal_verifier_helper_error_codes_and_invariants"
+  --test-filter "verifier_error_code_40_matrix internal_verifier_helper_error_codes_and_invariants test_imt"
 ```
 
-- **Target `stark-core` (`field.rs`, `sha_backend.rs`, `smallwood.rs`, `gkr.rs`, `wallet.rs::card_pq`):**
+- **Target `stark-core` (`field.rs`, `sha_backend.rs`, `smallwood.rs`, `gkr.rs`, `wallet.rs::imt` and `wallet.rs::card_pq`):**
   - **59** check-disabling verifier mutants discovered.
   - **54 killed**, **5 written-justified** (`8225 #1`, `8399 #1`, `8313 #1`, and defense-in-depth redundant guards `8304 #2` & `8305 #3` in `verify_mode3_permission` that are identically enforced by `validate_public_inputs`), **0 unjustified survivors**, **0 invalid**, **0 timeouts**.
-- **Target `program` (the functions listed in `PROGRAM_FUNCTIONS`: the `0x03`/`0x06`/`0x07`/`0x08`/`0x0B` checks in `program/src/lib.rs` and the rolling-history checks in `program/src/helpers.rs`):**
+- **Target `program` (the functions listed in `PROGRAM_FUNCTIONS`: the `0x03`/`0x06`/`0x07`/`0x08`/`0x0B` checks in `program/src/lib.rs` and the nullifier-shard and rolling-history checks in `program/src/helpers.rs`):**
   - Supported for targeted pre-release checks via `python3 scripts/mutate-verifier.py --target program`.
 
 ---
@@ -71,27 +71,14 @@ python3 scripts/mutate-verifier.py \
 ## 5. Bounded Zero-Panic Fuzzing
 
 - **Cryptographic verifier fuzzing (`crates/audren-stark-core/tests/fuzz_verifier_zero_panic.rs`):**
-  Exercises `verify_audren_proof`, `verify_audren_stage1`, `verify_audren_stage2`, `verify_mode3_permission`, `verify_card_sig`, `verify_card_swap_sig`, `verify_card_reclaim_sig`, `unpack_kb31`, `unpack_kb4`, `digest_from_bytes`, and `AudrenStage1Checkpoint::read_from` on arbitrary, truncated, oversized, and boundary-limb byte streams (`AUDREN_FUZZ_ITERS=256` default, `1024` in CI).
+  Exercises `verify_audren_proof`, `verify_audren_stage1`, `verify_audren_stage2`, `verify_mode3_permission`, `verify_card_sig`, `verify_card_swap_sig`, `verify_card_reclaim_sig`, `unpack_kb31`, `unpack_kb4`, `digest_from_bytes`, `AudrenStage1Checkpoint::read_from`, and the nullifier shard (`claim` and `fold`) on arbitrary, truncated, oversized, and boundary-limb byte streams (`AUDREN_FUZZ_ITERS=256` default, `1024` in CI).
 - **On-chain `0x06` FIPS 203 parser fuzzing (`program/src/lib.rs::tests::fips203_0x06_all_768_boundaries_and_zero_panic_fuzz`):**
   Tests all 768 ML-KEM-768 12-bit coefficient positions (`3328` accepted, `3329` and `4095` rejected with `ERR_BAD_NOTE = 7110`), all-zero keys, short slices, and randomized inputs with zero panics.
 
 ---
 
-## 6. Verifiable-ELF Live-State Upgrade Continuity (`v1.0.0` and `v1.2.0` `-> v1.3.0`)
+## 6. The Deployed ELF Itself Is Tested
 
-Both `crates/audren-client/tests/litesvm_e2e.rs` (`T19: litesvm_v1_1_upgrade_continuity_catchup_fips203_and_atomic_reclaim` plus `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST` & `0x12 CardSwap RE_SHIELD` tests) and `crates/audren-ffi/tests/cross_sdk_litesvm.rs` support manifest-checked verifiable ELF resolution (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`) and `scripts/upgrade-program.sh continuity` runs both, complete. The two upgrade tests in the first suite create every account type with a released ELF (`v1.0.0`, and `v1.2.0`, the release before this one) and then upgrade in place; every other test, and the cross-SDK suite, starts on the candidate. Only after both have passed does it write `program/target/deploy/audren.continuity.json`, which the same script requires before any Devnet or Mainnet deploy.
+`scripts/upgrade-program.sh test-elf` runs both LiteSVM suites, `crates/audren-client/tests/litesvm_e2e.rs` and `crates/audren-ffi/tests/cross_sdk_litesvm.rs`, complete, against the ELF of the deterministic Docker build (`AUDREN_VERIFIABLE_ELF`, `AUDREN_VERIFIABLE_MANIFEST`). Only after both have passed does it write `program/target/deploy/audren.tested.json`, bound to that ELF and commit, which the same script requires before any Devnet or Mainnet deploy.
 
-Empirically measured on stock `LiteSVM 0.18.3` against the immutable `v1.0.0` ELF (`395c541b…`) upgraded in-place to `v1.2.0` without resetting any accounts (preserving all `v1.1.0` continuity invariants plus additive `v1.2.0` `0x03 DEP_FLAG_HAS_DEFI_DST = 0x04` and `0x12 CARD_FLAG_RE_SHIELD = 0x04`):
-
-| Scenario / Instruction | Measured CU (LiteSVM 0.18.3) | Verified Property |
-|---|---:|---|
-| Pre-upgrade `v1.0.0` `ProofState` settled post-upgrade (`0x14`) | `845,446 CU` | Seamless in-flight 2-in spend completion before catch-up |
-| Pre-upgrade `v1.0.0` `DefiTicket` settled post-upgrade (`0x0E`) | `68,235 CU` | Seamless in-flight DeFi swap completion before catch-up |
-| Permissionless `0x08` Memo Catch-Up (incremental / worst-case 128-entry page) | `6,666 CU` / `34,749 CU` | `< 60,000 CU` budget; gap & out-of-order rejected (`7142`), idempotent replay, 1-bit tamper rejected (`InconsistentSnapshot`) |
-| Permissionless `0x07` Ciphertext Catch-Up | `9,402 CU` | Exact rolling SHA-256 `ct_chain_head` parity & 1-bit tamper rejection |
-| `0x06 RegisterStealthDir` (create / rotate / prefunded PDA) | `12,948–21,948 CU` / `11,839–20,839 CU` / `15,451 CU` | FIPS 203 §7.2 `EncapsulationKeyCheck` across all 768 coeffs (`7110`), fits inside legacy `25,000 CU` & `40,000 CU` SDK budget |
-| Atomic Same-TX `0x11 CardReclaim + 0x0C InitSpendingCard` (SOL / SPL / T22) | `46,578 CU` / `74,938 CU` / `60,126 CU` | Atomic card replacement + permanent `AUDRCDCL` tombstone + full rollback when `0x0C` fails |
-| `0x05 ExecViaEscrowMasp` high-water mark (USDC -> T22 2.5% fee + partial refund) | `1,354,128 CU` | Cleanly under `1,400,000 CU` ceiling with rolling-history memo auth |
-| `v1.2.0` `0x03 DepositMasp` (`DEP_FLAG_HAS_DEFI_DST = 0x04`, SOL / SPL) | `42k–74k CU` | Atomic 1-TX inbound DeFi-to-MASP settlement writing `55 B` `MEMO_FLAG_DEFI_DST = 2` recovered purely from cold seed |
-| `v1.2.0` `0x12 CardSwap` (`CARD_FLAG_RE_SHIELD = 0x04`, SPL / T22) | `99k–138k CU` | 1-TX WOTS+ Spending Card swap + atomic MASP re-shield (`~1.26M–1.30M CU` headroom left for router CPI) |
-| Worst-case Depth-30 IMT (`n = 1,073,741,823`, `act_d = 30`) `1-in` / `2-in` TX A / `2-in` TX B | `1,232,524 CU` / `1,158,152 CU` / `848,247 CU` | Full `167k–552k CU` headroom under Solana's `1.4M CU` cap |
+@@CU_TABLE@@

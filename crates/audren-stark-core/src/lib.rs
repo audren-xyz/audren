@@ -69,7 +69,8 @@ mod tests {
         imt::{
             build_synthetic_depth_shard_and_witness, hash_imt_leaf, hash_imt_node, imt_shard_of, imt_witness_len_at,
             ImtClient, ImtShardClient, ImtShardMut, EMPTY_IMT_NODES, IMT_BAD_WITNESS, IMT_BAD_WITNESS_LEN, IMT_DEPTH,
-            IMT_DOUBLE_SPEND, IMT_INIT_ROOT, IMT_QUEUE_FULL, IMT_RING, IMT_SENTINEL_LEAF, IMT_SHARD_SIZE, IMT_WITNESS_HDR,
+            IMT_DOUBLE_SPEND, IMT_FULL, IMT_INIT_ROOT, IMT_MAX_LEAVES_PER_SHARD, IMT_QUEUE_FULL, IMT_RING, IMT_SENTINEL_LEAF,
+            IMT_SHARD_SIZE, IMT_WITNESS_HDR,
         },
         pq_wallet::{
             receive_stealth_xwing, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
@@ -611,6 +612,86 @@ mod tests {
             let claims: Vec<_> = (0..already + racers + 1).map(nf_at).collect();
             let rebuilt = ImtShardClient::from_claims(HostSha256, &claims, claims.len()).unwrap();
             assert_eq!(rebuilt.root(), shard.root());
+        }
+    }
+
+    /// Witnesses that are genuine, but for another nullifier: the client never builds them, an attacker does.
+    #[test]
+    fn test_imt_witness_of_a_neighbour_is_refused() {
+        let nf_at = |i: u8| [i; 32];
+        let near = |nf: [u8; 32], up: bool| {
+            let mut n = nf;
+            n[31] = if up { n[31] + 1 } else { n[31] - 1 };
+            n
+        };
+        let mut acc = vec![0u8; IMT_SHARD_SIZE];
+        let mut shard = ImtShardMut::init(&mut acc, 0, 0, 255).unwrap();
+        let mut client = ImtShardClient::new();
+        for i in [40u8, 80, 120, 160] {
+            let wit = client.build_witness_and_claim(HostSha256, &nf_at(i)).unwrap();
+            shard.claim(HostSha256, &nf_at(i), &wit).unwrap();
+        }
+        // The log no longer holds these four once 32 more were claimed, so only the tree itself knows them.
+        for i in 0..IMT_RING as u8 {
+            let wit = client.build_witness_and_claim(HostSha256, &nf_at(200 + i)).unwrap();
+            shard.claim(HostSha256, &nf_at(200 + i), &wit).unwrap();
+        }
+        let claimed = shard.claimed();
+        for i in [40u8, 80, 120, 160] {
+            let spent = nf_at(i);
+            // The spent nullifier as the low leaf itself, as its upper neighbour, and nowhere near.
+            for other in [near(spent, true), near(spent, false), nf_at(i + 10), nf_at(i - 10), nf_at(1), nf_at(250)] {
+                let wit = client.build_witness(&other).unwrap();
+                assert_eq!(shard.claim(HostSha256, &spent, &wit), Err(IMT_DOUBLE_SPEND));
+            }
+        }
+        // A leaf index outside the tree of the witness.
+        let mut wit = client.build_witness(&nf_at(100)).unwrap();
+        wit[68..72].copy_from_slice(&(claimed + 1).to_le_bytes());
+        assert_eq!(shard.claim(HostSha256, &nf_at(100), &wit), Err(IMT_DOUBLE_SPEND));
+        assert_eq!((shard.claimed(), shard.root()), (claimed, client.root()));
+
+        // Folding with the genuine witness of another nullifier must not put the pending one in the wrong place.
+        let (first, second) = (nf_at(50), nf_at(90));
+        let wits = [first, second].map(|nf| client.build_witness(&nf).unwrap());
+        for (nf, wit) in [first, second].iter().zip(&wits) {
+            shard.claim(HostSha256, nf, wit).unwrap();
+        }
+        client.claim(HostSha256, &first).unwrap();
+        client.pending.push_back(second);
+        let elsewhere = client.build_witness(&nf_at(130)).unwrap();
+        assert_eq!(shard.fold(HostSha256, &elsewhere), Err(IMT_BAD_WITNESS));
+        let folds = client.fold(HostSha256, usize::MAX).unwrap();
+        assert_eq!(folds.len(), 1);
+        assert_eq!(shard.fold(HostSha256, &folds[0]), Ok(true));
+        assert_eq!(shard.root(), client.root());
+    }
+
+    /// Account bytes that the program never writes, and a shard that is full.
+    #[test]
+    fn test_imt_bad_account_and_full_shard() {
+        for len in [0, IMT_SHARD_SIZE - 1, IMT_SHARD_SIZE + 1] {
+            assert_eq!(ImtShardMut::new(&mut vec![0u8; len]).err(), Some(IMT_BAD_WITNESS));
+        }
+        let nf = [9u8; 32];
+        let wit = ImtShardClient::new().build_witness(&nf).unwrap();
+        let mut empty = vec![0u8; IMT_SHARD_SIZE];
+        ImtShardMut::init(&mut empty, 0, 0, 255).unwrap();
+        // (next_idx, claimed): nothing written, more folded than claimed, more waiting than the log holds.
+        for (next_idx, claimed) in [(0, 0), (3, 1), (1, IMT_RING as u32 + 1)] {
+            let mut acc = empty.clone();
+            acc[16..20].copy_from_slice(&u32::to_le_bytes(next_idx));
+            acc[20..24].copy_from_slice(&u32::to_le_bytes(claimed));
+            let mut shard = ImtShardMut::new(&mut acc).unwrap();
+            assert_eq!(shard.claim(HostSha256, &nf, &wit), Err(IMT_BAD_WITNESS));
+            assert_eq!(shard.fold(HostSha256, &wit), Err(IMT_BAD_WITNESS));
+        }
+        // Every leaf of the tree is taken, or promised to a nullifier that waits.
+        for waiting in [0, 5] {
+            let mut acc = empty.clone();
+            acc[16..20].copy_from_slice(&(IMT_MAX_LEAVES_PER_SHARD - waiting).to_le_bytes());
+            acc[20..24].copy_from_slice(&(IMT_MAX_LEAVES_PER_SHARD - 1).to_le_bytes());
+            assert_eq!(ImtShardMut::new(&mut acc).unwrap().claim(HostSha256, &nf, &wit), Err(IMT_FULL));
         }
     }
 

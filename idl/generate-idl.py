@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator for Audren (PROTOCOL_VERSION = 1).
+"""Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator for Audren (PROTOCOL_VERSION = 2).
 
 Single source of truth: parses `crates/audren-core/src/lib.rs` directly so instruction tags
-(`0x01..=0x16`), error codes (`7101..=7149`), PDA seeds (`audren_*`), account magics (`AUDR*`)
+(`0x01..=0x17`), error codes (`7101..=7151`), PDA seeds (`audren2_*`), account magics (`AUDR*`)
 and account sizes can never drift from the on-chain sBPFv3 binary.
 """
 
@@ -65,7 +65,7 @@ def parse_core_ssot():
 
 IX_SPECS: dict[str, dict] = {
     "InitMaspEpoch": {
-        "docs": "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `CheckpointRing` 9,952 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority.",
+        "docs": "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `CheckpointRing` 9,952 B + `PoolConfig` 288 B). `clusterId` is the genesis hash of the cluster; it never changes and Epoch N > 0 must repeat it. Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority.",
         "accounts": [
             ("authority", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("checkpointRing", False, True), ("poolConfig", False, True),
@@ -74,10 +74,11 @@ IX_SPECS: dict[str, dict] = {
         "args": [
             ("epoch", "u32"), ("poolBump", "u8"), ("histBump", "u8"), ("ckptBump", "u8"), ("cfgBump", "u8"),
             ("timelockDelaySlots", "u64"), ("minCkptIntervalSlots", "u64"), ("guardian", {"array": ["u8", 32]}),
+            ("clusterId", {"array": ["u8", 32]}),
         ],
     },
     "RegisterAssetVault": {
-        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority, which may also apply them once to a vault that someone else registered first with the neutral defaults: attester, TVL cap and minimum deposit at any time, VaultGuard and `allowFreezable=0` only while the vault is empty). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022.",
+        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority, which may also apply them once to a vault that someone else registered first with the neutral defaults: attester, TVL cap and minimum deposit at any time, VaultGuard and `allowFreezable=0` only while the vault is empty). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022 (accounts `mint`, `tokenProgram`, `vaultAta` follow). `attempt` is 0 for every token whose 62-bit asset id is free; when another mint already holds it, the token uses the next attempt (up to 3) and the vaults of the attempts before it follow as read-only accounts.",
         "accounts": [
             ("payerOrAuthority", True, True), ("maspPool", False, False), ("poolConfig", False, False),
             ("assetVault", False, True), ("vaultAuth", False, True), ("systemProgram", False, False),
@@ -87,6 +88,7 @@ IX_SPECS: dict[str, dict] = {
             ("vataBump", "u8"), ("guardEnabled", "u8"), ("allowFreezable", "u8"),
             ("minDeposit", "u64"), ("guardMaxOutflow", "u64"), ("guardMaxSingle", "u64"), ("guardWindowSlots", "u64"),
             ("vaultTvlCap", "u64"), ("depositAttester", {"array": ["u8", 32]}),
+            ("attempt", "u8"),
         ],
     },
     "DepositMasp": {
@@ -102,7 +104,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "SpendMasp": {
-        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`). Dynamic optional accounts (checkpoint ring, payout block, leaf/memo/ciphertext pages, proof buffer) are inserted between `systemProgram` and `nullifierPage1` / trailing `proofBuf` per wire layout.",
+        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 64 nullifier shards (no rent per spend; a witness stays valid while up to 31 other spends land in its shard), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`). Dynamic optional accounts (checkpoint ring, payout block, leaf/memo/ciphertext pages, proof buffer) are inserted between `systemProgram` and `nullifierPage1` / trailing `proofBuf` per wire layout.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -129,19 +131,21 @@ IX_SPECS: dict[str, dict] = {
             ("suiteId", "u8"), ("flags", "u8"), ("extFlags", "u8"), ("escrowBump", "u8"),
             ("nRouter", "u8"), ("swapInAmount", "u64"), ("relayerFee", "u64"), ("minOut", "u64"),
             ("routerIxLen", "u16"), ("proofInlineLen", "u16"), ("targetSeq", "u32"),
-            ("nf1", {"array": ["u8", 32]}), ("imtWit1Len", "u16"), ("variablePayload", "bytes"),
+            ("nf1", {"array": ["u8", 32]}), ("imtWit1Len", "u16"), ("escrowSalt", {"array": ["u8", 32]}),
+            ("variablePayload", "bytes"),
         ],
     },
     "RegisterStealthDir": {
-        "docs": "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 §7.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession).",
+        "docs": "Publish the Hybrid X-Wing (ML-KEM-768 + X25519) receiving keys of a Solana address in its 1,360 B directory PDA. Written once: other keys fail with 7150, the same keys change nothing. Revoke form (3 B: `[0x06, 0, bump]`, same accounts): switches the entry off for good. `signature` is the owner's Ed25519 signature of the directory text; the program only stores it, and every payer must verify it before using the keys. Authoritatively enforces canonical nonzero owner_pk, whole-key nonzero xwing_pk, and FIPS 203 §7.2 EncapsulationKeyCheck (all 768 packed 12-bit coefficients < 3329; canonical encoding only, not secret-key possession).",
         "accounts": [("owner", True, True), ("stealthDir", False, True), ("systemProgram", False, False)],
         "args": [
             ("kemMode", "u8"), ("bump", "u8"),
             ("ownerPk", {"array": ["u8", 32]}), ("xwingPk", {"array": ["u8", 1216]}),
+            ("signature", {"array": ["u8", 64]}),
         ],
     },
     "InitCiphertextPage": {
-        "docs": "Dual-mode instruction on `CiphertextPage` (`9,600 B`, 8 x 1,178 B Hybrid X-Wing first-contact mail records). Legacy 10 B init form (`[0x07, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), ctPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_ct_page + 2`. Versioned 11 B maintenance form (`[0x07, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), ctPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `ct_chain_head` / `auth_ct_count` over `ctPage`.",
+        "docs": "Idempotently initialize the sequential `CiphertextPage` (`9,600 B`, 8 x 1,178 B Hybrid X-Wing first-contact mail records) for `page_id <= active_ct_page + 2`.",
         "accounts": [
             ("payer", True, True), ("poolConfig", False, False),
             ("ctPage", False, True), ("systemProgram", False, False),
@@ -149,7 +153,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
     "InitCompactMemoPage": {
-        "docs": "Dual-mode instruction on `CompactMemoPage` (`8,256 B`, 128 x 64 B SelfBackup / ContactChannel / DeFi memo records). Legacy 10 B init form (`[0x08, epoch:u32, page_id:u32, bump:u8]`, 4 accounts `[payer(SW), poolConfig(R), memoPage(W), systemProgram(R)]`): idempotently initializes `page_id <= active_memo_page + 2`. Versioned 11 B maintenance form (`[0x08, epoch:u32, page_id:u32, bump:u8, mode:u8=1]`, 3 accounts `[payer(SW), poolConfig(W), memoPage(R)]`, `CU_LIMIT_HISTORY_CATCH_UP=60,000`): permissionlessly & idempotently advances `PoolConfig` rolling SHA-256 `memo_chain_head` / `auth_memo_count` over `memoPage`.",
+        "docs": "Idempotently initialize the sequential `CompactMemoPage` (`8,256 B`, 128 x 64 B SelfBackup / ContactChannel / DeFi memo records) for `page_id <= active_memo_page + 2`.",
         "accounts": [
             ("payer", True, True), ("poolConfig", False, False),
             ("memoPage", False, True), ("systemProgram", False, False),
@@ -172,17 +176,17 @@ IX_SPECS: dict[str, dict] = {
         "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
     "InitSpendingCard": {
-        "docs": "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key. Tapping requires exclusive single-device durable tap state + origin-wide lock (use independent cards per device). Account order — SOL: `[payer(SW), card(W), system(R)]`; SPL/Token-2022: `[payer(SW), card(W), system(R), mint(R), token_prog(R), card_ata(W), reclaim_dest(R)]`.",
-        "accounts": [("payer", True, True), ("cardPda", False, True), ("systemProgram", False, False)],
+        "docs": "Initialize a 304 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren2_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key. Tapping requires exclusive single-device durable tap state + origin-wide lock (use independent cards per device). Account order — SOL: `[payer(SW), card(W), system(R), poolConfig(R)]`; SPL/Token-2022: `[payer(SW), card(W), system(R), mint(R), token_prog(R), card_ata(W), reclaim_dest(R), poolConfig(R)]`. `poolConfig` (any epoch) supplies the cluster id that `config_hash` and with it every signature of the card is bound to. `hint` is the card number, encrypted for the owner's recovery from the seed.",
+        "accounts": [("payer", True, True), ("cardPda", False, True), ("systemProgram", False, False), ("poolConfig", False, False)],
         "args": [
             ("assetKind", "u8"), ("cardBump", "u8"), ("allowFreezable", "u8"), ("cardAtaBump", "u8"),
             ("cardId", {"array": ["u8", 32]}), ("wotsRoot", {"array": ["u8", 32]}),
             ("recoveryRoot", {"array": ["u8", 32]}), ("reclaimDest", {"array": ["u8", 32]}),
-            ("inactivitySlots", "u64"),
+            ("inactivitySlots", "u64"), ("hint", {"array": ["u8", 16]}),
         ],
     },
     "OpenDefiEscrow": {
-        "docs": "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, proof buffer) follow wire layout around `nullifierPage1`. When the destination vault has a deposit attester, it signs as the last account (else 7148).",
+        "docs": "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 544 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, proof buffer) follow wire layout around `nullifierPage1`. When the destination vault has a deposit attester, it signs as the last account (else 7148).",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -197,11 +201,12 @@ IX_SPECS: dict[str, dict] = {
             ("minOut", "u64"), ("expirySlot", "u64"), ("proofInlineLen", "u16"), ("imtWit1Len", "u16"),
             ("nf1", {"array": ["u8", 32]}), ("routerProg", {"array": ["u8", 32]}),
             ("routerIxHash", {"array": ["u8", 32]}), ("routerAccsHash", {"array": ["u8", 32]}),
-            ("defiRecBundle", {"array": ["u8", 146]}), ("variablePayload", "bytes"),
+            ("defiRecBundle", {"array": ["u8", 146]}), ("escrowSalt", {"array": ["u8", 32]}),
+            ("cancelHash", {"array": ["u8", 32]}), ("variablePayload", "bytes"),
         ],
     },
     "SettleDefiEscrow": {
-        "docs": "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry. In mode=0 the deposit attester of the destination vault, if it has one, signs after the router accounts (else 7148), followed by the one of the source vault if the swap leaves input over (else 7148); mode=1 never needs either. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure.",
+        "docs": "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry; mode=2 (34 B: `[0x0E, 2, cancelKey]`) is the same refund at any time for whoever knows the 32 B key with `sha256(\"AUDR-TKT-CANCEL|\", cancelKey) == cancelHash` (else 7137). In mode=0 the deposit attester of the destination vault, if it has one, signs after the router accounts (else 7148), followed by the one of the source vault if the swap leaves input over (else 7148); a refund never needs either. Pass `srcMint` (#7) and `dstMint` (#14) as writable when the corresponding asset is Token-2022 so withheld transfer fees can be harvested before escrow closure.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("ticketPda", False, True), ("srcVault", False, True),
@@ -226,7 +231,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("action", "u8"), ("epoch", "u32"), ("payload", "bytes")],
     },
     "CardReclaim": {
-        "docs": "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim; mode=2 (140 B: `[0x11, 2, cardBump, assetKind, cardId, mint, wotsRoot, recoveryRoot, inactivitySlots:u64]`, accounts `[payer(SW), card(W), destination(W)]`) permissionless sweep to `reclaim_dest` of SOL that reached the card after it was closed (programs up to v1.2.0 answer 7101). For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees, the rent of the ATA and Card PDA above 16 B tombstone rent refunds to reclaim payer `accounts[0]`, and any other SOL on them goes to `reclaim_dest`. Account order — SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`.",
+        "docs": "Lost-phone / restored-wallet Spending Card recovery closing to a permanent 16 B `AUDRCDC2` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ signature inside a 578 B ix (payer-agnostic signature; proceeds always route strictly to immutable `card.reclaim_dest`); mode=1 permissionless inactivity timeout reclaim; mode=2 (188 B: `[0x11, 2, cardBump, assetKind, cardId, mint, wotsRoot, recoveryRoot, inactivitySlots:u64, clusterId, hint]`, accounts `[payer(SW), card(W), destination(W)]`) permissionless sweep to `reclaim_dest` of SOL that reached the card after it was closed. For SOL, remaining balance + excess PDA rent above tombstone rent sweep to `reclaim_dest`. For SPL/Token-2022, token proceeds sweep to `reclaim_dest` minus applicable Token-2022 transfer fees, the rent of the ATA and Card PDA above 16 B tombstone rent refunds to reclaim payer `accounts[0]`, and any other SOL on them goes to `reclaim_dest`. Account order — SOL: `[payer(SW), card(W), destination(W)]`; SPL/Token-2022: `[payer(SW), card(W), card_ata(W), mint(R/W; writable on Token-2022 for fee harvest), token_prog(R), destination(W)]`.",
         "accounts": [("payer", True, True), ("cardPda", False, True), ("destOrCardAta", False, True)],
         "args": [("mode", "u8"), ("optionalColdSig576", "bytes")],
     },
@@ -280,26 +285,31 @@ IX_SPECS: dict[str, dict] = {
         ],
         "args": [],
     },
+    "FoldNullifiers": {
+        "docs": "Move nullifiers that are claimed but not in the tree yet from a shard's queue into its tree, oldest first. Anyone may send it, nobody signs, and nothing changes about what is spent. Needed only when 32 of them wait (7151). `witnesses` holds `count` IMT witnesses back to back (76 + 32*d bytes each, d from the witness's own `base`); a witness that another fold made obsolete is skipped.",
+        "accounts": [("imtShard", False, True)],
+        "args": [("epoch", "u32"), ("shard", "u8"), ("count", "u8"), ("witnesses", "bytes")],
+    },
 }
 
 
 def account_specs(consts):
     return [
-        ("PoolConfig", "MAGIC_CFG", consts["POOL_CONFIG_SIZE"], "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248])."),
-        ("ImtShard", "MAGIC_IMT", consts["IMT_SHARD_SIZE"], "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."),
+        ("PoolConfig", "MAGIC_CFG", consts["POOL_CONFIG_SIZE"], "Governance, pause level, timelock state, minimum checkpoint interval, sequential active memo/ciphertext page cursors, and rolling SHA-256 history authentication in [176..256] (`memo_chain_head` [176..208], `ct_chain_head` [208..240], `auth_memo_count` [240..244], `auth_ct_count` [244..248], `auth_version` [248]), and the cluster's genesis hash in [256..288]."),
+        ("ImtShard", "MAGIC_IMT", consts["IMT_SHARD_SIZE"], "One of 64 nullifier shards (`shard = nullifier[0] & 63`): a Depth-30 SHA-256 Indexed Merkle Tree (1,073,741,823 usable nullifiers), its last 32 roots, and a log of the last 32 claimed nullifiers. No rent per spend."),
         ("MaspPool", "MAGIC_POOL", consts["MASP_POOL_SIZE"], "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
         ("RootHistory", "MAGIC_HIST", consts["ROOT_HIST_SIZE"], "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, 168-200 saturated concurrent appends)."),
         ("CheckpointRing", "MAGIC_CKPT", consts["CHECKPOINT_RING_SIZE"], "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."),
         ("ProofState", "MAGIC_PROOF_STATE", consts["PROOF_STATE_SIZE"], "Authenticated 2-stage resumable verification state PDA (payer-scoped, TTL-bounded, 100% rent-refunded on TX B or close)."),
         ("LeafPage", "MAGIC_LEAF", consts["LEAF_PAGE_SIZE"], "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."),
-        ("NullifierPage", "MAGIC_NF_PAGE", consts["NF_PAGE_SIZE"], "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."),
+        ("NullifierPage", "MAGIC_NF_PAGE", consts["NF_PAGE_SIZE"], "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 64 ImtShard trees)."),
         ("CompactMemoPage", "MAGIC_CMP", consts["COMPACT_MEMO_PAGE_SIZE"], "Sequential 128-entry encrypted memo page storing 55 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags and 88-bit encrypted inv_ref."),
         ("CiphertextPage", "MAGIC_CTP", consts["CT_PAGE_SIZE"], "Sequential encrypted stealth mailbox page storing 1,166 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules with 88-bit encrypted inv_ref."),
-        ("StealthDir", "MAGIC_DIR", consts["STEALTH_DIR_SIZE"], "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."),
+        ("StealthDir", "MAGIC_DIR", consts["STEALTH_DIR_SIZE"], "Hybrid X-Wing receiving keys of one Solana address, written once and signed by it (`signature` [80..144]); byte [72] is 3 while active and 0 once revoked."),
         ("AssetVault", "MAGIC_VAULT", consts["ASSET_VAULT_SIZE"], "Per-asset custody metadata, optional VaultGuard (single-transaction cap + net outflow cap per window), per-asset TVL cap, and optional deposit attester."),
-        ("CardAccount", "MAGIC_CARD", consts["CARD_ACCOUNT_SIZE"], "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."),
+        ("CardAccount", "MAGIC_CARD", consts["CARD_ACCOUNT_SIZE"], "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta`, cold-seed recovery root and cluster, with the encrypted card number in [288..304]."),
         ("CardTombstone", "MAGIC_CARD_CLOSED", consts["CARD_TOMBSTONE_SIZE"], "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."),
-        ("DefiTicket", "MAGIC_TKT", consts["DEFI_TICKET_SIZE"], "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."),
+        ("DefiTicket", "MAGIC_TKT", consts["DEFI_TICKET_SIZE"], "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, ephemeral recovery bundle, escrow salt [480..512] and cancel hash [512..544]."),
         ("ProofBuf", "MAGIC_PRF", consts["PROOF_BUF_HDR"], "Authority-scoped variable-length SmallWood+GKR proof upload buffer (48 B header + <= 32,768 B payload; auto-closed on execute)."),
     ]
 
@@ -320,7 +330,7 @@ PDA_EXTRA_SEEDS: dict[str, list[tuple[str, object]]] = {
     "SEED_STEALTH_DIR": [("owner", "pubkey")],
     "SEED_PROOF_BUF": [("authority", "pubkey"), ("nonce", "u64")],
     "SEED_PROOF_STATE": [("payer", "pubkey"), ("nonce", "u64")],
-    "SEED_ESCROW_AUTH": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]})],
+    "SEED_ESCROW_AUTH": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]}), ("escrowSalt", {"array": ["u8", 32]})],
     "SEED_DEFI_TICKET": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]})],
     "SEED_CARD": [("cardId", {"array": ["u8", 32]}), ("configHash", {"array": ["u8", 32]})],
     "SEED_CARD_ATA": [("cardPda", "pubkey")],
@@ -354,9 +364,9 @@ def build_anchor(canonical_pid: str, ixs, errs, magics, consts) -> dict:
         "address": canonical_pid,
         "metadata": {
             "name": "audren",
-            "version": "1.3.0",
+            "version": "2.0.0",
             "spec": "0.1.0",
-            "description": "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders.",
+            "description": "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 2). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders.",
         },
         "instructions": [
             {
@@ -397,11 +407,11 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, consts) -> dict:
             "kind": "programNode",
             "name": "audren",
             "publicKey": canonical_pid,
-            "version": "1.3.0",
+            "version": "2.0.0",
             "origin": "audren-core",
             "docs": [
                 "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
-                "PROTOCOL_VERSION = 1 | O(1) 889M-Note MASP Forest | 256-Shard Depth-30 IMT | SmallWood+GKR + Hybrid X-Wing + 1,024-Tap WOTS+ Card.",
+                "PROTOCOL_VERSION = 2 | O(1) 889M-Note MASP Forest | 64 Nullifier Shards | SmallWood+GKR + Hybrid X-Wing + 1,024-Tap WOTS+ Card.",
             ],
             "accounts": [
                 {
@@ -506,7 +516,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, consts) -> dict:
 
 def main() -> None:
     canonical_pid, ixs, errs, seeds, magics, _, consts = parse_core_ssot()
-    assert len(ixs) == 22, f"Expected 22 instructions (0x01..=0x16), got {len(ixs)}"
+    assert len(ixs) == 23, f"Expected 23 instructions (0x01..=0x17), got {len(ixs)}"
     for name, _ in ixs:
         assert name in IX_SPECS, f"Missing IX_SPECS entry for {name}"
     for skey in seeds:
