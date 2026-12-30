@@ -272,7 +272,7 @@ final class ConformanceTests: XCTestCase {
         let discovered = FfiDiscoveredBearerLink(
             linkIndex: 0, status: "claimable", link: link.link, bearerSeed: link.bearerSeed, allNotes: [], unspentNotes: []
         )
-        let scan = FfiSenderBearerScanResult(links: [discovered], nextUnusedIndex: 1, truncated: false)
+        let scan = FfiSenderBearerScanResult(links: [discovered], nextUnusedIndex: 1)
         for printed in ["\(link)", String(reflecting: link), "\(discovered)", "\(scan)", String(reflecting: scan), "\([discovered])"] {
             XCTAssertFalse(printed.contains(link.link), printed)
             XCTAssertTrue(printed.contains("<REDACTED>"), printed)
@@ -322,21 +322,42 @@ final class ConformanceTests: XCTestCase {
         }
         XCTAssertNoThrow(try sign(1, tap(1, 6_000_000)))
 
+        // A fee to an account, and a payment that only one payer may submit. The program refuses both at once, so that is not
+        // signed: it would use up the leaf for nothing.
+        var withFee = tap(1, 5)
+        withFee.relayer = terms.reclaimDest
+        withFee.fee = 1
+        XCTAssertTrue(try verify(withFee, try sign(1, withFee)))
+        var bound = tap(1, 5)
+        bound.relayer = pid
+        bound.flags = 2
+        XCTAssertTrue(try verify(bound, try sign(1, bound)))
+        func refused(_ sign: @autoclosure () throws -> Data, line: UInt = #line) {
+            XCTAssertThrowsError(try sign(), line: line) { error in
+                guard case AudrenFfiError.InvalidInput = error else { return XCTFail("expected InvalidInput, got \(error)", line: line) }
+            }
+        }
+        withFee.flags = 2
+        refused(try sign(1, withFee))
         let rand16 = vectors["card_signing_rand16"] as! [String: [String: String]]
         let r = rand16["tap"]!
         let vectorTap = FfiCardTap(
             leafIdx: UInt16(r["leaf_idx"]!)!, recipient: r["recipient"]!, amount: UInt64(r["amount"]!)!, expirySlot: UInt64(r["expiry_slot"]!)!,
             relayer: r["relayer"]!, fee: UInt64(r["fee"]!)!, flags: UInt8(r["flags"]!)!
         )
-        XCTAssertEqual(hex(try sign(0, vectorTap).prefix(16)), r["rand16_hex"]!)
+        refused(try sign(0, vectorTap))
         let s = rand16["swap"]!
-        let swap = FfiCardSwap(
+        var swap = FfiCardSwap(
             leafIdx: UInt16(s["leaf_idx"]!)!, dstAta: s["dst_ata"]!, routerProg: s["router_prog"]!, maxIn: UInt64(s["max_in"]!)!,
             minOut: UInt64(s["min_out"]!)!, routerIxHash: bytes(s["router_ix_hash_hex"]!), routerAccsHash: bytes(s["router_accs_hash_hex"]!),
             expirySlot: UInt64(s["expiry_slot"]!)!, boundPayer: s["bound_payer"]!, flags: UInt8(s["flags"]!)!
         )
-        let swapProof = try audrenCardSignSwap(masterSeed: aliceSeed, cardNumber: cardNumber, terms: terms, persistedNextTap: 0, swap: swap)
-        XCTAssertEqual(hex(swapProof.prefix(16)), s["rand16_hex"]!)
+        func signSwap() throws -> Data {
+            try audrenCardSignSwap(masterSeed: aliceSeed, cardNumber: cardNumber, terms: terms, persistedNextTap: 0, swap: swap)
+        }
+        refused(try signSwap())
+        swap.flags = 2
+        let swapProof = try signSwap()
         XCTAssertTrue(try audrenCardVerifySwap(
             cardId: card.cardId, configHash: card.configHash, wotsRoot: card.wotsRoot, swap: swap, proof896: swapProof
         ))
@@ -371,6 +392,26 @@ final class ConformanceTests: XCTestCase {
         XCTAssertTrue(try audrenCardVerifyReclaim(
             cardId: card.cardId, configHash: card.configHash, recoveryRoot: card.recoveryRoot, reclaimDest: terms.reclaimDest, sig576: reclaim
         ))
+    }
+
+    func testWhatBecameOfACardPayment() {
+        let statuses = [nil, 7, 8, 9].map { audrenCardTapStatus(accountNextTap: $0, leafIdx: 7) }
+        XCTAssertEqual(statuses, [.unknown, .notLanded, .landed, .unknown])
+    }
+
+    func testEverySpellingOfAClusterGivesTheSameKeys() throws {
+        let aliases = vectors["cluster_aliases"] as! [[String: String]]
+        XCTAssertGreaterThan(aliases.count, 10)
+        func link(_ cluster: String) throws -> String {
+            try audrenCreateSenderBearerLink(
+                masterSeed: aliceSeed, programId: pid, cluster: cluster, epoch: 0, linkIndex: 0, asset: sol
+            ).link
+        }
+        for alias in aliases {
+            let (input, canonical) = (alias["input"]!, alias["canonical"]!)
+            XCTAssertEqual(audrenCanonicalClusterName(cluster: input), canonical)
+            XCTAssertEqual(try link(input), try link(canonical), input)
+        }
     }
 
     func testSwapTickets() throws {

@@ -18,7 +18,6 @@ pub use audren_stark_core::field::{
 pub use audren_stark_core::gkr::{
     audren_max_proof_len, gkr_kb4_count, gkr_pow_bytes, hash_gkr_forest_snapshot,
     prover::{
-        prove_audren_proof, prove_audren_proof_random, prove_audren_proof_with_budget,
         prove_mode3_permission, simulate_zk_gkr_transcript, AudrenComputedPublic,
         AudrenInputWitness, AudrenSpendWitness,
     },
@@ -68,6 +67,7 @@ pub use audren_stark_core::wallet::{
 };
 
 use audren_core::MAX_ASSET_ID_ATTEMPT;
+use audren_stark_core::gkr::prover;
 use sha2::{Digest as ShaDigest, Sha256};
 
 /// SHA-256 helper over multiple byte slices (matches Solana `sol_sha256` bit-for-bit).
@@ -136,6 +136,51 @@ impl AssetRef {
 #[inline]
 pub fn derive_key_id(owner_pk: &[u8; 32], xwing_pk: &[u8; XWING_PK_LEN]) -> [u8; 32] {
     sha256_slices(&[b"AUDR-KEY-ID|", owner_pk, xwing_pk])
+}
+
+/// An output needs its owner and its `rho`. The proof is also valid for the note with `rho = 0`, but the memo or mail that goes
+/// with it names another one, so neither the recipient nor the wallet would find the money. An amount without an output would
+/// silently be left out.
+fn check_outputs(wit: &AudrenSpendWitness) -> Result<(), &'static str> {
+    let is_set = |digest: &Digest| digest.iter().any(|x| x.0 != 0);
+    let change = (wit.has_chg, is_set(&wit.chg_owner_pk), is_set(&wit.chg_rho), wit.chg_amount);
+    let recipient = (wit.has_bob, is_set(&wit.bob_owner_pk), is_set(&wit.bob_rho), wit.bob_amount);
+    for (has_output, has_owner, has_rho, amount) in [change, recipient] {
+        if (has_output, has_output) != (has_owner, has_rho) {
+            return Err("an output note needs its owner_pk and its rho, and has_chg or has_bob must say that it is there");
+        }
+        if !has_output && amount != 0 {
+            return Err("an amount is given for an output note that is not there");
+        }
+    }
+    Ok(())
+}
+
+/// Proves a spend with fresh randomness of the operating system. An output that is only half given is refused.
+pub fn prove_audren_proof_random<H: Sha256Backend>(
+    h: H,
+    wit: &mut AudrenSpendWitness,
+) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
+    check_outputs(wit)?;
+    prover::prove_audren_proof_random(h, wit)
+}
+
+/// As [`prove_audren_proof_random`], with the randomness from `wit.rng_seed`: 32 bytes that are secret and never used again.
+pub fn prove_audren_proof<H: Sha256Backend>(
+    h: H,
+    wit: &AudrenSpendWitness,
+) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
+    prove_audren_proof_with_budget(h, wit, DEFAULT_MAX_GRIND_ITERS)
+}
+
+/// As [`prove_audren_proof`], with another limit for the work on each proof-of-work step.
+pub fn prove_audren_proof_with_budget<H: Sha256Backend>(
+    h: H,
+    wit: &AudrenSpendWitness,
+    max_grind_iters: u32,
+) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
+    check_outputs(wit)?;
+    prover::prove_audren_proof_with_budget(h, wit, max_grind_iters)
 }
 
 /// What shows that the `nk` in a full viewing key belongs to its `owner_pk`.
@@ -270,6 +315,46 @@ mod tests {
         assert_eq!(rho1, rho2);
         let cm = hash_note_u64(&id1.owner_pk, &rho1, 25_000_000, asset);
         assert_ne!(cm, ZERO_NOTE_DIGEST);
+    }
+
+    #[test]
+    fn an_output_note_that_is_only_half_given_is_not_proven() {
+        let alice = AudrenIdentity::from_seed([0x91; 32]);
+        let (owner, rho, none) = (alice.fvk.owner_pk, digest_from_seed(HostSha256, b"rho|", b"1"), [Kb(0); 8]);
+        let asset = native_sol_asset_id();
+        let mut forest = RedundantForestClient::new();
+        forest.append(hash_note_u64(&owner, &rho, 10, asset));
+        let prove = |chg: (bool, Digest, Digest, u64), bob: (bool, Digest, Digest, u64), pub_total| {
+            prove_audren_proof(HostSha256, &AudrenSpendWitness {
+                suite_id: SUITE_1IN_UNION,
+                domain_ctx: vec![1; 32],
+                forest_roots: forest.forest_roots(),
+                forest_base_pos: forest.forest_base_pos(),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho, 10, asset, 0),
+                in2: None,
+                has_chg: chg.0,
+                chg_owner_pk: chg.1,
+                chg_rho: chg.2,
+                chg_amount: chg.3,
+                has_bob: bob.0,
+                bob_owner_pk: bob.1,
+                bob_rho: bob.2,
+                bob_amount: bob.3,
+                pub_total,
+                pub_asset: asset,
+                rng_seed: [7; 32],
+                target_auth_cap: None,
+            })
+        };
+        let absent = (false, none, none, 0);
+        assert!(prove((true, owner, rho, 6), absent, 4).is_ok());
+        for wrong in [(true, owner, none, 6), (true, none, rho, 6), (false, owner, rho, 6), (false, none, rho, 0), (false, owner, none, 0)] {
+            assert!(prove(wrong, absent, 4).is_err(), "change");
+            assert!(prove(absent, wrong, 4).is_err(), "recipient");
+        }
+        // The 5 would have been left out without a word.
+        assert!(prove((false, none, none, 5), absent, 10).is_err());
+        assert!(prove(absent, (false, none, none, 5), 10).is_err());
     }
 
     #[test]

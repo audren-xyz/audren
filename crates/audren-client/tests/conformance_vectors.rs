@@ -15,7 +15,7 @@ use audren_client::ix::{
 };
 use audren_client::pda;
 use audren_client::trees::{compute_forest_snapshot_hash, imt_snapshot_for, ImtShardSnapshot, ParsedImtShard};
-use audren_client::{derive_first_contact_coins, AudrenWallet, CardSwap, CardTap, CardTerms, KeyScope, SpendingCard};
+use audren_client::{derive_first_contact_coins, AudrenWallet, CardSwap, CardTap, CardTerms, KeyScope};
 use audren_core::{
     imt_shard_of, ASSET_SPL_TOKEN, CARD_MAX_TAPS, CLUSTER_ID_DEVNET, CLUSTER_ID_MAINNET, DEFAULT_PROGRAM_ID, EPOCH_CAPACITY,
     IMT_DEPTH, IMT_RING, IMT_SHARDS, IMT_SHARD_SIZE, INV_REF_LEN, MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SPEND_FLAG_HAS_CHG,
@@ -26,7 +26,8 @@ use audren_prover::{
     derive_asset_id, derive_key_id, digest_from_seed, digest_to_bytes, hash_merkle_4ary, hash_note_u64, hash_nullifier, hash_pk, native_sol_asset_id,
     prove_audren_proof, receive_stealth_xwing_identity, send_stealth_xwing_deterministic, sha256_slices, verify_audren_proof,
     verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, verify_fvk, AssetRef, AudrenPublicInputs, AudrenSpendWitness,
-    AudrenVerifyScratch, HostSha256, ImtClient, ImtShardClient, ImtShardMut, Kb, RedundantForestClient, CH_DIR_INIT_TO_RESP,
+    AudrenVerifyScratch, HostSha256, ImtClient, ImtShardClient, ImtShardMut, Kb, PqSpendingCard, RedundantForestClient,
+    CH_DIR_INIT_TO_RESP,
 };
 use serde_json::{json, Value};
 use solana_address::Address;
@@ -149,15 +150,16 @@ fn build_canonical_vectors() -> Value {
         reclaim_dest: reclaim_dest.as_array(), inactivity_slots: 200,
     };
     const CARD_NUMBER: u64 = 0;
-    let card_at = |next_tap| alice.spending_card(CARD_NUMBER, &card_terms, next_tap).unwrap();
-    let mut card = card_at(0);
+    let card = alice.spending_card(CARD_NUMBER, &card_terms, 0).unwrap();
+    let signer_at = |next_tap| PqSpendingCard::new(HostSha256, &alice_seed, CARD_NUMBER, &card_terms, next_tap);
+    let mut signer = signer_at(0);
     let (card_addr, card_bump) = card.public().pda();
     let (card_ata_addr, card_ata_bump) = pda::card_ata_pda(&pid, &card_addr);
-    let pay_pf = sign_and_verify_tap(&mut card, &CardTap {
+    let pay_pf = sign_and_verify_tap(&mut signer, &CardTap {
         leaf_idx: 0, expiry_slot: 10_000, recipient: merchant_ata.as_array(), relayer: &[0; 32], amount: 5_000_000, fee: 0, flags: 0,
     });
     let (r_ix_h, r_acc_h) = (sha256_slices(&[b"vec-router-ix"]), sha256_slices(&[b"vec-router-accs"]));
-    let swap_pf = sign_and_verify_swap(&mut card, &CardSwap {
+    let swap_pf = sign_and_verify_swap(&mut signer, &CardSwap {
         leaf_idx: 1, expiry_slot: 10_000, dst_ata: merchant_ata.as_array(), router_prog: router_prog.as_array(), bound_payer: &[0; 32],
         max_in: 10_000_000, min_out: 9_500_000, flags: 0, router_ix_hash: &r_ix_h, router_accs_hash: &r_acc_h,
     });
@@ -166,9 +168,10 @@ fn build_canonical_vectors() -> Value {
 
     // 6b. The randomness of Card signatures is the first 16 bytes of the proof. Every field has its own byte pattern, `leaf_idx`
     //     is not byte-symmetric and every 64-bit value exceeds 2^32, so a wrong field order or endianness changes the result.
+    //     The program takes neither of these `flags`, and no SDK signs them for a wallet: here they are only bytes to hash.
     let seq32 = |start: u8| -> [u8; 32] { core::array::from_fn(|i| start + i as u8) };
     let card_seed = sha256_slices(&[b"AUDR-CARD-SEED|", &alice_seed, &CARD_NUMBER.to_le_bytes()]);
-    let mut late_card = card_at(513);
+    let mut late_card = signer_at(513);
     let (r16_recipient, r16_relayer) = (seq32(0x10), seq32(0x40));
     let r16_tap = CardTap {
         leaf_idx: 513, expiry_slot: 0x0102_0304_0506_0708, recipient: &r16_recipient, relayer: &r16_relayer,
@@ -205,7 +208,7 @@ fn build_canonical_vectors() -> Value {
         &pid, 0, SUITE_1IN_UNION, SPEND_FLAG_HAS_CHG, 5, 1_000_000_000, 0,
         Some(&merchant_ata), None, Some(&pda::asset_vault_pda(&pid, 0, wsol_asset).0),
         None, None, None, None, None,
-    );
+    ).unwrap();
     let in_w = forest.witness_for(alice.spend_sk(), alice.nk(), sb_rho, amount0, wsol_asset, gp0);
     let (sw_pf, sw_pub) = prove_audren_proof(
         HostSha256,
@@ -486,18 +489,54 @@ fn build_canonical_vectors() -> Value {
             "card_0": { "address": card_addr.to_string(), "bump": card_bump },
             "card_ata_0": { "address": card_ata_addr.to_string(), "bump": card_ata_bump }
         },
+        "cluster_aliases": cluster_aliases(),
         "interop": interop_vectors()
     })
 }
 
-fn sign_and_verify_tap(card: &mut SpendingCard, tap: &CardTap<'_>) -> [u8; 896] {
-    let proof = card.sign_tap(tap, save_nothing).unwrap();
+/// Keys and addresses are derived from the name of the cluster, so every SDK has to make the same name of what a caller writes.
+fn cluster_aliases() -> Value {
+    let hash = |id: &[u8; 32]| Address::new_from_array(*id).to_string();
+    let (mainnet, devnet) = (hash(&CLUSTER_ID_MAINNET), hash(&CLUSTER_ID_DEVNET));
+    let padded = format!(" {mainnet}\n");
+    let aliases = [
+        ("mainnet-beta", "mainnet-beta"),
+        ("mainnet", "mainnet-beta"),
+        (" Mainnet-Beta ", "mainnet-beta"),
+        ("MAINNET\n", "mainnet-beta"),
+        (&mainnet, "mainnet-beta"),
+        (&padded, "mainnet-beta"),
+        ("devnet", "devnet"),
+        ("\tDevnet", "devnet"),
+        (&devnet, "devnet"),
+        ("localnet", "localnet"),
+        ("LocalNet", "localnet"),
+        // Every other name keeps its letters: it may be a genesis hash, and in base58 `a` and `A` differ.
+        ("localhost", "localhost"),
+        (" My-Validator\u{a0}", "My-Validator"),
+        ("mainnet beta", "mainnet beta"),
+    ];
+    let scope = |cluster| KeyScope { program_id: &DEFAULT_PROGRAM_ID, cluster, epoch: 0 };
+    let wallet = AudrenWallet::from_seed([1; 32]);
+    let recipient = AudrenWallet::from_seed([2; 32]).public_address();
+    for (input, canonical) in aliases {
+        assert_eq!(pda::canonical_cluster_name(input), canonical, "{input:?}");
+        let link = |cluster| wallet.create_sender_bearer_link(&scope(cluster), 0, &AssetRef::NATIVE_SOL).unwrap().0;
+        assert_eq!(link(input), link(canonical), "{input:?}");
+        let coins = |cluster| *derive_first_contact_coins(&scope(cluster), &[1; 32], &recipient, &[4; INV_REF_LEN]).unwrap();
+        assert_eq!(coins(input), coins(canonical), "{input:?}");
+    }
+    json!(aliases.map(|(input, canonical)| json!({ "input": input, "canonical": canonical })))
+}
+
+fn sign_and_verify_tap(card: &mut PqSpendingCard, tap: &CardTap<'_>) -> [u8; 896] {
+    let proof = card.sign_tap(HostSha256, tap, save_nothing).unwrap();
     verify_card_sig(HostSha256, card.card_id(), card.config_hash(), card.wots_root(), tap, &proof).unwrap();
     proof
 }
 
-fn sign_and_verify_swap(card: &mut SpendingCard, swap: &CardSwap<'_>) -> [u8; 896] {
-    let proof = card.sign_swap(swap, save_nothing).unwrap();
+fn sign_and_verify_swap(card: &mut PqSpendingCard, swap: &CardSwap<'_>) -> [u8; 896] {
+    let proof = card.sign_swap(HostSha256, swap, save_nothing).unwrap();
     verify_card_swap_sig(HostSha256, card.card_id(), card.config_hash(), card.wots_root(), swap, &proof).unwrap();
     proof
 }
@@ -541,11 +580,12 @@ fn interop_vectors() -> Value {
         reclaim_dest: &[8; 32], inactivity_slots: 432_000,
     };
     let number = 0x0102_0304_0506_0708;
-    let mut card = wallet.spending_card(number, &terms, 0).unwrap();
-    let tap = sign_and_verify_tap(&mut card, &CardTap {
+    let card = wallet.spending_card(number, &terms, 0).unwrap();
+    let mut signer = PqSpendingCard::new(HostSha256, &SEED, number, &terms, 0);
+    let tap = sign_and_verify_tap(&mut signer, &CardTap {
         leaf_idx: 0, expiry_slot: 10_000, recipient: &[9; 32], relayer: &[10; 32], amount: 5_000_000, fee: 5_000, flags: 1,
     });
-    let swap = sign_and_verify_swap(&mut card, &CardSwap {
+    let swap = sign_and_verify_swap(&mut signer, &CardSwap {
         leaf_idx: 1, expiry_slot: 10_000, dst_ata: &[11; 32], router_prog: &[12; 32], bound_payer: &[0; 32], max_in: 10_000_000,
         min_out: 9_500_000, flags: 0, router_ix_hash: &[13; 32], router_accs_hash: &[14; 32],
     });

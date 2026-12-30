@@ -590,19 +590,38 @@ impl ParsedStealthDir {
     }
 }
 
-/// State of a Spending Card PDA.
-///
-/// **Deciding whether a tap landed.** A tap signed for leaf `tap_index` is confirmed only by an
-/// [`Active`](Self::Active) card whose `next_tap == tap_index + 1`. The program accepts any leaf
-/// index at or above `next_tap` and then stores `leaf + 1`, so a higher `next_tap` means a
-/// *different* tap landed (this one can no longer be submitted, and did not pay), and a lower one
-/// means it has not landed yet. A [`Tombstone`](Self::Tombstone) carries no tap counter: a closed
-/// card is no evidence that any particular tap was paid.
+/// State of a Spending Card PDA. [`Self::tap_status`] says what it means for a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedCardState {
-    /// The card was closed (cold reclaim). The PDA is permanently retired.
+    /// The Card was closed: by a payment or a swap that emptied it, or by a reclaim. Its address is never used again.
     Tombstone,
     Active(Box<ParsedCardAccount>),
+}
+
+/// What a Card's account says about the payment or swap that was signed with one leaf.
+///
+/// The program accepts any leaf at or above the Card's `next_tap` and then stores `leaf + 1`. It does not record which lower
+/// leaves were used, so the account alone cannot always tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardTapStatus {
+    /// It had not landed when the account was read, and still can until its `expiry_slot`.
+    NotLanded,
+    /// It landed.
+    Landed,
+    /// It can no longer land, and **whether it paid is unknown**: a later leaf landed, or the Card was closed. Look at the
+    /// transaction history of the Card before paying again.
+    Unknown,
+}
+
+impl CardTapStatus {
+    /// `next_tap` is the counter in the Card's account, `None` when the Card is closed or has no account.
+    pub fn of(next_tap: Option<u16>, leaf_idx: u16) -> Self {
+        match next_tap {
+            Some(next_tap) if next_tap <= leaf_idx => Self::NotLanded,
+            Some(next_tap) if next_tap - 1 == leaf_idx => Self::Landed,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,7 +631,7 @@ pub struct ParsedCardAccount {
     pub asset_kind: u8,
     pub decimals: u8,
     pub card_bump: u8,
-    /// Lowest one-time leaf index the program still accepts; `leaf + 1` of the last tap that landed.
+    /// Lowest one-time leaf index the program still accepts; `leaf + 1` of the last tap or swap that landed.
     pub next_tap: u16,
     pub mint_key: [u8; 32],
     pub tok_prog_key: [u8; 32],
@@ -627,6 +646,15 @@ pub struct ParsedCardAccount {
 }
 
 impl ParsedCardState {
+    /// What this state says about the payment or swap signed with leaf `leaf_idx`.
+    pub fn tap_status(&self, leaf_idx: u16) -> CardTapStatus {
+        let next_tap = match self {
+            Self::Active(card) => Some(card.next_tap),
+            Self::Tombstone => None,
+        };
+        CardTapStatus::of(next_tap, leaf_idx)
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() == audren_core::CARD_TOMBSTONE_SIZE && data[0..8] == MAGIC_CARD_CLOSED {
             return Ok(Self::Tombstone);
@@ -1703,6 +1731,29 @@ mod tests {
             view_tag: [4, 5, 6],
             mail: raw,
         }
+    }
+
+    #[test]
+    fn a_counter_above_the_next_leaf_does_not_say_whether_a_tap_paid() {
+        use CardTapStatus::{Landed, NotLanded, Unknown};
+        let mut account = vec![0u8; CARD_ACCOUNT_SIZE];
+        account[0..8].copy_from_slice(&MAGIC_CARD);
+        for (next_tap, expected) in [
+            (0u16, [NotLanded, NotLanded, NotLanded]),
+            (1, [Landed, NotLanded, NotLanded]),
+            // Leaf 1 landed. Leaf 0 may have landed before it, or never.
+            (2, [Unknown, Landed, NotLanded]),
+            (6, [Unknown, Unknown, Unknown]),
+            (1_024, [Unknown, Unknown, Unknown]),
+        ] {
+            account[76..78].copy_from_slice(&next_tap.to_le_bytes());
+            let card = ParsedCardState::parse(&account).unwrap();
+            assert_eq!([0, 1, 2].map(|leaf| card.tap_status(leaf)), expected, "next_tap {next_tap}");
+        }
+        assert_eq!(CardTapStatus::of(Some(1_024), 1_023), Landed);
+        // A payment that empties the Card may close it, and so may a reclaim.
+        assert_eq!(ParsedCardState::Tombstone.tap_status(0), Unknown);
+        assert_eq!(CardTapStatus::of(None, 0), Unknown);
     }
 
     fn leaves(n: u32) -> Vec<Digest> {

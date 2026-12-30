@@ -48,6 +48,64 @@
       "relayer_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
     }
   },
+  "cluster_aliases": [
+    {
+      "canonical": "mainnet-beta",
+      "input": "mainnet-beta"
+    },
+    {
+      "canonical": "mainnet-beta",
+      "input": "mainnet"
+    },
+    {
+      "canonical": "mainnet-beta",
+      "input": " Mainnet-Beta "
+    },
+    {
+      "canonical": "mainnet-beta",
+      "input": "MAINNET\n"
+    },
+    {
+      "canonical": "mainnet-beta",
+      "input": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+    },
+    {
+      "canonical": "mainnet-beta",
+      "input": " 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d\n"
+    },
+    {
+      "canonical": "devnet",
+      "input": "devnet"
+    },
+    {
+      "canonical": "devnet",
+      "input": "\tDevnet"
+    },
+    {
+      "canonical": "devnet",
+      "input": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+    },
+    {
+      "canonical": "localnet",
+      "input": "localnet"
+    },
+    {
+      "canonical": "localnet",
+      "input": "LocalNet"
+    },
+    {
+      "canonical": "localhost",
+      "input": "localhost"
+    },
+    {
+      "canonical": "My-Validator",
+      "input": " My-Validator "
+    },
+    {
+      "canonical": "mainnet beta",
+      "input": "mainnet beta"
+    }
+  ],
   "epoch_capacity": 889192448,
   "forest_imt_and_proof": {
     "forest_snapshot_hash_hex": "331d16d97fb2b054be90a58a8bcc38ca1409484064b2a4a1a13f8afa5497eeea",

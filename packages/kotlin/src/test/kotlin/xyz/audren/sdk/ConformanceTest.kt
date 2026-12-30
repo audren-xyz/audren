@@ -218,7 +218,7 @@ class ConformanceTest {
         assertFailsWith<AudrenFfiException.InvalidInput> { audrenSealBearerFundingMemo(link.bearerSeed, 0uL, solId) }
         // Whoever has the link has the money: no record that holds one prints it.
         val discovered = FfiDiscoveredBearerLink(0uL, "claimable", link.link, link.bearerSeed, emptyList(), emptyList())
-        for (printed in listOf(link.toString(), discovered.toString(), FfiSenderBearerScanResult(listOf(discovered), 1uL, false).toString())) {
+        for (printed in listOf(link.toString(), discovered.toString(), FfiSenderBearerScanResult(listOf(discovered), 1uL).toString())) {
             assertFalse(printed.contains(link.link), printed)
             assertTrue(printed.contains("<REDACTED>"), printed)
         }
@@ -254,6 +254,15 @@ class ConformanceTest {
         assertFailsWith<AudrenFfiException.StateException> { sign(1, tap(0, 6_000_000uL)) }
         sign(1, tap(1, 6_000_000uL))
 
+        // A fee to an account, and a payment that only one payer may submit. The program refuses both at once, so that is not
+        // signed: it would use up the leaf for nothing.
+        val withFee = tap(1, 5uL).copy(relayer = terms.reclaimDest, fee = 1uL)
+        val bound = tap(1, 5uL).copy(relayer = pid, flags = 2u)
+        for (accepted in listOf(withFee, bound)) {
+            assertTrue(audrenCardVerifyTap(card.cardId, card.configHash, card.wotsRoot, accepted, sign(1, accepted)))
+        }
+        assertFailsWith<AudrenFfiException.InvalidInput> { sign(1, withFee.copy(flags = 2u)) }
+
         val rand16 = vectors.getJSONObject("card_signing_rand16")
         val r = rand16.getJSONObject("tap")
         val vectorTap = FfiCardTap(
@@ -261,16 +270,18 @@ class ConformanceTest {
             expirySlot = r.getString("expiry_slot").toULong(), relayer = r.getString("relayer"), fee = r.getString("fee").toULong(),
             flags = r.getString("flags").toUByte(),
         )
-        assertEquals(r.getString("rand16_hex"), hex(sign(0, vectorTap).copyOf(16)))
+        assertFailsWith<AudrenFfiException.InvalidInput> { sign(0, vectorTap) }
         val s = rand16.getJSONObject("swap")
-        val swap = FfiCardSwap(
+        val vectorSwap = FfiCardSwap(
             leafIdx = s.getString("leaf_idx").toUShort(), dstAta = s.getString("dst_ata"), routerProg = s.getString("router_prog"),
             maxIn = s.getString("max_in").toULong(), minOut = s.getString("min_out").toULong(),
             routerIxHash = bytes(s.getString("router_ix_hash_hex")), routerAccsHash = bytes(s.getString("router_accs_hash_hex")),
             expirySlot = s.getString("expiry_slot").toULong(), boundPayer = s.getString("bound_payer"), flags = s.getString("flags").toUByte(),
         )
-        val swapProof = audrenCardSignSwap(aliceSeed, number, terms, 0u, swap)
-        assertEquals(s.getString("rand16_hex"), hex(swapProof.copyOf(16)))
+        fun signSwap(swap: FfiCardSwap) = audrenCardSignSwap(aliceSeed, number, terms, 0u, swap)
+        assertFailsWith<AudrenFfiException.InvalidInput> { signSwap(vectorSwap) }
+        val swap = vectorSwap.copy(flags = 2u)
+        val swapProof = signSwap(swap)
         assertTrue(audrenCardVerifySwap(card.cardId, card.configHash, card.wotsRoot, swap, swapProof))
 
         // The seed finds the Card among all accounts, and what it finds is enough to close it.
@@ -303,6 +314,24 @@ class ConformanceTest {
 
     /** The bytes of `reclaim_dest` in the `spending_card` vector. */
     private val reclaimDestBytes = fill(0x55)
+
+    @Test
+    fun whatBecameOfACardPayment() {
+        val statuses = listOf(null, 7, 8, 9).map { audrenCardTapStatus(it?.toUShort(), 7u) }
+        assertEquals(listOf("UNKNOWN", "NOT_LANDED", "LANDED", "UNKNOWN"), statuses.map { it.name })
+    }
+
+    @Test
+    fun everySpellingOfAClusterGivesTheSameKeys() {
+        val aliases = vectors.getJSONArray("cluster_aliases").map { it as JSONObject }
+        assertTrue(aliases.size > 10)
+        fun link(cluster: String) = audrenCreateSenderBearerLink(aliceSeed, pid, cluster, 0u, 0uL, sol).link
+        for (alias in aliases) {
+            val (input, canonical) = listOf("input", "canonical").map(alias::getString)
+            assertEquals(canonical, audrenCanonicalClusterName(input))
+            assertEquals(link(canonical), link(input), input)
+        }
+    }
 
     @Test
     fun swapTickets() {

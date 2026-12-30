@@ -12,6 +12,7 @@ use audren_core::{
     ADDRESS_PAYLOAD_VERSION, HRP_ADDRESS_COMPACT, HRP_ADDRESS_FULL, HRP_BEARER, HRP_FVK, HRP_IVK,
     PROOF_ASM_CAP, XWING_PK_LEN,
 };
+use audren_stark_core::field::digest_from_bytes;
 use audren_stark_core::wallet::pq_wallet::{FVK_BYTES_LEN, IVK_BYTES_LEN};
 
 use crate::FvkProof;
@@ -140,12 +141,15 @@ pub fn encode_full_address(spend_pk: &[u8; 32], xwing_pk: &[u8; XWING_PK_LEN]) -
     encode_bech32m(HRP_ADDRESS_FULL, &buf)
 }
 
+/// `(owner_pk, xwing_pk)` of an `audpq1…` address. `None` also when `owner_pk` is not a digest: nobody can own a note with it.
 pub fn decode_full_address(addr: &str) -> Option<([u8; 32], [u8; XWING_PK_LEN])> {
     let (hrp, p) = decode_bech32m(addr)?;
     if hrp != HRP_ADDRESS_FULL || p.len() != 1 + 32 + XWING_PK_LEN || p[0] != ADDRESS_PAYLOAD_VERSION {
         return None;
     }
-    Some((p[1..33].try_into().ok()?, p[33..].try_into().ok()?))
+    let owner_pk: [u8; 32] = p[1..33].try_into().ok()?;
+    digest_from_bytes(&owner_pk).ok()?;
+    Some((owner_pk, p[33..].try_into().ok()?))
 }
 
 pub fn encode_bearer_link(bearer_seed: &[u8; 32], asset_hint: [u8; 2]) -> String {
@@ -228,6 +232,7 @@ mod tests {
         let full = encode_full_address(&owner, &xpk);
         assert!(full.starts_with("audpq1"));
         assert_eq!(decode_full_address(&full), Some((owner, xpk)));
+        assert!(decode_full_address(&encode_full_address(&[0xFF; 32], &xpk)).is_none(), "nobody can own a note with this key");
 
         let b = encode_bearer_link(&[0x78u8; 32], [0xAB, 0xCD]);
         assert!(b.starts_with("audb1"));

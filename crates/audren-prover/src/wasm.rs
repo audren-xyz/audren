@@ -10,8 +10,7 @@ use std::cell::RefCell;
 
 use audren_stark_core::field::{digest_from_bytes, digest_to_bytes, Digest, Kb, KB_P};
 use audren_stark_core::gkr::prover::{
-    prove_audren_proof, prove_mode3_permission, AudrenComputedPublic, AudrenInputWitness,
-    AudrenSpendWitness,
+    prove_mode3_permission, AudrenComputedPublic, AudrenInputWitness, AudrenSpendWitness,
 };
 use audren_stark_core::gkr::{
     verify_audren_proof, verify_mode3_permission, AudrenPublicInputs, AudrenVerifyScratch,
@@ -28,6 +27,8 @@ use audren_stark_core::wallet::{
         ContactChannel, PaymentReceipt, CH_DIR_INIT_TO_RESP, INV_REF_LEN,
     },
 };
+
+use crate::prove_audren_proof;
 
 const MAX_WITNESS_LEN: usize = 20 * 1024;
 const MAX_PROOF_LEN: usize = 32 * 1024;

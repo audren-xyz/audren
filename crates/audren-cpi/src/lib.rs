@@ -230,7 +230,7 @@ pub mod cpi {
 
     use crate::{
         encode_deposit_bare, encode_deposit_with_defi_dst, encode_deposit_with_sb55,
-        encode_init_page, encode_pin_checkpoint, validate_optional_memo_pair,
+        encode_init_page, encode_pin_checkpoint, is_memo_or_ct_page, validate_optional_memo_pair,
     };
     use audren_core::{IxTag, DEFAULT_PROGRAM_ID, SELF_BACKUP_LEN, VIEW_TAG_LEN};
 
@@ -354,7 +354,8 @@ pub mod cpi {
         accounts.invoke(audren_program, &encode_init_page(IxTag::InitLeafPage, epoch, page_id, bump), signers)
     }
 
-    /// Zero-alloc CPI into Audren `0x08 InitCompactMemoPage` or `0x07 InitCiphertextPage` (idempotent).
+    /// Zero-alloc CPI into Audren `0x08 InitCompactMemoPage` or `0x07 InitCiphertextPage` (idempotent). Any other `tag` is
+    /// `InvalidArgument`.
     #[allow(clippy::too_many_arguments)]
     pub fn cpi_init_memo_or_ct_page(
         audren_program: &Address,
@@ -368,6 +369,9 @@ pub mod cpi {
         bump: u8,
         signers: &[Signer],
     ) -> ProgramResult {
+        if !is_memo_or_ct_page(tag) {
+            return Err(ProgramError::InvalidArgument);
+        }
         let mut accounts = Accounts::new((payer, true, true));
         accounts.push(r(pool_config));
         accounts.push(w(page));
@@ -576,6 +580,12 @@ pub mod cpi {
     }
 }
 
+/// Whether `tag` creates one of the two page kinds that need the `PoolConfig`.
+#[inline]
+pub const fn is_memo_or_ct_page(tag: IxTag) -> bool {
+    matches!(tag, IxTag::InitCompactMemoPage | IxTag::InitCiphertextPage)
+}
+
 /// Returned when a CPI caller supplies only one half of an optional `(memo_page, sb55)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IncompleteMemoPairError;
@@ -599,15 +609,22 @@ mod tests {
 
     #[test]
     fn golden_wire_conformance() {
-        let reg_v = encode_register_asset_vault(0, 1, 254, 253, 252, 0, 1, 1, 0, 0, 0, 0, &[9u8; 32], 3);
-        assert_eq!(reg_v.len(), 84);
-        assert_eq!(reg_v[0], 0x02);
-        assert_eq!(reg_v[8], 252);
+        // Every field has a value of its own, so that no two can change places.
+        let reg_v = encode_register_asset_vault(
+            0x0403_0201, 5, 6, 7, 8, 1, 0, 0x1817_1615_1413_1211, 0x2827_2625_2423_2221, 0x3837_3635_3433_3231,
+            0x4847_4645_4443_4241, 0x5857_5655_5453_5251, &[9u8; 32], 3,
+        );
+        let numbers: [[u8; 8]; 5] = core::array::from_fn(|field| core::array::from_fn(|byte| (field * 16 + byte) as u8 + 0x11));
+        assert_eq!(reg_v[..11], [0x02, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0]);
+        assert_eq!(reg_v[11..51], *numbers.as_flattened());
         assert_eq!((&reg_v[51..83], reg_v[83]), (&[9u8; 32][..], 3));
 
         let lp = encode_init_page(IxTag::InitLeafPage, 0, 7, 255);
         assert_eq!(lp, [0x0B, 0, 0, 0, 0, 7, 0, 0, 0, 255]);
         assert_eq!(encode_pin_checkpoint(), [0x16]);
+        // The two tags that `cpi_init_memo_or_ct_page` takes. `InitLeafPage` has other accounts.
+        let with_config = (0..=0xFF).filter_map(IxTag::from_u8).filter(|tag| is_memo_or_ct_page(*tag)).map(|tag| tag as u8);
+        assert!(with_config.eq([0x07, 0x08]));
 
         let pk = [0x11u8; 32];
         let rho = [0x22u8; 32];

@@ -114,7 +114,7 @@ fn litesvm_the_owner_cancels_a_swap_before_its_expiry_and_during_a_pause() {
         let keys = env.holder.defi_ephemeral_of_ticket(&stored).expect("the holder's own ticket");
         assert!(AudrenWallet::from_seed([0x99; 32]).defi_ephemeral_of_ticket(&stored).is_none());
         if let Some(level) = pause {
-            let ix = ix_admin_control(&env.pid, &env.me(), env.epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[level], None);
+            let ix = ix_admin_control(&env.pid, &env.me(), env.epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[level], None).unwrap();
             send(&mut env, ix).expect("pause");
             let settle = env.settle_ix(&ticket, 0, true);
             assert_custom_err(send(&mut env, settle), 7138, "a paused pool runs no swap");

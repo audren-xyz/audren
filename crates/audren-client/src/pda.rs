@@ -9,14 +9,31 @@ use audren_core::{
 use audren_prover::Kb;
 use solana_address::Address;
 
+/// The one name under which a cluster goes into keys. Claim links and first contacts are derived from it, so money paid under
+/// another spelling would not be found again.
+///
+/// `"mainnet"`, any upper and lower case, and the genesis hash as `getGenesisHash` returns it all give `"mainnet-beta"` or
+/// `"devnet"`. `"localnet"` is known in any upper and lower case too. Another name only loses the white space around it.
+pub fn canonical_cluster_name(cluster: &str) -> &str {
+    let cluster = cluster.trim();
+    let genesis_hash = cluster.parse::<Address>().ok().map(|id| id.to_bytes());
+    match cluster.to_ascii_lowercase().as_str() {
+        "mainnet-beta" | "mainnet" => "mainnet-beta",
+        "devnet" => "devnet",
+        "localnet" => "localnet",
+        _ if genesis_hash == Some(CLUSTER_ID_MAINNET) => "mainnet-beta",
+        _ if genesis_hash == Some(CLUSTER_ID_DEVNET) => "devnet",
+        _ => cluster,
+    }
+}
+
 /// The 32-byte id of a cluster, its genesis hash, by name (`"mainnet-beta"`, `"devnet"`) or as the text that
 /// `getGenesisHash` returns. A local validator makes a new genesis on every start, so its id has no name here.
 pub fn cluster_id(cluster: &str) -> Result<[u8; 32], &'static str> {
-    let cluster = cluster.trim();
-    match cluster.to_ascii_lowercase().as_str() {
-        "mainnet-beta" | "mainnet" => Ok(CLUSTER_ID_MAINNET),
+    match canonical_cluster_name(cluster) {
+        "mainnet-beta" => Ok(CLUSTER_ID_MAINNET),
         "devnet" => Ok(CLUSTER_ID_DEVNET),
-        _ => cluster
+        other => other
             .parse::<Address>()
             .ok()
             .map(|id| id.to_bytes())
@@ -140,4 +157,28 @@ pub fn associated_token_address(owner: &Address, mint: &Address, token_prog: &Ad
         &Address::new_from_array(ASSOCIATED_TOKEN_PROGRAM_ID),
     )
     .0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_spelling_of_a_cluster_has_one_name() {
+        let mainnet = Address::new_from_array(CLUSTER_ID_MAINNET).to_string();
+        let devnet = Address::new_from_array(CLUSTER_ID_DEVNET).to_string();
+        for spelling in ["mainnet-beta", "mainnet", " Mainnet-Beta\n", "MAINNET", &mainnet, &format!(" {mainnet} ")] {
+            assert_eq!(canonical_cluster_name(spelling), "mainnet-beta", "{spelling:?}");
+            assert_eq!(cluster_id(spelling), Ok(CLUSTER_ID_MAINNET), "{spelling:?}");
+        }
+        for spelling in ["devnet", "Devnet ", &devnet] {
+            assert_eq!(canonical_cluster_name(spelling), "devnet", "{spelling:?}");
+        }
+        // Base58 tells upper from lower case, so this is no genesis hash of ours.
+        let lower = mainnet.to_ascii_lowercase();
+        assert_eq!(canonical_cluster_name("Localnet"), "localnet");
+        for other in ["localnet", "My-Localnet", "localhost", "mainnet beta", "", &lower] {
+            assert_eq!(canonical_cluster_name(&format!("\t{other} ")), other);
+        }
+    }
 }

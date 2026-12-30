@@ -142,7 +142,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
         &mut svm,
         &auth,
         vec![
-            ix_init_masp_epoch(&pid, &auth.pubkey(), 0, 100, 10, &guardian.pubkey(), &cluster_id),
+            ix_init_masp_epoch(&pid, &auth.pubkey(), 0, 100, 10, &guardian.pubkey(), &cluster_id).unwrap(),
             ix_init_leaf_page(&pid, &auth.pubkey(), 0, 0),
             ix_init_compact_memo_page(&pid, &auth.pubkey(), 0, 0),
             ix_register_asset_vault(&pid, &auth.pubkey(), 0, ASSET_NATIVE_SOL, AssetRef::NATIVE_SOL, None, false, true, 1, 0, 0, 0, 0, None)
@@ -395,7 +395,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let ctx = audren_client::ix::compute_spend_ctx(
         &pid, 0, SUITE_1IN_UNION, sflags, u32::MAX, 500_000_000, 0,
         Some(&card_pda), None, Some(&sol_vault), Some((&vt_chg, &m_chg)), None, None, None, None,
-    );
+    ).unwrap();
     let pf_res = audren_prove_spend(
         SUITE_1IN_UNION, ctx.to_vec(), vec![sb0.commitment.clone()],
         audren_export_spend_key(alice_seed.clone()).unwrap(), alice.nk.clone(), sb0.rho.clone(), 2_000_000_000, sol_asset_bytes.clone(), 0,
@@ -406,7 +406,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let (chunks, tail) = plan_proof_chunks(&pf_res.proof, 3_600, 3_200).unwrap();
     let buf_len = (pf_res.proof.len() - tail.len()) as u16;
     for (off, ch) in chunks {
-        send_ixs(&mut svm, &auth, vec![ix_write_proof_chunk(&pid, &auth.pubkey(), 77, off as u16, buf_len, &ch)]);
+        send_ixs(&mut svm, &auth, vec![ix_write_proof_chunk(&pid, &auth.pubkey(), 77, off as u16, buf_len, &ch).unwrap()]);
     }
     let pbuf = pda::proof_buf_pda(&pid, &auth.pubkey(), 77).0;
     let nf1_arr: [u8; 32] = pf_res.nf1.try_into().unwrap();
@@ -871,14 +871,17 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     reject(&desk, grant.clone(), terms.clone(), spent_note_presentation, pool_now, None, t0 + 5, chain_slot + 3, "SnapshotMismatch");
 
     // 4. The Card pays, and the seed alone finds it, continues its count and closes it.
+    let gateway = Address::new_from_array([0x67; 32]);
+    svm.airdrop(&gateway, 1_000_000).unwrap();
+    // Leaf 0 pays a fee to the gateway, and anybody may send it. Every other leaf may be sent by `auth` only.
     let tap = |leaf_idx: u16, amount: u64| FfiCardTap {
         leaf_idx,
         recipient: merchant.to_string(),
         amount,
         expiry_slot: 500,
-        relayer: None,
-        fee: 0,
-        flags: 0,
+        relayer: Some(if leaf_idx == 0 { gateway } else { auth.pubkey() }.to_string()),
+        fee: if leaf_idx == 0 { 10_000 } else { 0 },
+        flags: if leaf_idx == 0 { 0 } else { 2 },
     };
     let sign_tap = |persisted_next_tap: u16, tap: FfiCardTap| {
         audren_card_sign_tap(alice_seed.clone(), card.card_number, card_terms.clone(), persisted_next_tap, tap)
@@ -889,14 +892,16 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     assert_eq!(sign_tap(0, tap(0, 100_000_000)).unwrap(), tap_pf.to_vec());
     assert!(sign_tap(1, tap(0, 100_000_000)).is_err());
     assert!(sign_tap(1, tap(0, 400_000_000)).is_err());
-    let pay = |leaf_idx: u16, amount: u64, proof: &[u8; CARD_PROOF_LEN]| {
+    let pay = |tap: FfiCardTap, proof: &[u8; CARD_PROOF_LEN]| {
         ix_card_pay(
-            &pid, &auth.pubkey(), &card_pda, ASSET_NATIVE_SOL, None, None, false, None, &merchant, None, 0, leaf_idx, amount, 0, 500, proof,
+            &pid, &auth.pubkey(), &card_pda, ASSET_NATIVE_SOL, None, None, false, None, &merchant, (tap.fee > 0).then_some(&gateway),
+            tap.flags, tap.leaf_idx, tap.amount, tap.fee, tap.expiry_slot, proof,
         )
         .unwrap()
     };
-    let tap_cu = send_ixs(&mut svm, &auth, vec![pay(0, 100_000_000, &tap_pf)]);
+    let tap_cu = send_ixs(&mut svm, &auth, vec![pay(tap(0, 100_000_000), &tap_pf)]);
     assert_eq!(svm.get_account(&merchant).unwrap().lamports, 100_000_000);
+    assert_eq!(svm.get_account(&gateway).unwrap().lamports, 1_010_000);
 
     // A new phone knows the seed and nothing else about the Card.
     let find = |svm: &LiteSVM| {
@@ -906,13 +911,15 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let found = find(&svm);
     assert_eq!(found.len(), 1);
     assert_eq!((&found[0].card, found[0].account_next_tap, found[0].account_remaining_taps), (&card, 1, 1_023));
+    let status = |found: &[FfiFoundCard], leaf_idx| audren_card_tap_status(found.first().map(|f| f.account_next_tap), leaf_idx);
+    assert_eq!([0, 1].map(|leaf| status(&found, leaf)), [FfiCardTapStatus::Landed, FfiCardTapStatus::NotLanded]);
     let FfiCard { card_number, terms: found_terms, .. } = found[0].card.clone();
     let next: [u8; CARD_PROOF_LEN] =
         audren_card_sign_tap(alice_seed.clone(), card_number, found_terms.clone(), found[0].account_next_tap, tap(1, 50_000_000))
             .unwrap()
             .try_into()
             .unwrap();
-    send_ixs(&mut svm, &auth, vec![pay(1, 50_000_000, &next)]);
+    send_ixs(&mut svm, &auth, vec![pay(tap(1, 50_000_000), &next)]);
     assert_eq!(svm.get_account(&merchant).unwrap().lamports, 150_000_000);
 
     let rec_sig: [u8; CARD_RECLAIM_SIG_LEN] =
@@ -923,6 +930,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let rec_bal = svm.get_account(&reclaim_dest).unwrap().lamports;
     assert!(rec_bal > 350_000_000, "the unspent 0.35 SOL and most of the account rent, got {rec_bal}");
     assert!(find(&svm).is_empty(), "a closed Card is not offered any more");
+    assert_eq!(status(&find(&svm), 1), FfiCardTapStatus::Unknown, "it did pay, and nothing on the closed Card says so");
 
     // 5. Memos and mails: `PoolConfig` counts and chains them, bound to the program id.
     let ledger2 = fetch_ledger(&svm);

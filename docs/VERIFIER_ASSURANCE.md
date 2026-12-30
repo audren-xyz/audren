@@ -61,10 +61,12 @@ python3 scripts/mutate-verifier.py \
 ```
 
 - **Target `stark-core` (`field.rs`, `sha_backend.rs`, `smallwood.rs`, `gkr.rs`, `wallet.rs::imt` and `wallet.rs::card_pq`):**
-  - **59** check-disabling verifier mutants discovered.
-  - **54 killed**, **5 written-justified** (`8225 #1`, `8399 #1`, `8313 #1`, and defense-in-depth redundant guards `8304 #2` & `8305 #3` in `verify_mode3_permission` that are identically enforced by `validate_public_inputs`), **0 unjustified survivors**, **0 invalid**, **0 timeouts**.
+  - **68** check-disabling verifier mutants discovered.
+  - **62 killed**, **6 written-justified** (`8225 #1`, `8399 #1`, `8313 #1`, the nullifier-tree position check `IMT_BAD_WITNESS #5` in `wallet.rs`, which the root and frontier checks repeat, and defense-in-depth redundant guards `8304 #2` & `8305 #3` in `verify_mode3_permission` that are identically enforced by `validate_public_inputs`), **0 unjustified survivors**, **0 invalid**, **0 timeouts**.
 - **Target `program` (the functions listed in `PROGRAM_FUNCTIONS`: the `0x03`/`0x06`/`0x07`/`0x08`/`0x0B` checks in `program/src/lib.rs` and the nullifier-shard and rolling-history checks in `program/src/helpers.rs`):**
-  - Supported for targeted pre-release checks via `python3 scripts/mutate-verifier.py --target program`.
+  - **59** check-disabling mutants discovered.
+  - **55 killed**, **4 written-justified** (two repeat what `read_pool_config` checked in the same instruction, one is unreachable, one is repeated by the vault's minimum deposit), **0 unjustified survivors**.
+  - Not part of CI, because every mutant needs its own program build: run `python3 scripts/mutate-verifier.py --target program` before a release.
 
 ---
 

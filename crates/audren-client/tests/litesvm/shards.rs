@@ -333,9 +333,10 @@ fn litesvm_two_inputs_in_one_shard_survive_a_foreign_spend_in_between() {
             env.exit_sol(&stranger, &foreign[round], &dest).expect("a foreign spend in the same shard");
             assert_custom_err(env.finish_two_note_exit(&started, [&first, &second]), 7141, "a chained second witness");
         }
-        assert_custom_err(
-            env.finish_two_note_exit(&started, [&wits[0], &wits[1][..wits[1].len() - 1]]), 7141, "a witness that is cut off",
-        );
+        let mut cut_off = env.finish_two_note_ix(&started, [&wits[0], &wits[1]]);
+        cut_off.data.pop();
+        cut_off.data[4..6].copy_from_slice(&(wits[1].len() as u16 - 1).to_le_bytes());
+        assert_custom_err(send_ixs(&mut env.svm, &env.relayer, &[], vec![cut_off]), 7141, "a witness that is cut off");
         let before = env.lamports(&dest);
         env.finish_two_note_exit(&started, [&wits[0], &wits[1]]).expect("both witnesses are for the tree before either claim");
         assert_eq!(env.lamports(&dest) - before, 2 * SOL);
@@ -352,6 +353,70 @@ fn litesvm_two_inputs_in_one_shard_survive_a_foreign_spend_in_between() {
     let started = env.start_two_note_exit(&alice, [&own[0], &own[1]], &dest, 9_310);
     let wit = env.imt.build_witness(&[63; 32]).unwrap();
     assert_custom_err(env.finish_two_note_exit(&started, [&wit, &wit]), 7109, "two notes that are spent");
+}
+
+/// The first spend in a shard creates its account. An instruction that names another address there creates nothing and spends
+/// nothing, also when the owner of that address signs, so that the System program would let the pool have it.
+#[test]
+fn litesvm_the_first_spend_in_a_shard_creates_no_other_account() {
+    let mut env = sol_pool_env();
+    let alice = AudrenWallet::from_seed([0x56; 32]);
+    let dest = Keypair::new().pubkey();
+    let [used, unused, own, first, second] = [3u8, 4, 5, 6, 7];
+    let pid = env.pid;
+    let address_of = |shard: u8| pda::imt_shard_pda(&pid, 0, shard).0;
+    let notes: Vec<GuardNote> =
+        [used, own, first, second].into_iter().flat_map(|shard| notes_in_shard(&mut env, &alice, shard, 1)).collect();
+    env.exit_sol(&alice, &notes[0], &dest).unwrap();
+    assert!(env.svm.get_account(&address_of(used)).is_some());
+
+    let signer = Keypair::new();
+    let elsewhere = [
+        ("an address nobody signs for", Keypair::new().pubkey(), 7103),
+        ("a new key that signs", signer.pubkey(), 7103),
+        ("another shard without an account", address_of(unused), 7103),
+        ("another shard in use", address_of(used), 7104),
+    ];
+    let put = |ix: &mut Instruction, shard: u8, address: Address| {
+        let account = ix.accounts.iter_mut().find(|a| a.pubkey == address_of(shard)).expect("the shard of the note");
+        *account = AccountMeta::new(address, address == signer.pubkey());
+    };
+    let signers = |address: Address| if address == signer.pubkey() { vec![&signer] } else { vec![] };
+    let all_named = [own, first, second].map(address_of).into_iter().chain(elsewhere.map(|(_, address, _)| address));
+    let accounts = |env: &GuardEnv| all_named.clone().map(|address| env.svm.get_account(&address)).collect::<Vec<_>>();
+    let before = accounts(&env);
+    assert_eq!(before.iter().flatten().count(), 1, "only the shard in use has an account");
+
+    let exit = env.prove_exit(&alice, &notes[1], &dest);
+    let wit = env.imt.build_witness(&exit.nf).unwrap();
+    for (what, address, code) in elsewhere {
+        let sent = env.send_changed_exit(&exit, &wit, &signers(address), |ix| put(ix, own, address));
+        assert_custom_err(sent, code, what);
+        assert_eq!(accounts(&env), before, "{what}");
+    }
+
+    // Two notes of two such shards, each in turn with the wrong account.
+    let started = env.start_two_note_exit(&alice, [&notes[2], &notes[3]], &dest, 9_400);
+    let wits = started.nfs.map(|nf| env.imt.build_witness(&nf).unwrap());
+    let finish = env.finish_two_note_ix(&started, [&wits[0], &wits[1]]);
+    for shard in [first, second] {
+        for (what, address, code) in elsewhere {
+            let mut ix = finish.clone();
+            put(&mut ix, shard, address);
+            env.svm.expire_blockhash();
+            assert_custom_err(send_ixs(&mut env.svm, &env.relayer, &signers(address), vec![ix]), code, what);
+            assert_eq!(accounts(&env), before, "shard {shard}: {what}");
+        }
+    }
+
+    // Nothing was spent.
+    let paid = env.lamports(&dest);
+    env.send_exit(&exit, &wit).expect("the unchanged spend");
+    env.finish_two_note_exit(&started, [&wits[0], &wits[1]]).expect("the unchanged spend of two notes");
+    assert_eq!(env.lamports(&dest) - paid, 3 * SOL);
+    for shard in [own, first, second] {
+        assert_eq!(on_chain(&env, shard).shard, shard);
+    }
 }
 
 /// Compute units of `0x17` and of the claims in a tree 30 levels deep, against the limits that clients set.

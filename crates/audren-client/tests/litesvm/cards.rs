@@ -1,8 +1,11 @@
 //! Spending Cards (`0x0C`, `0x0F`, `0x11`): what a Card's address and signatures commit to, and how the wallet finds it again.
 
 use audren_client::ix::CardPublic;
-use audren_client::trees::ParsedCardAccount;
+use audren_client::trees::{CardTapStatus, ParsedCardAccount};
+use audren_client::CardSignError;
 use audren_core::{CU_LIMIT_CARD_RECLAIM, CU_LIMIT_INIT_CARD, POOL_CFG_CLUSTER_ID_OFF};
+
+use audren_prover::PqSpendingCard;
 
 use super::*;
 
@@ -97,6 +100,96 @@ fn litesvm_cards_of_two_clusters_share_nothing() {
     let ix = tap_ix(&env, &second, &shop, &of_second);
     send(&mut env, vec![ix]).expect("and that of the second Card");
     assert_eq!(env.lamports(&shop), SOL / 5);
+}
+
+/// The program takes the same payments from a Card as the client signs. For every other one the client refuses before a leaf is
+/// used up, and the program refuses the signature.
+#[test]
+fn litesvm_a_tap_names_the_account_of_the_fee_or_its_only_payer() {
+    let mut env = sol_pool_env();
+    let seed = [0x79; 32];
+    let [dest, shop, gateway] = [(); 3].map(|()| Keypair::new().pubkey());
+    let terms = sol_terms(&CLUSTER, dest.as_array());
+    let mut card = AudrenWallet::from_seed(seed).spending_card(9, &terms, 0).unwrap();
+    let init = init_ix(&env, &card.public());
+    send(&mut env, vec![init]).unwrap();
+    env.svm.airdrop(&card.address(), SOL).unwrap();
+
+    // The System program lets nobody have less than the rent, so the fee goes to an account that exists.
+    env.svm.airdrop(&gateway, SOL).unwrap();
+    let (pid, me, card_pda) = (env.pid, env.relayer.pubkey(), card.address());
+    let nobody = [0u8; 32];
+    let tap = |leaf_idx, relayer, amount, fee, flags| CardTap {
+        leaf_idx, expiry_slot: 5_000, recipient: shop.as_array(), relayer, amount, fee, flags,
+    };
+    // Built from a payment that is accepted, so that nothing but the fields of `tap` can be wrong.
+    let pay = |payer: &Address, tap: &CardTap<'_>, proof: &[u8; audren_core::CARD_PROOF_LEN]| {
+        let mut ix = ix_card_pay(
+            &pid, payer, &card_pda, ASSET_NATIVE_SOL, None, None, false, None, &shop, (tap.fee > 0).then_some(&gateway), 0,
+            tap.leaf_idx, 1, tap.fee, tap.expiry_slot, proof,
+        )
+        .unwrap();
+        ix.data[1] = tap.flags;
+        ix.data[4..12].copy_from_slice(&tap.amount.to_le_bytes());
+        ix
+    };
+
+    // The bare key signs anything.
+    let mut key = PqSpendingCard::new(HostSha256, &seed, 9, &terms, 0);
+    for (what, tap, code) in [
+        ("a payer that no flag binds", tap(0, me.as_array(), 1_000, 0, 0), 8601),
+        ("a flag that binds no payer", tap(1, &nobody, 1_000, 0, 2), 8601),
+        ("a fee for nobody", tap(2, &nobody, 1_000, 5_000, 0), 8601),
+        ("a fee and a bound payer", tap(3, gateway.as_array(), 1_000, 5_000, 2), 7101),
+        ("a flag of swaps", tap(4, &nobody, 1_000, 0, 4), 7101),
+        ("nothing to pay", tap(5, &nobody, 0, 0, 0), 7101),
+    ] {
+        let by_client = card.sign_tap(&tap, |_| -> Result<(), ()> { panic!("{what}: a leaf was used up") });
+        assert!(matches!(by_client, Err(CardSignError::Refused(_))), "{what}");
+        let proof = key.sign_tap(HostSha256, &tap, |_| Ok::<_, ()>(())).unwrap();
+        assert_custom_err(send(&mut env, vec![pay(&me, &tap, &proof)]), code, what);
+    }
+
+    let mut sign = |tap: &CardTap<'_>| card.sign_tap(tap, |_| Ok::<_, ()>(())).unwrap();
+    let statuses = |env: &GuardEnv, leaves: [u16; 3]| {
+        let state = ParsedCardState::parse(&env.svm.get_account(&card_pda).unwrap().data).unwrap();
+        leaves.map(|leaf| state.tap_status(leaf))
+    };
+    use CardTapStatus::{Landed, NotLanded, Unknown};
+    assert_eq!(statuses(&env, [0, 1, 2]), [NotLanded; 3]);
+
+    let with_fee = tap(0, gateway.as_array(), SOL / 10, 5_000, 0);
+    let proof = sign(&with_fee);
+    send(&mut env, vec![pay(&me, &with_fee, &proof)]).expect("anybody may send a payment with a fee");
+    assert_eq!((env.lamports(&shop), env.lamports(&gateway)), (SOL / 10, SOL + 5_000));
+    assert_eq!(statuses(&env, [0, 1, 2]), [Landed, NotLanded, NotLanded]);
+
+    let bound = tap(1, me.as_array(), SOL / 10, 0, 2);
+    let proof = sign(&bound);
+    let other = Keypair::new();
+    env.svm.airdrop(&other.pubkey(), SOL).unwrap();
+    let ix = pay(&other.pubkey(), &bound, &proof);
+    assert_custom_err(send_ixs(&mut env.svm, &other, &[], vec![ix]), 8601, "another payer");
+    send(&mut env, vec![pay(&me, &bound, &proof)]).expect("the bound payer");
+
+    // Leaf 2 is signed and does not arrive. After leaf 5 it cannot any more, and the account no longer tells it from one that paid.
+    let late = tap(2, &nobody, SOL / 10, 0, 0);
+    let late_proof = sign(&late);
+    let next = tap(5, &nobody, SOL / 10, 0, 0);
+    let proof = sign(&next);
+    send(&mut env, vec![pay(&me, &next, &proof)]).unwrap();
+    assert_eq!(statuses(&env, [2, 5, 6]), [Unknown, Landed, NotLanded]);
+    assert_eq!(statuses(&env, [0, 1, 2]), [Unknown; 3], "two of these paid and one did not");
+    assert_custom_err(send(&mut env, vec![pay(&me, &late, &late_proof)]), 7135, "a leaf below the counter");
+
+    // A payment of everything closes the Card. It paid, and the account does not say so.
+    let left = env.lamports(&card_pda) - env.svm.minimum_balance_for_rent_exemption(CARD_ACCOUNT_SIZE);
+    let last = tap(6, &nobody, left, 0, 1);
+    let proof = sign(&last);
+    send(&mut env, vec![pay(&me, &last, &proof)]).unwrap();
+    assert_eq!(env.lamports(&shop), 3 * (SOL / 10) + left);
+    assert!(is_closed(&env, &card));
+    assert_eq!(statuses(&env, [5, 6, 7]), [Unknown; 3]);
 }
 
 /// `0x0C` takes the cluster id only from the real `PoolConfig` of this program.

@@ -19,3 +19,15 @@ crates/audren-stark-core/src/gkr.rs disable 8305 #3
 
 # redundant: a tree has one node per position, so a witness that leads to the current root also passes through the stored frontier; without this early check the same witness fails with the same code at the root comparison below it.
 crates/audren-stark-core/src/wallet.rs disable IMT_BAD_WITNESS #5
+
+# redundant: every vault has a minimum deposit of at least 1 (`0x02` refuses 0), so an amount of 0 is refused with the same code by the minimum check after the transfer.
+program/src/lib.rs disable ProgramError::Custom(ERR_BAD_AMOUNT) #1
+
+# unreachable: the only caller passes `data[35..35 + XWING_PK_BYTES]`, which always has this length.
+program/src/lib.rs disable ProgramError::Custom(ERR_BAD_IX) #21
+
+# redundant: `read_pool_config` checked the same account for owner, size, magic, epoch and address earlier in the same instruction.
+program/src/helpers.rs disable ProgramError::Custom(ERR_BAD_MAGIC) #2
+
+# redundant: `read_pool_config` checked the same account for owner, size, magic, epoch and address earlier in the same instruction.
+program/src/helpers.rs disable ProgramError::Custom(ERR_BAD_MAGIC) #4

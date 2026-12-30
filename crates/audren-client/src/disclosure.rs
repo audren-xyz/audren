@@ -22,6 +22,7 @@ use audren_prover::{
 
 use solana_address::Address;
 
+use crate::pda::canonical_cluster_name;
 use crate::trees::{asset_vaults_hold, compute_forest_snapshot_hash, verify_imt_unspent, ImtShardSnapshot, ParsedAssetVault};
 
 pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"AUDR-PERM-CHALLENGE-V2|";
@@ -40,16 +41,8 @@ const TX_VIEW_BASE_LEN: usize = 116;
 // Mode 1: Portable Single-Payment Receipt (`0` Solana TXs)
 // =============================================================================
 
-/// Canonical cluster name an `audtx1…` key encodes for a cluster label (case-insensitive,
-/// accepting the `mainnet` and `localhost` aliases), or `None` for an unsupported cluster.
-pub fn canonical_cluster_name(cluster: &str) -> Option<&'static str> {
-    match cluster.trim().to_ascii_lowercase().as_str() {
-        "mainnet-beta" | "mainnet" => Some("mainnet-beta"),
-        "devnet" => Some("devnet"),
-        "localnet" | "localhost" => Some("localnet"),
-        _ => None,
-    }
-}
+/// The clusters an `audtx1…` key can name. The first two bits of its flags are the index.
+pub const TX_VIEW_CLUSTERS: [&str; 3] = ["mainnet-beta", "devnet", "localnet"];
 
 /// Opening of one shielded note, disclosed by someone who knows it (payer or payee).
 ///
@@ -181,11 +174,10 @@ impl PaymentReceipt {
         if digest_from_bytes(&self.owner_pk).is_err() || digest_from_bytes(&self.rho).is_err() {
             return Err("owner_pk and rho must be canonical KoalaBear digests");
         }
-        let cluster_code: u8 = match canonical_cluster_name(cluster) {
-            Some("mainnet-beta") => 0,
-            Some("devnet") => 1,
-            Some("localnet") => 2,
-            _ => return Err("unsupported cluster for audtx1 key"),
+        let name = canonical_cluster_name(cluster);
+        let cluster_code = match TX_VIEW_CLUSTERS.iter().position(|known| *known == name) {
+            Some(code) => code as u8,
+            None => return Err("unsupported cluster for audtx1 key"),
         };
         let mut flags = cluster_code;
         let has_inv = self.inv_ref.iter().any(|&b| b != 0);
@@ -241,12 +233,7 @@ impl PaymentReceipt {
         if (flags & 0xe0) != 0 {
             return None;
         }
-        let cluster = match flags & TX_VIEW_FLAG_CLUSTER_MASK {
-            0 => "mainnet-beta",
-            1 => "devnet",
-            2 => "localnet",
-            _ => return None,
-        };
+        let cluster = *TX_VIEW_CLUSTERS.get(usize::from(flags & TX_VIEW_FLAG_CLUSTER_MASK))?;
         let has_inv = (flags & TX_VIEW_FLAG_HAS_INV_REF) != 0;
         let has_sig = (flags & TX_VIEW_FLAG_HAS_TX_SIG) != 0;
         let has_custom_pid = (flags & TX_VIEW_FLAG_HAS_CUSTOM_PID) != 0;
@@ -614,7 +601,8 @@ pub fn compute_permission_challenge(
     req: &ProofPermissionRequest,
 ) -> [u8; 32] {
     let ep_b = grant.epoch.to_le_bytes();
-    let cl_len = (grant.cluster.len() as u32).to_le_bytes();
+    let cluster = canonical_cluster_name(&grant.cluster);
+    let cl_len = (cluster.len() as u32).to_le_bytes();
     let rc_len = (grant.recipient.len() as u32).to_le_bytes();
     let pu_len = (grant.purpose.len() as u32).to_le_bytes();
     let min_amt = grant.min_amount.to_le_bytes();
@@ -635,7 +623,7 @@ pub fn compute_permission_challenge(
         DOM_PERMISSION_CHALLENGE,
         &ep_b,
         &cl_len,
-        grant.cluster.as_bytes(),
+        cluster.as_bytes(),
         &grant.program_id,
         &grant.pool_pda,
         &grant.grant_id,
@@ -1089,7 +1077,7 @@ impl GrantExpectations {
         if grant.program_id != self.program_id {
             return Err(PermissionReject::ProgramMismatch);
         }
-        if grant.cluster != self.cluster {
+        if canonical_cluster_name(&grant.cluster) != canonical_cluster_name(&self.cluster) {
             return Err(PermissionReject::ClusterMismatch);
         }
         let pool = crate::pda::masp_pool_pda(&Address::new_from_array(self.program_id), self.epoch).0;
@@ -1833,6 +1821,11 @@ mod tests {
             }
         );
         assert_eq!(terms.check(&fx.grant), Ok(()));
+        // Another spelling of the same cluster is the same grant, down to the challenge that is signed.
+        let spelled = ProofPermissionGrant { cluster: "Mainnet".into(), ..fx.grant.clone() };
+        assert_eq!(terms.check(&spelled), Ok(()));
+        let request = fx.req.clone();
+        assert_eq!(compute_permission_challenge(&spelled, &request), compute_permission_challenge(&fx.grant, &request));
         // A grant for more than the minimum is fine; any purpose is fine when none is required.
         assert_eq!(GrantExpectations { min_amount: 1, purpose: None, ..terms.clone() }.check(&fx.grant), Ok(()));
         assert_eq!(GrantExpectations { min_amount: fx.grant.min_amount, ..terms.clone() }.check(&fx.grant), Ok(()));
@@ -1847,7 +1840,7 @@ mod tests {
                 PermissionReject::ProgramMismatch,
             ),
             (ProofPermissionGrant { cluster: "devnet".into(), ..g.clone() }, PermissionReject::ClusterMismatch),
-            (ProofPermissionGrant { cluster: "Mainnet-Beta".into(), ..g.clone() }, PermissionReject::ClusterMismatch),
+            (ProofPermissionGrant { cluster: "mainnet beta".into(), ..g.clone() }, PermissionReject::ClusterMismatch),
             (
                 ProofPermissionGrant { epoch: 1, pool_pda: other_pool(&DEFAULT_PROGRAM_ID, 1), ..g.clone() },
                 PermissionReject::PoolMismatch,
@@ -2408,9 +2401,13 @@ mod tests {
             p[at] = value;
             assert!(PaymentReceipt::decode_tx_view_key(&encode_bech32m(HRP_TX_VIEW, &p)).is_none());
         }
-        assert_eq!(canonical_cluster_name(" Mainnet "), Some("mainnet-beta"));
-        assert_eq!(canonical_cluster_name("localhost"), Some("localnet"));
-        assert_eq!(canonical_cluster_name("testnet"), None);
+        let named = |cluster: &str| {
+            let key = real.encode_tx_view_key(cluster, &DEFAULT_PROGRAM_ID, None).ok()?;
+            Some(PaymentReceipt::decode_tx_view_key(&key)?.cluster)
+        };
+        assert_eq!(named(" Mainnet ").as_deref(), Some("mainnet-beta"));
+        assert_eq!(named("Localnet").as_deref(), Some("localnet"));
+        assert_eq!(named("testnet"), None);
 
         let mut lp = vec![0u8; LEAF_PAGE_SIZE];
         lp[..8].copy_from_slice(&MAGIC_LEAF);

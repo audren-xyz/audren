@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Deref;
 
 use audren_core::{
-    ASSET_NATIVE_SOL, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, INV_REF_LEN, MEMO_FLAG_CONTACT_CH, MEMO_FLAG_DEFI_DST,
+    ASSET_NATIVE_SOL, ASSET_TOKEN_2022, CARD_FLAG_RE_SHIELD, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, INV_REF_LEN, MEMO_FLAG_CONTACT_CH, MEMO_FLAG_DEFI_DST,
     MEMO_FLAG_DEFI_REFUND, MEMO_FLAG_DEPOSIT_SB, MEMO_FLAG_SPEND_CHG_SB, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN,
     VIEW_TAG_LEN, XWING_CT_LEN,
 };
@@ -41,7 +41,7 @@ use audren_prover::{
     EphemeralDefiBundle, FullViewingKey, HostSha256, IncomingViewingKey, Kb, PqSpendingCard, XWingScanner,
     CH_DIR_INIT_TO_RESP,
 };
-pub use audren_prover::{AssetRef, CardSignError, CardSwap, CardTap, CardTerms};
+pub use audren_prover::{AssetRef, CardSwap, CardTap, CardTerms};
 use audren_stark_core::fill_os_random;
 pub use audren_stark_core::wallet::card_pq::compute_card_swap_reshield_dst;
 use audren_stark_core::wallet::pq_wallet::{send_stealth_xwing_deterministic, DecryptedNote};
@@ -622,16 +622,17 @@ pub fn decode_ivk_bech32(encoded: &str) -> Result<IncomingViewingKey, &'static s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyScope<'a> {
     pub program_id: &'a [u8; 32],
-    /// Cluster name (`"mainnet-beta"`, `"devnet"`, `"localnet"`). Always write it the same way: only the same text, apart
-    /// from white space around it, gives the same keys again.
+    /// Cluster name (`"mainnet-beta"`, `"devnet"`, `"localnet"`) or genesis hash. [`pda::canonical_cluster_name`] makes one
+    /// name of all spellings of mainnet and devnet. Write the name of any other cluster always the same way: other text gives
+    /// other keys.
     pub cluster: &'a str,
     pub epoch: u32,
 }
 
 impl KeyScope<'_> {
-    /// `program_id | length of the cluster name (u16) | cluster name | epoch (u32)`
+    /// `program_id | length of the canonical cluster name (u16) | that name | epoch (u32)`
     fn to_bytes(self) -> Result<Vec<u8>, &'static str> {
-        let cluster = self.cluster.trim().as_bytes();
+        let cluster = pda::canonical_cluster_name(self.cluster).as_bytes();
         let len = u16::try_from(cluster.len()).ok().filter(|len| *len > 0);
         let len = len.ok_or("cluster must be a name of 1 to 65535 bytes (\"mainnet-beta\", \"devnet\")")?;
         Ok([&self.program_id[..], &len.to_le_bytes(), cluster, &self.epoch.to_le_bytes()].concat())
@@ -665,9 +666,12 @@ pub struct SenderBearerScanResult {
     pub links: Vec<DiscoveredBearerLink>,
     /// One past the highest index found, or `start_index`. The very last index has none after it.
     pub next_unused_index: u64,
-    /// `true` when scanning stopped because `max_scan` was reached before encountering `gap_limit` empty slots.
-    pub truncated: bool,
 }
+
+/// How many unused indexes in a row end a claim link scan, unless the caller has a reason for another number. A wallet skips the
+/// index of a link whose funding may still land, so one restored from its seed can meet a run of unused ones before the next
+/// funded link.
+pub const BEARER_LINK_GAP_LIMIT: u64 = 100;
 
 /// Discovered sender-created bearer claim link recovered purely from `master_seed` + on-chain `gMA` pages.
 pub struct DiscoveredBearerLink {
@@ -848,6 +852,9 @@ impl AudrenWallet {
         terms: &CardTerms<'_>,
         next_tap: u16,
     ) -> Result<SpendingCard, &'static str> {
+        if terms.asset_kind > ASSET_TOKEN_2022 {
+            return Err("the asset kind of a Card is 0 (native SOL), 1 (SPL Token) or 2 (Token-2022)");
+        }
         if (terms.asset_kind == ASSET_NATIVE_SOL) != (*terms.mint == [0; 32]) {
             return Err("a Card for native SOL has a zero mint, and only that one");
         }
@@ -935,7 +942,11 @@ impl AudrenWallet {
 
     /// Scan `AudrenLedgerState` for outbound seed-derived Bearer Claim Links (`link_index = start_index..`) of `scope`.
     /// Uses BIP-44 style gap tracking over ALL funded notes (claimed OR unclaimed) so claimed links never
-    /// hide later unclaimed links, and reports `next_unused_index` + `truncated` so callers can page past `max_scan`.
+    /// hide later unclaimed links.
+    ///
+    /// The scan ends after `gap_limit` unused indexes in a row ([`BEARER_LINK_GAP_LIMIT`]), and for no other reason: one cut short
+    /// could name an index as unused that is in use, and whoever holds that link would get the second payment too. Only money
+    /// paid to a link of this seed makes it longer.
     ///
     /// Only links funded with [`Self::seal_bearer_funding_memo`] can be found. The index of a link funded
     /// any other way still looks unused.
@@ -953,16 +964,15 @@ impl AudrenWallet {
         scope: &KeyScope<'_>,
         spent_nullifiers: &HashSet<[u8; 32]>,
         start_index: u64,
-        max_scan: u64,
         gap_limit: u64,
     ) -> Result<SenderBearerScanResult, &'static str> {
         scope.check_ledger(ledger)?;
+        if gap_limit == 0 {
+            return Err("gap_limit must be at least 1");
+        }
         let mut found = Vec::new();
         let mut gap = 0u64;
-        let cap = max_scan.clamp(1, 16_384);
-        let effective_gap = gap_limit.max(1);
         let mut next_unused_index = start_index;
-        let mut hit_gap = false;
         let candidate_memos: Vec<&crate::trees::CompactMemoEntry> = ledger
             .memos
             .iter()
@@ -974,11 +984,10 @@ impl AudrenWallet {
                     )
             })
             .collect();
-        for off in 0..cap {
-            let Some(link_index) = start_index.checked_add(off) else {
-                hit_gap = true;
+        for link_index in start_index..=u64::MAX {
+            if gap == gap_limit {
                 break;
-            };
+            }
             let bearer_seed = self.derive_sender_bearer_seed(scope, link_index)?;
             let id_seed = Zeroizing::new(sha256_slices(&[b"AUDR-BEARER-ID|", &*bearer_seed]));
             let self_bk = Zeroizing::new(sha256_slices(&[b"AUDR-SELF-BK|", &*id_seed]));
@@ -993,20 +1002,12 @@ impl AudrenWallet {
             }
             if !view_tag_hit {
                 gap += 1;
-                if gap >= effective_gap {
-                    hit_gap = true;
-                    break;
-                }
                 continue;
             }
             let bearer_wallet = AudrenWallet::from_seed(*id_seed);
             let (all_notes, _) = bearer_wallet.recover_all_from_gma(ledger, None, 0);
             if all_notes.is_empty() {
                 gap += 1;
-                if gap >= effective_gap {
-                    hit_gap = true;
-                    break;
-                }
                 continue;
             }
             gap = 0;
@@ -1031,7 +1032,6 @@ impl AudrenWallet {
         Ok(SenderBearerScanResult {
             links: found,
             next_unused_index,
-            truncated: !hit_gap,
         })
     }
 
@@ -1274,6 +1274,26 @@ fn hkdf_sha256_expand(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Why a Card signed nothing. No leaf was used up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardSignError<E> {
+    /// The program refuses such a payment or swap, for this reason ([`ix::check_card_tap`], [`ix::check_card_swap`]).
+    Refused(&'static str),
+    /// The leaf was used before, or the Card has no such leaf.
+    LeafUsed,
+    /// `persist` failed.
+    NotSaved(E),
+}
+
+impl<E> From<audren_prover::CardSignError<E>> for CardSignError<E> {
+    fn from(err: audren_prover::CardSignError<E>) -> Self {
+        match err {
+            audren_prover::CardSignError::LeafUsed => Self::LeafUsed,
+            audren_prover::CardSignError::NotSaved(err) => Self::NotSaved(err),
+        }
+    }
+}
+
 /// An own Spending Card: its signer and the terms its address commits to.
 ///
 /// Each of the 1,024 leaves of a Card signs one message, and two messages under one leaf let anybody who sees both forge a
@@ -1332,6 +1352,16 @@ impl SpendingCard {
         crate::pda::card_pda(&program_id, self.signer.card_id(), self.signer.config_hash()).0
     }
 
+    /// Where the Card's money is: the Card itself for SOL, else its token account.
+    pub fn funding_address(&self) -> Address {
+        let card = self.address();
+        if self.asset_kind == ASSET_NATIVE_SOL {
+            card
+        } else {
+            pda::card_ata_pda(&Address::new_from_array(self.program_id), &card).0
+        }
+    }
+
     /// Raises the next free leaf, for example to the value the device saved. Never lowers it.
     pub fn advance_min_tap(&mut self, min_next_tap: u16) {
         self.signer.advance_min_tap(min_next_tap);
@@ -1339,21 +1369,36 @@ impl SpendingCard {
 
     /// Signs a payment (`0x0F CardPay`). `persist` gets the new `next_tap` and must store it durably before it returns: when
     /// it fails, nothing is signed. The same payment always gets the same bytes.
+    ///
+    /// A payment that the program would refuse ([`ix::check_card_tap`]) is refused here, before `persist` is called.
     pub fn sign_tap<E>(
         &mut self,
         tap: &CardTap<'_>,
         persist: impl FnOnce(u16) -> Result<(), E>,
     ) -> Result<[u8; CARD_PROOF_LEN], CardSignError<E>> {
-        self.signer.sign_tap(HostSha256, tap, persist)
+        ix::check_card_tap(tap).map_err(CardSignError::Refused)?;
+        let own = [self.address().to_bytes(), self.funding_address().to_bytes()];
+        if (tap.amount > 0 && own.contains(tap.recipient)) || (tap.fee > 0 && own.contains(tap.relayer)) {
+            return Err(CardSignError::Refused("a Card cannot pay itself"));
+        }
+        Ok(self.signer.sign_tap(HostSha256, tap, persist)?)
     }
 
-    /// Signs a swap (`0x12 CardSwap`). Swaps and taps use up the same leaves; `persist` as for [`Self::sign_tap`].
+    /// Signs a swap (`0x12 CardSwap`). Swaps and taps use up the same leaves; `persist` as for [`Self::sign_tap`], and a swap
+    /// that the program would refuse ([`ix::check_card_swap`]) uses up none.
     pub fn sign_swap<E>(
         &mut self,
         swap: &CardSwap<'_>,
         persist: impl FnOnce(u16) -> Result<(), E>,
     ) -> Result<[u8; CARD_PROOF_LEN], CardSignError<E>> {
-        self.signer.sign_swap(HostSha256, swap, persist)
+        ix::check_card_swap(&self.program_id, swap).map_err(CardSignError::Refused)?;
+        if self.asset_kind == ASSET_NATIVE_SOL {
+            return Err(CardSignError::Refused("only a token Card can swap"));
+        }
+        if swap.flags & CARD_FLAG_RE_SHIELD == 0 && *swap.dst_ata == self.funding_address().to_bytes() {
+            return Err(CardSignError::Refused("a Card cannot swap to its own token account"));
+        }
+        Ok(self.signer.sign_swap(HostSha256, swap, persist)?)
     }
 
     /// Signs the cold reclaim (`0x11 CardReclaim`, mode 0) to the Card's own `reclaim_dest`. Always the same bytes.
@@ -1678,8 +1723,13 @@ mod tests {
                 assert!(seen.insert(coins[..32].try_into().unwrap()) && seen.insert(coins[32..].try_into().unwrap()));
             }
         }
-        let trimmed = KeyScope { cluster: " mainnet-beta\n", ..MAINNET };
-        assert_eq!(alice.derive_sender_bearer_seed(&trimmed, 0), alice.derive_sender_bearer_seed(&MAINNET, 0));
+        // Another spelling of the same cluster gives the same keys: money paid under one is found under the other.
+        for cluster in [" mainnet-beta\n", "mainnet", "Mainnet-Beta", "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"] {
+            let spelled = KeyScope { cluster, ..MAINNET };
+            assert_eq!(alice.derive_sender_bearer_seed(&spelled, 0), alice.derive_sender_bearer_seed(&MAINNET, 0));
+            let coins = |scope| derive_first_contact_coins(scope, &[0x91; 32], &bob, &[1; 11]).unwrap();
+            assert_eq!(coins(&spelled), coins(&MAINNET));
+        }
 
         // A missing cluster name is an error everywhere, and so is a ledger of another epoch.
         let ledger = empty_ledger();
@@ -1688,12 +1738,12 @@ mod tests {
             let scope = KeyScope { cluster, ..MAINNET };
             assert!(alice.derive_sender_bearer_seed(&scope, 0).is_err());
             assert!(alice.create_sender_bearer_link(&scope, 0, &TOKEN).is_err());
-            assert!(alice.scan_sender_bearer_links(&ledger, &scope, &HashSet::new(), 0, 32, 4).is_err());
+            assert!(alice.scan_sender_bearer_links(&ledger, &scope, &HashSet::new(), 0, 4).is_err());
             assert!(alice.send_first_contact(&scope, &bob, 1, TOKEN.id(), [0; 11]).is_err());
             assert!(alice.recover_outgoing_contact_channel(&scope, &bob, &[], &ledger, 8).is_err());
         }
         let later = KeyScope { epoch: 1, ..MAINNET };
-        assert!(alice.scan_sender_bearer_links(&ledger, &later, &HashSet::new(), 0, 32, 4).is_err());
+        assert!(alice.scan_sender_bearer_links(&ledger, &later, &HashSet::new(), 0, 4).is_err());
         assert!(alice.recover_outgoing_contact_channel(&later, &bob, &[], &ledger, 8).is_err());
     }
 
@@ -1964,6 +2014,71 @@ mod tests {
     }
 
     #[test]
+    fn a_card_uses_up_no_leaf_for_what_the_program_refuses() {
+        let alice = AudrenWallet::from_seed([0x91u8; 32]);
+        let terms = card_terms(&CLUSTER_ID_DEVNET, &[0x33; 32]);
+        let mut card = alice.spending_card(5, &terms, 0).unwrap();
+        let never_saved = |_: u16| -> Result<(), ()> { panic!("a leaf was used up") };
+        let own_account = card.funding_address().to_bytes();
+        assert_eq!(own_account, crate::pda::card_ata_pda(&Address::new_from_array(PID), &card.address()).0.to_bytes());
+
+        let tap = CardTap {
+            leaf_idx: 0, expiry_slot: 500, recipient: &[0x55; 32], relayer: &[0; 32], amount: 100, fee: 0, flags: 0,
+        };
+        for wrong in [
+            CardTap { relayer: &[7; 32], ..tap },
+            CardTap { fee: 5, ..tap },
+            CardTap { flags: 2, ..tap },
+            CardTap { relayer: &[7; 32], fee: 5, flags: 2, ..tap },
+            CardTap { recipient: &own_account, ..tap },
+            CardTap { relayer: &own_account, fee: 5, ..tap },
+        ] {
+            assert!(matches!(card.sign_tap(&wrong, never_saved), Err(CardSignError::Refused(_))));
+        }
+        let swap = CardSwap {
+            leaf_idx: 0, expiry_slot: 500, dst_ata: &[1; 32], router_prog: &[2; 32], bound_payer: &[0; 32], max_in: 1_000,
+            min_out: 900, flags: 0, router_ix_hash: &[3; 32], router_accs_hash: &[4; 32],
+        };
+        for wrong in [
+            CardSwap { bound_payer: &[7; 32], ..swap },
+            CardSwap { flags: 2, ..swap },
+            CardSwap { router_prog: &PID, ..swap },
+            CardSwap { dst_ata: &own_account, ..swap },
+        ] {
+            assert!(matches!(card.sign_swap(&wrong, never_saved), Err(CardSignError::Refused(_))));
+        }
+        let mut sol = alice.spending_card(5, &CardTerms { asset_kind: 0, mint: &[0; 32], ..terms }, 0).unwrap();
+        assert_eq!(sol.funding_address(), sol.address());
+        assert!(matches!(sol.sign_swap(&swap, never_saved), Err(CardSignError::Refused(_))));
+        assert_eq!((card.next_tap(), sol.next_tap()), (0, 0));
+
+        // With a fee, `relayer` is who gets it. Without one, flag 2 lets only this payer send it.
+        assert!(card.sign_tap(&CardTap { relayer: &[7; 32], fee: 5, ..tap }, |_| Ok::<_, ()>(())).is_ok());
+        assert!(card.sign_tap(&CardTap { leaf_idx: 1, relayer: &[7; 32], flags: 2, ..tap }, |_| Ok::<_, ()>(())).is_ok());
+    }
+
+    #[test]
+    fn a_scan_for_claim_links_ends_at_the_gap_and_nowhere_else() {
+        let alice = AudrenWallet::from_seed([0x91u8; 32]);
+        let far = 16_390;
+        let seed = alice.derive_sender_bearer_seed(&DEVNET, far).unwrap();
+        let (_, cm, view_tag, payload) =
+            AudrenWallet::seal_bearer_funding_memo(&seed, 7, TOKEN.id(), [0; 11], Some([1; 12])).unwrap();
+        let mut ledger = empty_ledger();
+        push_memo(&mut ledger, MEMO_FLAG_DEPOSIT_SB, cm, view_tag, payload);
+        let scan = |start, gap| {
+            let found = alice.scan_sender_bearer_links(&ledger, &DEVNET, &HashSet::new(), start, gap)?;
+            Ok::<_, &str>((found.links.iter().map(|l| l.link_index).collect::<Vec<_>>(), found.next_unused_index))
+        };
+        // A scan that stopped earlier would name index 0 as the next one, and later an index that is in use.
+        assert_eq!(scan(0, far + 1), Ok((vec![far], far + 1)));
+        assert_eq!(scan(0, far), Ok((vec![], 0)));
+        assert_eq!(scan(far - 9, 10), Ok((vec![far], far + 1)));
+        assert_eq!(scan(u64::MAX - 1, 10), Ok((vec![], u64::MAX - 1)));
+        assert!(scan(0, 0).is_err());
+    }
+
+    #[test]
     fn the_same_number_elsewhere_is_another_card() {
         let alice = AudrenWallet::from_seed([0x91u8; 32]);
         let reclaim = [0x33; 32];
@@ -1982,6 +2097,7 @@ mod tests {
         // Native SOL has one mint, the zero one, and no token has it.
         let terms = card_terms(&CLUSTER_ID_DEVNET, &reclaim);
         assert!(alice.spending_card(5, &CardTerms { asset_kind: 0, ..terms }, 0).is_err());
+        assert!(alice.spending_card(5, &CardTerms { asset_kind: 7, ..terms }, 0).is_err());
         assert!(alice.spending_card(5, &CardTerms { mint: &[0; 32], ..terms }, 0).is_err());
         let sol = CardTerms { asset_kind: 0, mint: &[0; 32], ..terms };
         let (one, two) = (alice.new_spending_card(&sol).unwrap(), alice.new_spending_card(&sol).unwrap());
@@ -2121,11 +2237,11 @@ mod tests {
         let asset = AssetRef::NATIVE_SOL.id();
         let (link, seed, owner_pk, raw_rho) = sender.create_sender_bearer_link(&MAINNET, 0, &AssetRef::NATIVE_SOL).unwrap();
         let found = |ledger: &AudrenLedgerState| {
-            let scan = sender.scan_sender_bearer_links(ledger, &MAINNET, &HashSet::new(), 0, 64, 20).unwrap();
+            let scan = sender.scan_sender_bearer_links(ledger, &MAINNET, &HashSet::new(), 0, 20).unwrap();
             let (id, ..) = AudrenWallet::open_bearer_link(&link).unwrap();
             let (claimable, _) = ReadOnlyViewKey::from_fvk(id.export_fvk()).scan_credits(ledger, 0);
             assert!(scan.links.iter().all(|l| l.link == link));
-            assert!(sender.scan_sender_bearer_links(ledger, &DEVNET, &HashSet::new(), 0, 64, 20).unwrap().links.is_empty());
+            assert!(sender.scan_sender_bearer_links(ledger, &DEVNET, &HashSet::new(), 0, 20).unwrap().links.is_empty());
             (scan.links.len(), scan.next_unused_index, claimable.iter().map(|n| n.amount).collect::<Vec<_>>())
         };
 
@@ -2155,7 +2271,7 @@ mod tests {
             AudrenWallet::seal_bearer_funding_memo(&last_seed, 500, asset, [0u8; INV_REF_LEN], None).unwrap();
         ledger.leaves = vec![cm];
         ledger.memos = vec![CompactMemoEntry { global_pos: 0, flags: MEMO_FLAG_DEPOSIT_SB, view_tag, payload }];
-        let scan = sender.scan_sender_bearer_links(&ledger, &MAINNET, &HashSet::new(), u64::MAX - 1, 8, 8).unwrap();
+        let scan = sender.scan_sender_bearer_links(&ledger, &MAINNET, &HashSet::new(), u64::MAX - 1, 8).unwrap();
         assert_eq!(scan.links.iter().map(|l| l.link_index).collect::<Vec<_>>(), [u64::MAX]);
         assert_eq!(seal(500, Some([1; 12])), seal(500, Some([1; 12])));
         assert!(seal(0, None).is_err());

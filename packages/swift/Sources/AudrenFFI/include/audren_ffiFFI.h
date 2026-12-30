@@ -293,6 +293,16 @@ RustBuffer uniffi_audren_ffi_fn_method_ffifirstcontact_uniffi_trait_debug(RustBu
 RustBuffer uniffi_audren_ffi_fn_method_ffifirstcontact_uniffi_trait_display(RustBuffer ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_METHOD_FFIOUTGOINGCHANNEL_UNIFFI_TRAIT_DEBUG
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_METHOD_FFIOUTGOINGCHANNEL_UNIFFI_TRAIT_DEBUG
+RustBuffer uniffi_audren_ffi_fn_method_ffioutgoingchannel_uniffi_trait_debug(RustBuffer ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_METHOD_FFIOUTGOINGCHANNEL_UNIFFI_TRAIT_DISPLAY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_METHOD_FFIOUTGOINGCHANNEL_UNIFFI_TRAIT_DISPLAY
+RustBuffer uniffi_audren_ffi_fn_method_ffioutgoingchannel_uniffi_trait_display(RustBuffer ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_METHOD_FFIPAYMENTRECEIPTINPUT_UNIFFI_TRAIT_DEBUG
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_METHOD_FFIPAYMENTRECEIPTINPUT_UNIFFI_TRAIT_DEBUG
 RustBuffer uniffi_audren_ffi_fn_method_ffipaymentreceiptinput_uniffi_trait_debug(RustBuffer ptr, RustCallStatus *_Nonnull out_status
@@ -358,9 +368,19 @@ RustBuffer uniffi_audren_ffi_fn_method_ffiwalletkeys_uniffi_trait_display(RustBu
 RustBuffer uniffi_audren_ffi_fn_func_audren_asset_of_vault(RustBuffer asset_vault_data, uint32_t epoch, RustBuffer asset_id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CANONICAL_CLUSTER_NAME
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CANONICAL_CLUSTER_NAME
+RustBuffer uniffi_audren_ffi_fn_func_audren_canonical_cluster_name(RustBuffer cluster, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_DERIVE
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_DERIVE
 RustBuffer uniffi_audren_ffi_fn_func_audren_card_derive(RustBuffer master_seed, RustBuffer terms, RustBuffer card_number, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_RESHIELD
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_RESHIELD
+RustBuffer uniffi_audren_ffi_fn_func_audren_card_reshield(RustBuffer program_id, uint32_t epoch, RustBuffer dst_asset, RustBuffer rec_bundle_146, uint8_t n_router, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_SIGN_RECLAIM
@@ -376,6 +396,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_card_sign_swap(RustBuffer master_see
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_SIGN_TAP
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_SIGN_TAP
 RustBuffer uniffi_audren_ffi_fn_func_audren_card_sign_tap(RustBuffer master_seed, uint64_t card_number, RustBuffer terms, uint16_t persisted_next_tap, RustBuffer tap, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_TAP_STATUS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_TAP_STATUS
+RustBuffer uniffi_audren_ffi_fn_func_audren_card_tap_status(RustBuffer account_next_tap, uint16_t leaf_idx, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CARD_VERIFY_RECLAIM
@@ -689,9 +714,14 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_recipient_directory_entry(RustBuffer
 RustBuffer uniffi_audren_ffi_fn_func_audren_recipient_keys(RustBuffer recipient, RustBuffer program_id, RustBuffer cluster, RustBuffer entry, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_RECOVER_OUTGOING_PAYMENTS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_RECOVER_OUTGOING_PAYMENTS
+RustBuffer uniffi_audren_ffi_fn_func_audren_recover_outgoing_payments(RustBuffer master_seed, RustBuffer program_id, RustBuffer cluster, RustBuffer recipient, RustBuffer ledger, uint32_t max_channel_rotations, RustBuffer backup_salts, RustBuffer max_channel_trials, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SCAN_SENDER_BEARER_LINKS
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SCAN_SENDER_BEARER_LINKS
-RustBuffer uniffi_audren_ffi_fn_func_audren_scan_sender_bearer_links(RustBuffer master_seed, RustBuffer program_id, RustBuffer cluster, RustBuffer ledger, uint64_t start_index, uint64_t max_scan, uint64_t gap_limit, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_scan_sender_bearer_links(RustBuffer master_seed, RustBuffer program_id, RustBuffer cluster, RustBuffer ledger, uint64_t start_index, uint64_t gap_limit, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SEAL_BEARER_FUNDING_MEMO
@@ -1020,9 +1050,21 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_asset_of_vault(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CANONICAL_CLUSTER_NAME
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CANONICAL_CLUSTER_NAME
+uint16_t uniffi_audren_ffi_checksum_func_audren_canonical_cluster_name(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_DERIVE
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_DERIVE
 uint16_t uniffi_audren_ffi_checksum_func_audren_card_derive(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_RESHIELD
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_RESHIELD
+uint16_t uniffi_audren_ffi_checksum_func_audren_card_reshield(void
     
 );
 #endif
@@ -1041,6 +1083,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_card_sign_swap(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_SIGN_TAP
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_SIGN_TAP
 uint16_t uniffi_audren_ffi_checksum_func_audren_card_sign_tap(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_TAP_STATUS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CARD_TAP_STATUS
+uint16_t uniffi_audren_ffi_checksum_func_audren_card_tap_status(void
     
 );
 #endif
@@ -1413,6 +1461,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_recipient_directory_entry(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_RECIPIENT_KEYS
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_RECIPIENT_KEYS
 uint16_t uniffi_audren_ffi_checksum_func_audren_recipient_keys(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_RECOVER_OUTGOING_PAYMENTS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_RECOVER_OUTGOING_PAYMENTS
+uint16_t uniffi_audren_ffi_checksum_func_audren_recover_outgoing_payments(void
     
 );
 #endif
